@@ -16,7 +16,9 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pacer } from './motion'
 
-const props = withDefaults(defineProps<{ paused?: boolean }>(), { paused: false })
+// `labels` replaces the orbit's figures (the lab home page passes plain
+// phrases); without it the orbit carries FIGURES, as on the live page.
+const props = withDefaults(defineProps<{ paused?: boolean; labels?: string[] }>(), { paused: false })
 
 const GLYPHS = '01{}<>[]()/=+*#:;$&|~0123456789ABCDEF'
 const PINK = '205, 141, 189'
@@ -234,7 +236,8 @@ function draw(time: number) {
     g.restore()
   }
   // A narrow screen carries four figures, not six, so they do not crowd.
-  const figures = width < 640 ? FIGURES.filter((_, k) => k !== 2 && k !== 5) : FIGURES
+  const all = props.labels ?? FIGURES
+  const figures = width < 640 ? all.filter((_, k) => k !== 2 && k !== 5) : all
   const labels = figures.map((text, k) => ({ text, ...onOrbit(orbitAngle + (k * Math.PI * 2) / figures.length) }))
   const drawLabel = (l: { text: string; x: number; y: number; front: boolean }) => {
     const sprite = labelSprite(l.text.toUpperCase(), !l.front)

@@ -17,6 +17,8 @@ import '@fontsource-variable/geist-mono'
 import './style.css'
 import CartographMark from './CartographMark.vue'
 import Landing from './Landing.vue'
+import LandingLab from './LandingLab.vue'
+import Visualizer from './Visualizer.vue'
 import EdgeField from './graphics/EdgeField.vue'
 import TraceChain from './graphics/TraceChain.vue'
 
@@ -25,6 +27,9 @@ export default {
   Layout: () => h(DefaultTheme.Layout, null, { 'nav-bar-title-before': () => h(CartographMark) }),
   enhanceApp({ app }) {
     app.component('Landing', Landing)
+    // LAB (experiment/site-facelift-plan.md): the proposed home page and the visualizer.
+    app.component('LandingLab', LandingLab)
+    app.component('Visualizer', Visualizer)
     // Moving graphics the documentation pages can place in their Markdown.
     // On those pages they play once and rest: there is no pause control.
     app.component('TraceChain', TraceChain)
