@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // "How Cartograph works": a five-step walkthrough of what the product does,
-// on a fixed demo. LAB: proposed for the home page (experiment/site-facelift-plan.md).
+// on a fixed demo, ending on the map of a real project (experiment/site-facelift-plan.md).
 //
 // The demo is real. The three files are the `blast` fixture in Cartograph's
 // own test suite (crates/cartograph-cli/tests/fixtures/blast), shown with
@@ -11,12 +11,13 @@
 // which say in words what each evidence sentence states.
 //
 // Used two ways: full-screen over the home page (`overlay`, opened from the
-// globe), and as a page of its own (lab/visualizer.md).
+// globe), and as a page of its own (visualizer.md).
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { withBase } from 'vitepress'
 import CartographMark from './CartographMark.vue'
-import MapCanvas from './MapCanvas.vue'
+// The real project's map loads only when its step is reached.
+const MapCanvas = defineAsyncComponent(() => import('./MapCanvas.vue'))
 
 const props = withDefaults(defineProps<{ overlay?: boolean }>(), { overlay: false })
 const emit = defineEmits<{ close: [] }>()
@@ -410,7 +411,7 @@ onBeforeUnmount(() => {
 
           <!-- Step 6: the same idea on a real codebase. -->
           <Transition name="cv-fade">
-            <MapCanvas v-if="showReal" class="cv-real" :paused="false" />
+            <MapCanvas v-if="showReal" class="cv-real" />
           </Transition>
 
           <!-- Steps 4 and 5: the map Cartograph produces. -->

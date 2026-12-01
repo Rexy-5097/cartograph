@@ -16,11 +16,10 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pacer } from './motion'
 
-// `labels` replaces the orbit's figures (the lab home page passes plain
-// phrases); without it the orbit carries FIGURES, as on the live page.
-// `morph` (lab): a label shrinks to a dot as it goes behind the globe and
-// grows back into its pill as it comes forward; without it, far labels are
-// drawn dimmed, as on the live page.
+// `labels` replaces the orbit's figures (the home page passes plain
+// phrases); without it the orbit carries FIGURES. `morph`: a label shrinks to
+// a dot as it goes behind the globe and grows back into its pill as it comes
+// forward (the home page); without it, far labels are drawn dimmed.
 const props = withDefaults(defineProps<{ paused?: boolean; labels?: string[]; morph?: boolean }>(), {
   paused: false,
   morph: false,

@@ -1,7 +1,7 @@
 ---
 layout: page
 title: Cartograph
-titleTemplate: Compute the architecture. Prove the relationships.
+titleTemplate: Map your codebase. Prove every link.
 navbar: false
 sidebar: false
 aside: false

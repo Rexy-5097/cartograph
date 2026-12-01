@@ -1,9 +1,8 @@
 # Site facelift plan: cartograph.co.in
 
-**Status:** in the lab, not live.
-- The work is on branch `lab/site-visualizer`, previewed locally at `/lab/` and `/lab/visualizer`.
-- The live home page (`docs/index.md` and `Landing.vue`) is untouched until the owner approves a change.
-- The lab pages carry `noindex` and are not linked from the site's navigation.
+**Status:** promoted to the live home page.
+- It was built and reviewed in the lab first, on branch `lab/site-visualizer`.
+- The lab copies are removed. The home page is `Landing.vue`; the visualizer is at `/visualizer` and opens from the middle of the globe.
 
 ## Who the home page is for
 
@@ -68,9 +67,9 @@ A full-screen walkthrough of what Cartograph does, in five steps.
 
 ## How it ships
 
-1. **Lab (this branch):** build the work, check it in the browser at desktop and phone widths, under reduced motion and with motion paused, then run `npm run build` and `npm run check-links`.
-2. **Owner review of the lab pages.** Copy changes are the owner's call: the README's statements are the source the home page quotes.
-3. **Promote:** replace `Landing.vue`'s content with the lab's, keep `/lab/visualizer` as a permanent page, and remove the lab copies.
+1. **Lab (done):** build the work, check it in the browser at desktop and phone widths, under reduced motion and with motion paused, then run `npm run build` and `npm run check-links`.
+2. **Owner review of the lab pages (done).** Copy changes are the owner's call: the README's statements are the source the home page quotes.
+3. **Promote (done):** `Landing.vue` now carries the lab's content, `/visualizer` is a permanent page, the lab copies are removed, and the visualizer and the map load only when opened.
 4. **Later, separately:** apply the same plain-language pass to the start of the Benchmarks and Architecture pages (a short "in plain words" paragraph above the detail), and remove the em-dashes from the site's visible copy.
 
 ## Not in scope
