@@ -16,6 +16,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { withBase } from 'vitepress'
 import CartographMark from './CartographMark.vue'
+import MapCanvas from './MapCanvas.vue'
 
 const props = withDefaults(defineProps<{ overlay?: boolean }>(), { overlay: false })
 const emit = defineEmits<{ close: [] }>()
@@ -141,6 +142,10 @@ const steps = [
     title: 'Ask it questions',
     body: 'Follow a request to the data it reaches, or see what depends on something before you change it.',
   },
+  {
+    title: 'A real project',
+    body: 'The same map for Flagsmith, an open-source app: every dot a part of its code, every line a link Cartograph proved.',
+  },
 ]
 
 const step = ref(0)
@@ -161,7 +166,8 @@ const setLine = (mark: string | undefined) => (el: unknown) => {
 }
 
 const showCode = computed(() => step.value <= 2)
-const showMap = computed(() => step.value >= 3)
+const showMap = computed(() => step.value === 3 || step.value === 4)
+const showReal = computed(() => step.value === 5)
 
 /** Lays the step-3 connectors over the code, from the marked lines' boxes. */
 function layout() {
@@ -215,11 +221,14 @@ function stopPlay() {
 }
 function tick() {
   if (!playing.value) return
-  if (step.value < steps.length - 1) {
+  if (step.value === 4 && question.value === null) {
+    // On the questions step, answer the first one before moving on.
+    ask('trace')
+    timer = window.setTimeout(tick, 4800)
+  } else if (step.value < steps.length - 1) {
     go(step.value + 1)
     timer = window.setTimeout(tick, step.value === 3 ? 5200 : 4200)
   } else {
-    ask('trace')
     playing.value = false
   }
 }
@@ -399,6 +408,11 @@ onBeforeUnmount(() => {
             </div>
           </Transition>
 
+          <!-- Step 6: the same idea on a real codebase. -->
+          <Transition name="cv-fade">
+            <MapCanvas v-if="showReal" class="cv-real" :paused="false" />
+          </Transition>
+
           <!-- Steps 4 and 5: the map Cartograph produces. -->
           <Transition name="cv-fade">
             <div v-if="showMap" class="cv-map">
@@ -470,8 +484,9 @@ onBeforeUnmount(() => {
 
     <footer class="cv-foot">
       <p>
-        This demo is a real three-file example from Cartograph’s test suite. Every connection and
-        every line of evidence above is Cartograph’s actual output for it.
+        The walkthrough uses a real three-file example from Cartograph’s test suite, and the last
+        step a real open-source project. Every connection and every line of evidence is Cartograph’s
+        actual output.
       </p>
       <a :href="page('/writeup/technical-writeup')">How it works in detail</a>
     </footer>
