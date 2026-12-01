@@ -1,24 +1,26 @@
 <script setup lang="ts">
-// The site's home page. Every statement on it is taken from the README and the
-// documentation, and every figure is one the README already publishes from
-// committed benchmark results, with the same scope and caveats. Nothing here
-// describes behaviour the code does not have.
+// The site's home page, written for a first-time visitor: what Cartograph
+// does, in plain words, with a way into the visualizer from the middle of the
+// globe (experiment/site-facelift-plan.md). The measurements live in
+// Benchmarks, one link away. Every statement is taken from the README and the
+// documentation, and nothing here describes behaviour the code does not have.
 //
 // Motion lives in ./motion.ts and in the CSS under `.cg-motion`, a class the
 // page carries only once it has mounted and only while motion is allowed —
 // so without JavaScript, with motion paused, or under prefers-reduced-motion,
 // everything is simply in place.
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { withBase } from 'vitepress'
 import CartographMark from './CartographMark.vue'
 import HalftoneField from './HalftoneField.vue'
 import GlobeField from './GlobeField.vue'
 import SplitWords from './SplitWords.vue'
-import EdgeField from './graphics/EdgeField.vue'
 import OriginStory from './graphics/OriginStory.vue'
 import TraceChain from './graphics/TraceChain.vue'
-import { counters, cursor, idleOffscreen, magnetic, marqueeVelocity, reveals, scrollScene } from './motion'
+// Loaded only when it is first opened, so the home page does not carry it.
+const Visualizer = defineAsyncComponent(() => import('./Visualizer.vue'))
+import { cursor, idleOffscreen, magnetic, reveals, scrollScene } from './motion'
 
 const REPO = 'https://github.com/Rexy-5097/cartograph'
 
@@ -28,6 +30,7 @@ const page = (path: string, hash = '') => withBase((path.endsWith('/') ? path : 
 const repo = (path: string) => `${REPO}/blob/main/${path}`
 
 const menu = [
+  { text: 'How it works', href: page('/visualizer') },
   { text: 'Technical writeup', href: page('/writeup/technical-writeup') },
   { text: 'Resolver', href: page('/resolver/') },
   { text: 'Benchmarks', href: page('/benchmarks/') },
@@ -38,101 +41,111 @@ const menu = [
 ]
 
 const statement =
-  'A local-first engine that derives a cross-language architecture graph from source, and shows the evidence behind every edge it draws.'
+  'Cartograph reads your code and draws a map of how it fits together: which screen calls which server, and which data it touches.'
+
+/** The orbit around the globe: plain promises, not figures (those are in Benchmarks). */
+const globeLabels = [
+  'Reads every file',
+  'Across languages',
+  'Screen to database',
+  'Never guesses',
+  'Before you merge',
+  'No AI in the map',
+]
 
 const surfaces = [
   {
     key: 'CLI',
     title: 'The command line',
-    tag: 'cartograph . · trace · blast · diff',
-    body: 'What a repository contains, how one relationship crosses the stack, what depends on an artefact, and what a change did to the architecture.',
+    tag: 'In your terminal',
+    body: 'See what a project contains, follow one request through the stack, and check what a change would affect.',
     link: { text: 'Command-line reference', href: page('/development/cli') },
     tone: 'black',
   },
   {
     key: 'MAP',
-    title: 'MAP — the desktop application',
-    tag: 'Tauri · Sigma',
-    body: 'Draws the architecture graph and shows the evidence behind any edge.',
-    link: { text: 'The desktop boundary', href: page('/adr/ADR-0016-desktop-boundary') },
+    title: 'The desktop app',
+    tag: 'See the whole map',
+    body: 'Draws your project as a map you can explore. Click any line to see why it is there.',
+    link: { text: 'About the desktop app', href: page('/adr/ADR-0016-desktop-boundary') },
     tone: 'green',
   },
   {
     key: 'MCP',
-    title: 'cartograph-mcp',
-    tag: 'map · trace · blast · diff',
-    body: 'An MCP server exposing the same graph over one repository identity, granted when it is launched.',
-    link: { text: 'MCP boundary and authorization', href: page('/adr/ADR-0020-mcp-boundary-and-authorization') },
+    title: 'For AI assistants',
+    tag: 'Model Context Protocol',
+    body: 'Gives coding assistants the same map, for one project you choose, so their answers rest on the real structure.',
+    link: { text: 'How access is granted', href: page('/adr/ADR-0020-mcp-boundary-and-authorization') },
     tone: 'pink',
   },
   {
     key: 'PR review',
     title: 'Pull-request review',
-    tag: 'cartograph diff --markdown',
-    body: 'A workflow that posts what a change did to the architecture as a pull-request comment. It is configured for this repository’s own pull requests; no reusable action is published.',
+    tag: 'Before you merge',
+    body: 'Shows what a change did to the architecture, as a comment on the pull request. It runs on this project’s own pull requests today.',
     link: { text: 'cartograph diff', href: page('/development/cli', '#cartograph-diff-before-after') },
     tone: 'light',
   },
   {
     key: 'ASK',
-    title: 'ASK — explanation over evidence',
-    tag: 'Opt-in per repository',
-    body: 'Explains already-derived evidence, and every claim must cite that evidence verbatim. No in-product way to supply an API key ships yet, so in practice it shows the evidence unexplained.',
-    link: { text: 'The citation contract', href: page('/adr/ADR-0021-ask-boundary-and-citation-contract') },
+    title: 'Plain-language answers',
+    tag: 'Optional, off by default',
+    body: 'Explains a connection in plain words, quoting its proof. It is off unless you turn it on, and not yet switchable in this release.',
+    link: { text: 'How answers stay honest', href: page('/adr/ADR-0021-ask-boundary-and-citation-contract') },
     tone: 'khaki',
   },
 ]
 
 const steps = [
   {
-    title: 'Parse',
-    body: 'tree-sitter reads TypeScript, TSX and Python: symbols, imports, calls, HTTP requests, route declarations, and ORM models with the tables they name. Only the source under the path it is given — not Git history, not a database.',
+    title: 'Read',
+    body: 'Cartograph reads the TypeScript and Python files in your project: functions, web requests, API routes and data models.',
     href: page('/architecture/parser'),
   },
   {
-    title: 'Resolve',
-    body: 'Dynamically built URLs are partially evaluated, four route-declaration dialects are normalised to one shape, client calls are matched to the handlers that serve them, and models to their tables. Every stage is deterministic.',
+    title: 'Connect',
+    body: 'It matches each web request to the server code that answers it, and each data model to its table, across languages.',
     href: page('/resolver/'),
   },
   {
     title: 'Prove',
-    body: 'Every edge carries its provenance, a confidence and the evidence for it. An ambiguous match produces no edge; a segment that cannot be determined statically stays {unknown}.',
+    body: 'Every connection keeps the line of code that shows it. When a match is unclear, Cartograph leaves it out instead of guessing.',
     href: page('/graph/'),
   },
 ]
 
 const principles = [
   {
-    title: 'No model in the graph',
-    body: 'No language model constructs graph structure — not as a fallback, not as a hint, not behind a flag. A model may explain a finished subgraph, and nothing else.',
+    title: 'No AI in the map',
+    body: 'The map is built by reading code, never by an AI model. AI may only explain a finished part of it.',
     href: page('/adr/ADR-0007-no-llm-graph-construction'),
-    link: 'ADR-0007',
+    link: 'Why',
     tone: 'green',
   },
   {
     title: 'Refuse rather than guess',
-    body: 'Ambiguous candidates produce no edge, a prefix that cannot be determined statically stays {unknown}, and a call to an absolute host is never joined to a local route.',
+    body: 'If two places could match, or a web address is only known at run time, Cartograph leaves the link out and says why.',
     href: page('/resolver/matching'),
-    link: 'Matching',
+    link: 'How matching works',
     tone: 'pink',
   },
   {
-    title: 'Evidence is first-class',
-    body: 'Cartograph stores the claim and how it was known. The domain model will not construct an edge without its provenance, confidence and evidence.',
+    title: 'Proof on every link',
+    body: 'Each connection stores how it was found and the line of code that shows it.',
     href: page('/adr/ADR-0004-evidence-first-class'),
-    link: 'ADR-0004',
+    link: 'Why',
     tone: 'light',
   },
   {
-    title: 'No unmeasured number',
-    body: 'No accuracy or performance claim without a benchmark run on this codebase, and failures are published alongside successes.',
+    title: 'Measured in public',
+    body: 'Accuracy is tested on real open-source projects, and the results are published, failures included.',
     href: page('/benchmarks/'),
-    link: 'Benchmarks',
+    link: 'See the results',
     tone: 'khaki',
   },
   {
-    title: 'Local-first',
-    body: 'No source code leaves the machine. AI is opt-in per repository and off by default; Cartograph is fully useful with no API key and no network.',
+    title: 'Stays on your computer',
+    body: 'Your code never leaves your machine. It works without a network connection or an API key.',
     href: page('/security/'),
     link: 'Security',
     tone: 'black',
@@ -140,40 +153,16 @@ const principles = [
 ]
 
 /** The governing principle, one clause to a line, words numbered across lines. */
-const creed = ['Deterministic analysis first.', 'Evidence second.', 'Inference third.', 'The model last, and never in the graph.']
+const creed = ['Read the code first.', 'Keep the proof.', 'Say what is unknown.', 'Never let AI draw the map.']
 const creedWords = (() => {
   let n = 0
   return creed.map((line) => line.split(' ').map((text) => ({ text, i: n++ })))
 })()
 
-const corpus = ['Superset', 'PostHog', 'Zulip', 'Onyx', 'Airflow', 'AutoGPT', 'Full-stack FastAPI']
 
 const install = `cargo install --git https://github.com/Rexy-5097/cartograph cartograph-cli
 cartograph .`
 
-const trace = `$ cartograph trace enqueueConnectionTest
-
-enqueueConnectionTest  (function)  .../ui/openapi-gen/requests/services.gen.ts:834
-  │
-  ↓ HTTP-CALL   confidence 0.98   provenance route-matcher
-  │   evidence   POST /api/v2/connections/enqueue-test matched POST /api/v2/connections/enqueue-test
-  │              at .../routes/public/connections.py:383 (enqueue_connection_test);
-  │              exact HTTP method; every path segment static and equal
-  │
-enqueue_connection_test  (function)  .../core_api/routes/public/connections.py:383
-  │
-  ↓ ORM-ACCESS   confidence 0.80   provenance orm-resolution
-  │   evidence   ConnectionTestRequest(...) in enqueue_connection_test at .../connections.py:427
-  │
-ConnectionTestRequest  (class)  .../airflow/models/connection_test.py:82
-  │
-  ↓ QUERIES   confidence 0.80   provenance orm-resolution
-  │   evidence   ConnectionTestRequest maps to table "connection_test_request"
-  │
-connection_test_request  (table)
-
-This path crosses the HTTP boundary and reaches a database table.`
-const traceLines = trace.split('\n')
 
 
 const MOTION_KEY = 'cartograph:motion-paused'
@@ -217,6 +206,63 @@ const INTRO_GLIDE = 'cubic-bezier(0.65, 0, 0.35, 1)'
 const MARK_HALF = 13
 
 const cleanups: Array<() => void> = []
+
+/*
+ * The visualizer, opened from the button in the middle of the globe. A dark
+ * circle opens from the button to fill the screen while Cartograph's mark
+ * builds itself in it; then the walkthrough settles in. Back, Esc and the
+ * close button all close it. Under reduced motion or paused motion it simply
+ * opens. Its address is the page's with #how-it-works, so it can be shared.
+ */
+const VIZ_HASH = '#how-it-works'
+const vizOpen = ref(false)
+const vizPhase = ref<'opening' | 'open' | 'closing'>('open')
+const vizOrigin = ref({ x: '50vw', y: '50vh' })
+const globeButton = ref<HTMLButtonElement | null>(null)
+let vizPushed = false
+let vizTimer = 0
+
+function openViz(push = true) {
+  if (vizOpen.value) return
+  const r = globeButton.value?.getBoundingClientRect()
+  if (r) vizOrigin.value = { x: `${r.left + r.width / 2}px`, y: `${r.top + r.height / 2}px` }
+  if (push && location.hash !== VIZ_HASH) {
+    history.pushState({ cgViz: true }, '', VIZ_HASH)
+    vizPushed = true
+  }
+  document.documentElement.style.overflow = 'hidden'
+  vizOpen.value = true
+  window.clearTimeout(vizTimer)
+  if (isStill() || !push) {
+    vizPhase.value = 'open'
+    return
+  }
+  vizPhase.value = 'opening'
+  vizTimer = window.setTimeout(() => (vizPhase.value = 'open'), 1700)
+}
+
+function finishClose() {
+  window.clearTimeout(vizTimer)
+  const done = () => {
+    vizOpen.value = false
+    document.documentElement.style.overflow = ''
+    nextTick(() => globeButton.value?.focus())
+  }
+  if (isStill()) return done()
+  vizPhase.value = 'closing'
+  vizTimer = window.setTimeout(done, 450)
+}
+
+/** Close from inside: step back through history if opening added an entry. */
+function closeViz() {
+  if (vizPushed) {
+    vizPushed = false
+    history.back()
+  } else {
+    if (location.hash === VIZ_HASH) history.replaceState(history.state, '', location.pathname + location.search)
+    finishClose()
+  }
+}
 
 function toggleMotion() {
   still.value = !still.value
@@ -379,15 +425,25 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   cleanups.push(() => window.removeEventListener('keydown', onKey))
 
+  const onPop = () => {
+    if (vizOpen.value && location.hash !== VIZ_HASH) {
+      vizPushed = false
+      finishClose()
+    } else if (!vizOpen.value && location.hash === VIZ_HASH) {
+      openViz(false)
+    }
+  }
+  window.addEventListener('popstate', onPop)
+  cleanups.push(() => window.removeEventListener('popstate', onPop))
+  if (location.hash === VIZ_HASH) openViz(false)
+
   mounted.value = true
   await nextTick()
 
   cleanups.push(
     scrollScene(el, isStill),
     reveals(el),
-    counters(el, isStill),
     magnetic(el, isStill),
-    marqueeVelocity([...el.querySelectorAll<HTMLElement>('.cg-marquee ul')], isStill),
     idleOffscreen(el),
   )
   if (ring.value) cleanups.push(cursor(el, ring.value, isStill))
@@ -395,6 +451,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(vizTimer)
   document.documentElement.style.overflow = ''
   cleanups.forEach((fn) => fn())
 })
@@ -416,7 +473,7 @@ onBeforeUnmount(() => {
 
     <!-- Header -->
     <header class="cg-header" :class="{ 'is-solid': scrolled || menuOpen, 'is-hidden': headerHidden && !menuOpen }">
-      <a class="cg-logo" :href="withBase('/')" aria-label="Cartograph — home">
+      <a class="cg-logo" :href="withBase('/')" aria-label="Cartograph home">
         <CartographMark idle />
         <span>Cartograph</span>
       </a>
@@ -462,7 +519,7 @@ onBeforeUnmount(() => {
           </div>
           <div>
             <p class="cg-label">Status</p>
-            <p class="cg-menu-small">v0.1.0 · M00–M16 accepted · M17 in progress</p>
+            <p class="cg-menu-small">Version 0.1.0, in active development</p>
           </div>
         </div>
       </nav>
@@ -475,21 +532,29 @@ onBeforeUnmount(() => {
         <section class="cg-hero">
           <!-- The globe is the hub; edges run from it to each data-globe-edge. -->
           <!-- Held still under the loading screen, where it cannot be seen. -->
-          <GlobeField :paused="still || loader" />
+          <GlobeField :paused="still || loader || vizOpen" :labels="globeLabels" morph />
+          <!-- The way into the visualizer, in the middle of the globe. No caption:
+               the mark invites a click; its name is for assistive technology. -->
+          <div class="cg-globe-cta">
+            <button ref="globeButton" class="cg-globe-button" type="button" @click="openViz()">
+              <CartographMark idle />
+              <span class="cg-sr">See how Cartograph works</span>
+            </button>
+          </div>
           <h1 class="cg-hero-title">
             <span class="cg-hero-left" data-globe-edge>
-              <span class="cg-line"><span style="--d: 0.05s">Compute the</span></span>
-              <span class="cg-line"><span style="--d: 0.15s">architecture</span></span>
+              <span class="cg-line"><span style="--d: 0.05s">Map your</span></span>
+              <span class="cg-line"><span style="--d: 0.15s">codebase</span></span>
             </span>
             <span class="cg-hero-right" data-globe-edge>
-              <span class="cg-line"><span style="--d: 0.3s">Prove the</span></span>
-              <span class="cg-line"><span style="--d: 0.4s">relationships</span></span>
+              <span class="cg-line"><span style="--d: 0.3s">Prove every</span></span>
+              <span class="cg-line"><span style="--d: 0.4s">link</span></span>
             </span>
           </h1>
           <div class="cg-hero-foot">
-            <span data-globe-edge>Local-first architectural intelligence</span>
-            <span data-globe-edge>TypeScript · TSX · Python</span>
-            <span data-globe-edge>v0.1.0 · M17 in progress</span>
+            <span data-globe-edge>For TypeScript and Python</span>
+            <span data-globe-edge>Runs on your computer</span>
+            <span data-globe-edge>Shows its proof</span>
           </div>
         </section>
 
@@ -497,14 +562,12 @@ onBeforeUnmount(() => {
           <SplitWords class="cg-statement" fill :lines="[statement]" />
           <div class="cg-intro-side" data-reveal>
             <p>
-              Cartograph reads a repository’s TypeScript, TSX and Python — symbols, imports, calls,
-              HTTP requests, route declarations and ORM models — and joins them across languages that
-              share no symbol table. One analysis core serves a CLI, a desktop application, an MCP
-              server and a pull-request review workflow.
+              Every line on the map points to the code that proves it. When Cartograph cannot prove a
+              connection, it tells you instead of guessing.
             </p>
-            <a class="cg-button" :href="page('/writeup/technical-writeup')">
-              <i aria-hidden="true">+</i>Read the writeup
-            </a>
+            <button class="cg-button" type="button" @click="openViz()">
+              <i aria-hidden="true">+</i>Watch the demo
+            </button>
           </div>
           <div class="cg-badge" aria-hidden="true" data-idle>
             <svg viewBox="0 0 120 120">
@@ -512,7 +575,7 @@ onBeforeUnmount(() => {
                 <path id="cg-badge-ring" d="M60 60m-46 0a46 46 0 1 1 92 0a46 46 0 1 1-92 0" />
               </defs>
               <text>
-                <textPath href="#cg-badge-ring">No model in the graph · Evidence on every edge ·</textPath>
+                <textPath href="#cg-badge-ring">No AI in the map · Proof on every link ·</textPath>
               </text>
             </svg>
             <CartographMark class="cg-badge-mark" />
@@ -532,8 +595,7 @@ onBeforeUnmount(() => {
         <section class="cg-section">
           <div class="cg-head">
             <div>
-              <p class="cg-label" data-reveal>Surfaces</p>
-              <SplitWords class="cg-h" :lines="['One analysis core.', 'Five surfaces.']" />
+              <SplitWords class="cg-h" :lines="['One engine.', 'Five ways to use it.']" />
             </div>
             <a class="cg-button" :href="page('/releases/v0.1.0')" data-reveal>
               <i aria-hidden="true">+</i>Install and commands
@@ -576,7 +638,7 @@ onBeforeUnmount(() => {
           <div class="cg-head">
             <div>
               <p class="cg-label" data-reveal>How it works</p>
-              <SplitWords class="cg-h" :lines="['Source in. Evidence out.']" />
+              <SplitWords class="cg-h" :lines="['Code in. Map out.']" />
             </div>
           </div>
           <div class="cg-steps" data-reveal data-idle>
@@ -675,158 +737,41 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
-      <!-- Proof -->
+      <!-- See it work: one request, start to finish, and the way into the visualizer. -->
       <section class="cg-proof cg-section">
         <div class="cg-head">
           <div>
-            <p class="cg-label" data-reveal>Real output</p>
-            <SplitWords class="cg-h" :lines="['One relationship,', 'all the way down.']" />
+            <SplitWords class="cg-h" :lines="['One request,', 'start to finish.']" />
           </div>
-          <a class="cg-button" :href="page('/benchmarks/')" data-reveal>
-            <i aria-hidden="true">+</i>All benchmarks
-          </a>
         </div>
 
-        <!-- The trace below, drawn as the chain it describes. -->
+        <!-- A real trace from Apache Airflow, drawn as the chain it describes. -->
         <TraceChain class="cg-chain" loop :paused="!motionOn" />
 
-        <div class="cg-proof-stage">
-          <figure class="cg-terminal" data-reveal>
-            <div class="cg-terminal-bar" aria-hidden="true">
-              <i /><i /><i />
-              <span>apache/airflow · 9b43d6a</span>
-            </div>
-            <pre><code><span v-for="(line, i) in traceLines" :key="i" class="cg-tl" :style="{ '--l': i }">{{ line || ' ' }}</span><span class="cg-caret" aria-hidden="true" :style="{ '--l': traceLines.length }" /></code></pre>
-            <figcaption>
-              Apache Airflow at commit 9b43d6a. Directory paths are shortened to “...” and the
-              per-hop observed line is omitted; everything else is verbatim.
-            </figcaption>
-          </figure>
-
-          <div class="cg-feature tone-light" data-reveal>
-            <span class="cg-tag">Apache Airflow · 9b43d6a</span>
-            <h3>A TypeScript function to a database table, across three languages.</h3>
-            <p>
-              An HTTP boundary, a Python handler and a SQLAlchemy model, with no shared symbol table
-              — and every hop carries the evidence for itself.
-            </p>
-            <a class="cg-button" :href="page('/resolver/')">
-              <i aria-hidden="true">+</i>How the resolver works
-            </a>
-          </div>
-
-          <div class="cg-feature-row">
-            <a
-              class="cg-feature cg-feature--small tone-khaki"
-              :href="page('/benchmarks/m07-report')"
-              data-reveal
-              style="--i: 0"
-            >
-              <span class="cg-tag">Benchmarks</span>
-              <h3>M07 — validation against seven production repositories</h3>
-              <span class="cg-button"><i aria-hidden="true">+</i>Read more</span>
-            </a>
-            <a
-              class="cg-feature cg-feature--small tone-pink"
-              :href="page('/benchmarks/cross-platform-parity')"
-              data-reveal
-              style="--i: 1"
-            >
-              <span class="cg-tag">Benchmarks</span>
-              <h3>Cross-platform parity</h3>
-              <span class="cg-button"><i aria-hidden="true">+</i>Read more</span>
+        <div class="cg-see">
+          <p>
+            Cartograph follows a request from the screen that sends it, through the server code that
+            answers it, to the database table it reads. Each step comes with its proof.
+          </p>
+          <div class="cg-see-actions">
+            <button class="cg-button" type="button" @click="openViz()">
+              <i aria-hidden="true">+</i>Watch the demo
+            </button>
+            <a class="cg-button" :href="page('/benchmarks/')">
+              <i aria-hidden="true">+</i>See the test results
             </a>
           </div>
         </div>
-      </section>
-
-      <!-- Measured -->
-      <section class="cg-measured cg-section">
-        <div class="cg-head">
-          <div>
-            <p class="cg-label" data-reveal>Measured</p>
-            <SplitWords class="cg-h" :lines="['Failures included.']" />
-          </div>
-          <a class="cg-button" :href="page('/benchmarks/m08-report')" data-reveal>
-            <i aria-hidden="true">+</i>The M08 report
-          </a>
-        </div>
-
-        <div class="cg-cards">
-          <a class="cg-card tone-light" :href="page('/benchmarks/m08-report')" data-reveal style="--i: 0">
-            <span class="cg-card-rule" aria-hidden="true" />
-            <span class="cg-tag cg-tag--plain">M08 · seven pinned repositories</span>
-            <p class="cg-card-big">
-              <span class="cg-sr">14,932</span><span aria-hidden="true" data-count="14,932">14,932</span>
-              edges labelled. One false positive.
-            </p>
-            <p class="cg-card-small">
-              One false positive among 11,221 independently verified edges. 24.9% (3,711) could not
-              be verified from source, and they concentrate where evidence is weakest — so every
-              figure is an upper bound.
-            </p>
-          </a>
-          <a class="cg-card tone-green" :href="page('/benchmarks/m08-confidence-policy')" data-reveal style="--i: 1">
-            <svg class="cg-orbit" viewBox="0 0 320 320" aria-hidden="true" data-idle>
-              <g class="cg-orbit-rings">
-                <circle cx="160" cy="160" r="150" />
-                <circle cx="160" cy="160" r="112" stroke-dasharray="2 6" />
-                <circle cx="160" cy="160" r="76" />
-                <circle cx="160" cy="160" r="42" stroke-dasharray="2 6" />
-              </g>
-              <g class="cg-orbit-sat"><circle cx="160" cy="48" r="4" /></g>
-              <g class="cg-orbit-sat cg-orbit-sat--slow"><circle cx="160" cy="10" r="3" /></g>
-              <circle class="cg-orbit-core" cx="160" cy="160" r="9" />
-              <g class="cg-orbit-pill" transform="translate(206 44)">
-                <rect x="0" y="0" width="86" height="24" rx="12" />
-                <text x="43" y="16">SOURCE</text>
-              </g>
-              <g class="cg-orbit-pill" transform="translate(26 244)">
-                <rect x="0" y="0" width="98" height="24" rx="12" />
-                <text x="49" y="16">EVIDENCE</text>
-              </g>
-            </svg>
-            <p class="cg-card-big cg-card-big--small">Confidence values are uncalibrated priors, not probabilities.</p>
-            <p class="cg-card-small">
-              Calibration error 0.18, toward under-confidence. They must not be thresholded as if
-              they were probabilities.
-            </p>
-          </a>
-        </div>
-
-        <!-- The first card's figures, one dot per edge. -->
-        <EdgeField class="cg-edges" loop :paused="!motionOn" :aspect="2.6" />
-
-        <dl class="cg-stats">
-          <div data-reveal style="--i: 0">
-            <dt><span class="cg-sr">0.907</span><span aria-hidden="true" data-count="0.907">0.907</span></dt>
-            <dd>HttpCall recall · Airflow only · 117 of 129 operations its generated client declares that a route serves</dd>
-          </div>
-          <div data-reveal style="--i: 1">
-            <dt><span class="cg-sr">0.744</span><span aria-hidden="true" data-count="0.744">0.744</span></dt>
-            <dd>OrmAccess recall · Airflow only · 1,401 of 1,883 import-bound uses of models that declare a table</dd>
-          </div>
-          <div data-reveal style="--i: 2">
-            <dt>3 of 5</dt>
-            <dd>End-to-end chains · Airflow only · chains whose every hop is independently readable</dd>
-          </div>
-        </dl>
-        <p class="cg-footnote" data-reveal>
-          Recall was measured in one repository, inside a stated scope. It is not recall across the
-          corpus and must not be quoted as such.
-        </p>
       </section>
 
       <!-- Principles -->
       <section class="cg-principles cg-section">
         <div>
-          <p class="cg-label" data-reveal>Principles</p>
           <SplitWords class="cg-display" :lines="['Unknown stays', 'unknown.']" />
           <div class="cg-principles-copy" data-reveal>
             <p>
-              A plausible-looking guess is worse than a gap, because it is indistinguishable from a
-              derived fact. Where the evidence is thin, Cartograph refuses. Contributions are
-              welcome — real repositories that break the resolver most of all.
+              A confident guess is worse than an honest gap. Where the evidence is thin, Cartograph
+              says so. Real projects that trip it up are the most welcome contribution.
             </p>
             <a class="cg-button" :href="repo('CONTRIBUTING.md')">
               <i aria-hidden="true">+</i>Contributing guide
@@ -857,22 +802,25 @@ onBeforeUnmount(() => {
         </ol>
       </section>
 
-      <!-- Corpus -->
-      <section class="cg-corpus" data-scroll="enter">
-        <div class="cg-section cg-corpus-head">
-          <p class="cg-label" data-reveal>Corpus</p>
-          <SplitWords class="cg-h" :lines="['Measured on seven pinned', 'production repositories.']" />
-        </div>
-        <div class="cg-marquee" data-idle>
-          <ul aria-label="The seven repositories in the benchmark corpus">
-            <li v-for="name in corpus" :key="name">{{ name }}</li>
-          </ul>
-          <ul aria-hidden="true">
-            <li v-for="name in corpus" :key="name">{{ name }}</li>
-          </ul>
-        </div>
-      </section>
     </main>
+
+    <!-- The visualizer, over the page (see openViz). -->
+    <Teleport to="body">
+      <div
+        v-if="vizOpen"
+        class="cg-portal"
+        :class="`is-${vizPhase}`"
+        role="dialog"
+        aria-modal="true"
+        aria-label="How Cartograph works"
+        :style="{ '--ox': vizOrigin.x, '--oy': vizOrigin.y }"
+      >
+        <div v-if="vizPhase === 'opening'" class="cg-portal-mark" aria-hidden="true">
+          <CartographMark loading />
+        </div>
+        <Visualizer class="cg-portal-viz" overlay @close="closeViz" />
+      </div>
+    </Teleport>
 
     <!-- Footer -->
     <footer class="cg-footer" :inert="menuOpen || undefined">
@@ -880,7 +828,6 @@ onBeforeUnmount(() => {
       <div class="cg-dome">
         <HalftoneField variant="dome" dot="#c9c6b8" cross="#eddfee" accent="#cd8dbd" :paused="still" />
         <div class="cg-try" data-clear>
-          <p class="cg-label" data-reveal>Try it</p>
           <SplitWords class="cg-try-title" :lines="['Run it on your', 'own repository.']" />
           <div class="cg-try-cmd" data-reveal style="--i: 1">
             <pre><code>{{ install }}</code></pre>
@@ -897,6 +844,7 @@ onBeforeUnmount(() => {
         <div data-reveal style="--i: 0">
           <p class="cg-label">Get started</p>
           <ul>
+            <li><a :href="page('/visualizer')">How it works</a></li>
             <li><a :href="page('/releases/v0.1.0')">Install and commands</a></li>
             <li><a :href="page('/development/cli')">Command-line reference</a></li>
             <li><a :href="page('/releases/')">Releases</a></li>
@@ -904,7 +852,7 @@ onBeforeUnmount(() => {
         </div>
         <div data-reveal style="--i: 1">
           <p class="cg-label">Status</p>
-          <p>Milestones M00–M16 accepted.<br />M17, the public launch, in progress.<br />Version 0.1.0.</p>
+          <p>Version 0.1.0.<br />In active development.</p>
         </div>
         <div data-reveal style="--i: 2">
           <p class="cg-label">Documentation</p>
@@ -1866,8 +1814,7 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 
 /* ---------- Proof (white) ---------- */
 
-.cg-proof,
-.cg-measured {
+.cg-proof {
   position: relative;
   z-index: 1;
   color: var(--cg-black);
@@ -1878,27 +1825,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 
 .cg-chain {
   margin: 0 0 clamp(2.5rem, 1.5rem + 3vw, 4.5rem);
-}
-
-.cg-edges {
-  margin: clamp(2.5rem, 1.5rem + 3vw, 4.5rem) 0;
-}
-
-.cg-proof-stage {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-template-rows: auto clamp(5rem, 9vw, 9rem) auto auto;
-}
-
-.cg-terminal {
-  grid-column: 1 / -1;
-  grid-row: 1 / 3;
-  margin: 0;
-  padding: clamp(1.25rem, 0.6rem + 2.4vw, 3rem);
-  padding-bottom: clamp(6rem, 11vw, 11rem);
-  color: var(--cg-light-pink);
-  background: var(--cg-black);
-  overflow-x: auto;
 }
 
 .cg-terminal-bar {
@@ -1921,62 +1847,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   font-size: 10.5px;
   letter-spacing: 0.04em;
   color: rgba(237, 223, 238, 0.6);
-}
-
-.cg-terminal pre {
-  margin: 0;
-  font-family: var(--cg-font-mono);
-  font-size: clamp(10.5px, 0.45rem + 0.42vw, 13.5px);
-  line-height: 1.65;
-  white-space: pre;
-}
-
-.cg-tl {
-  display: block;
-}
-
-.cg-caret {
-  display: inline-block;
-  width: 0.6em;
-  height: 1.15em;
-  margin-top: 0.2em;
-  background: var(--cg-pink);
-  vertical-align: text-bottom;
-}
-
-.cg-terminal figcaption {
-  max-width: 60ch;
-  margin-top: 1.75rem;
-  font-family: var(--cg-font-mono);
-  font-size: 11px;
-  line-height: 1.6;
-  color: rgba(237, 223, 238, 0.6);
-}
-
-.cg-feature {
-  grid-column: 7 / -1;
-  grid-row: 2 / 4;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1rem;
-  padding: clamp(1.25rem, 0.8rem + 1.5vw, 2.25rem);
-}
-
-.cg-feature h3 {
-  margin: 0;
-  font-size: clamp(1.15rem, 0.85rem + 1vw, 1.75rem);
-  font-weight: 500;
-  line-height: 1.2;
-  text-transform: uppercase;
-}
-
-.cg-feature p {
-  margin: 0 0 0.5rem;
-  max-width: 48ch;
-  font-size: 14.5px;
-  line-height: 1.55;
 }
 
 .cg-feature-row {
@@ -2002,52 +1872,12 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   translate: 0 -4px;
 }
 
-.cg-tag {
-  display: inline-block;
-  padding: 0.35rem 0.6rem;
-  font-family: var(--cg-font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  background: var(--cg-white);
-  color: var(--cg-black);
-  border-radius: 0.3em;
-}
-
 .cg-tag--plain {
   padding: 0;
   background: none;
 }
 
 /* ---------- Measured ---------- */
-
-.cg-measured {
-  padding-top: 0;
-}
-
-.cg-cards {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: clamp(1rem, 0.5rem + 1.5vw, 2rem);
-}
-
-.cg-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  gap: 1.25rem;
-  min-height: clamp(420px, 38vw, 560px);
-  padding: clamp(1.25rem, 0.8rem + 1.5vw, 2.25rem);
-  overflow: hidden;
-}
-
-.cg-card .cg-tag--plain {
-  position: absolute;
-  top: clamp(1.25rem, 0.8rem + 1.5vw, 2.25rem);
-  left: clamp(1.25rem, 0.8rem + 1.5vw, 2.25rem);
-}
 
 .cg-card-rule {
   position: absolute;
@@ -2058,12 +1888,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
     linear-gradient(90deg, currentColor, currentColor) 0 22% / 100% 1px no-repeat;
   opacity: 0.25;
   transition: background-position 1.2s var(--cg-ease);
-}
-
-.cg-card:hover .cg-card-rule {
-  background-position:
-    62% 0,
-    0 30%;
 }
 
 .cg-card-big {
@@ -2091,17 +1915,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   font-family: var(--cg-font-mono);
   font-size: 12px;
   line-height: 1.6;
-}
-
-.cg-orbit {
-  position: absolute;
-  top: 8%;
-  left: 50%;
-  width: min(62%, 340px);
-  transform: translateX(-50%);
-  fill: none;
-  stroke: rgba(237, 223, 238, 0.5);
-  stroke-width: 1;
 }
 
 .cg-orbit-rings,
@@ -2148,63 +1961,7 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   text-anchor: middle;
 }
 
-.cg-card:hover .cg-card-big {
-  color: var(--cg-pink-deep);
-}
-
-.cg-card.tone-green:hover .cg-card-big {
-  color: var(--cg-pink);
-}
-
-.cg-card.tone-green:hover .cg-orbit-sat {
-  animation-duration: 3s;
-}
-
-.cg-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: clamp(1rem, 0.5rem + 1.5vw, 2rem);
-  margin: clamp(2.5rem, 2rem + 2vw, 4rem) 0 0;
-}
-
-.cg-stats > div {
-  position: relative;
-  padding-top: 1.25rem;
-}
-
 /* The rule above each figure draws across as it enters. */
-.cg-stats > div::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto;
-  height: 1px;
-  background: rgba(34, 34, 34, 0.2);
-  transform-origin: 0 50%;
-}
-
-.cg-stats dt {
-  font-size: clamp(2rem, 1.2rem + 2.4vw, 3.5rem);
-  font-weight: 500;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.cg-stats dd {
-  margin: 0.9rem 0 0;
-  max-width: 40ch;
-  font-family: var(--cg-font-mono);
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: rgba(34, 34, 34, 0.72);
-}
-
-.cg-footnote {
-  margin: 2rem 0 0;
-  font-family: var(--cg-font-mono);
-  font-size: 11px;
-  line-height: 1.6;
-  color: rgba(34, 34, 34, 0.72);
-}
 
 /* ---------- Principles ---------- */
 
@@ -2325,49 +2082,8 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 
 /* ---------- Corpus (green) ---------- */
 
-.cg-corpus {
-  position: relative;
-  z-index: 2;
-  margin-top: -1.25rem;
-  color: var(--cg-light-pink);
-  background: var(--cg-green);
-  border-radius: 1.25rem 1.25rem 0 0;
-  transform-origin: 50% 0;
-}
-
 .cg-corpus-head {
   padding-bottom: clamp(2rem, 1.5rem + 2vw, 3.5rem);
-}
-
-.cg-marquee {
-  display: flex;
-  overflow: hidden;
-  border-block: 1px solid rgba(237, 223, 238, 0.12);
-}
-
-.cg-marquee ul {
-  display: flex;
-  flex: none;
-  gap: clamp(3rem, 2rem + 4vw, 7rem);
-  margin: 0;
-  padding: 2.25rem clamp(1.5rem, 1rem + 2vw, 3.5rem);
-  list-style: none;
-  animation: cg-marquee 42s linear infinite;
-}
-
-.cg-marquee li {
-  flex: none;
-  color: #c9c6b8;
-  font-size: clamp(1.1rem, 0.9rem + 0.8vw, 1.6rem);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  white-space: nowrap;
-  transition: color 0.3s var(--cg-ease);
-}
-
-.cg-marquee li:hover {
-  color: var(--cg-pink);
 }
 
 @keyframes cg-marquee {
@@ -2605,8 +2321,7 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 
 /* The manilla and green panels rise and widen into place. --rise is theirs
    alone and does not inherit (style.css), so it restyles only the panel. */
-.cg-motion .cg-sheet,
-.cg-motion .cg-corpus {
+.cg-motion .cg-sheet {
   transform: translate3d(0, calc((1 - var(--rise, 1)) * 12vh), 0) scale(calc(0.92 + var(--rise, 1) * 0.08));
   will-change: transform;
 }
@@ -2984,23 +2699,8 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 }
 
 /* The terminal types its output one line at a time. */
-.cg-motion .cg-terminal .cg-tl {
-  clip-path: inset(0 100% 0 0);
-  transition: clip-path 0.42s steps(28, end) calc(0.35s + var(--l) * 60ms);
-}
-
-.cg-motion .cg-terminal.is-in .cg-tl {
-  clip-path: inset(0 0 0 0);
-}
-
-.cg-motion .cg-terminal .cg-caret {
-  opacity: 0;
-}
 
 /* Four blinks and done: nothing blinks for more than five seconds. */
-.cg-motion .cg-terminal.is-in .cg-caret {
-  animation: cg-blink 1s steps(1, end) calc(0.35s + var(--l) * 60ms) 4 forwards;
-}
 
 @keyframes cg-blink {
   0% {
@@ -3015,14 +2715,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 }
 
 /* The rule above each figure draws across. */
-.cg-motion .cg-stats > div::before {
-  transform: scaleX(0);
-  transition: transform 1.2s var(--cg-ease) calc(0.2s + var(--i, 0) * 110ms);
-}
-
-.cg-motion .cg-stats > div.is-in::before {
-  transform: none;
-}
 
 /* Principles slide in one after another. */
 .cg-motion .cg-values .cg-value {
@@ -3050,7 +2742,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 }
 
 /* Paused: every looping animation holds where it is. */
-.cg.is-still .cg-marquee ul,
 .cg.is-still .cg-badge > svg:first-child,
 .cg.is-still .cg-orbit-rings,
 .cg.is-still .cg-orbit-sat {
@@ -3064,16 +2755,11 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   animation-play-state: paused !important;
 }
 
-.cg-marquee:hover ul {
-  animation-play-state: paused;
-}
-
 /* ---------- Narrow screens ---------- */
 
 @media (max-width: 960px) {
   .cg-intro,
-  .cg-principles,
-  .cg-cards {
+.cg-principles {
     grid-template-columns: 1fr;
   }
 
@@ -3084,8 +2770,7 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
     height: 104px;
   }
 
-  .cg-steps,
-  .cg-stats {
+  .cg-steps {
     grid-template-columns: 1fr;
   }
 
@@ -3102,23 +2787,15 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
     width: 88px;
   }
 
-  .cg-proof-stage {
-    grid-template-rows: auto auto auto;
-  }
+  
 
-  .cg-terminal {
-    grid-row: 1;
-    padding-bottom: clamp(1.25rem, 0.6rem + 2.4vw, 3rem);
-  }
+  
 
-  .cg-feature,
   .cg-feature-row {
     grid-column: 1 / -1;
   }
 
-  .cg-feature {
-    grid-row: 2;
-  }
+  
 
   .cg-feature-row {
     grid-row: 3;
@@ -3211,6 +2888,154 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
   .cg *,
   .cg *::before,
   .cg *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ── LAB: the way into the visualizer ─────────────────────────────────── */
+.cg-globe-cta {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 3;
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  transform: translate(-50%, -50%);
+}
+
+.cg-globe-button {
+  display: grid;
+  place-items: center;
+  width: clamp(76px, 7vw, 104px);
+  aspect-ratio: 1;
+  border: 1px solid rgba(205, 141, 189, 0.55);
+  border-radius: 50%;
+  background: rgba(34, 34, 34, 0.82);
+  color: var(--cg-pink);
+  font-size: clamp(30px, 2.8vw, 42px);
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+  box-shadow: 0 0 0 0 rgba(205, 141, 189, 0.35);
+  transition: transform 0.4s var(--cg-ease), border-color 0.3s var(--cg-ease), background 0.3s var(--cg-ease);
+}
+
+.cg-globe-button:hover,
+.cg-globe-button:focus-visible {
+  transform: scale(1.06);
+  border-color: var(--cg-pink);
+  background: rgba(34, 34, 34, 0.95);
+}
+
+.cg-globe-button:focus-visible {
+  outline: 2px solid var(--cg-pink);
+  outline-offset: 4px;
+}
+
+.cg-globe-button:active {
+  transform: scale(0.98);
+}
+
+.cg-motion .cg-globe-button {
+  animation: cg-globe-breathe 3.2s ease-in-out infinite;
+}
+
+@keyframes cg-globe-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(205, 141, 189, 0.32); }
+  50% { box-shadow: 0 0 0 14px rgba(205, 141, 189, 0); }
+}
+
+.cg-see {
+  display: grid;
+  gap: 22px;
+  max-width: 62ch;
+  margin-top: clamp(28px, 4vw, 48px);
+}
+
+.cg-see p {
+  margin: 0;
+  font-size: clamp(1.05rem, 0.95rem + 0.35vw, 1.25rem);
+  line-height: 1.55;
+}
+
+.cg-see-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px 28px;
+}
+
+button.cg-button {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+</style>
+
+<!-- The portal is teleported to <body>, outside this component's scope. -->
+<style>
+.cg-portal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #222222;
+  clip-path: circle(150vmax at var(--ox) var(--oy));
+}
+
+.cg-portal.is-opening {
+  animation: cg-portal-open 1.25s cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+
+.cg-portal.is-closing {
+  animation: cg-portal-close 0.45s cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+
+.cg-portal-mark {
+  position: fixed;
+  left: var(--ox);
+  top: var(--oy);
+  z-index: 2;
+  color: #cd8dbd;
+  font-size: 96px;
+  transform: translate(-50%, -50%);
+  animation: cg-portal-mark 1.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cg-portal-viz {
+  opacity: 1;
+  transition: opacity 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cg-portal.is-opening .cg-portal-viz {
+  opacity: 0;
+}
+
+@keyframes cg-portal-open {
+  0% { clip-path: circle(52px at var(--ox) var(--oy)); }
+  45% { clip-path: circle(120px at var(--ox) var(--oy)); }
+  100% { clip-path: circle(150vmax at var(--ox) var(--oy)); }
+}
+
+@keyframes cg-portal-close {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes cg-portal-mark {
+  0% { transform: translate(-50%, -50%) scale(0.55); opacity: 1; }
+  55% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+  100% { transform: translate(-50%, -50%) scale(1.25); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cg-portal,
+  .cg-portal-mark,
+  .cg-portal-viz {
     animation: none !important;
     transition: none !important;
   }

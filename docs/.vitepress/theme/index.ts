@@ -9,7 +9,7 @@
 // the site title, inside the title's link, so it answers that link's hover
 // and focus. It does not idle there: those pages have no pause control.
 
-import { h } from 'vue'
+import { defineAsyncComponent, h } from 'vue'
 import DefaultTheme from 'vitepress/theme-without-fonts'
 import type { Theme } from 'vitepress'
 import '@fontsource-variable/geist'
@@ -25,6 +25,8 @@ export default {
   Layout: () => h(DefaultTheme.Layout, null, { 'nav-bar-title-before': () => h(CartographMark) }),
   enhanceApp({ app }) {
     app.component('Landing', Landing)
+    // The visualizer page (visualizer.md); loaded only where it is used.
+    app.component('Visualizer', defineAsyncComponent(() => import('./Visualizer.vue')))
     // Moving graphics the documentation pages can place in their Markdown.
     // On those pages they play once and rest: there is no pause control.
     app.component('TraceChain', TraceChain)
