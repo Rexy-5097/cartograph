@@ -537,14 +537,14 @@ onBeforeUnmount(() => {
         <section class="cg-hero">
           <!-- The globe is the hub; edges run from it to each data-globe-edge. -->
           <!-- Held still under the loading screen, where it cannot be seen. -->
-          <GlobeField :paused="still || loader || vizOpen" :labels="globeLabels" />
-          <!-- The way into the visualizer, in the middle of the globe. -->
+          <GlobeField :paused="still || loader || vizOpen" :labels="globeLabels" morph />
+          <!-- The way into the visualizer, in the middle of the globe. No caption:
+               the mark invites a click; its name is for assistive technology. -->
           <div class="cg-globe-cta">
             <button ref="globeButton" class="cg-globe-button" type="button" @click="openViz()">
               <CartographMark idle />
               <span class="cg-sr">See how Cartograph works</span>
             </button>
-            <span class="cg-globe-label" aria-hidden="true">See how it works</span>
           </div>
           <h1 class="cg-hero-title">
             <span class="cg-hero-left" data-globe-edge>
@@ -3219,19 +3219,6 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 @keyframes cg-globe-breathe {
   0%, 100% { box-shadow: 0 0 0 0 rgba(205, 141, 189, 0.32); }
   50% { box-shadow: 0 0 0 14px rgba(205, 141, 189, 0); }
-}
-
-/* A solid pill like the orbit's labels, so no glyph crosses its text. */
-.cg-globe-label {
-  padding: 5px 11px;
-  border: 1px solid var(--cg-pink);
-  border-radius: 999px;
-  background: #222222;
-  font: 600 10.5px var(--cg-font-mono);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--cg-light-pink);
-  white-space: nowrap;
 }
 
 .cg-see {

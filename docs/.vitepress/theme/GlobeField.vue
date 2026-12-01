@@ -18,7 +18,13 @@ import { pacer } from './motion'
 
 // `labels` replaces the orbit's figures (the lab home page passes plain
 // phrases); without it the orbit carries FIGURES, as on the live page.
-const props = withDefaults(defineProps<{ paused?: boolean; labels?: string[] }>(), { paused: false })
+// `morph` (lab): a label shrinks to a dot as it goes behind the globe and
+// grows back into its pill as it comes forward; without it, far labels are
+// drawn dimmed, as on the live page.
+const props = withDefaults(defineProps<{ paused?: boolean; labels?: string[]; morph?: boolean }>(), {
+  paused: false,
+  morph: false,
+})
 
 const GLYPHS = '01{}<>[]()/=+*#:;$&|~0123456789ABCDEF'
 const PINK = '205, 141, 189'
@@ -221,7 +227,7 @@ function draw(time: number) {
   const onOrbit = (th: number) => {
     const ex = Math.cos(th) * R * ORBIT.rx
     const ey = Math.sin(th) * R * ORBIT.ry
-    return { x: cx + ex * cosT - ey * sinT, y: cy + ex * sinT + ey * cosT, front: Math.sin(th) > 0 }
+    return { x: cx + ex * cosT - ey * sinT, y: cy + ex * sinT + ey * cosT, front: Math.sin(th) > 0, depth: Math.sin(th) }
   }
   const orbitArc = (from: number, to: number, alpha: number) => {
     g.save()
@@ -239,7 +245,8 @@ function draw(time: number) {
   const all = props.labels ?? FIGURES
   const figures = width < 640 ? all.filter((_, k) => k !== 2 && k !== 5) : all
   const labels = figures.map((text, k) => ({ text, ...onOrbit(orbitAngle + (k * Math.PI * 2) / figures.length) }))
-  const drawLabel = (l: { text: string; x: number; y: number; front: boolean }) => {
+  const drawLabel = (l: { text: string; x: number; y: number; front: boolean; depth: number }) => {
+    if (props.morph) return drawMorph(l)
     const sprite = labelSprite(l.text.toUpperCase(), !l.front)
     if (!sprite) return
     const w = sprite.width / dpr
@@ -250,6 +257,44 @@ function draw(time: number) {
     const left = Math.round((x - w / 2) * dpr) / dpr
     const top = Math.round((l.y - h / 2) * dpr) / dpr
     g.drawImage(sprite, left, top, w, h)
+  }
+  /**
+   * A label by its depth on the orbit: a dot behind the globe, growing into a
+   * capsule as it comes round, its text fading in once the pill is whole.
+   */
+  const drawMorph = (l: { text: string; x: number; y: number; depth: number }) => {
+    const sprite = labelSprite(l.text.toUpperCase(), false)
+    if (!sprite) return
+    const w = sprite.width / dpr
+    const h = sprite.height / dpr
+    const k = Math.min(1, Math.max(0, (l.depth + 0.1) / 0.55))
+    const e = k * k * (3 - 2 * k) // smoothstep
+    const x = Math.max(w / 2 + 7, Math.min(width - w / 2 - 7, l.x))
+    if (e <= 0.01) {
+      g.fillStyle = `rgba(${PINK}, 0.55)`
+      g.beginPath()
+      g.arc(l.x, l.y, 2.6, 0, Math.PI * 2)
+      g.fill()
+      return
+    }
+    const pw = 6 + (w - 6) * e
+    const ph = 6 + (h - 2 - 6) * e
+    const px = l.x + (x - l.x) * e
+    g.fillStyle = 'rgb(34, 34, 34)'
+    g.strokeStyle = `rgba(${PINK}, ${0.55 + 0.15 * e})`
+    g.lineWidth = 1
+    g.beginPath()
+    g.roundRect(px - pw / 2, l.y - ph / 2, pw, ph, ph / 2)
+    g.fill()
+    g.stroke()
+    const t = Math.min(1, Math.max(0, (e - 0.55) / 0.4))
+    if (t > 0) {
+      g.globalAlpha = t
+      const left = Math.round((x - w / 2) * dpr) / dpr
+      const top = Math.round((l.y - h / 2) * dpr) / dpr
+      g.drawImage(sprite, left, top, w, h)
+      g.globalAlpha = 1
+    }
   }
   orbitArc(Math.PI, Math.PI * 2, 0.22)
 
