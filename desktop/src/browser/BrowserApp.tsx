@@ -22,6 +22,7 @@ import EvidencePanel from "../EvidencePanel";
 import GraphView, { type GraphViewOptions } from "../GraphView";
 import { describeBlast, impactedNodeKeys } from "../blast";
 import { edgeColor } from "../graph";
+import { type FramableRenderer, fitRenderer } from "../readability";
 import { findNodes } from "../search";
 import type {
   AnalysisPayload,
@@ -44,12 +45,10 @@ import {
   EDGE_LABEL,
   LAYER_COLOR,
   type Layer,
-  STATUS_MEANING,
   TRACE_PATH_LIMIT,
   frontendRequests,
   STOP_MEANING,
   edgeKinds,
-  groupDecisions,
   isTestPath,
   neighbourhoodKeys,
   layers as layerMap,
@@ -57,12 +56,19 @@ import {
   nodeKinds,
   overviewFigures,
   tally,
+  traceEndpoints,
   traceKeys,
   tracePaths,
 } from "./model";
+import DiagnosticsView from "./DiagnosticsView";
+import GapsView from "./GapsView";
+import ImpactPanel from "./ImpactPanel";
+import ShowMore from "./ShowMore";
+import type { ImpactNodeInfo } from "./impact";
 import SourcePreview from "./SourcePreview";
+import { previewFailedText, previewPredicate, previewableFiles } from "./sourceLinks";
 import Report from "./Report";
-import { PLAIN_LAYER, PLAIN_STATUS, plainEdge, plainKind, relationSentence } from "./plain";
+import { PLAIN_LAYER, filterSummary, plainEdge, plainKind, relationSentence } from "./plain";
 
 type View =
   | "overview"
@@ -88,6 +94,9 @@ const LAYER_VIEWS: Partial<Record<View, Layer[]>> = {
   backend: ["backend", "model"],
   database: ["database"],
 };
+
+/** How many search matches the dropdown lists; the rest are counted. */
+const SEARCH_LIST = 12;
 
 const ALL_EDGE_KINDS: EdgeKind[] = [
   "http-call",
@@ -289,6 +298,11 @@ export default function BrowserApp() {
     [scene, report],
   );
   const where = useMemo(() => locations(report), [report]);
+  // The files the source preview serves; other locations are shown, not linked.
+  const canPreview = useMemo(
+    () => previewPredicate(report === null ? new Set<string>() : previewableFiles(report)),
+    [report],
+  );
   const nodeById = useMemo(() => {
     const out = new Map<number, SceneNode>();
     for (const node of scene?.nodes ?? []) {
@@ -350,6 +364,13 @@ export default function BrowserApp() {
         : view === "blast"
           ? null
           : (focus ?? viewHighlight);
+    // The ends of the result on screen are always named on the map.
+    const endpoints =
+      view === "trace" && trace !== null
+        ? traceEndpoints(trace)
+        : view === "blast" && blast !== null
+          ? new Set([String(blast.target)])
+          : null;
     return {
       hiddenNodeKinds,
       // A trace or blast is shown whole: edge-kind filters do not cut it.
@@ -359,8 +380,11 @@ export default function BrowserApp() {
       selectedNode: selection.kind === "node" ? String(selection.id) : null,
       selectedEdge: selection.kind === "edge" ? `e${selection.id}` : null,
       colorForKind: null,
+      endpoints,
+      edgeKindLabel: (kind: string) => plainEdge(kind).name,
+      nodeKindLabel: (kind: string) => plainKind(kind).replace(/^An? /, ""),
     };
-  }, [view, traceHighlight, viewHighlight, hiddenKinds, selection, focus]);
+  }, [view, trace, blast, traceHighlight, viewHighlight, hiddenKinds, selection, focus]);
 
   const layerView = useMemo<GraphViewOptions>(() => {
     const out: GraphViewOptions = { ...graphView };
@@ -408,6 +432,25 @@ export default function BrowserApp() {
     }
     return out;
   }, [graphView, hiddenLayers, colourBy, layerOfNode, hideTests, where, view, blast, traceHighlight, selection]);
+
+  /** What the impact list shows for one part: name, kind, file and line, layer. */
+  const impactInfo = useCallback(
+    (id: number): ImpactNodeInfo | undefined => {
+      const node = nodeById.get(id);
+      if (node === undefined) {
+        return undefined;
+      }
+      const at = where.get(id);
+      return {
+        label: node.label,
+        kind: node.kind,
+        file: at?.file,
+        line: at?.line,
+        layer: layerOfNode.get(id) ?? "other",
+      };
+    },
+    [nodeById, where, layerOfNode],
+  );
 
   const testNodeCount = useMemo(() => {
     let n = 0;
@@ -487,55 +530,46 @@ export default function BrowserApp() {
     }
   };
 
-  /** Frames the camera on a set of nodes, from their drawn positions. */
-  const fitTo = useCallback((keys: ReadonlySet<string>) => {
-    const instance = sigma.current;
-    if (instance === null || keys.size === 0) {
-      return;
-    }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const key of keys) {
-      const data = instance.getNodeDisplayData(key);
-      if (data === undefined) {
-        continue;
-      }
-      minX = Math.min(minX, data.x);
-      maxX = Math.max(maxX, data.x);
-      minY = Math.min(minY, data.y);
-      maxY = Math.max(maxY, data.y);
-    }
-    if (!Number.isFinite(minX)) {
-      return;
-    }
-    const span = Math.max(maxX - minX, maxY - minY);
-    void instance.getCamera().animate(
-      { x: (minX + maxX) / 2, y: (minY + maxY) / 2, ratio: Math.max(0.06, span * 1.6) },
-      { duration: 400 },
-    );
-  }, []);
+  const showCanvas = view !== "overview" && view !== "unresolved" && view !== "diagnostics";
 
-  useEffect(() => {
+  /**
+   * What "fit to view" frames in the view on screen: the trace, the impact,
+   * the neighbourhood or the part of the system the view is about, and
+   * otherwise every visible node (`null`).
+   */
+  const fitKeys = useMemo<ReadonlySet<string> | null>(() => {
     if (view === "trace" && traceHighlight !== null) {
-      window.setTimeout(() => fitTo(traceHighlight.nodes), 80);
+      return traceHighlight.nodes;
     }
-  }, [view, traceHighlight, fitTo]);
-
-  useEffect(() => {
     if (view === "blast" && blast !== null) {
       const keys = impactedNodeKeys(blast);
       keys.add(String(blast.target));
-      window.setTimeout(() => fitTo(keys), 80);
+      return keys;
     }
-  }, [view, blast, fitTo]);
-
-  useEffect(() => {
     if (focus !== null) {
-      window.setTimeout(() => fitTo(focus.nodes), 80);
+      return focus.nodes;
     }
-  }, [focus, fitTo]);
+    return viewHighlight?.nodes ?? null;
+  }, [view, traceHighlight, blast, focus, viewHighlight]);
+
+  /** Frames the camera on the view on screen. Moves the camera, never a node. */
+  const fitView = useCallback(() => {
+    const instance = sigma.current;
+    if (instance !== null) {
+      fitRenderer(instance as unknown as FramableRenderer, fitKeys, { duration: 400 });
+    }
+  }, [fitKeys]);
+
+  // Every change of view, result or focus frames what it is about. The delay
+  // lets the renderer apply the view's reducers first, so hidden nodes are
+  // left out of the frame.
+  useEffect(() => {
+    if (!showCanvas) {
+      return undefined;
+    }
+    const timer = window.setTimeout(fitView, 80);
+    return () => window.clearTimeout(timer);
+  }, [fitView, showCanvas]);
 
   const showSource = async (file: string, line?: number) => {
     if (api === null || analysisId === null) {
@@ -552,7 +586,17 @@ export default function BrowserApp() {
         setSource(found);
       }
     } catch (error) {
-      if (current()) {
+      if (!current()) {
+        return;
+      }
+      // A stale selection is handled like any other lookup. Every other
+      // failure is reported as a failed preview, with the server's reason: it
+      // is never presented as the ordinary "no preview" state, which is shown
+      // without a request at all.
+      if (error instanceof ApiError && error.kind !== "staleSelection") {
+        const why = errorText(error);
+        setInspectorError(previewFailedText(file, line, why.hint === undefined ? why.message : `${why.message} ${why.hint}`));
+      } else {
         lookupFailed(error);
       }
     }
@@ -606,10 +650,25 @@ export default function BrowserApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [clearSelection]);
 
-  const matches = useMemo(
-    () => (scene === null ? [] : findNodes(scene.nodes, query).slice(0, 12)),
+  // Every match is counted; the dropdown lists the best twelve and says how
+  // many more there are, so a reader knows to narrow the search.
+  const allMatches = useMemo(
+    () => (scene === null ? [] : findNodes(scene.nodes, query)),
     [scene, query],
   );
+  const matches = allMatches.slice(0, SEARCH_LIST);
+
+  /** Opens a search match: selects it, shows it on the map, focuses the inspector. */
+  const pickMatch = (id: number) => {
+    setQuery("");
+    if (view === "overview" || view === "unresolved" || view === "diagnostics") {
+      setView("map");
+    }
+    void selectNode(id);
+    window.setTimeout(() => focusNode(id), 50);
+    // The result list closes; keep keyboard focus on what was chosen.
+    inspector.current?.focus();
+  };
 
   // ── Rendering ─────────────────────────────────────────────────────────
   if (token === null) {
@@ -658,7 +717,6 @@ export default function BrowserApp() {
   }
 
   const phase = status?.phase ?? "idle";
-  const showCanvas = view !== "overview" && view !== "unresolved" && view !== "diagnostics";
 
   return (
     <div className={view === "overview" && selection.kind === "none" && source === null ? "bx-app bx-app-report" : "bx-app"}>
@@ -703,6 +761,15 @@ export default function BrowserApp() {
             placeholder="Find a function, class or table…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter takes the best match, as the first row of the list.
+              const first = matches[0];
+              if (e.key === "Enter" && first !== undefined) {
+                e.preventDefault();
+                pickMatch(first.id);
+              }
+            }}
+            aria-describedby={query.trim() === "" ? undefined : "bx-search-count"}
             autoComplete="off"
           />
           {matches.length > 0 && (
@@ -711,16 +778,7 @@ export default function BrowserApp() {
                 <li key={m.id}>
                   <button
                     type="button"
-                    onClick={() => {
-                      setQuery("");
-                      if (view === "overview" || view === "unresolved" || view === "diagnostics") {
-                        setView("map");
-                      }
-                      void selectNode(m.id);
-                      window.setTimeout(() => focusNode(m.id), 50);
-                      // The result list closes; keep keyboard focus on what was chosen.
-                      inspector.current?.focus();
-                    }}
+                    onClick={() => pickMatch(m.id)}
                   >
                     <span>{m.label}</span>
                     <span className="bx-kind">{plainKind(m.kind).replace(/^An? /, "")}</span>
@@ -728,7 +786,17 @@ export default function BrowserApp() {
                   </button>
                 </li>
               ))}
+              <li className="bx-search-count" id="bx-search-count" role="status">
+                {allMatches.length > matches.length
+                  ? `Showing ${matches.length} of ${allMatches.length.toLocaleString()} matches. Type more to narrow them.`
+                  : `${allMatches.length} ${allMatches.length === 1 ? "match" : "matches"}. Enter opens the first.`}
+              </li>
             </ul>
+          )}
+          {query.trim() !== "" && matches.length === 0 && (
+            <p className="bx-search-results bx-search-none" id="bx-search-count" role="status">
+              No part of the map is named like that.
+            </p>
           )}
         </div>
         <div className="bx-controls" role="group" aria-label="Graph controls">
@@ -736,8 +804,9 @@ export default function BrowserApp() {
             onClick={() => void sigma.current?.getCamera().animatedZoom({ duration: 200 })}>+</button>
           <button type="button" className="bx-icon-button" aria-label="Zoom out"
             onClick={() => void sigma.current?.getCamera().animatedUnzoom({ duration: 200 })}>−</button>
-          <button type="button" className="bx-icon-button" aria-label="Reset view"
-            onClick={() => void sigma.current?.getCamera().animatedReset({ duration: 200 })}>⟲</button>
+          <button type="button" className="bx-icon-button" aria-label="Fit to view"
+            title="Fit to view: frame what this view is about" disabled={!showCanvas}
+            onClick={fitView}>⤢</button>
           <button type="button" className="bx-icon-button" aria-label="Settings"
             aria-expanded={settingsOpen} onClick={() => setSettingsOpen((o) => !o)}>⚙</button>
         </div>
@@ -894,17 +963,13 @@ export default function BrowserApp() {
         )}
 
         {payload !== null && scene !== null && showCanvas && (
-          <section className="bx-canvas-area" aria-label="Architecture map">
-            <GraphView
-              scene={scene}
-              onSelectEdge={(e) => void selectEdge(e)}
-              onSelectNode={(n) => void selectNode(n)}
-              onClearSelection={clearSelection}
-              blast={view === "blast" ? blast : null}
-              view={layerView}
-              onSigma={onSigma}
-            />
-            <aside className="bx-legend" aria-label="Legend and filters">
+          <section
+            className={view === "trace" || view === "blast" ? "bx-canvas-area bx-has-results" : "bx-canvas-area"}
+            aria-label="Architecture map"
+          >
+            {/* Filters sit above the map and results below it: nothing is
+                drawn over the graph, so no part of it is ever covered. */}
+            <div className="bx-filterbar" role="group" aria-label="Map filters">
               <label className="bx-legend-toggle">
                 <input type="checkbox" checked={hideTests} onChange={() => setHideTests((h) => !h)} />
                 Hide automated tests <span className="bx-muted">{testNodeCount} pieces, by file name</span>
@@ -914,6 +979,13 @@ export default function BrowserApp() {
                   Show everything again
                 </button>
               )}
+              <span className="bx-muted bx-filter-summary">
+                {filterSummary(hiddenLayers.size, view === "dependencies" ? null : hiddenEdgeKinds.size)}
+              </span>
+              <details className="bx-legend">
+                <summary>Legend and filters</summary>
+                <div className="bx-legend-body">
+                <div>
               <h2>Parts of the system</h2>
               <ul>
                 {layerCounts.map(([layer, n]) => (
@@ -937,6 +1009,8 @@ export default function BrowserApp() {
                   </li>
                 ))}
               </ul>
+                </div>
+                <div>
               <h2>Connections</h2>
               <ul>
                 {presentEdgeKinds.map(([kind, n]) => (
@@ -961,9 +1035,27 @@ export default function BrowserApp() {
                   </li>
                 ))}
               </ul>
-            </aside>
+                </div>
+                <p className="bx-muted bx-legend-note">
+                  Arrows point from the code that acts to what it acts on: the caller to the
+                  function it calls, the request to the endpoint, the code to the table.
+                </p>
+                </div>
+              </details>
+            </div>
+            <div className="bx-canvas-wrap">
+              <GraphView
+                scene={scene}
+                onSelectEdge={(e) => void selectEdge(e)}
+                onSelectNode={(n) => void selectNode(n)}
+                onClearSelection={clearSelection}
+                blast={view === "blast" ? blast : null}
+                view={layerView}
+                onSigma={onSigma}
+              />
+            </div>
             {view === "trace" && (
-              <div className="bx-overlay" aria-label="Trace">
+              <div className="bx-results" role="region" aria-label="Trace">
                 {trace === null ? (
                   <p>Pick any piece of code on the map, then choose <strong>Follow from here</strong>. Cartograph shows where it leads, step by step.</p>
                 ) : (
@@ -978,11 +1070,21 @@ export default function BrowserApp() {
               </div>
             )}
             {view === "blast" && (
-              <div className="bx-overlay" aria-label="Blast radius">
+              <div className="bx-results" role="region" aria-label="Impact of a change">
                 {blast === null ? (
                   <p>Pick any piece of code on the map, then choose <strong>What depends on this?</strong> to see everything a change to it could affect.</p>
                 ) : (
-                  <BlastPanel blast={blast} label={label} onEdge={(e) => void selectEdge(e)} onNode={(n) => void selectNode(n)} />
+                  <ImpactPanel
+                    blast={blast}
+                    label={label}
+                    info={impactInfo}
+                    onEdge={(e) => void selectEdge(e)}
+                    onNode={(n) => {
+                      void selectNode(n);
+                      focusNode(n);
+                    }}
+                    onSource={(file, line) => void showSource(file, line)}
+                  />
                 )}
               </div>
             )}
@@ -990,126 +1092,26 @@ export default function BrowserApp() {
         )}
 
         {payload !== null && report !== null && view === "unresolved" && (
-          <section className="bx-list-view" aria-labelledby="bx-unresolved-title">
-            <h1 id="bx-unresolved-title">Gaps in the map</h1>
-            <p className="bx-lede">
-              Places where the code makes a connection Cartograph could not prove — for example, a
-              web request whose address is only known when the app runs. They are listed here instead
-              of being drawn as guesses. A gap is not proof that nothing is connected.
-            </p>
-            {groupDecisions(refusals).map((group) => (
-              <details key={group.status} open={group.items.length <= 25}>
-                <summary>
-                  {PLAIN_STATUS[group.status]}{" "}
-                  <span className="bx-muted">
-                    {group.items.length} request{group.items.length === 1 ? "" : "s"}
-                  </span>{" "}
-                  <span className={`bx-status-pill bx-pill-${group.status}`}>{group.status}</span>
-                </summary>
-                <p className="bx-muted">{STATUS_MEANING[group.status]}</p>
-                <ul className="bx-decisions">
-                  {group.items.slice(0, 300).map((d, i) => (
-                    <li key={`${d.clientFile}:${d.clientLine}:${i}`}>
-                      <code>{d.clientRoute}</code>
-                      <button type="button" className="bx-link" onClick={() => void showSource(d.clientFile, d.clientLine)}>
-                        {d.clientFile}:{d.clientLine}
-                      </button>
-                      {d.unsupportedReason !== undefined && (
-                        <span className="bx-muted"> reason: {d.unsupportedReason}</span>
-                      )}
-                      {d.candidates.length > 0 && (
-                        <details className="bx-candidates-toggle">
-                          <summary>
-                            {d.candidates.length} possible endpoint{d.candidates.length === 1 ? "" : "s"}
-                          </summary>
-                          <ul className="bx-candidates">
-                            {d.candidates.slice(0, 5).map((c, j) => (
-                              <li key={j}>
-                                <code>{c.route}</code> at {c.file}:{c.line}
-                                {c.handler !== undefined && <> → <code>{c.handler}</code></>} ·{" "}
-                                method {c.methodCompatibility}, path {c.pathCompatibility}
-                              </li>
-                            ))}
-                          </ul>
-                        </details>
-                      )}
-                    </li>
-                  ))}
-                  {group.items.length > 300 && (
-                    <li className="bx-muted">…and {group.items.length - 300} more.</li>
-                  )}
-                </ul>
-              </details>
-            ))}
-            {routeNodes.length > 0 && (
-              <details>
-                <summary>
-                  Endpoints reached without a known handler{" "}
-                  <span className="bx-muted">{routeNodes.length}</span>{" "}
-                  <span className="bx-status-pill bx-pill-route">route node</span>
-                </summary>
-                <p className="bx-muted">
-                  A request that matched a route whose handler Cartograph could not resolve to one
-                  declaration ends at the route itself, rather than at a guessed function.
-                </p>
-                <ul className="bx-decisions">
-                  {routeNodes.slice(0, 300).map((n) => (
-                    <li key={n.id}>
-                      <button type="button" className="bx-link" onClick={() => { setView("map"); void selectNode(n.id); window.setTimeout(() => focusNode(n.id), 50); }}>
-                        {n.label}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            {report.ormAmbiguous.length > 0 && (
-              <details>
-                <summary>
-                  <span className="bx-status-pill bx-pill-ambiguous">ORM</span> {report.ormAmbiguous.length} model
-                  name{report.ormAmbiguous.length === 1 ? "" : "s"} not resolved to one declaration
-                </summary>
-                <ul className="bx-decisions">
-                  {report.ormAmbiguous.map((m) => <li key={m}><code>{m}</code></li>)}
-                </ul>
-              </details>
-            )}
-            {refusals.length === 0 && routeNodes.length === 0 && report.ormAmbiguous.length === 0 && (
-              <p>Cartograph refused nothing in this analysis.</p>
-            )}
-            {source !== null && <SourcePreview excerpt={source} onClose={() => setSource(null)} />}
-          </section>
+          <GapsView
+            report={report}
+            refusals={refusals}
+            routeNodes={routeNodes}
+            onSource={(file, line) => void showSource(file, line)}
+            canPreview={canPreview}
+            onRouteNode={(id) => {
+              setView("map");
+              void selectNode(id);
+              window.setTimeout(() => focusNode(id), 50);
+            }}
+          />
         )}
 
         {payload !== null && report !== null && view === "diagnostics" && (
-          <section className="bx-list-view" aria-labelledby="bx-diag-title">
-            <h1 id="bx-diag-title">Unreadable code</h1>
-            <p className="bx-lede">
-              Parts of files Cartograph could not read, so anything inside them is missing from the
-              map. {report.totals.files_failed} file{report.totals.files_failed === 1 ? "" : "s"} could
-              not be read at all; {report.totals.files_with_diagnostics} had a region it skipped.
-            </p>
-            {report.diagnostics.length === 0 ? (
-              <p>No parser diagnostics.</p>
-            ) : (
-              <table className="bx-table">
-                <thead>
-                  <tr><th>File</th><th>Line</th><th>Severity</th><th>Kind</th><th>Message</th></tr>
-                </thead>
-                <tbody>
-                  {report.diagnostics.slice(0, 500).map((d, i) => (
-                    <tr key={i}>
-                      <td><code>{d.file}</code></td>
-                      <td>{d.line ?? ""}</td>
-                      <td>{d.severity}</td>
-                      <td>{d.kind}</td>
-                      <td>{d.message}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
+          <DiagnosticsView
+            report={report}
+            onSource={(file, line) => void showSource(file, line)}
+            canPreview={canPreview}
+          />
         )}
       </main>
 
@@ -1188,7 +1190,7 @@ export default function BrowserApp() {
             <NeighbourList title={`Used by (${detail.incoming.length})`} items={detail.incoming} direction="in" onEdge={(e) => void selectEdge(e)} />
           </div>
         )}
-        {source !== null && view !== "unresolved" && <SourcePreview excerpt={source} onClose={() => setSource(null)} />}
+        {source !== null && <SourcePreview excerpt={source} onClose={() => setSource(null)} />}
       </aside>
     </div>
   );
@@ -1216,8 +1218,11 @@ function NeighbourList({
   return (
     <div className="bx-neighbours">
       <h3>{title}</h3>
-      <ul>
-        {items.slice(0, 100).map((n) => (
+      <ShowMore
+        items={items}
+        step={100}
+        noun="connections"
+        render={(n) => (
           <li key={n.edge}>
             <button type="button" className="bx-link" onClick={() => onEdge(n.edge)} title="Show the proof">
               <EdgeSwatch kind={n.kind} />{" "}
@@ -1226,9 +1231,8 @@ function NeighbourList({
               {direction === "in" && <span className="bx-muted">{plainEdge(n.kind).incoming}</span>}
             </button>
           </li>
-        ))}
-        {items.length > 100 && <li className="bx-muted">…and {items.length - 100} more.</li>}
-      </ul>
+        )}
+      />
     </div>
   );
 }
@@ -1264,8 +1268,13 @@ function TracePanel({
               : `${paths.length} ${paths.length === 1 ? "route" : "routes"} through the code, up to ${trace.maxDepth} steps each.`}{" "}
             Click a step to see its proof.
           </p>
-          <ol className="bx-paths">
-            {paths.slice(0, 50).map((path, i) => (
+          <ShowMore
+            as="ol"
+            className="bx-paths"
+            items={paths}
+            step={50}
+            noun={paths.length >= TRACE_PATH_LIMIT ? `routes listed (the list stops at ${TRACE_PATH_LIMIT})` : "routes"}
+            render={(path, i) => (
               <li key={i} className="bx-route">
                 <span className="bx-step-node"><code>{label(trace.from)}</code></span>
                 {path.hops.map((hop) => (
@@ -1301,64 +1310,10 @@ function TracePanel({
                   })()}
                 </div>
               </li>
-            ))}
-          </ol>
-          {paths.length > 50 && (
-            <p className="bx-muted">
-              …and {paths.length >= TRACE_PATH_LIMIT ? "at least " : ""}
-              {paths.length - 50} more paths.
-            </p>
-          )}
+            )}
+          />
         </>
       )}
-    </div>
-  );
-}
-
-function BlastPanel({
-  blast,
-  label,
-  onEdge,
-  onNode,
-}: {
-  blast: BlastResult;
-  label: (id: number) => string;
-  onEdge: (edge: number) => void;
-  onNode: (node: number) => void;
-}) {
-  const depth = blast.reached.reduce((m, r) => Math.max(m, r.depth), 0);
-  return (
-    <div className="bx-trace">
-      <p className="bx-eyebrow-dark">Impact of a change</p>
-      <h2>If you change {label(blast.target)}</h2>
-      <p>
-        {blast.reached.length === 0
-          ? "No other code is proven to depend on it."
-          : depth <= 1
-            ? `${blast.reached.length} ${blast.reached.length === 1 ? "part of the code depends" : "parts of the code depend"} on it directly.`
-            : `${blast.reached.length} parts of the code depend on it, directly or through up to ${depth} steps.`}{" "}
-        <span className="bx-muted">
-          Only proven connections count; anything listed under “Gaps in the map” could add more.
-        </span>
-      </p>
-      <ol className="bx-paths">
-        {[...blast.reached]
-          .sort((a, b) => a.depth - b.depth)
-          .slice(0, 200)
-          .map((r) => (
-            <li key={r.node}>
-              <button type="button" className="bx-link" onClick={() => onNode(r.node)}><code>{label(r.node)}</code></button>{" "}
-              {r.depth > 1 && (
-                <span className="bx-muted" title={`Confidence ${r.confidence.toFixed(2)} (an uncalibrated prior, not a probability)`}>
-                  {r.depth} steps away
-                </span>
-              )}{" "}
-              <button type="button" className="bx-hop" onClick={() => onEdge(r.via)} title="Show the proof">
-                proof
-              </button>
-            </li>
-          ))}
-      </ol>
     </div>
   );
 }
