@@ -1,0 +1,21 @@
+[package]
+name = "cartograph-scene"
+description = "EXPERIMENTAL (cartograph-tui demo): prints a repository's map, with the layout's positions, as JSON."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/Rexy-5097/cartograph"
+authors = ["Cartograph contributors"]
+publish = false
+
+# Not a member of the root workspace, like experiment/browser-explorer/server:
+# an experiment the owner has not accepted. It calls cartograph-desktop's
+# tested analysis and layout (the same code the desktop app and the browser
+# explorer use) and adds none of its own, so the terminal map's positions are
+# the engine's, not the interface's (ADR-0015). The CLI is unchanged.
+[workspace]
+
+[dependencies]
+cartograph-desktop = { path = "../../../crates/cartograph-desktop" }
+serde_json = "1.0"
