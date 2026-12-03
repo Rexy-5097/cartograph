@@ -284,3 +284,23 @@ export const PLAIN_STATUS: Record<RequestDecision["status"], string> = {
   unsupported: "Address can’t be read from the code",
   other: "Other",
 };
+
+/**
+ * What the filters hide, in a sentence. `hiddenKinds` is `null` in a view
+ * that fixes its own connection kinds (direct calls).
+ */
+export function filterSummary(hiddenParts: number, hiddenKinds: number | null): string {
+  const parts: string[] = [];
+  if (hiddenParts > 0) {
+    parts.push(`${hiddenParts} part${hiddenParts === 1 ? "" : "s"} of the system`);
+  }
+  if (hiddenKinds !== null && hiddenKinds > 0) {
+    parts.push(`${hiddenKinds} connection kind${hiddenKinds === 1 ? "" : "s"}`);
+  }
+  if (hiddenKinds === null) {
+    return parts.length === 0
+      ? "This view shows direct calls and imports only"
+      : `Hidden: ${parts.join(", ")}. This view shows direct calls and imports only`;
+  }
+  return parts.length === 0 ? "Every part and connection shown" : `Hidden: ${parts.join(" and ")}`;
+}

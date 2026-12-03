@@ -5,7 +5,8 @@
  * from Rust and draws it. It computes no layout, and this component does not
  * either — there is no `forceAtlas2`, no `random` layout, no coordinate
  * assignment anywhere in this file. That is what ADR-0006 means by keeping the
- * renderer swap contained.
+ * renderer swap contained. Framing the graph moves the *camera*; it never
+ * moves a node.
  *
  * # Why the graph is built outside React's render
  *
@@ -22,15 +23,49 @@
  * The Sigma instance is kept in a ref rather than in state: it is not data the
  * view renders from, and putting it in state would re-render the tree every
  * time it changed.
+ *
+ * # What every caller gets, and what only a `view` gets
+ *
+ * Every caller (the desktop window and the browser explorer) gets arrowheads,
+ * a graph framed on its nodes when a scene arrives, and a hover readout for
+ * nodes and relationships. Only a caller that passes `view` gets reducers:
+ * filtering, emphasis, the label policy and the hover neighbourhood
+ * (`readability.ts`). The desktop passes none, so its node and edge colours,
+ * sizes and labels are what they were.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import Sigma from "sigma";
+import { createEdgeArrowProgram } from "sigma/rendering";
 
 import { applyBlastHighlight, clearBlastHighlight } from "./blast";
 import { buildGraph, type BuildDiagnostics } from "./graph";
+import {
+  type FramableRenderer,
+  type GraphViewOptions,
+  type LabelBoard,
+  type ReduceContext,
+  createLabelDrawer,
+  drawNodeHover,
+  fitRenderer,
+  forcedLabelKeys,
+  neighbourhood,
+  reduceEdge,
+  reduceNode,
+  visibleNodeKeys,
+} from "./readability";
 import type { BlastResult, Scene } from "./session";
-import { SIGMA_SETTINGS } from "./sigmaSettings";
+import { ARROW_HEAD, SIGMA_SETTINGS } from "./sigmaSettings";
+
+export type { GraphViewOptions };
+
+/**
+ * The edge programs: Sigma's arrow, with a head large enough to read on the
+ * thin (0.7 px) structural edges. Sigma's default head is 2.5× the edge's
+ * thickness, which on those edges is under two pixels: present, but not a
+ * direction anyone can see.
+ */
+const EDGE_PROGRAMS = { arrow: createEdgeArrowProgram(ARROW_HEAD) };
 
 interface Props {
   scene: Scene;
@@ -57,8 +92,8 @@ interface Props {
    */
   blast?: BlastResult | null;
   /**
-   * Optional view controls (the M18 browser experiment). The desktop passes
-   * none, and nothing below runs without them, so its rendering is unchanged.
+   * Optional view controls (the browser explorer). The desktop passes none,
+   * and no reducer runs without them.
    *
    * Applied as Sigma reducers over the graph already loaded: hiding, fading
    * and recolouring never rebuild it, and never add or remove a node or edge.
@@ -68,39 +103,16 @@ interface Props {
   onSigma?: (sigma: Sigma | null) => void;
 }
 
-/** What a view may do to the drawing without changing the graph. */
-export interface GraphViewOptions {
-  /** Node kinds not drawn. */
-  hiddenNodeKinds?: ReadonlySet<string>;
-  /** Edge kinds not drawn. */
-  hiddenEdgeKinds?: ReadonlySet<string>;
-  /** Clusters not drawn. */
-  hiddenClusters?: ReadonlySet<number>;
-  /**
-   * Graphology keys to emphasise (`"12"` for a node, `"e7"` for an edge);
-   * everything else is faded. `null` for no emphasis.
-   */
-  highlight?: { nodes: ReadonlySet<string>; edges: ReadonlySet<string> } | null;
-  /** The selected node's key, drawn highlighted with its label. */
-  selectedNode?: string | null;
-  /** The selected edge's key, drawn thicker. */
-  selectedEdge?: string | null;
-  /** A node colour from its kind, replacing the cluster colour, or none. */
-  colorForKind?: ((kind: string) => string) | null;
-  /**
-   * Per-node presentation from its key: hide it, or recolour it. Applied
-   * before emphasis, so a faded node stays faded whatever its colour.
-   */
-  nodeStyle?: ((key: string) => { hidden?: boolean; color?: string | undefined }) | null;
-}
-
-const FADED_NODE = "#2b3038";
-const FADED_EDGE = "#23272e";
-
 // Re-exported so the benchmark and anything else that imported it from here
 // keeps working; the values live in their own module so a Node test can read
 // them without loading Sigma.
 export { SIGMA_SETTINGS };
+
+/** The Rust id inside a Graphology edge key (`e<EdgeId>`), or `null`. */
+function edgeIdOf(key: string): number | null {
+  const id = Number.parseInt(key.replace(/^e/, ""), 10);
+  return Number.isFinite(id) ? id : null;
+}
 
 export default function GraphView({
   scene,
@@ -115,6 +127,12 @@ export default function GraphView({
   const container = useRef<HTMLDivElement | null>(null);
   const sigma = useRef<Sigma | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
+  const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
+  // Set when a scene is installed; the camera is framed once the view's
+  // reducers have run, so it frames what is visible rather than everything.
+  const pendingFit = useRef(true);
+  // Label boxes drawn in the current frame; cleared before every render.
+  const labelBoard = useRef<LabelBoard>({ boxes: [] });
 
   // Rebuilt only when the scene object itself changes. Selecting an edge does
   // not touch `scene`, so it cannot reach this memo — which is the property
@@ -141,17 +159,27 @@ export default function GraphView({
       // must not take the window down with it. The caller still shows the
       // summary; the canvas area reports itself unavailable.
       try {
-        sigma.current = new Sigma(built.graph, element, SIGMA_SETTINGS);
+        sigma.current = new Sigma(built.graph, element, {
+          ...SIGMA_SETTINGS,
+          edgeProgramClasses: EDGE_PROGRAMS,
+          // A dark box behind a hovered or selected label; see `drawNodeHover`.
+          defaultDrawNodeHover: drawNodeHover,
+        });
       } catch {
         return undefined;
       }
       const instance = sigma.current;
+      instance.on("beforeRender", () => {
+        labelBoard.current.boxes.length = 0;
+      });
       instance.on("enterNode", ({ node }) => setHovered(node));
       instance.on("leaveNode", () => setHovered(null));
+      instance.on("enterEdge", ({ edge }) => setHoveredEdge(edge));
+      instance.on("leaveEdge", () => setHoveredEdge(null));
       instance.on("clickEdge", ({ edge }) => {
         // Graphology keys edges `e<EdgeId>`; recover the Rust id.
-        const id = Number.parseInt(edge.replace(/^e/, ""), 10);
-        if (Number.isFinite(id)) {
+        const id = edgeIdOf(edge);
+        if (id !== null) {
           handlers.current.onSelectEdge?.(id);
         }
       });
@@ -165,8 +193,11 @@ export default function GraphView({
     } else {
       // Reuse: swap the data, keep the WebGL context.
       sigma.current.setGraph(built.graph);
-      sigma.current.getCamera().animatedReset();
     }
+    // A hover on the previous graph names a node this one may not have.
+    setHovered(null);
+    setHoveredEdge(null);
+    pendingFit.current = true;
 
     return undefined;
   }, [built]);
@@ -185,78 +216,54 @@ export default function GraphView({
     sigma.current?.refresh();
   }, [built, blast]);
 
-  // The optional view (M18 browser experiment). Skipped entirely when absent,
-  // so the desktop's drawing is byte-for-byte what it was.
+  // What is visible, and the labels the policy forces. Recomputed when the
+  // view or the hover changes, never when only the camera moves.
+  const visible = useMemo(() => visibleNodeKeys(built.graph, view), [built, view]);
+  const hover = useMemo(() => {
+    if (view === undefined || hovered === null || !built.graph.hasNode(hovered)) {
+      return null;
+    }
+    return { centre: hovered, ...neighbourhood(built.graph, hovered, visible, view) };
+  }, [built, view, hovered, visible]);
+  const drawLabel = useMemo(() => createLabelDrawer(labelBoard.current), []);
+  const forced = useMemo(
+    () => forcedLabelKeys({ graph: built.graph, visible, view, hovered }),
+    [built, visible, view, hovered],
+  );
+
+  // The optional view. Skipped entirely when absent, so the desktop's node
+  // and edge attributes are what the graph and the blast highlight set.
   useEffect(() => {
     const instance = sigma.current;
     if (view === undefined || instance === null) {
       return;
     }
-    const {
-      hiddenNodeKinds,
-      hiddenEdgeKinds,
-      hiddenClusters,
-      highlight = null,
-      selectedNode = null,
-      selectedEdge = null,
-      colorForKind = null,
-      nodeStyle = null,
-    } = view;
-    instance.setSetting("nodeReducer", (key, data) => {
-      const kind = String(data.kind ?? "");
-      if (
-        hiddenNodeKinds?.has(kind) === true ||
-        hiddenClusters?.has(Number(data.cluster)) === true
-      ) {
-        return { ...data, hidden: true };
-      }
-      const out = { ...data };
-      if (colorForKind !== null) {
-        out.color = colorForKind(kind);
-      }
-      if (nodeStyle !== null) {
-        const style = nodeStyle(key);
-        if (style.hidden === true) {
-          return { ...data, hidden: true };
-        }
-        if (style.color !== undefined) {
-          out.color = style.color;
-        }
-      }
-      if (highlight !== null && !highlight.nodes.has(key)) {
-        out.color = FADED_NODE;
-        out.label = "";
-        out.zIndex = 0;
-      } else if (highlight !== null) {
-        out.forceLabel = true;
-        out.zIndex = 1;
-      }
-      if (key === selectedNode) {
-        out.highlighted = true;
-        out.forceLabel = true;
-        out.zIndex = 2;
-      }
-      return out;
-    });
-    instance.setSetting("edgeReducer", (key, data) => {
-      if (hiddenEdgeKinds?.has(String(data.kind ?? "")) === true) {
-        return { ...data, hidden: true };
-      }
-      const out = { ...data };
-      if (highlight !== null && !highlight.edges.has(key)) {
-        out.color = FADED_EDGE;
-        out.zIndex = 0;
-      } else if (highlight !== null) {
-        out.size = Math.max(Number(data.size ?? 1), 1.8);
-        out.zIndex = 1;
-      }
-      if (key === selectedEdge) {
-        out.size = Math.max(Number(data.size ?? 1), 3);
-        out.zIndex = 2;
-      }
-      return out;
-    });
+    const ctx: ReduceContext = {
+      view,
+      forced,
+      hover,
+      hoveredEdge,
+      labelsOnlyForced: hover !== null || (view.selectedNode ?? null) !== null,
+    };
+    // Labels that would overprint one already drawn are skipped (explorer
+    // only; the desktop keeps Sigma's drawer).
+    if (instance.getSetting("defaultDrawNodeLabel") !== drawLabel) {
+      instance.setSetting("defaultDrawNodeLabel", drawLabel);
+    }
+    instance.setSetting("nodeReducer", (key, data) => reduceNode(key, data, ctx) as typeof data);
+    instance.setSetting("edgeReducer", (key, data) => reduceEdge(key, data, ctx) as typeof data);
     instance.refresh();
+  }, [built, view, forced, hover, hoveredEdge, drawLabel]);
+
+  // Frame a newly installed scene on what is visible. Runs after the view's
+  // reducers, so hidden tests or layers do not pull the frame off-centre.
+  useEffect(() => {
+    const instance = sigma.current;
+    if (!pendingFit.current || instance === null) {
+      return;
+    }
+    pendingFit.current = false;
+    fitRenderer(instance as unknown as FramableRenderer, null, { duration: 0 });
   }, [built, view]);
 
   useEffect(() => {
@@ -272,14 +279,36 @@ export default function GraphView({
     [],
   );
 
-  const label =
-    hovered === null
-      ? null
-      : (built.graph.getNodeAttribute(hovered, "label") as string | undefined);
-  const kind =
-    hovered === null
-      ? null
-      : (built.graph.getNodeAttribute(hovered, "kind") as string | undefined);
+  const nodeKindLabel = view?.nodeKindLabel ?? ((kind: string) => kind);
+  const edgeKindLabel = view?.edgeKindLabel ?? ((kind: string) => kind);
+  const graph = built.graph;
+  const nodeLabel = (key: string) => String(graph.getNodeAttribute(key, "label") ?? key);
+
+  let readout: ReactElement | null = null;
+  if (hovered !== null && graph.hasNode(hovered)) {
+    const kind = graph.getNodeAttribute(hovered, "kind") as string | undefined;
+    const outgoing = graph.outDegree(hovered);
+    const incoming = graph.inDegree(hovered);
+    readout = (
+      <div className="graph-hover" role="status">
+        <strong>{nodeLabel(hovered)}</strong>
+        {kind !== undefined && <span className="graph-hover-kind">{nodeKindLabel(kind)}</span>}
+        <span className="graph-hover-kind">
+          {outgoing} out · {incoming} in
+        </span>
+      </div>
+    );
+  } else if (hoveredEdge !== null && graph.hasEdge(hoveredEdge)) {
+    const kind = String(graph.getEdgeAttribute(hoveredEdge, "kind") ?? "");
+    readout = (
+      <div className="graph-hover graph-hover-edge" role="status">
+        <strong>{nodeLabel(graph.source(hoveredEdge))}</strong>
+        <span aria-label="to">→</span>
+        <strong>{nodeLabel(graph.target(hoveredEdge))}</strong>
+        <span className="graph-hover-kind">{edgeKindLabel(kind)}</span>
+      </div>
+    );
+  }
 
   return (
     <div className="graph-surface">
@@ -290,14 +319,9 @@ export default function GraphView({
         // App.tsx. This label is what a screen reader announces on reaching it,
         // and it points at the textual summary that is accessible.
         role="img"
-        aria-label={`Architecture map: ${built.graph.order} nodes, ${built.graph.size} relationships. Drag to pan, scroll to zoom. A textual summary follows.`}
+        aria-label={`Architecture map: ${graph.order} nodes, ${graph.size} relationships. Drag to pan, scroll to zoom. A textual summary follows.`}
       />
-      {hovered !== null && label !== undefined && (
-        <div className="graph-hover" role="status">
-          <strong>{label}</strong>
-          {kind !== undefined && <span className="graph-hover-kind">{kind}</span>}
-        </div>
-      )}
+      {readout}
     </div>
   );
 }

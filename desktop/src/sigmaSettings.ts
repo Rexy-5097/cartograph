@@ -18,7 +18,12 @@
  */
 export const SIGMA_SETTINGS = {
   renderEdgeLabels: false,
-  defaultEdgeType: "line",
+  // Every relationship Cartograph draws is directed (a call, an import, a
+  // request, a query), so every edge is drawn with its head at the target.
+  // `GraphView` registers the `arrow` program with `ARROW_HEAD` below; a Sigma
+  // built with these settings alone (the benchmark) gets Sigma's own arrow,
+  // the same program with a smaller head.
+  defaultEdgeType: "arrow",
   // Without this Sigma never emits `clickEdge`. Its interaction listener tries
   // the node under the cursor, then the edge *only if this is true*, then falls
   // through to `clickStage` -- which the window reads as "clear the selection".
@@ -44,4 +49,17 @@ export const SIGMA_SETTINGS = {
   zIndex: true,
   minCameraRatio: 0.02,
   maxCameraRatio: 40,
+} as const;
+
+/**
+ * The arrowhead, as ratios to the edge's drawn thickness. Sigma's arrow
+ * shader draws a head `2 × lengthToThicknessRatio` thicknesses long and
+ * `2 × widenessToThicknessRatio` wide. Its default (2.5, 2) leaves a head
+ * about 3.5 px long on a 0.7 px structural edge; these give about 5 px, and
+ * stay modest when zooming in thickens the edges (6 and 4.5 were tried
+ * first and turned a hub's 280 converging edges into a solid mass).
+ */
+export const ARROW_HEAD = {
+  lengthToThicknessRatio: 3.5,
+  widenessToThicknessRatio: 2.5,
 } as const;
