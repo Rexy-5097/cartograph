@@ -30,6 +30,22 @@ function group(kind, file) {
   return 2;
 }
 
+/**
+ * How much of the map is test code. `mostly` is true when hiding tests would
+ * leave nothing worth drawing (no links, or under a tenth of the parts): then
+ * the maps show tests from the start, and say so. Cartograph's own repository
+ * is like this: its code is Rust, which the engine does not read, so what it
+ * maps there is nearly all test fixtures.
+ */
+export function testShare(json) {
+  const scene = json.payload.scene;
+  const where = new Map((json.nodes ?? []).map((n) => [n.id, n.file ?? ""]));
+  const test = new Set(scene.nodes.filter((n) => TEST.test(where.get(n.id) ?? "")).map((n) => n.id));
+  const total = scene.nodes.length;
+  const kept = scene.edges.filter((e) => !test.has(e.source) && !test.has(e.target)).length;
+  return { total, tests: test.size, mostly: test.size > 0 && (kept === 0 || total - test.size < total * 0.1) };
+}
+
 /** The helper's JSON in the website map's format (docs/public/visualizer/flagsmith-map.json). */
 export function toMapData(json, folder) {
   const scene = json.payload.scene;
@@ -37,9 +53,11 @@ export function toMapData(json, folder) {
   const index = new Map(scene.nodes.map((n, i) => [n.id, i]));
   const t = json.totals ?? {};
   const r = (v) => Math.round(v * 10000) / 10000;
+  const share = testShare(json);
   return {
     repository: json.payload.repository,
     folder,
+    testsFirst: share.mostly,
     files: t.files ?? json.payload.summary?.files ?? 0,
     totals: { nodes: scene.nodes.length, edges: scene.edges.length, refused: (t.ambiguous ?? 0) + (t.no_match ?? 0) + (t.unsupported ?? 0) },
     groups: ["Screens and UI", "API endpoints", "Server functions", "Server classes", "Database tables"],
@@ -47,7 +65,9 @@ export function toMapData(json, folder) {
     nodes: scene.nodes.map((n) => {
       const at = where.get(n.id) ?? {};
       const file = at.file ?? "";
-      return [r(n.x), r(n.y), group(n.kind, file), file && TEST.test(file) ? 1 : 0, n.label, n.kind, file ? `${file}${at.line ? `:${at.line}` : ""}` : ""];
+      // A whole-file part is named by its file name; the details card has the path.
+      const label = n.kind === "file" ? n.label.split(/[\\/]/).pop() : n.label;
+      return [r(n.x), r(n.y), group(n.kind, file), file && TEST.test(file) ? 1 : 0, label, n.kind, file ? `${file}${at.line && n.kind !== "file" ? `:${at.line}` : ""}` : ""];
     }),
     edges: scene.edges
       .filter((e) => index.has(e.source) && index.has(e.target))

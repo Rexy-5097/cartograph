@@ -16,7 +16,7 @@ import { complete, detect, list } from "./files.js";
 import * as R from "./render.js";
 import { traceDiagram } from "./diagram.js";
 import { drawMap, findPart, legend, prepare } from "./map.js";
-import { openBrowser, serveMap, toMapData } from "./mapserver.js";
+import { openBrowser, serveMap, testShare, toMapData } from "./mapserver.js";
 
 const h = React.createElement;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -184,6 +184,10 @@ export default function App({ start }) {
         view = zoom === 1 ? { ...view, focusId, tests: n.test } : { focusId, tests: n.test, zoom, cx: (u0 + u1) / 2, cy: (v0 + v1) / 2 };
       }
       if (!inTerminal) return browse(json, null);
+      if (testShare(json).total === 0) {
+        return show("Map", R.failure({ error: `Nothing to map in ${json.payload.repository}: no parts with proven links.`, hint: "Cartograph reads TypeScript and Python; code in other languages is not mapped." }));
+      }
+      if (!name && testShare(json).mostly) view = { ...view, tests: true };
       setMapView(view);
       // Drawn to the pane's size on every frame; the structure is built once per filter.
       const built = new Map();
@@ -205,6 +209,13 @@ export default function App({ start }) {
   /** Serves the map on 127.0.0.1, opens the browser, and says where it is. */
   const browse = useCallback(
     async (json, name) => {
+      const share = testShare(json);
+      if (share.total === 0) {
+        return show("Map", R.failure({
+          error: `Nothing to map in ${json.payload.repository}: Cartograph found no parts with proven links here.`,
+          hint: "It reads TypeScript and Python. Code in other languages (Rust, Go, Java…) is not mapped. Try a folder with a web front end or a Python back end.",
+        }));
+      }
       let url;
       try {
         url = await serveMap(toMapData(json, cwd));
@@ -220,6 +231,9 @@ export default function App({ start }) {
           [s(page, { c: R.PINK, b: true })],
           [s("")],
           [s(`${json.payload.scene.nodes.length.toLocaleString("en-GB")} parts and ${json.payload.scene.edges.length.toLocaleString("en-GB")} proven links`, { c: R.LIGHT }), s(name ? `, with ${name} chosen.` : ".", { d: true })],
+          ...(share.mostly
+            ? [[s(`${share.tests} of the ${share.total} parts are in test code, so the map shows tests. Cartograph reads TypeScript and Python; other languages are not on it.`, { c: R.GOLD })]]
+            : []),
           [s("Scroll or pinch to zoom, drag to move, hover or click a dot, / to find a part.", { d: true })],
         ]),
         [s("")],

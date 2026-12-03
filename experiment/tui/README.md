@@ -32,6 +32,7 @@ Anything you type goes to the prompt, as in a terminal:
 | `g` or `gaps` | connections it saw but could not prove, by reason |
 | `m` or `map` | the whole project as a map in your browser, the website's real-project map for the folder you are in: zoom, drag, hover or click a dot, find a part, filter by group, show tests. Served from 127.0.0.1 only (`src/mapserver.js`), loading nothing from the internet; the address is shown in the output pane |
 | `m <name>` | the browser map opened on one part, its links lit and its neighbours named |
+| | Test code is hidden at first, unless hiding it would leave nothing to see (no links, or under a tenth of the parts): then it is shown, and the map says why. Cartograph's own repository is like this: its code is Rust, which the engine does not read, so what it maps there is its test fixtures |
 | `tmap [name]` | the same map drawn in the terminal, full screen, in Braille dots, for when there is no browser (over SSH, say) |
 | `still` | pause or resume the diagram's motion |
 | `help`, `clear`, `q` | help, clear, quit |

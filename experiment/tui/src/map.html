@@ -63,7 +63,7 @@
   .tip .file { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
   .tip .links { color: rgba(237, 223, 238, 0.8); font-size: 12.5px; }
 
-  aside { display: grid; align-content: start; gap: 18px; overflow-y: auto; min-height: 0; padding-bottom: 12px; }
+  aside { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 18px; overflow-y: auto; overflow-x: hidden; min-height: 0; padding-bottom: 12px; }
   .find { display: grid; gap: 6px; }
   .find label, .hubs p { margin: 0; font: 500 10.5px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
   .find input {
@@ -72,6 +72,8 @@
   }
   .find input:focus { border-color: var(--pink); }
   .find .note { min-height: 1.2em; margin: 0; color: var(--faint); font-size: 12px; }
+  .notice { margin: 0; padding: 10px 12px; border: 1px solid rgba(242, 220, 125, 0.35); border-radius: 8px; background: rgba(242, 220, 125, 0.06); color: rgba(237, 223, 238, 0.85); font-size: 13px; line-height: 1.45; }
+  .notice[hidden] { display: none; }
   .figure { margin: 0; color: rgba(237, 223, 238, 0.7); font-size: 14px; line-height: 1.5; }
   .figure strong { color: var(--ink); font: 500 22px/1 var(--sans); letter-spacing: -0.02em; }
   .figure span { color: var(--faint); }
@@ -89,6 +91,7 @@
   .tests input { accent-color: var(--pink); }
   .hubs p { margin-bottom: 8px; }
   .hubs div { display: flex; flex-wrap: wrap; gap: 6px; }
+  .hubs button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hubs button, .replay {
     padding: 5px 9px; border: 1px solid rgba(237, 223, 238, 0.25); border-radius: 999px; background: transparent; color: var(--ink);
     font: 12px var(--mono); cursor: pointer; transition: border-color 0.2s, background 0.2s;
@@ -138,6 +141,7 @@
       <datalist id="names"></datalist>
       <p class="note" id="note"></p>
     </form>
+    <p class="notice" id="notice" hidden></p>
     <p class="figure"><strong id="fn">0</strong> parts <span>and</span> <strong id="fe">0</strong> proven links shown</p>
     <ul class="legend" id="legend" aria-label="Parts of the system"></ul>
     <label class="tests"><input type="checkbox" id="tests"> Show automated tests <em id="tc">0</em></label>
@@ -529,6 +533,7 @@ function panelHubs() {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = data.nodes[i][4];
+    b.title = data.nodes[i][6] || data.nodes[i][4];
     b.className = picked === i ? "on" : "";
     b.setAttribute("aria-pressed", String(picked === i));
     b.onclick = () => {
@@ -579,6 +584,24 @@ document.addEventListener("visibilitychange", wake);
     $("state").textContent = "The map could not be loaded. Is cartograph-tui still running?";
     return;
   }
+  const testCount = data.nodes.filter((n) => n[3]).length;
+  if (data.nodes.length === 0) {
+    $("repo").textContent = data.repository;
+    $("where").textContent = data.folder ?? "";
+    $("state").textContent =
+      `Nothing to draw here: Cartograph found no parts with proven links in ${data.repository} (${fmt(data.files)} files read). ` +
+      "It reads TypeScript and Python; code in other languages is not mapped.";
+    return;
+  }
+  // When hiding tests would leave the map empty, start with them shown and say why.
+  if (data.testsFirst) {
+    showTests = true;
+    $("tests").checked = true;
+    $("notice").hidden = false;
+    $("notice").textContent =
+      `${fmt(testCount)} of the ${fmt(data.nodes.length)} parts Cartograph mapped here are in test code, so tests are shown. ` +
+      "Cartograph reads TypeScript and Python; code in other languages is not on this map.";
+  }
   $("state").remove();
   document.title = `Map of ${data.repository} · Cartograph`;
   $("repo").textContent = data.repository;
@@ -590,7 +613,7 @@ document.addEventListener("visibilitychange", wake);
     `Cartograph's map of ${data.repository}: ${fmt(data.files)} files, ${fmt(data.totals.nodes)} parts, ${fmt(data.totals.edges)} proven links, ` +
     `${fmt(data.totals.refused)} connections seen but not proven. Positions come from Cartograph's own layout, drawn to fit; colours group code by file type. ` +
     `Scroll or pinch to zoom, drag to move, hover or pick any dot, / to find a part.`;
-  $("tc").textContent = fmt(data.nodes.filter((n) => n[3]).length);
+  $("tc").textContent = fmt(testCount);
   resize();
   const focus = new URLSearchParams(location.search).get("focus");
   if (focus) { $("q").value = focus; findAndShow(focus); }

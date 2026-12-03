@@ -7,7 +7,7 @@ const { default: App } = await import("../src/app.js");
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const app = render(React.createElement(App, { start: process.argv[2] }));
 const type = async (t) => { for (const c of t) { app.stdin.write(c); await wait(15); } };
-const settle = async () => { for (let i = 0; i < 400; i++) { await wait(100); if (/MAP, IN YOUR BROWSER|could not|No part/.test(app.lastFrame())) return; } };
+const settle = async () => { for (let i = 0; i < 400; i++) { await wait(100); if (/MAP, IN YOUR BROWSER|could not|No part|Nothing to map|no TypeScript/.test(app.lastFrame())) return; } };
 const pane = () => app.lastFrame().split("\n").slice(3, 16).map((l) => l.slice(31)).join("\n");
 await wait(400);
 await type(`m ${process.argv[3] ?? "FFAdminUser"}`); app.stdin.write("\r"); await settle();
