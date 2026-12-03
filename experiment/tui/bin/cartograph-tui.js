@@ -7,6 +7,7 @@ import React from "react";
 import { render } from "ink";
 
 import App from "../src/app.js";
+import { steadyScreen } from "../src/screen.js";
 
 if (!process.stdin.isTTY || !process.stdout.isTTY) {
   console.error("cartograph-tui needs an interactive terminal. For scripts, use `cartograph --json`.");
@@ -20,5 +21,5 @@ process.stdout.write(enter);
 const restore = () => process.stdout.write(leave);
 process.on("exit", restore);
 
-const app = render(React.createElement(App, { start }), { exitOnCtrlC: false });
+const app = render(React.createElement(App, { start }), { exitOnCtrlC: false, stdout: steadyScreen(process.stdout), patchConsole: false });
 await app.waitUntilExit();

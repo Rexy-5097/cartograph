@@ -22,7 +22,9 @@ export const GROUPS = [
   { name: "Database tables", c: "#f2dc7d" },
 ];
 const EDGE = { "http-call": "#cd8dbd", "orm-access": "#8fc1e3", queries: "#f2dc7d", call: "#9a9a9a" };
-const EDGE_DIM = { "http-call": "#6e5068", "orm-access": "#4a6273", queries: "#7a7040", call: "#4a4a4a" };
+const EDGE_DIM = { "http-call": "#5a4256", "orm-access": "#3c4f5c", queries: "#5e5634", call: "#3a3a3a" };
+/** Names sit on a dark backing so they read over the dots. */
+const NAME_BG = "#1d1a21";
 
 const TEST = /(^|\/)(tests?|__tests__|e2e|testing)\/|(^|\/)test_[^/]*\.py$|_tests?\.py$|(^|\/)conftest\.py$|\.(test|spec)\.[jt]sx?$/i;
 
@@ -154,7 +156,7 @@ export function drawMap(prep, width, height, frame, view) {
     const c = on ? EDGE[e.kind] : EDGE_DIM[e.kind] ?? "#4a4a4a";
     for (let guard = 0; guard < 4000; guard++) {
       // Faint links are dotted (every other dot), so the picture stays light.
-      if (on || (x + y) % 2 === 0) dot(x, y, c, 1);
+      if (on || (x + y) % 3 === 0) dot(x, y, c, 1);
       if (x === x2 && y === y2) break;
       const e2 = 2 * err;
       if (e2 >= dy) {
@@ -187,7 +189,8 @@ export function drawMap(prep, width, height, frame, view) {
   prep.nodes.forEach((n, i) => {
     const [x, y] = pos[i];
     const c = lit(i) ? GROUPS[n.g].c : "#555555";
-    const size = prep.incoming[i] >= 40 ? 2 : prep.incoming[i] >= 8 || n.g === 4 ? 1 : 0;
+    const big = width >= 120 ? 1 : 0;
+    const size = prep.incoming[i] >= 40 ? 2 + big : prep.incoming[i] >= 12 ? 1 + big : prep.incoming[i] >= 3 || n.g === 4 ? 1 : 0;
     for (let ox = -size; ox <= size; ox++) {
       for (let oy = -size; oy <= size; oy++) {
         if (Math.abs(ox) + Math.abs(oy) <= size + (size > 1 ? 1 : 0)) dot(x + ox, y + oy, c, 3, i === focus || prep.incoming[i] >= 40);
@@ -210,29 +213,31 @@ export function drawMap(prep, width, height, frame, view) {
     const [x, y] = pos[i];
     const row = y >> 2;
     const text = ` ${prep.nodes[i].label} `;
-    if (row < 0 || row >= height) return;
+    if (row < 0 || row >= height) return false;
     // Right of the dot, or left of it near the right edge; never over another name.
     for (const col of [(x >> 1) + 2, (x >> 1) - 1 - text.length]) {
       if (col < 0 || col + text.length > width) continue;
-      const box = { l: col - 1, r: col + text.length, row };
-      if (placed.some((o) => o.row === row && box.l < o.r && box.r > o.l)) continue;
+      const box = { l: col - 2, r: col + text.length + 1, row };
+      if (placed.some((o) => Math.abs(o.row - row) <= 1 && box.l < o.r && box.r > o.l)) continue;
       placed.push(box);
-      [...text].forEach((ch, k) => (grid[row][col + k] = { ch, c, b }));
-      return;
+      [...text].forEach((ch, k) => (grid[row][col + k] = { ch, c, b, bg: NAME_BG }));
+      return true;
     }
+    return false;
   };
   if (focus >= 0) {
     name(focus, PINK, true);
-    [...prep.near[focus]].sort((p, q) => prep.incoming[q] - prep.incoming[p]).slice(0, 12).forEach((i) => name(i, LIGHT, false));
+    const most = Math.max(12, Math.round((width * height) / 200));
+    [...prep.near[focus]].sort((p, q) => prep.incoming[q] - prep.incoming[p]).slice(0, most).forEach((i) => name(i, GROUPS[prep.nodes[i].g].c, true));
   } else {
-    const budget = Math.round(8 * zoom * zoom);
+    // More names on a bigger screen and as you zoom in; the rest wait their turn.
+    const budget = Math.round(((width * height) / 260) * Math.min(zoom, 4));
     let shown = 0;
     for (const i of prep.hubs) {
       if (shown >= budget) break;
       const [x, y] = pos[i];
       if (x < 0 || y < 0 || x >= PW || y >= PH) continue;
-      name(i, LIGHT, false);
-      shown++;
+      if (name(i, GROUPS[prep.nodes[i].g].c, prep.incoming[i] >= 12)) shown++;
     }
   }
 
@@ -240,25 +245,27 @@ export function drawMap(prep, width, height, frame, view) {
     const segs = [];
     for (const cell of row) {
       const last = segs[segs.length - 1];
-      if (last && last.c === cell.c && last.b === cell.b) last.t += cell.ch;
-      else segs.push({ t: cell.ch, c: cell.c, b: cell.b });
+      if (last && last.c === cell.c && last.b === cell.b && last.bg === cell.bg) last.t += cell.ch;
+      else segs.push({ t: cell.ch, c: cell.c, b: cell.b, bg: cell.bg });
     }
     return segs;
   });
 }
 
 /** The legend under the map: groups with their counts, and how to move. */
-export function legend(prep, view, showTests) {
+export function legend(prep, view, showTests, full = false) {
   const s = (t, st = {}) => ({ t, ...st });
   const groups = GROUPS.flatMap((g, i) => (prep.counts[i] ? [s("● ", { c: g.c }), s(`${g.name} ${prep.counts[i].toLocaleString("en-GB")}   `, { d: true })] : []));
   const shown = `${prep.nodes.length.toLocaleString("en-GB")} parts, ${prep.edges.length.toLocaleString("en-GB")} links shown`;
   const tests = showTests ? "tests shown" : `${prep.tests.toLocaleString("en-GB")} test parts hidden`;
   const focus = view.focus >= 0 ? prep.nodes[view.focus] : null;
   return [
-    groups,
+    [s(" "), ...groups],
     focus
-      ? [s(focus.label, { c: PINK, b: true }), s(`  ${focus.kind}  ${focus.file ? `${focus.file}:${focus.line ?? ""}` : ""}`, { d: true }), s(`   ${prep.incoming[view.focus]} depend on it · uses ${prep.degree[view.focus] - prep.incoming[view.focus]}`, { c: GOLD })]
-      : [s(shown, { c: LIGHT }), s(`  ·  ${tests}  ·  zoom ${view.zoom.toFixed(1)}×`, { d: true })],
-    [s("Tab", { c: PINK }), s(" to the map, then  ", { d: true }), s("arrows", { c: PINK }), s(" move  ", { d: true }), s("+ −", { c: PINK }), s(" zoom  ", { d: true }), s("0", { c: PINK }), s(" fit  ", { d: true }), s("h", { c: PINK }), s(" tests   ", { d: true }), s("m <name>", { c: PINK }), s(" finds a part", { d: true })],
+      ? [s(` ${focus.label}`, { c: PINK, b: true }), s(`  ${focus.kind}  ${focus.file ? `${focus.file}:${focus.line ?? ""}` : ""}`, { d: true }), s(`   ${prep.incoming[view.focus]} depend on it · uses ${prep.degree[view.focus] - prep.incoming[view.focus]}`, { c: GOLD })]
+      : [s(` ${shown}`, { c: LIGHT }), s(`  ·  ${tests}  ·  zoom ${view.zoom.toFixed(1)}×`, { d: true })],
+    full
+      ? [s(" arrows", { c: PINK }), s(" move   ", { d: true }), s("+ −", { c: PINK }), s(" zoom   ", { d: true }), s("0", { c: PINK }), s(" fit   ", { d: true }), s("/", { c: PINK }), s(" find a part   ", { d: true }), s("c", { c: PINK }), s(" clear   ", { d: true }), s("t", { c: PINK }), s(" tests   ", { d: true }), s("Esc", { c: PINK }), s(" back", { d: true })]
+      : [s("Tab", { c: PINK }), s(" to the map, then  ", { d: true }), s("f", { c: PINK }), s(" full screen  ", { d: true }), s("arrows", { c: PINK }), s(" move  ", { d: true }), s("+ −", { c: PINK }), s(" zoom  ", { d: true }), s("0", { c: PINK }), s(" fit", { d: true })],
   ];
 }

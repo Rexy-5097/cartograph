@@ -38,7 +38,7 @@ function Line({ segs }) {
     Text,
     { wrap: "truncate" },
     // An empty line still takes its row.
-    ...(segs.every((x) => !x.t) ? [h(Text, { key: 0 }, " ")] : segs.map((x, i) => h(Text, { key: i, color: x.c, bold: x.b, dimColor: x.d }, x.t))),
+    ...(segs.every((x) => !x.t) ? [h(Text, { key: 0 }, " ")] : segs.map((x, i) => h(Text, { key: i, color: x.c, bold: x.b, dimColor: x.d, backgroundColor: x.bg }, x.t))),
   );
 }
 
@@ -70,6 +70,9 @@ export default function App({ start }) {
   // whether test code is shown.
   const fresh = { zoom: 1, cx: 0.5, cy: 0.5, focusId: null, tests: false };
   const [mapView, setMapView] = useState(fresh);
+  // The map fills the screen while it is open; `finding` is the "/" find line.
+  const [full, setFull] = useState(false);
+  const [finding, setFinding] = useState(null);
   const cache = useRef(new Map());
 
   // The folder: its entries and whether it is a project.
@@ -184,9 +187,11 @@ export default function App({ start }) {
         const prep = built.get(tests);
         const focus = v.focusId === null ? -1 : prep.nodes.findIndex((x) => x.id === v.focusId);
         const view2 = { zoom: v.zoom, cx: v.cx, cy: v.cy, focus };
-        return [...drawMap(prep, width, Math.max(6, height - 3), frame, view2), ...legend(prep, view2, tests)];
+        return [...drawMap(prep, width, Math.max(6, height - 3), frame, view2), ...legend(prep, view2, tests, v.full)];
       };
       show(`Map of ${json.payload.repository}`, [], make, "map");
+      setFull(true);
+      setFinding(null);
     },
     [cwd, show],
   );
@@ -259,7 +264,8 @@ export default function App({ start }) {
   const listH = mainH - 2;
   const outH = mainH - 3;
   const top = Math.min(Math.max(0, cursor - Math.floor(listH / 2)), Math.max(0, entries.length - listH));
-  const lines = output.make ? output.make(frame, Math.max(20, outW - 4), outH, mapView) : output.lines;
+  const fullMap = full && output.kind === "map" && !busy;
+  const lines = fullMap ? [] : output.make ? output.make(frame, Math.max(20, outW - 4), outH, mapView) : output.lines;
   const maxScroll = Math.max(0, lines.length - outH);
 
   useInput((ch, key) => {
@@ -268,6 +274,44 @@ export default function App({ start }) {
     if (key.pageDown) return setScroll((x) => Math.min(maxScroll, x + outH - 1));
     if (key.pageUp) return setScroll((x) => Math.max(0, x - outH + 1));
     if (busy) return;
+
+    const mapKeys = () => {
+      const step = 0.12 / mapView.zoom;
+      const move = (dx, dy) => setMapView((v) => ({ ...v, cx: Math.min(1, Math.max(0, v.cx + dx)), cy: Math.min(1, Math.max(0, v.cy + dy)) }));
+      if (key.leftArrow) return move(-step, 0), true;
+      if (key.rightArrow) return move(step, 0), true;
+      if (key.upArrow) return move(0, -step), true;
+      if (key.downArrow) return move(0, step), true;
+      if (ch === "+" || ch === "=") return setMapView((v) => ({ ...v, zoom: Math.min(12, v.zoom * 1.5) })), true;
+      if (ch === "-" || ch === "_") return setMapView((v) => (v.zoom / 1.5 <= 1 ? { ...v, zoom: 1, cx: 0.5, cy: 0.5 } : { ...v, zoom: v.zoom / 1.5 })), true;
+      if (ch === "0") return setMapView((v) => ({ ...fresh, tests: v.tests })), true;
+      if (ch === "t" || ch === "h") return setMapView((v) => ({ ...v, tests: !v.tests, focusId: null })), true;
+      return false;
+    };
+
+    if (fullMap) {
+      if (finding !== null) {
+        if (key.escape) return setFinding(null);
+        if (key.return) {
+          const name = finding.trim();
+          setFinding(null);
+          if (name) openMap(name);
+          return;
+        }
+        if (key.backspace || key.delete) return setFinding((v) => v.slice(0, -1));
+        if (ch && !key.ctrl && !key.meta) setFinding((v) => v + ch);
+        return;
+      }
+      if (key.escape || ch === "q") {
+        setFull(false);
+        setFocus("output");
+        return;
+      }
+      if (ch === "/") return setFinding("");
+      if (ch === "c") return setMapView((v) => ({ ...v, focusId: null }));
+      mapKeys();
+      return;
+    }
 
     if (focus === "prompt") {
       if (key.escape) {
@@ -311,17 +355,9 @@ export default function App({ start }) {
     }
 
     if (focus === "output" && output.kind === "map") {
-      const step = 0.12 / mapView.zoom;
-      const move = (dx, dy) => setMapView((v) => ({ ...v, cx: Math.min(1, Math.max(0, v.cx + dx)), cy: Math.min(1, Math.max(0, v.cy + dy)) }));
       if (key.escape) return setFocus("files");
-      if (key.leftArrow) return move(-step, 0);
-      if (key.rightArrow) return move(step, 0);
-      if (key.upArrow) return move(0, -step);
-      if (key.downArrow) return move(0, step);
-      if (ch === "+" || ch === "=") return setMapView((v) => ({ ...v, zoom: Math.min(12, v.zoom * 1.5) }));
-      if (ch === "-" || ch === "_") return setMapView((v) => (v.zoom / 1.5 <= 1 ? { ...v, zoom: 1, cx: 0.5, cy: 0.5 } : { ...v, zoom: v.zoom / 1.5 }));
-      if (ch === "0") return setMapView((v) => ({ ...fresh, tests: v.tests }));
-      if (ch === "h") return setMapView((v) => ({ ...v, tests: !v.tests, focusId: null }));
+      if (ch === "f" || key.return) return setFull(true);
+      if (mapKeys()) return;
     }
     if (focus === "output") {
       if (key.escape) return setFocus("files");
@@ -432,6 +468,20 @@ export default function App({ start }) {
     input || focus === "prompt" ? h(Text, null, input) : h(Text, { dimColor: true }, "just type: cd api · a to analyze · m for the map · t loadOrders · help"),
     cursorBlock,
   );
+
+  if (fullMap) {
+    const mapLines = output.make(frame, cols, rows - 1, { ...mapView, full: true });
+    const title = h(
+      Box,
+      { width: cols, justifyContent: "space-between" },
+      h(Text, { wrap: "truncate" }, h(Text, { color: R.PINK, bold: true }, ` ${output.title}`), h(Text, { dimColor: true }, `   ${cwd}`)),
+      h(Box, { flexShrink: 0, marginLeft: 2 }, h(Text, { dimColor: true }, "Esc back  ")),
+    );
+    const body = finding === null
+      ? mapLines
+      : [...mapLines.slice(0, -1), [{ t: " find: ", c: R.PINK, b: true }, { t: finding }, { t: " ", bg: R.LIGHT }, { t: "   Enter to show it with its links, Esc to cancel", d: true }]];
+    return h(Box, { flexDirection: "column", width: cols, height: rows }, title, ...body.map((segs, i) => h(Line, { key: i, segs })));
+  }
 
   return h(Box, { flexDirection: "column", width: cols, height: rows - 1 }, header, where, h(Box, null, filesPane, outPane), actions, prompt);
 }

@@ -30,7 +30,7 @@ Anything you type goes to the prompt, as in a terminal:
 | `t <name>` or `trace <name>` | a diagram of where a function leads (boxes and arrows, a pulse running along the links), then each step with its proof |
 | `b <name>` or `blast <name>` | everything that depends on something |
 | `g` or `gaps` | connections it saw but could not prove, by reason |
-| `m` or `map` | the whole project as a map, as on the website: a dot per part, faint lines for the links, the most depended-on parts named, pulses running along the links |
+| `m` or `map` | the whole project as a map, full screen, as on the website: a dot per part, faint lines for the links, the most depended-on parts named, pulses running along the links |
 | `m <name>` | the map with one part and everything linked to it lit and named |
 | `still` | pause or resume the diagram's motion |
 | `help`, `clear`, `q` | help, clear, quit |
@@ -42,10 +42,14 @@ Anything you type goes to the prompt, as in a terminal:
 | Esc | back to the folder pane |
 | Tab | switch pane |
 | PgUp, PgDn | scroll the output |
-| arrows, `+` `-`, `0`, `h` | on the map (Tab to it): move, zoom, fit, show or hide test code |
+| arrows, `+` `-`, `0`, `t` | on the map: move, zoom, fit, show or hide test code |
+| `/` then a name, `c` | on the map: find a part and light its links; clear it |
+| Esc, then `f` | leave the full-screen map for the panes; back to full screen |
 | Ctrl+C | quit |
 
 Results are cached per folder for the session, so asking again is instant.
+
+The screen is redrawn line by line, only where something changed, in synchronized updates (`src/screen.js`), so the motion does not blink.
 
 ## Checks
 
@@ -53,7 +57,9 @@ Results are cached per folder for the session, so asking again is instant.
 - `node test/big.js <folder>`: analyzes and runs `blast` on a large project.
 - `node test/diagram.js <folder> <name> [width]`: prints a trace diagram.
 - `node test/trace-big.js <folder> <name>`: the trace screen on a large project.
-- `node test/map.js <folder>`: the map, zoomed in, and `m FFAdminUser` (a Flagsmith name; use one from your project).
+- `node test/map.js <folder> [name]`: the full-screen map and its keys (the name defaults to Flagsmith's `FFAdminUser`).
+- `node test/map-draw.js <folder> [cols] [rows] [name]`: the map as drawn at a given terminal size.
+- `node test/screen.js`: the screen writer sends only changed lines and never erases (no blinking).
 
 ## Decisions and open questions
 
