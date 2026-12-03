@@ -14,6 +14,7 @@ import { Box, Text, useApp, useInput, useStdout } from "ink";
 import { findEngine, run } from "./engine.js";
 import { complete, detect, list } from "./files.js";
 import * as R from "./render.js";
+import { traceDiagram } from "./diagram.js";
 
 const h = React.createElement;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -60,6 +61,10 @@ export default function App({ start }) {
   const [busy, setBusy] = useState(null);
   const [tick, setTick] = useState(0);
   const [note, setNote] = useState("");
+  // The diagram's pulse: a frame counter, running while an animated result
+  // is on screen and motion is on (the `still` command turns it off).
+  const [frame, setFrame] = useState(0);
+  const [still, setStill] = useState(false);
   const cache = useRef(new Map());
 
   // The folder: its entries and whether it is a project.
@@ -80,10 +85,17 @@ export default function App({ start }) {
     return () => clearInterval(t);
   }, [busy]);
 
-  const show = useCallback((title, lines) => {
-    setOutput({ title, lines });
+  /** Shows a result: fixed `lines`, or `make(frame, width)` for one drawn to fit and animated. */
+  const show = useCallback((title, lines, make) => {
+    setOutput({ title, lines, make });
     setScroll(0);
   }, []);
+
+  useEffect(() => {
+    if (!output.make || busy || still) return undefined;
+    const t = setInterval(() => setFrame((f) => f + 1), 140);
+    return () => clearInterval(t);
+  }, [output, busy, still]);
 
   const go = useCallback(
     (target) => {
@@ -117,7 +129,10 @@ export default function App({ start }) {
         setBusy(null);
         if (res.ok) cache.current.set(key, res);
       }
-      show(title, res.ok ? render(res.json, res.ms) : R.failure(res));
+      if (!res.ok) return show(title, R.failure(res));
+      const out = render(res.json, res.ms);
+      if (typeof out === "function") show(title, [], out);
+      else show(title, out);
     },
     [cwd, engine, show],
   );
@@ -142,6 +157,10 @@ export default function App({ start }) {
           return show("ls", R.listing(cwd, (list(cwd).entries ?? [])));
         case "pwd":
           return show("pwd", [[{ t: cwd, c: R.LIGHT }]]);
+        case "still":
+        case "motion":
+          setStill((v) => !v);
+          return undefined;
         case "clear":
         case "cls":
           return show("", []);
@@ -159,7 +178,7 @@ export default function App({ start }) {
         case "trace":
         case "t":
           if (!arg) return show("trace", R.failure({ error: "Trace what?", hint: "Give a function or class name, for example: trace loadOrders" }));
-          return ask(`Trace ${arg}`, ["trace", arg, "--path", "."], R.trace);
+          return ask(`Trace ${arg}`, ["trace", arg, "--path", "."], traceView);
         case "blast":
         case "b":
         case "impact":
@@ -184,7 +203,8 @@ export default function App({ start }) {
   const listH = mainH - 2;
   const outH = mainH - 3;
   const top = Math.min(Math.max(0, cursor - Math.floor(listH / 2)), Math.max(0, entries.length - listH));
-  const maxScroll = Math.max(0, output.lines.length - outH);
+  const lines = output.make ? output.make(frame, Math.max(20, outW - 4)) : output.lines;
+  const maxScroll = Math.max(0, lines.length - outH);
 
   useInput((ch, key) => {
     if (key.ctrl && ch === "c") return exit();
@@ -307,15 +327,15 @@ export default function App({ start }) {
   );
 
   const spinner = busy ? `${SPIN[tick % SPIN.length]} ${busy.title}…  ${((Date.now() - busy.started) / 1000).toFixed(1)} s` : null;
-  const visible = output.lines.slice(scroll, scroll + outH);
+  const visible = lines.slice(scroll, scroll + outH);
   const outPane = h(
     Box,
     { flexDirection: "column", width: outW, height: mainH, borderStyle: "round", borderColor: focus === "output" ? R.PINK : "gray", paddingX: 1 },
     h(
       Box,
       { justifyContent: "space-between" },
-      h(Text, { color: R.PINK, bold: true, wrap: "truncate" }, busy ? spinner : output.title || " "),
-      h(Text, { dimColor: true }, output.lines.length > outH ? `${scroll + 1}-${Math.min(output.lines.length, scroll + outH)} of ${output.lines.length}` : ""),
+      h(Box, { flexShrink: 1, flexGrow: 1 }, h(Text, { color: R.PINK, bold: true, wrap: "truncate" }, busy ? spinner : output.title || " ")),
+      h(Box, { flexShrink: 0, marginLeft: 1 }, h(Text, { dimColor: true }, lines.length > outH ? `${scroll + 1}-${Math.min(lines.length, scroll + outH)} of ${lines.length}` : "")),
     ),
     ...(busy ? [h(Text, { key: "b", dimColor: true }, "Reading every file on this computer. Nothing is uploaded.")] : visible.map((segs, i) => h(Line, { key: i, segs }))),
   );
@@ -365,4 +385,21 @@ function welcome(engine) {
     lines.push([s("")], [s(`Engine: ${engine.path}`, { d: true })]);
   }
   return lines;
+}
+
+/**
+ * A trace as the screen shows it: the diagram, drawn to the pane's width
+ * with its pulse at `frame`, then the step-by-step tree with each proof.
+ */
+function traceView(json) {
+  const text = R.trace(json);
+  return (frame, width) => {
+    const d = traceDiagram(json, width, frame);
+    const lines = [...d.lines];
+    if (d.shown < d.total) {
+      lines.push([{ t: `The diagram shows ${d.shown} of ${d.total} routes; the list below has all of them.`, d: true }]);
+    }
+    lines.push([{ t: "" }], [{ t: "▌ ", c: R.PINK }, { t: "STEP BY STEP, WITH PROOF", c: R.PINK, b: true }], ...text);
+    return lines;
+  };
 }

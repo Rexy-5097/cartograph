@@ -25,9 +25,10 @@ Anything you type goes to the prompt, as in a terminal:
 |---|---|
 | `cd <folder>` (Tab completes), `ls`, `pwd` | move around |
 | `a` or `analyze` | map this folder: what it found, connected and could not prove |
-| `t <name>` or `trace <name>` | follow where a function leads, step by step, with the proof |
+| `t <name>` or `trace <name>` | a diagram of where a function leads (boxes and arrows, a pulse running along the links), then each step with its proof |
 | `b <name>` or `blast <name>` | everything that depends on something |
 | `g` or `gaps` | connections it saw but could not prove, by reason |
+| `still` | pause or resume the diagram's motion |
 | `help`, `clear`, `q` | help, clear, quit |
 
 | Key | Does |
@@ -45,6 +46,8 @@ Results are cached per folder for the session, so asking again is instant.
 
 - `node test/flows.js`: drives the keys and commands on the repository's `blast` fixture and prints each screen.
 - `node test/big.js <folder>`: analyzes and runs `blast` on a large project.
+- `node test/diagram.js <folder> <name> [width]`: prints a trace diagram.
+- `node test/trace-big.js <folder> <name>`: the trace screen on a large project.
 
 ## Decisions and open questions
 

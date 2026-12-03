@@ -289,7 +289,7 @@ export function help() {
     blank(),
     ...section(GREEN, "Ask Cartograph", [
       row("analyze   or   a", "map this folder: what it found and connected"),
-      row("trace <name>  or  t", "follow where a function leads, step by step"),
+      row("trace <name>  or  t", "a diagram of where a function leads, with each proof"),
       row("blast <name>  or  b", "see everything that depends on something"),
       row("gaps   or   g", "connections it saw but could not prove"),
     ]),
@@ -298,6 +298,7 @@ export function help() {
       row("just type", "anything you type goes to the prompt"),
       row("Esc   Tab", "back to the folders; switch panes"),
       row("PgUp PgDn", "scroll the output"),
+      row("still", "pause or resume the diagram's motion"),
       row("clear   help   q", "clear output, this help, quit"),
     ]),
   ];
