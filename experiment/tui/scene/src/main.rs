@@ -14,7 +14,9 @@ use cartograph_desktop::repository::validate;
 use cartograph_desktop::session::analyze_report_as;
 
 fn main() -> ExitCode {
-    let path = std::env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let path = std::env::args_os()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
     // Canonicalised first, so the display name is the folder's, not ".".
     let path = path.canonicalize().unwrap_or(path);
     let result = validate(&path).and_then(|repo| analyze_report_as(&repo, AnalysisId::first()));
