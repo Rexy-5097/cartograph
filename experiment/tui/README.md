@@ -1,4 +1,4 @@
-# Cartograph terminal interface (demo)
+# cartograph-tui: Cartograph's terminal user interface (demo)
 
 A full-screen terminal interface for Cartograph, for feedback before it goes into the npm package. Not published.
 
@@ -12,7 +12,7 @@ From this folder:
 
 ```bash
 npm install
-node bin/cartograph-ui.js [folder]
+node bin/cartograph-tui.js [folder]
 ```
 
 It needs a built engine. `cargo build --release -p cartograph-cli` at the repository root is enough; `CARTOGRAPH_BINARY` overrides the location.
@@ -46,8 +46,8 @@ Results are cached per folder for the session, so asking again is instant.
 - `node test/flows.js`: drives the keys and commands on the repository's `blast` fixture and prints each screen.
 - `node test/big.js <folder>`: analyzes and runs `blast` on a large project.
 
-## Not yet decided (for review)
+## Decisions and open questions
 
-- The package and command names. `cartograph-cli` and `cartograph` on npm belong to other packages (see `npm/README.md`).
-- Whether the interface ships inside the launcher package or as its own package.
-- How prebuilt engines reach users. The launcher looks for `vendor/<target>/cartograph`; per-platform optional packages are the usual route.
+- **Decided:** the package and command are `cartograph-tui`, which was free on npm on 2026-12-03 (`cartograph` and `cartograph-cli` belong to other packages; see `npm/README.md`). A name is reserved only once something is published under it.
+- **Open:** whether the interface ships inside the launcher package or as its own package.
+- **Open:** how prebuilt engines reach users. The launcher looks for `vendor/<target>/cartograph`; per-platform optional packages are the usual route.

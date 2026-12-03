@@ -1,18 +1,18 @@
 {
-  "name": "cartograph-tui-demo",
+  "name": "cartograph-tui",
   "version": "0.0.0",
   "private": true,
-  "description": "DEMO: a terminal interface for Cartograph. Browse to a project and run the engine's commands inside one screen. Not published.",
+  "description": "DEMO: Cartograph's terminal user interface. Browse to a project and run the engine's commands inside one screen. Not published.",
   "license": "FSL-1.1-ALv2",
   "type": "module",
   "bin": {
-    "cartograph-ui": "bin/cartograph-ui.js"
+    "cartograph-tui": "bin/cartograph-tui.js"
   },
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "start": "node bin/cartograph-ui.js"
+    "start": "node bin/cartograph-tui.js"
   },
   "dependencies": {
     "ink": "5.2.1",

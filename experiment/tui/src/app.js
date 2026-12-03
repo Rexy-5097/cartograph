@@ -265,7 +265,7 @@ export default function App({ start }) {
   const header = h(
     Box,
     { justifyContent: "space-between", width: cols },
-    h(Text, null, h(Text, { color: R.PINK, bold: true }, " ◈ CARTOGRAPH "), h(Text, { dimColor: true }, ` v${VERSION}  terminal demo`)),
+    h(Text, null, h(Text, { color: R.PINK, bold: true }, " ◈ CARTOGRAPH "), h(Text, { dimColor: true }, ` v${VERSION}  terminal UI demo`)),
     h(Text, { dimColor: true }, "? help  q quit "),
   );
 

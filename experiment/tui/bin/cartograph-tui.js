@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cartograph-ui: the terminal interface (DEMO). Opens full screen, starting in
+// cartograph-tui: Cartograph's terminal user interface (DEMO). Opens full screen, starting in
 // the current folder (or the one given), and restores the terminal on exit.
 
 import path from "node:path";
@@ -9,7 +9,7 @@ import { render } from "ink";
 import App from "../src/app.js";
 
 if (!process.stdin.isTTY || !process.stdout.isTTY) {
-  console.error("cartograph-ui needs an interactive terminal. For scripts, use `cartograph --json`.");
+  console.error("cartograph-tui needs an interactive terminal. For scripts, use `cartograph --json`.");
   process.exit(2);
 }
 
