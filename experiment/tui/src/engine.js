@@ -60,3 +60,46 @@ export function run(binary, args, cwd) {
     });
   });
 }
+
+/**
+ * The map helper (scene/, cartograph-scene): prints a repository's map with
+ * the layout engine's positions. `CARTOGRAPH_SCENE` overrides where it is.
+ */
+export function findScene() {
+  const exe = process.platform === "win32" ? "cartograph-scene.exe" : "cartograph-scene";
+  const candidates = [
+    process.env.CARTOGRAPH_SCENE,
+    path.join(here, "..", "scene", "target", "release", exe),
+    path.join(here, "..", "scene", "target", "debug", exe),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (require("node:fs").existsSync(c)) return { path: c };
+    } catch {
+      // try the next
+    }
+  }
+  return { error: "The map helper is not built. In experiment/tui/scene run: cargo build --release --offline" };
+}
+
+/** Runs the map helper on `cwd`. Same result shape as `run`. */
+export function runScene(binary, cwd) {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    let out = "";
+    const child = spawn(binary, ["."], { cwd, windowsHide: true });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => (out += d));
+    child.on("error", (e) => resolve({ ok: false, error: String(e.message || e), ms: Date.now() - started }));
+    child.on("close", (code) => {
+      const ms = Date.now() - started;
+      try {
+        const json = JSON.parse(out);
+        if (json.errors?.length) resolve({ ok: false, error: json.errors[0].message, hint: json.errors[0].hint, ms, code });
+        else resolve({ ok: true, json, ms, code });
+      } catch {
+        resolve({ ok: false, error: `the map helper exited with code ${code}`, ms, code });
+      }
+    });
+  });
+}

@@ -292,6 +292,7 @@ export function help() {
       row("trace <name>  or  t", "a diagram of where a function leads, with each proof"),
       row("blast <name>  or  b", "see everything that depends on something"),
       row("gaps   or   g", "connections it saw but could not prove"),
+      row("map   or   m", "the whole project as a map (m <name> finds a part)"),
     ]),
     blank(),
     ...section(GOLD, "Screen", [

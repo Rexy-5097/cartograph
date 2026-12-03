@@ -11,10 +11,11 @@ import path from "node:path";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 
-import { findEngine, run } from "./engine.js";
+import { findEngine, findScene, run, runScene } from "./engine.js";
 import { complete, detect, list } from "./files.js";
 import * as R from "./render.js";
 import { traceDiagram } from "./diagram.js";
+import { drawMap, findPart, legend, prepare } from "./map.js";
 
 const h = React.createElement;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -65,6 +66,10 @@ export default function App({ start }) {
   // is on screen and motion is on (the `still` command turns it off).
   const [frame, setFrame] = useState(0);
   const [still, setStill] = useState(false);
+  // The map's view: zoom, the point at the centre, the chosen part (by id) and
+  // whether test code is shown.
+  const fresh = { zoom: 1, cx: 0.5, cy: 0.5, focusId: null, tests: false };
+  const [mapView, setMapView] = useState(fresh);
   const cache = useRef(new Map());
 
   // The folder: its entries and whether it is a project.
@@ -86,8 +91,8 @@ export default function App({ start }) {
   }, [busy]);
 
   /** Shows a result: fixed `lines`, or `make(frame, width)` for one drawn to fit and animated. */
-  const show = useCallback((title, lines, make) => {
-    setOutput({ title, lines, make });
+  const show = useCallback((title, lines, make, kind) => {
+    setOutput({ title, lines, make, kind });
     setScroll(0);
   }, []);
 
@@ -137,6 +142,55 @@ export default function App({ start }) {
     [cwd, engine, show],
   );
 
+  /** `map [name]`: the whole project's map, optionally centred on one part. */
+  const openMap = useCallback(
+    async (name) => {
+      const helper = findScene();
+      if (helper.error) return show("Map", R.failure({ error: "The map helper was not found.", hint: helper.error }));
+      const key = `${cwd}|scene`;
+      let res = cache.current.get(key);
+      if (!res) {
+        setBusy({ title: "Map", started: Date.now() });
+        res = await runScene(helper.path, cwd);
+        setBusy(null);
+        if (res.ok) cache.current.set(key, res);
+      }
+      if (!res.ok) return show("Map", R.failure(res));
+      const json = res.json;
+      let focusId = null;
+      let view = { ...fresh };
+      if (name) {
+        const every = prepare(json, true);
+        const found = findPart(every, name);
+        if (found < 0) return show("Map", R.failure({ error: `No part named ${name} is on the map.`, hint: "Names are as written in the code. Type m on its own to see the map and its most connected parts." }));
+        const n = every.nodes[found];
+        focusId = n.id;
+        // Frame the part and everything linked to it, on the map it belongs to.
+        const prep = prepare(json, n.test);
+        const i = prep.nodes.findIndex((x) => x.id === n.id);
+        const group = [i, ...prep.near[i]].map((k) => prep.nodes[k]);
+        const us = group.map((x) => x.u);
+        const vs = group.map((x) => x.v);
+        const [u0, u1, v0, v1] = [Math.min(...us), Math.max(...us), Math.min(...vs), Math.max(...vs)];
+        const zoom = Math.min(8, Math.max(1, 0.9 / Math.max(u1 - u0, v1 - v0, 0.05)));
+        view = zoom === 1 ? { ...view, focusId, tests: n.test } : { focusId, tests: n.test, zoom, cx: (u0 + u1) / 2, cy: (v0 + v1) / 2 };
+      }
+      setMapView(view);
+      // Drawn to the pane's size on every frame; the structure is built once per filter.
+      const built = new Map();
+      const make = (frame, width, height, v) => {
+        const tests = v.tests;
+        if (!built.has(tests)) built.set(tests, prepare(json, tests));
+        const prep = built.get(tests);
+        const focus = v.focusId === null ? -1 : prep.nodes.findIndex((x) => x.id === v.focusId);
+        const view2 = { zoom: v.zoom, cx: v.cx, cy: v.cy, focus };
+        return [...drawMap(prep, width, Math.max(6, height - 3), frame, view2), ...legend(prep, view2, tests)];
+      };
+      show(`Map of ${json.payload.repository}`, [], make, "map");
+    },
+    [cwd, show],
+  );
+
   const execute = useCallback(
     (raw) => {
       const line = raw.trim();
@@ -173,7 +227,6 @@ export default function App({ start }) {
           return exit();
         case "analyze":
         case "a":
-        case "map":
           return ask("Analysis", [arg || "."], R.summary);
         case "trace":
         case "t":
@@ -184,6 +237,9 @@ export default function App({ start }) {
         case "impact":
           if (!arg) return show("blast", R.failure({ error: "Impact of changing what?", hint: "Give a name, for example: blast Order" }));
           return ask(`Impact of ${arg}`, ["blast", arg, "--path", "."], R.blast);
+        case "map":
+        case "m":
+          return openMap(arg);
         case "gaps":
         case "g":
         case "match":
@@ -192,7 +248,7 @@ export default function App({ start }) {
           return show(line, R.failure({ error: `Unknown command: ${cmd}`, hint: "Type help to see what you can do." }));
       }
     },
-    [ask, cwd, exit, go, show],
+    [ask, cwd, exit, go, openMap, show],
   );
 
   // ── Layout ──────────────────────────────────────────────────────────
@@ -203,7 +259,7 @@ export default function App({ start }) {
   const listH = mainH - 2;
   const outH = mainH - 3;
   const top = Math.min(Math.max(0, cursor - Math.floor(listH / 2)), Math.max(0, entries.length - listH));
-  const lines = output.make ? output.make(frame, Math.max(20, outW - 4)) : output.lines;
+  const lines = output.make ? output.make(frame, Math.max(20, outW - 4), outH, mapView) : output.lines;
   const maxScroll = Math.max(0, lines.length - outH);
 
   useInput((ch, key) => {
@@ -254,6 +310,19 @@ export default function App({ start }) {
       return;
     }
 
+    if (focus === "output" && output.kind === "map") {
+      const step = 0.12 / mapView.zoom;
+      const move = (dx, dy) => setMapView((v) => ({ ...v, cx: Math.min(1, Math.max(0, v.cx + dx)), cy: Math.min(1, Math.max(0, v.cy + dy)) }));
+      if (key.escape) return setFocus("files");
+      if (key.leftArrow) return move(-step, 0);
+      if (key.rightArrow) return move(step, 0);
+      if (key.upArrow) return move(0, -step);
+      if (key.downArrow) return move(0, step);
+      if (ch === "+" || ch === "=") return setMapView((v) => ({ ...v, zoom: Math.min(12, v.zoom * 1.5) }));
+      if (ch === "-" || ch === "_") return setMapView((v) => (v.zoom / 1.5 <= 1 ? { ...v, zoom: 1, cx: 0.5, cy: 0.5 } : { ...v, zoom: v.zoom / 1.5 }));
+      if (ch === "0") return setMapView((v) => ({ ...fresh, tests: v.tests }));
+      if (ch === "h") return setMapView((v) => ({ ...v, tests: !v.tests, focusId: null }));
+    }
     if (focus === "output") {
       if (key.escape) return setFocus("files");
       if (key.upArrow) return setScroll((x) => Math.max(0, x - 1));
