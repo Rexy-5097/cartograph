@@ -417,6 +417,7 @@ export default function App({ start }) {
       ["t <name>", "trace"],
       ["b <name>", "impact"],
       ["g", "gaps"],
+      ["m", "map"],
       ["Esc", "folders"],
       ["Tab", "switch pane"],
       ["PgUp/PgDn", "scroll"],
@@ -428,7 +429,7 @@ export default function App({ start }) {
     Box,
     { width: cols, borderStyle: "round", borderColor: focus === "prompt" ? R.PINK : "gray", paddingX: 1 },
     h(Text, { color: R.PINK, bold: true }, "❯ "),
-    input || focus === "prompt" ? h(Text, null, input) : h(Text, { dimColor: true }, "just type: cd api · a to analyze · t loadOrders · help"),
+    input || focus === "prompt" ? h(Text, null, input) : h(Text, { dimColor: true }, "just type: cd api · a to analyze · m for the map · t loadOrders · help"),
     cursorBlock,
   );
 
