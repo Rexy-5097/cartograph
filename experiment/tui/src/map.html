@@ -1,0 +1,600 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cartograph map</title>
+<!--
+  The website's real-project map (docs/.vitepress/theme/MapCanvas.vue) as a
+  standalone page, served by cartograph-tui from this computer. DEMO.
+
+  Every dot is a part the engine found and every line a link it proved, at
+  the positions Cartograph's own layout gives them, compressed toward the
+  centre to fit the window (directions and order kept). The colour groups are
+  a presentation choice, by file type and kind. Nothing is loaded from the
+  internet; the data is /map.json from the same local server.
+-->
+<style>
+  :root {
+    --ink: #eddfee; --dim: rgba(237, 223, 238, 0.6); --faint: rgba(237, 223, 238, 0.5);
+    --pink: #cd8dbd; --bg: #1c1c1c; --panel: #222222; --line: rgba(237, 223, 238, 0.12);
+    --mono: "Geist Mono Variable", "Cascadia Mono", ui-monospace, Consolas, monospace;
+    --sans: "Geist Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #161616; color: var(--ink); font: 14px/1.5 var(--sans); }
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100vh; }
+
+  header { display: flex; align-items: baseline; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--line); min-width: 0; }
+  header h1 { margin: 0; font: 600 16px var(--sans); letter-spacing: -0.01em; white-space: nowrap; }
+  header h1 b { color: var(--pink); font-weight: 600; }
+  header .where { color: var(--faint); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  header .local { margin-left: auto; color: var(--faint); font: 11px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap; }
+
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; padding: 16px 18px 0; min-height: 0; }
+  .host {
+    position: relative; min-height: 0; border-radius: 14px; overflow: hidden; border: 1px solid rgba(237, 223, 238, 0.1);
+    background: radial-gradient(rgba(237, 223, 238, 0.07) 1px, transparent 1.4px) 0 0 / 18px 18px, var(--bg);
+  }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+  .host.zoomed canvas { cursor: grab; }
+  .host.zoomed canvas:active { cursor: grabbing; }
+  .state { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--dim); padding: 24px; text-align: center; }
+
+  .zoom { position: absolute; top: 10px; right: 10px; z-index: 3; display: flex; gap: 4px; }
+  .zoom button {
+    min-width: 30px; height: 30px; padding: 0 8px; border: 1px solid rgba(237, 223, 238, 0.25); border-radius: 6px;
+    background: rgba(34, 34, 34, 0.9); color: var(--ink); font: 500 15px/1 var(--mono); cursor: pointer; transition: border-color 0.2s, color 0.2s;
+  }
+  .zoom .fit { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
+  .zoom button:hover:not(:disabled) { border-color: var(--pink); color: var(--pink); }
+  .zoom button:disabled { opacity: 0.35; cursor: default; }
+
+  .tip {
+    position: absolute; z-index: 2; display: grid; gap: 3px; padding: 10px 12px; pointer-events: none;
+    background: var(--panel); border: 1px solid rgba(205, 141, 189, 0.55); border-radius: 8px;
+    font-size: 13px; line-height: 1.35; color: var(--ink); box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+  .tip[hidden] { display: none; }
+  .tip.pinned { border-color: var(--pink); }
+  .tip strong { font: 500 14px var(--mono); overflow-wrap: anywhere; }
+  .tip .grp { font: 500 10.5px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--pink); }
+  .tip .file { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
+  .tip .links { color: rgba(237, 223, 238, 0.8); font-size: 12.5px; }
+
+  aside { display: grid; align-content: start; gap: 18px; overflow-y: auto; min-height: 0; padding-bottom: 12px; }
+  .find { display: grid; gap: 6px; }
+  .find label, .hubs p { margin: 0; font: 500 10.5px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
+  .find input {
+    width: 100%; padding: 8px 10px; border: 1px solid rgba(237, 223, 238, 0.25); border-radius: 8px; background: var(--panel);
+    color: var(--ink); font: 13px var(--mono); outline: none;
+  }
+  .find input:focus { border-color: var(--pink); }
+  .find .note { min-height: 1.2em; margin: 0; color: var(--faint); font-size: 12px; }
+  .figure { margin: 0; color: rgba(237, 223, 238, 0.7); font-size: 14px; line-height: 1.5; }
+  .figure strong { color: var(--ink); font: 500 22px/1 var(--sans); letter-spacing: -0.02em; }
+  .figure span { color: var(--faint); }
+  .legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+  .legend button {
+    display: grid; grid-template-columns: 12px 1fr auto; align-items: center; gap: 10px; width: 100%;
+    padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ink);
+    font: 14px var(--sans); text-align: left; cursor: pointer; transition: background 0.2s, opacity 0.2s;
+  }
+  .legend button:hover { background: rgba(237, 223, 238, 0.06); }
+  .legend button.off { opacity: 0.4; }
+  .legend i { width: 10px; height: 10px; border-radius: 50%; }
+  .legend em, .tests em { font: 500 12px var(--mono); font-style: normal; color: var(--faint); }
+  .tests { display: flex; align-items: center; gap: 8px; color: rgba(237, 223, 238, 0.85); font-size: 14px; cursor: pointer; }
+  .tests input { accent-color: var(--pink); }
+  .hubs p { margin-bottom: 8px; }
+  .hubs div { display: flex; flex-wrap: wrap; gap: 6px; }
+  .hubs button, .replay {
+    padding: 5px 9px; border: 1px solid rgba(237, 223, 238, 0.25); border-radius: 999px; background: transparent; color: var(--ink);
+    font: 12px var(--mono); cursor: pointer; transition: border-color 0.2s, background 0.2s;
+  }
+  .hubs button:hover, .hubs button.on { border-color: var(--pink); background: rgba(205, 141, 189, 0.16); }
+  .replay { justify-self: start; text-transform: uppercase; letter-spacing: 0.06em; font-size: 11px; padding: 7px 12px; border-radius: 6px; }
+  .replay:hover { border-color: var(--pink); color: var(--pink); }
+  :is(.legend button, .hubs button, .replay, .zoom button):focus-visible { outline: 2px solid var(--pink); outline-offset: 2px; }
+  footer { padding: 10px 18px 14px; color: var(--faint); font-size: 13px; line-height: 1.5; }
+
+  @media (max-width: 820px) {
+    body { height: auto; min-height: 100vh; }
+    main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px 0; }
+    .host { height: 62vh; }
+    header { flex-wrap: wrap; padding: 12px 16px; }
+    header .local { margin-left: 0; }
+    footer { padding: 10px 16px 14px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Map of <b id="repo">…</b></h1>
+  <span class="where" id="where"></span>
+  <span class="local">Served from this computer</span>
+</header>
+<main>
+  <div class="host" id="host">
+    <canvas id="canvas" role="img" aria-label="Loading the map"></canvas>
+    <p class="state" id="state">Loading the map…</p>
+    <div class="zoom" role="group" aria-label="Zoom" hidden id="zoom">
+      <button type="button" id="zin" aria-label="Zoom in">+</button>
+      <button type="button" id="zout" aria-label="Zoom out">−</button>
+      <button type="button" id="zfit" class="fit">Fit</button>
+    </div>
+    <div class="tip" id="tip" hidden>
+      <span class="grp" id="tgrp"></span>
+      <strong id="tname"></strong>
+      <span class="file" id="tfile"></span>
+      <span class="links" id="tlinks"></span>
+    </div>
+  </div>
+  <aside id="side" hidden>
+    <form class="find" id="find" autocomplete="off">
+      <label for="q">Find a part</label>
+      <input id="q" type="search" placeholder="FFAdminUser, get_queryset…" list="names" spellcheck="false">
+      <datalist id="names"></datalist>
+      <p class="note" id="note"></p>
+    </form>
+    <p class="figure"><strong id="fn">0</strong> parts <span>and</span> <strong id="fe">0</strong> proven links shown</p>
+    <ul class="legend" id="legend" aria-label="Parts of the system"></ul>
+    <label class="tests"><input type="checkbox" id="tests"> Show automated tests <em id="tc">0</em></label>
+    <div class="hubs"><p>Most connected</p><div id="hubs"></div></div>
+    <button type="button" class="replay" id="replay">Replay</button>
+  </aside>
+</main>
+<footer id="caption"></footer>
+<script>
+"use strict";
+const GROUP_COLOR = ["#cd8dbd", "#f4f0e6", "#b7b39c", "#e9c6e1", "#f2dc7d"];
+const EDGE_RGB = ["205, 141, 189", "183, 179, 156", "242, 220, 125", "150, 150, 150"];
+const ZOOM_MIN = 1, ZOOM_MAX = 12;
+const $ = (id) => document.getElementById(id);
+const host = $("host"), canvas = $("canvas"), tip = $("tip");
+const fmt = (v) => v.toLocaleString("en-GB");
+
+let data = null, showTests = false, hidden = new Set(), hover = -1, picked = -1;
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let ctx = null, W = 0, H = 0, dpr = 1, frame = 0, start = 0, lastT = 0;
+let k = 1, tx = 0, ty = 0;
+let degree = [], neighbours = [], visible = [], base = [], appear = [], visibleEdges = [], ranked = [], packets = [];
+let tipPos = { x: 0, y: 0 };
+
+const isVisible = (n) => (showTests || !n[3]) && !hidden.has(n[2]);
+const sx = (i) => base[i].x * k + tx;
+const sy = (i) => base[i].y * k + ty;
+const active = () => (picked >= 0 ? picked : hover);
+
+function rebuild() {
+  if (!data || !W) return;
+  const N = data.nodes.length;
+  degree = new Array(N).fill(0);
+  neighbours = Array.from({ length: N }, () => new Set());
+  visible = data.nodes.map(isVisible);
+  visibleEdges = [];
+  data.edges.forEach(([a, b], e) => {
+    if (!visible[a] || !visible[b]) return;
+    degree[a]++; degree[b]++;
+    neighbours[a].add(b); neighbours[b].add(a);
+    visibleEdges.push(e);
+  });
+  fit();
+  const far = Math.hypot(W / 2, H / 2);
+  appear = base.map((p) => 0.12 + 1.15 * (Math.hypot(p.x - W / 2, p.y - H / 2) / far));
+  ranked = data.nodes.map((_, i) => i).filter((i) => visible[i]).sort((a, b) => degree[b] - degree[a]);
+  packets = [];
+  resetView();
+  start = performance.now();
+  panel();
+}
+
+// Distances from the centre become ranks (spread over the disc); directions
+// and outward order are kept. Parts sharing one position fan out.
+function fit() {
+  const shown = data.nodes.map((n, i) => ({ n, i })).filter(({ i }) => visible[i]);
+  const median = (xs) => { const v = [...xs].sort((a, b) => a - b); return v.length ? v[(v.length / 2) | 0] : 0; };
+  const mx = median(shown.map(({ n }) => n[0]));
+  const my = median(shown.map(({ n }) => n[1]));
+  const dist = shown.map(({ n, i }) => ({ i, r: Math.hypot(n[0] - mx, n[1] - my) })).sort((a, b) => a.r - b.r);
+  const rank = new Map();
+  dist.forEach(({ i }, j) => rank.set(i, Math.sqrt((j + 0.5) / dist.length)));
+  const shared = new Map();
+  const warped = data.nodes.map((n, i) => {
+    if (!visible[i]) return { x: 0, y: 0 };
+    const dx = n[0] - mx, dy = n[1] - my, r = Math.hypot(dx, dy), rr = rank.get(i) ?? 0;
+    const key = `${n[0].toFixed(3)},${n[1].toFixed(3)}`;
+    const dup = shared.get(key) ?? 0;
+    shared.set(key, dup + 1);
+    const fan = dup * 2.39996;
+    const jitter = dup > 0 ? 0.012 * Math.sqrt(dup) : 0;
+    return { x: (r ? dx / r : 0) * rr + Math.cos(fan) * jitter, y: (r ? dy / r : 0) * rr + Math.sin(fan) * jitter };
+  });
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  shown.forEach(({ i }) => {
+    const p = warped[i];
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  });
+  const padX = W * 0.06 + 18, padY = H * 0.07 + 16;
+  const fx = (W - 2 * padX) / Math.max(1e-6, maxX - minX);
+  const fy = (H - 2 * padY) / Math.max(1e-6, maxY - minY);
+  base = warped.map((p) => ({ x: padX + (p.x - minX) * fx, y: padY + (p.y - minY) * fy }));
+}
+
+const radius = (i) => (data.nodes[i][2] === 4 ? 2.6 : 1.7) + Math.min(7, Math.sqrt(degree[i]) * 0.85);
+
+function draw(now) {
+  const g = ctx;
+  if (!g || !data) return;
+  const t = (now - start) / 1000;
+  g.clearRect(0, 0, W, H);
+  const focus = active();
+  const near = focus >= 0 ? neighbours[focus] : null;
+  const grow = Math.sqrt(k);
+
+  // Links, batched by colour and strength.
+  const batches = new Map();
+  const partial = [];
+  for (const e of visibleEdges) {
+    const [a, b, kind] = data.edges[e];
+    const ready = reduced ? 1 : Math.min(1, Math.max(0, (t - Math.max(appear[a], appear[b]) - 0.15) / 0.5));
+    if (ready <= 0) continue;
+    if (ready < 1) { partial.push(e); continue; }
+    const strong = focus >= 0 && (a === focus || b === focus);
+    const key = `${kind}:${focus < 0 ? "rest" : strong ? "on" : "off"}`;
+    const list = batches.get(key);
+    if (list) list.push(e); else batches.set(key, [e]);
+  }
+  const alpha = { rest: 0.2, on: 0.85, off: 0.04 };
+  for (const [key, list] of batches) {
+    const [kind, state] = key.split(":");
+    g.strokeStyle = `rgba(${EDGE_RGB[Number(kind)]}, ${alpha[state]})`;
+    g.lineWidth = state === "on" ? 1.4 : 0.7;
+    g.beginPath();
+    for (const e of list) {
+      const [a, b] = data.edges[e];
+      g.moveTo(sx(a), sy(a)); g.lineTo(sx(b), sy(b));
+    }
+    g.stroke();
+  }
+  for (const e of partial) {
+    const [a, b, kind] = data.edges[e];
+    const ready = Math.min(1, Math.max(0, (t - Math.max(appear[a], appear[b]) - 0.15) / 0.5));
+    g.strokeStyle = `rgba(${EDGE_RGB[kind]}, 0.2)`;
+    g.lineWidth = 0.7;
+    g.beginPath(); g.moveTo(sx(a), sy(a));
+    g.lineTo(sx(a) + (sx(b) - sx(a)) * ready, sy(a) + (sy(b) - sy(a)) * ready);
+    g.stroke();
+  }
+
+  // Packets: requests and data travelling the real links.
+  if (!reduced && t > 1.6 && visibleEdges.length > 0) {
+    const want = Math.min(40, Math.max(8, Math.round(visibleEdges.length / 10)));
+    while (packets.length < want) packets.push({ e: visibleEdges[(Math.random() * visibleEdges.length) | 0], t: 0, speed: 0.35 + Math.random() * 0.45 });
+    const dt = Math.min(0.05, (now - lastT) / 1000);
+    packets = packets.filter((p) => (p.t += dt * p.speed) < 1);
+    for (const p of packets) {
+      const [a, b, kind] = data.edges[p.e];
+      if (focus >= 0 && a !== focus && b !== focus) continue;
+      const ease = p.t < 0.5 ? 2 * p.t * p.t : 1 - (-2 * p.t + 2) ** 2 / 2;
+      const x = sx(a) + (sx(b) - sx(a)) * ease, y = sy(a) + (sy(b) - sy(a)) * ease;
+      const fade = Math.sin(Math.PI * p.t);
+      g.fillStyle = `rgba(${EDGE_RGB[kind]}, ${0.25 * fade})`;
+      g.beginPath(); g.arc(x, y, 4.2, 0, Math.PI * 2); g.fill();
+      g.fillStyle = `rgba(${EDGE_RGB[kind]}, ${0.95 * fade})`;
+      g.beginPath(); g.arc(x, y, 1.6, 0, Math.PI * 2); g.fill();
+    }
+  }
+  lastT = now;
+
+  // Parts.
+  for (let i = 0; i < data.nodes.length; i++) {
+    if (!visible[i]) continue;
+    const x = sx(i), y = sy(i);
+    if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
+    const show = reduced ? 1 : Math.min(1, Math.max(0, (t - appear[i]) / 0.45));
+    if (show <= 0) continue;
+    const pop = show < 1 ? 1 - (1 - show) ** 3 : 1;
+    const r = radius(i) * grow * pop;
+    const lit = focus < 0 || i === focus || near?.has(i);
+    g.globalAlpha = (lit ? 1 : 0.16) * pop;
+    g.fillStyle = GROUP_COLOR[data.nodes[i][2]];
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    if (i === focus) {
+      g.strokeStyle = "#cd8dbd"; g.lineWidth = 1.5;
+      g.beginPath(); g.arc(x, y, r + 5, 0, Math.PI * 2); g.stroke();
+    }
+  }
+  g.globalAlpha = 1;
+
+  // Names: the most connected (more on a bigger window and as you zoom in),
+  // or the chosen part and its neighbours; never two on top of each other.
+  const inView = (i) => { const x = sx(i), y = sy(i); return x > 0 && y > 0 && x < W && y < H; };
+  const budget = Math.round(Math.max(7, (W * H) / 60000) * k * k);
+  const named = focus >= 0
+    ? [focus, ...[...(near ?? [])].sort((a, b) => degree[b] - degree[a]).slice(0, 10 + 4 * Math.round(k))]
+    : ranked.filter(inView).slice(0, budget);
+  g.font = `500 11px ${getComputedStyle(document.documentElement).getPropertyValue("--mono")}`;
+  g.textBaseline = "middle";
+  const placed = [{ l: W - 132, t: 0, r: W, b: 48 }];
+  for (const i of named) {
+    if (!reduced && t < appear[i] + 0.4) continue;
+    const label = data.nodes[i][4];
+    const text = label.length > 32 ? `${label.slice(0, 31)}…` : label;
+    const w = g.measureText(text).width;
+    const x = Math.min(W - w - 12, sx(i) + radius(i) * grow + 7);
+    const y = sy(i);
+    const box = { l: x - 5, t: y - 10, r: x + w + 5, b: y + 10 };
+    if (i !== focus && placed.some((o) => box.l < o.r && box.r > o.l && box.t < o.b && box.b > o.t)) continue;
+    placed.push(box);
+    g.fillStyle = "rgba(34, 34, 34, 0.86)";
+    g.fillRect(x - 4, y - 9, w + 8, 18);
+    g.fillStyle = i === focus ? "#cd8dbd" : "rgba(237, 223, 238, 0.92)";
+    g.fillText(text, x, y + 0.5);
+  }
+}
+
+function loop(now) { draw(now); frame = requestAnimationFrame(loop); }
+function wake() {
+  cancelAnimationFrame(frame);
+  if (reduced || document.hidden) draw(performance.now());
+  else frame = requestAnimationFrame(loop);
+}
+const redrawIfStill = () => { if (reduced) draw(performance.now()); };
+
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = host.clientWidth; H = host.clientHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // A resize keeps the chosen part, and the close look on it.
+  const keep = picked;
+  const wasK = k;
+  rebuild();
+  if (keep >= 0 && visible[keep]) {
+    picked = keep;
+    if (wasK > 1) centreOn(keep, wasK);
+    tipPos = { x: sx(keep), y: sy(keep) };
+  }
+  details();
+  wake();
+}
+
+// ── Zoom and pan ──
+function resetView() { k = 1; tx = 0; ty = 0; zoomButtons(); }
+function zoomAt(f, x, y) {
+  const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, k * f));
+  const real = next / k;
+  tx = x - (x - tx) * real; ty = y - (y - ty) * real; k = next;
+  if (k === 1) { tx = 0; ty = 0; }
+  clampPan(); zoomButtons(); follow(); redrawIfStill();
+}
+function clampPan() {
+  const m = 0.25;
+  tx = Math.min(W * (1 - m), Math.max(W * m - W * k, tx));
+  ty = Math.min(H * (1 - m), Math.max(H * m - H * k, ty));
+}
+function zoomButtons() {
+  $("zin").disabled = k >= ZOOM_MAX; $("zout").disabled = k <= 1; $("zfit").disabled = k <= 1;
+  host.classList.toggle("zoomed", k > 1);
+}
+/** Centres the view on part `i`, zoomed in to `to`. */
+function centreOn(i, to) {
+  k = Math.max(k, to);
+  tx = W / 2 - base[i].x * k; ty = H / 2 - base[i].y * k;
+  clampPan(); zoomButtons();
+}
+$("zin").onclick = () => zoomAt(1.6, W / 2, H / 2);
+$("zout").onclick = () => zoomAt(1 / 1.6, W / 2, H / 2);
+$("zfit").onclick = () => { resetView(); follow(); redrawIfStill(); };
+
+function nearest(x, y) {
+  let best = -1, bestD = 14 * 14;
+  for (let i = 0; i < base.length; i++) {
+    if (!visible[i]) continue;
+    const dd = (sx(i) - x) ** 2 + (sy(i) - y) ** 2;
+    if (dd < bestD) { bestD = dd; best = i; }
+  }
+  return best;
+}
+
+const pointers = new Map();
+let dragFrom = null, moved = 0, pinch = null;
+const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  const p = local(e);
+  pointers.set(e.pointerId, p);
+  moved = 0;
+  if (pointers.size === 1) dragFrom = { ...p, tx, ty };
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), k };
+    dragFrom = null;
+  }
+});
+canvas.addEventListener("pointermove", (e) => {
+  const p = local(e);
+  if (pointers.has(e.pointerId)) pointers.set(e.pointerId, p);
+  if (pinch && pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    zoomAt((pinch.k * (Math.hypot(a.x - b.x, a.y - b.y) / pinch.d)) / k, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    moved = 99;
+    return;
+  }
+  if (dragFrom && pointers.size === 1) {
+    const dx = p.x - dragFrom.x, dy = p.y - dragFrom.y;
+    moved = Math.max(moved, Math.hypot(dx, dy));
+    if (moved > 4 && k > 1) {
+      tx = dragFrom.tx + dx; ty = dragFrom.ty + dy;
+      clampPan(); follow(); redrawIfStill();
+      return;
+    }
+  }
+  if (pointers.size === 0) {
+    hover = nearest(p.x, p.y);
+    if (picked < 0) tipPos = p;
+    details(); redrawIfStill();
+  }
+});
+const up = (e) => {
+  pointers.delete(e.pointerId);
+  if (pointers.size < 2) pinch = null;
+  if (pointers.size === 0) {
+    const click = moved <= 4;
+    dragFrom = null;
+    if (click && e.type === "pointerup") {
+      const i = nearest(...Object.values(local(e)));
+      pick(i === picked ? -1 : i, false);
+    }
+  }
+};
+canvas.addEventListener("pointerup", up);
+canvas.addEventListener("pointercancel", up);
+canvas.addEventListener("pointerleave", () => { if (!pointers.size) { hover = -1; details(); redrawIfStill(); } });
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); const p = local(e); zoomAt(Math.exp(-e.deltaY * 0.0015), p.x, p.y); }, { passive: false });
+canvas.addEventListener("dblclick", (e) => { const p = local(e); zoomAt(2, p.x, p.y); });
+addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  if (e.key === "+" || e.key === "=") zoomAt(1.6, W / 2, H / 2);
+  else if (e.key === "-" || e.key === "_") zoomAt(1 / 1.6, W / 2, H / 2);
+  else if (e.key === "0") { resetView(); follow(); redrawIfStill(); }
+  else if (e.key === "Escape") pick(-1, false);
+  else if (e.key === "/") { e.preventDefault(); $("q").focus(); }
+});
+
+// ── Details, panel and find ──
+function follow() { if (picked >= 0) tipPos = { x: sx(picked), y: sy(picked) }; details(); }
+function pick(i, centre) {
+  picked = i;
+  if (i >= 0 && centre) centreOn(i, 2.2);
+  follow(); panelHubs(); redrawIfStill();
+}
+function details() {
+  const i = active();
+  if (!data || i < 0) { tip.hidden = true; return; }
+  const n = data.nodes[i];
+  let uses = 0, usedBy = 0;
+  for (const [a, b] of data.edges) { if (a === i) uses++; if (b === i) usedBy++; }
+  $("tgrp").textContent = data.groups[n[2]] + (n[3] ? " (test)" : "");
+  $("tname").textContent = n[4];
+  $("tfile").textContent = n[6];
+  $("tfile").hidden = !n[6];
+  $("tlinks").textContent = `Uses ${uses} · used by ${usedBy}`;
+  tip.hidden = false;
+  tip.classList.toggle("pinned", picked >= 0);
+  const { x, y } = tipPos;
+  if (W < 480) {
+    Object.assign(tip.style, { left: "10px", right: "10px", bottom: "10px", top: "auto", transform: "none", maxWidth: "none" });
+  } else {
+    // Anchored on the side it opens towards, so near an edge it keeps its width.
+    const left = x > W * 0.55;
+    Object.assign(tip.style, {
+      left: left ? "auto" : `${x + 14}px`,
+      right: left ? `${W - x + 14}px` : "auto",
+      bottom: "auto",
+      top: `${Math.min(Math.max(y, 70), Math.max(70, H - 70))}px`,
+      transform: "translateY(-50%)",
+      maxWidth: `${Math.max(160, Math.min(280, (left ? x : W - x) - 28))}px`,
+    });
+  }
+}
+function panel() {
+  const shownN = visible.filter(Boolean).length;
+  $("fn").textContent = fmt(shownN);
+  $("fe").textContent = fmt(visibleEdges.length);
+  canvas.setAttribute("aria-label", `Cartograph's map of ${data.repository}: ${fmt(shownN)} parts and ${fmt(visibleEdges.length)} proven links shown.`);
+  const legend = $("legend");
+  legend.replaceChildren(...data.groups.map((name, g) => {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = hidden.has(g) ? "off" : "";
+    b.setAttribute("aria-pressed", String(!hidden.has(g)));
+    const dot = document.createElement("i"); dot.style.background = GROUP_COLOR[g];
+    const label = document.createElement("span"); label.textContent = name;
+    const count = document.createElement("em"); count.textContent = fmt(data.nodes.filter((n) => n[2] === g && (showTests || !n[3])).length);
+    b.append(dot, label, count);
+    b.onclick = () => { hidden.has(g) ? hidden.delete(g) : hidden.add(g); refilter(); };
+    li.append(b);
+    return li;
+  }));
+  panelHubs();
+}
+function panelHubs() {
+  $("hubs").replaceChildren(...ranked.slice(0, 8).map((i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = data.nodes[i][4];
+    b.className = picked === i ? "on" : "";
+    b.setAttribute("aria-pressed", String(picked === i));
+    b.onclick = () => {
+      // Zoomed in, bring the part into view; at full view it is already there.
+      if (picked !== i && k > 1) centreOn(i, k);
+      pick(picked === i ? -1 : i, false);
+    };
+    return b;
+  }));
+}
+function refilter() { picked = -1; hover = -1; rebuild(); details(); wake(); }
+$("tests").onchange = (e) => { showTests = e.target.checked; refilter(); };
+$("replay").onclick = () => { picked = -1; hover = -1; rebuild(); details(); wake(); };
+
+/** A part by name: exact, then ignoring case, then the best partial match. */
+function findPart(name) {
+  const q = name.trim();
+  if (!q) return -1;
+  const lower = q.toLowerCase();
+  const all = data.nodes.map((n, i) => i);
+  return all.find((i) => data.nodes[i][4] === q)
+    ?? all.find((i) => data.nodes[i][4].toLowerCase() === lower)
+    ?? all.filter((i) => data.nodes[i][4].toLowerCase().includes(lower)).sort((a, b) => degree[b] - degree[a])[0]
+    ?? -1;
+}
+function findAndShow(name) {
+  const i = findPart(name);
+  if (i < 0) { $("note").textContent = `No part named ${name} is on the map.`; return; }
+  if (!visible[i]) {
+    if (data.nodes[i][3] && !showTests) { showTests = true; $("tests").checked = true; }
+    hidden.delete(data.nodes[i][2]);
+    refilter();
+  }
+  $("note").textContent = data.nodes[i][4] === name.trim() ? "" : `Showing ${data.nodes[i][4]}`;
+  pick(i, true);
+}
+$("find").onsubmit = (e) => { e.preventDefault(); findAndShow($("q").value); };
+
+addEventListener("resize", resize);
+document.addEventListener("visibilitychange", wake);
+
+(async () => {
+  try {
+    const res = await fetch("map.json", { cache: "no-store" });
+    if (!res.ok) throw new Error(String(res.status));
+    data = await res.json();
+  } catch {
+    $("state").textContent = "The map could not be loaded. Is cartograph-tui still running?";
+    return;
+  }
+  $("state").remove();
+  document.title = `Map of ${data.repository} · Cartograph`;
+  $("repo").textContent = data.repository;
+  $("where").textContent = data.folder ?? "";
+  $("zoom").hidden = false;
+  $("side").hidden = false;
+  $("names").replaceChildren(...[...new Set(data.nodes.map((n) => n[4]))].sort().map((v) => Object.assign(document.createElement("option"), { value: v })));
+  $("caption").textContent =
+    `Cartograph's map of ${data.repository}: ${fmt(data.files)} files, ${fmt(data.totals.nodes)} parts, ${fmt(data.totals.edges)} proven links, ` +
+    `${fmt(data.totals.refused)} connections seen but not proven. Positions come from Cartograph's own layout, drawn to fit; colours group code by file type. ` +
+    `Scroll or pinch to zoom, drag to move, hover or pick any dot, / to find a part.`;
+  $("tc").textContent = fmt(data.nodes.filter((n) => n[3]).length);
+  resize();
+  const focus = new URLSearchParams(location.search).get("focus");
+  if (focus) { $("q").value = focus; findAndShow(focus); }
+})();
+</script>
+</body>
+</html>

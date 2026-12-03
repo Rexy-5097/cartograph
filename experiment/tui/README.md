@@ -17,7 +17,7 @@ node bin/cartograph-tui.js [folder]
 
 It needs a built engine. `cargo build --release -p cartograph-cli` at the repository root is enough; `CARTOGRAPH_BINARY` overrides the location.
 
-The map (`m`) also needs its helper, `scene/` (`cartograph-scene`), which prints a project's map with the layout engine's own positions by calling `cartograph-desktop`. Build it once in `scene/` with `cargo build --release --offline`; `CARTOGRAPH_SCENE` overrides the location.
+Both maps (`m` and `tmap`) also need the helper, `scene/` (`cartograph-scene`), which prints a project's map with the layout engine's own positions by calling `cartograph-desktop`. Build it once in `scene/` with `cargo build --release --offline`; `CARTOGRAPH_SCENE` overrides the location.
 
 ## Use it
 
@@ -30,8 +30,9 @@ Anything you type goes to the prompt, as in a terminal:
 | `t <name>` or `trace <name>` | a diagram of where a function leads (boxes and arrows, a pulse running along the links), then each step with its proof |
 | `b <name>` or `blast <name>` | everything that depends on something |
 | `g` or `gaps` | connections it saw but could not prove, by reason |
-| `m` or `map` | the whole project as a map, full screen, as on the website: a dot per part, faint lines for the links, the most depended-on parts named, pulses running along the links |
-| `m <name>` | the map with one part and everything linked to it lit and named |
+| `m` or `map` | the whole project as a map in your browser, the website's real-project map for the folder you are in: zoom, drag, hover or click a dot, find a part, filter by group, show tests. Served from 127.0.0.1 only (`src/mapserver.js`), loading nothing from the internet; the address is shown in the output pane |
+| `m <name>` | the browser map opened on one part, its links lit and its neighbours named |
+| `tmap [name]` | the same map drawn in the terminal, full screen, in Braille dots, for when there is no browser (over SSH, say) |
 | `still` | pause or resume the diagram's motion |
 | `help`, `clear`, `q` | help, clear, quit |
 
@@ -42,9 +43,9 @@ Anything you type goes to the prompt, as in a terminal:
 | Esc | back to the folder pane |
 | Tab | switch pane |
 | PgUp, PgDn | scroll the output |
-| arrows, `+` `-`, `0`, `t` | on the map: move, zoom, fit, show or hide test code |
-| `/` then a name, `c` | on the map: find a part and light its links; clear it |
-| Esc, then `f` | leave the full-screen map for the panes; back to full screen |
+| arrows, `+` `-`, `0`, `t` | on the terminal map: move, zoom, fit, show or hide test code |
+| `/` then a name, `c` | on the terminal map: find a part and light its links; clear it |
+| Esc, then `f` | leave the terminal map for the panes; back to full screen |
 | Ctrl+C | quit |
 
 Results are cached per folder for the session, so asking again is instant.
@@ -57,7 +58,9 @@ The screen is redrawn line by line, only where something changed, in synchronize
 - `node test/big.js <folder>`: analyzes and runs `blast` on a large project.
 - `node test/diagram.js <folder> <name> [width]`: prints a trace diagram.
 - `node test/trace-big.js <folder> <name>`: the trace screen on a large project.
-- `node test/map.js <folder> [name]`: the full-screen map and its keys (the name defaults to Flagsmith's `FFAdminUser`).
+- `node test/map-browser.js <folder> [name]`: `m` serves the map; checks the page, the data, that other paths are refused, and an unknown name. Opens no browser (`CARTOGRAPH_NO_BROWSER`).
+- `node test/mapserver.js <folder>`: serves a project's map on 127.0.0.1 to look at, until Ctrl+C.
+- `node test/map.js <folder> [name]`: the terminal map (`tmap`) and its keys (the name defaults to Flagsmith's `FFAdminUser`).
 - `node test/map-draw.js <folder> [cols] [rows] [name]`: the map as drawn at a given terminal size.
 - `node test/screen.js`: the screen writer sends only changed lines and never erases (no blinking).
 
@@ -65,5 +68,6 @@ The screen is redrawn line by line, only where something changed, in synchronize
 
 - **Decided:** the package and command are `cartograph-tui`, which was free on npm on 2026-12-03 (`cartograph` and `cartograph-cli` belong to other packages; see `npm/README.md`). A name is reserved only once something is published under it.
 - **Open:** whether the interface ships inside the launcher package or as its own package.
+- **Open:** the browser map's page (`src/map.html`) is a plain-JavaScript copy of the website's `MapCanvas.vue`; going mainstream, the two should share one source.
 - **Open:** the map helper is a second binary only because the `cartograph` command has no way to print positions. Shipping the map means either a `cartograph map --json` command or the helper as part of the engine package.
 - **Open:** how prebuilt engines reach users. The launcher looks for `vendor/<target>/cartograph`; per-platform optional packages are the usual route.

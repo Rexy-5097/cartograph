@@ -1,7 +1,8 @@
-// DEMO check: the full-screen map in the interface. node test/map.js <folder> [name]
+// DEMO check: the terminal-drawn map (tmap) in the interface. node test/map.js <folder> [name]
 import React from "react";
 import { render } from "ink-testing-library";
-import App from "../src/app.js";
+process.env.CARTOGRAPH_NO_BROWSER = "1";
+const { default: App } = await import("../src/app.js");
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const app = render(React.createElement(App, { start: process.argv[2] }));
 const name = process.argv[3] ?? "FFAdminUser";
@@ -12,8 +13,8 @@ const out = (title, all = false) => {
   console.log(`== ${title} ==\n` + (all ? f : [...f.slice(0, 3), "   …", ...f.slice(-4)]).join("\n"));
 };
 await wait(400);
-await type("m"); app.stdin.write("\r"); await settle(); await wait(300);
-out("m: full screen", true);
+await type("tmap"); app.stdin.write("\r"); await settle(); await wait(300);
+out("tmap: full screen", true);
 app.stdin.write("+"); await wait(150);
 out("+ zooms");
 app.stdin.write("/"); await wait(50); await type(name); await wait(100);

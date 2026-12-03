@@ -59,7 +59,7 @@ const cell = (t, w) => {
 const at = (node) => (node?.file ? `${node.file}${node.line ? `:${node.line}` : ""}` : "");
 
 /** A section: a heading and rows, all carrying the section's colour bar. */
-function section(color, title, rows) {
+export function section(color, title, rows) {
   const bar = s("▌ ", { c: color });
   return [[bar, s(title.toUpperCase(), { c: color, b: true })], ...rows.map((r) => [bar, ...r])];
 }
@@ -292,7 +292,8 @@ export function help() {
       row("trace <name>  or  t", "a diagram of where a function leads, with each proof"),
       row("blast <name>  or  b", "see everything that depends on something"),
       row("gaps   or   g", "connections it saw but could not prove"),
-      row("map   or   m", "the whole project as a map (m <name> finds a part)"),
+      row("map   or   m", "the whole project as a map, in your browser (m <name> picks a part)"),
+      row("tmap", "the same map drawn here in the terminal"),
     ]),
     blank(),
     ...section(GOLD, "Screen", [

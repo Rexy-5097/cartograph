@@ -16,6 +16,7 @@ import { complete, detect, list } from "./files.js";
 import * as R from "./render.js";
 import { traceDiagram } from "./diagram.js";
 import { drawMap, findPart, legend, prepare } from "./map.js";
+import { openBrowser, serveMap, toMapData } from "./mapserver.js";
 
 const h = React.createElement;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -145,9 +146,12 @@ export default function App({ start }) {
     [cwd, engine, show],
   );
 
-  /** `map [name]`: the whole project's map, optionally centred on one part. */
+  /**
+   * `map [name]`: the whole project's map, optionally on one part. In the
+   * browser, served from this computer (mapserver.js); `tmap` draws it here.
+   */
   const openMap = useCallback(
-    async (name) => {
+    async (name, inTerminal = false) => {
       const helper = findScene();
       if (helper.error) return show("Map", R.failure({ error: "The map helper was not found.", hint: helper.error }));
       const key = `${cwd}|scene`;
@@ -168,6 +172,7 @@ export default function App({ start }) {
         if (found < 0) return show("Map", R.failure({ error: `No part named ${name} is on the map.`, hint: "Names are as written in the code. Type m on its own to see the map and its most connected parts." }));
         const n = every.nodes[found];
         focusId = n.id;
+        if (!inTerminal) return browse(json, n.label);
         // Frame the part and everything linked to it, on the map it belongs to.
         const prep = prepare(json, n.test);
         const i = prep.nodes.findIndex((x) => x.id === n.id);
@@ -178,6 +183,7 @@ export default function App({ start }) {
         const zoom = Math.min(8, Math.max(1, 0.9 / Math.max(u1 - u0, v1 - v0, 0.05)));
         view = zoom === 1 ? { ...view, focusId, tests: n.test } : { focusId, tests: n.test, zoom, cx: (u0 + u1) / 2, cy: (v0 + v1) / 2 };
       }
+      if (!inTerminal) return browse(json, null);
       setMapView(view);
       // Drawn to the pane's size on every frame; the structure is built once per filter.
       const built = new Map();
@@ -192,6 +198,37 @@ export default function App({ start }) {
       show(`Map of ${json.payload.repository}`, [], make, "map");
       setFull(true);
       setFinding(null);
+    },
+    [cwd, show],
+  );
+
+  /** Serves the map on 127.0.0.1, opens the browser, and says where it is. */
+  const browse = useCallback(
+    async (json, name) => {
+      let url;
+      try {
+        url = await serveMap(toMapData(json, cwd));
+      } catch (e) {
+        return show("Map", R.failure({ error: "The map could not be served on this computer.", hint: String(e.message || e) }));
+      }
+      const page = name ? `${url}/?focus=${encodeURIComponent(name)}` : `${url}/`;
+      const opened = openBrowser(page);
+      const s = (t, st = {}) => ({ t, ...st });
+      show(`Map of ${json.payload.repository}`, [
+        ...R.section(R.PINK, "MAP, IN YOUR BROWSER", [
+          [s(opened ? "Opened in your browser:" : "Open this in your browser:", { d: true })],
+          [s(page, { c: R.PINK, b: true })],
+          [s("")],
+          [s(`${json.payload.scene.nodes.length.toLocaleString("en-GB")} parts and ${json.payload.scene.edges.length.toLocaleString("en-GB")} proven links`, { c: R.LIGHT }), s(name ? `, with ${name} chosen.` : ".", { d: true })],
+          [s("Scroll or pinch to zoom, drag to move, hover or click a dot, / to find a part.", { d: true })],
+        ]),
+        [s("")],
+        ...R.section(R.KHAKI, "ON THIS COMPUTER ONLY", [
+          [s("The page is served from 127.0.0.1, so nothing else on the network can reach it, and it loads nothing from the internet.", { d: true })],
+          [s("It stays up while this interface runs. ", { d: true }), s("m", { c: R.PINK }), s(" again after ", { d: true }), s("cd", { c: R.PINK }), s(" shows another project at the same address (reload the page).", { d: true })],
+          [s("tmap", { c: R.PINK }), s(" draws the map here in the terminal instead.", { d: true })],
+        ]),
+      ]);
     },
     [cwd, show],
   );
@@ -245,6 +282,8 @@ export default function App({ start }) {
         case "map":
         case "m":
           return openMap(arg);
+        case "tmap":
+          return openMap(arg, true);
         case "gaps":
         case "g":
         case "match":
@@ -295,7 +334,7 @@ export default function App({ start }) {
         if (key.return) {
           const name = finding.trim();
           setFinding(null);
-          if (name) openMap(name);
+          if (name) openMap(name, true);
           return;
         }
         if (key.backspace || key.delete) return setFinding((v) => v.slice(0, -1));
@@ -465,7 +504,7 @@ export default function App({ start }) {
     Box,
     { width: cols, borderStyle: "round", borderColor: focus === "prompt" ? R.PINK : "gray", paddingX: 1 },
     h(Text, { color: R.PINK, bold: true }, "❯ "),
-    input || focus === "prompt" ? h(Text, null, input) : h(Text, { dimColor: true }, "just type: cd api · a to analyze · m for the map · t loadOrders · help"),
+    input || focus === "prompt" ? h(Text, null, input) : h(Text, { dimColor: true }, "just type: cd api · a to analyze · m for the map (in your browser) · t loadOrders · help"),
     cursorBlock,
   );
 
