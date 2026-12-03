@@ -8,6 +8,8 @@
 // synchronized update so the terminal shows a frame whole or not at all.
 // Nothing is erased on screen, and a frame never scrolls the terminal.
 
+import stringWidth from "string-width";
+
 const ERASE = /\x1b\[2K|\x1b\[1A|\x1b\[G|\x1b\[2J|\x1b\[3J|\x1b\[H|\x1b\[0f|\x1bc/g;
 const BEGIN = "\x1b[?2026h";
 const END = "\x1b[?2026l";
@@ -30,7 +32,11 @@ export function steadyScreen(real) {
     for (let i = 0; i < Math.min(rows, Math.max(lines.length, shown.length)); i++) {
       const line = lines[i] ?? "";
       if (line === shown[i]) continue;
-      out += `\x1b[${i + 1};1H${line}\x1b[0m\x1b[K`;
+      // Clear the rest of the row only when the line stops short of it: on a
+      // full row the cursor rests on the last column, and clearing there
+      // would wipe that column's character (the pane's right border).
+      const rest = stringWidth(line) < (real.columns || 80) ? "\x1b[K" : "";
+      out += `\x1b[${i + 1};1H${line}\x1b[0m${rest}`;
     }
     shown = lines.slice(0, rows);
     if (out) real.write(BEGIN + out + END);
