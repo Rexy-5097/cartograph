@@ -30,16 +30,21 @@ export const LAYER_LABEL: Record<Layer, string> = {
 };
 
 /**
- * Node colours by layer, drawn from the site's palette (pink, paper, khaki)
- * where it allows, and kept apart from the renderer's edge colours
- * (`graph.ts`: HTTP orange, ORM green, queries teal, calls grey), so a node
- * is never mistaken for a relationship.
+ * Node colours by layer. Data colours, kept apart from two other palettes:
+ *
+ * - the brand (pink, khaki, manilla, light pink in `browser.css`), which marks
+ *   the interface's own controls and must never read as a claim about the
+ *   code — so no layer is drawn in a brand colour;
+ * - the renderer's edge colours (`graph.ts`: HTTP orange, ORM green, queries
+ *   teal, structural greys), so a node is never mistaken for a relationship.
+ *
+ * Each colour has a text label in the legend; colour is never the only signal.
  */
 export const LAYER_COLOR: Record<Layer, string> = {
-  frontend: "#cd8dbd",
-  api: "#f4f0e6",
-  backend: "#b7b39c",
-  model: "#e9c6e1",
+  frontend: "#5aaee8",
+  api: "#f2f2f2",
+  backend: "#9a86de",
+  model: "#c9bdf2",
   database: "#f2dc7d",
   external: "#9a9a9a",
   other: "#6b6b6b",
@@ -287,4 +292,28 @@ export function frontendRequests(decisions: readonly RequestDecision[]): {
     }
   }
   return { observed, connected };
+}
+
+/**
+ * The nodes a trace starts and ends at: its origin and the last node of
+ * every path, walked in full (not limited like `tracePaths`). These are the
+ * labels a reader needs to read the trace on the map.
+ */
+export function traceEndpoints(trace: TraceResult | null): Set<string> {
+  const out = new Set<string>();
+  if (trace === null) {
+    return out;
+  }
+  out.add(String(trace.from));
+  const walk = (hops: readonly TraceHop[]) => {
+    for (const hop of hops) {
+      if (hop.next.length === 0) {
+        out.add(String(hop.to));
+      } else {
+        walk(hop.next);
+      }
+    }
+  };
+  walk(trace.steps);
+  return out;
 }
