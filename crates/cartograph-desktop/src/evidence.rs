@@ -32,6 +32,7 @@
 
 use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind};
 use cartograph_graph::ArchitectureGraph;
+use cartograph_pipeline::overview::OverviewIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesktopError, DesktopErrorKind};
@@ -135,18 +136,42 @@ pub struct EvidenceRecord {
 /// An analysed repository, retained so its evidence can be queried.
 ///
 /// Holds the graph because the evidence lives on it. This is the only state
-/// the desktop keeps between commands.
+/// the desktop keeps between commands, plus, when the analysis was asked for
+/// it, the Architecture Overview's index.
 #[derive(Debug)]
 pub struct AnalysisSession {
     id: AnalysisId,
     graph: ArchitectureGraph,
+    /// The overview's group tree and memberships (**experimental**,
+    /// ADR-0025 proposed, R-3). Built while the full analysis was alive and
+    /// kept instead of it; `None` unless the analysis opted in.
+    overview: Option<OverviewIndex>,
 }
 
 impl AnalysisSession {
-    /// Retains a graph under an id.
+    /// Retains a graph under an id, with no overview.
     #[must_use]
     pub const fn new(id: AnalysisId, graph: ArchitectureGraph) -> Self {
-        Self { id, graph }
+        Self {
+            id,
+            graph,
+            overview: None,
+        }
+    }
+
+    /// Retains the overview index beside the graph (**experimental**,
+    /// ADR-0025 proposed, R-3). It must come from the same analysis as the
+    /// graph: its node memberships are keyed by this graph's `NodeId`s.
+    #[must_use]
+    pub fn with_overview(mut self, overview: OverviewIndex) -> Self {
+        self.overview = Some(overview);
+        self
+    }
+
+    /// The overview index, when the analysis built one.
+    #[must_use]
+    pub const fn overview(&self) -> Option<&OverviewIndex> {
+        self.overview.as_ref()
     }
 
     /// Which analysis this is.

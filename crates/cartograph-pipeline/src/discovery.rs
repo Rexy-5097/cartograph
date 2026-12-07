@@ -43,6 +43,64 @@ const SKIP_DIRS: [&str; 11] = [
 /// The file extensions Cartograph reads, for error messages.
 const SUPPORTED: &str = ".ts, .tsx, .mts, .cts, .py, .pyi";
 
+/// The name of the project-boundary rule [`PROJECT_MANIFESTS`] implements.
+///
+/// Carried with every manifest inventory so a later change to the marker set
+/// is a new rule (`manifest-path/2`), never a silent edit to this one.
+pub const MANIFEST_RULE: &str = "manifest-path/1";
+
+/// The file names that mark a project folder under [`MANIFEST_RULE`].
+///
+/// Matched exactly and case-sensitively against a file's name, which is how
+/// npm and PEP 518 name them. `setup.py`, `setup.cfg` and `manage.py` are
+/// deliberately absent: on the measured corpora they marked modules that were
+/// not projects (Task 13.1 §1.1).
+///
+/// A manifest is a *fact about the tree*, not a claim about what the folder
+/// is. Nothing here says the folder is built, run or deployed on its own, and
+/// a manifest's contents are never read — so a template `package.json` still
+/// counts. That is an accepted limitation of v1, not an oversight.
+pub const PROJECT_MANIFESTS: [&str; 2] = ["package.json", "pyproject.toml"];
+
+/// The project-boundary manifests discovery found, by path only.
+///
+/// Both lists are repository-relative with forward slashes, sorted, and
+/// subject to exactly the same exclusions as source files: nothing inside a
+/// skipped or `.`-prefixed directory, and no symbolic link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestInventory {
+    /// Manifests in the analysed folder itself.
+    ///
+    /// Kept apart because the analysed folder is the repository, never a
+    /// project inside it: a workspace-root `package.json` describes the whole
+    /// tree, not one part of it.
+    pub root_manifests: Vec<String>,
+    /// Manifests below the analysed folder. Two manifests in one folder are
+    /// two entries, and a manifest beneath another manifest's folder is kept
+    /// on its own: nesting is left for the reader of this list to work out.
+    pub project_manifests: Vec<String>,
+}
+
+impl ManifestInventory {
+    /// The rule these manifests were found under.
+    #[must_use]
+    pub const fn rule(&self) -> &'static str {
+        MANIFEST_RULE
+    }
+}
+
+/// Everything one discovery walk found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    /// The analysis root.
+    pub root: PathBuf,
+    /// Repository-relative source files, sorted: what the parser will open.
+    pub files: Vec<String>,
+    /// Project-boundary manifests, by path. Empty when a single file was
+    /// named, because a file has no project structure beneath it.
+    pub manifests: ManifestInventory,
+}
+
 /// Finds the analysis root and the repository-relative candidate files.
 ///
 /// # Errors
@@ -50,6 +108,20 @@ const SUPPORTED: &str = ".ts, .tsx, .mts, .cts, .py, .pyi";
 /// [`ErrorCode::InvalidPath`] when the path does not exist, cannot be read, or
 /// is a file in a language Cartograph does not parse.
 pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
+    discover_all(path).map(|found| (found.root, found.files))
+}
+
+/// [`discover`], together with the project-boundary manifests the same walk
+/// passed.
+///
+/// One walk, not two: a second walk could disagree with the first about which
+/// directories it may enter, and then the manifests would describe a
+/// different tree from the files.
+///
+/// # Errors
+///
+/// The same conditions as [`discover`].
+pub fn discover_all(path: &Path) -> Result<Discovery, CliError> {
     let shown = display(path);
 
     let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
@@ -85,7 +157,11 @@ pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
             )
             .with_hint(format!("supported extensions are {SUPPORTED}")));
         }
-        return Ok((root, vec![name]));
+        return Ok(Discovery {
+            root,
+            files: vec![name],
+            manifests: ManifestInventory::default(),
+        });
     }
 
     if !metadata.is_dir() {
@@ -95,10 +171,34 @@ pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
         ));
     }
 
-    let mut files = Vec::new();
-    walk(path, path, &mut files)?;
-    files.sort();
-    Ok((path.to_path_buf(), files))
+    let mut found = Found::default();
+    walk(path, path, &mut found)?;
+
+    // Sorted, so neither the file system's listing order nor the platform can
+    // change what discovery reports.
+    found.files.sort();
+    let (mut root_manifests, mut project_manifests): (Vec<String>, Vec<String>) = found
+        .manifests
+        .into_iter()
+        .partition(|manifest| !manifest.contains('/'));
+    root_manifests.sort();
+    project_manifests.sort();
+
+    Ok(Discovery {
+        root: path.to_path_buf(),
+        files: found.files,
+        manifests: ManifestInventory {
+            root_manifests,
+            project_manifests,
+        },
+    })
+}
+
+/// What a walk accumulates, before sorting.
+#[derive(Default)]
+struct Found {
+    files: Vec<String>,
+    manifests: Vec<String>,
 }
 
 /// Whether a path names a location outside the repository, and so must never
@@ -141,7 +241,7 @@ fn display(path: &Path) -> String {
     }
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CliError> {
+fn walk(root: &Path, dir: &Path, out: &mut Found) -> Result<(), CliError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         CliError::new(
             ErrorCode::InvalidPath,
@@ -175,13 +275,24 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CliError> 
             }
             walk(root, &path, out)?;
         } else if SourceLanguage::from_path(name).is_some() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                // Forward slashes: these are repository-relative fact paths.
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+            if let Some(rel) = relative(root, &path) {
+                out.files.push(rel);
+            }
+        } else if PROJECT_MANIFESTS.contains(&name) {
+            // Recorded by path and never opened (manifest-path/1).
+            if let Some(rel) = relative(root, &path) {
+                out.manifests.push(rel);
             }
         }
     }
     Ok(())
+}
+
+/// A repository-relative fact path, with forward slashes.
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
 #[cfg(test)]
