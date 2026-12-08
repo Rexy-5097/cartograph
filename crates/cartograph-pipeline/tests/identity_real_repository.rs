@@ -22,9 +22,9 @@ use cartograph_core::{NodeIdentity, identity_of};
 use cartograph_pipeline::pipeline::{self, Analysis, Options};
 
 /// One analysis of the corpus named by `CARTOGRAPH_IDENTITY_REPO`.
-fn analyse() -> Option<Analysis> {
-    let path = std::env::var("CARTOGRAPH_IDENTITY_REPO").ok()?;
-    Some(pipeline::run(Path::new(&path), Options { quiet: true }).expect("the corpus analyses"))
+fn analyse() -> Analysis {
+    let path = cartograph_testkit::required_env("CARTOGRAPH_IDENTITY_REPO");
+    pipeline::run(Path::new(&path), Options { quiet: true }).expect("the corpus analyses")
 }
 
 /// Every node's identity, and the node id it happened to receive.
@@ -40,10 +40,8 @@ fn identities(analysis: &Analysis) -> BTreeMap<NodeIdentity, u64> {
 #[test]
 #[ignore = "needs CARTOGRAPH_IDENTITY_REPO; the pinned corpora are not vendored"]
 fn two_independent_analyses_assign_the_same_identity_to_every_node() {
-    let Some(first) = analyse() else {
-        return;
-    };
-    let second = analyse().expect("the second analysis runs");
+    let first = analyse();
+    let second = analyse();
 
     assert!(
         first.graph.node_count() > 0,
@@ -98,9 +96,7 @@ fn two_independent_analyses_assign_the_same_identity_to_every_node() {
 #[test]
 #[ignore = "needs CARTOGRAPH_IDENTITY_REPO; the pinned corpora are not vendored"]
 fn identity_does_not_track_the_graph_local_node_id() {
-    let Some(analysis) = analyse() else {
-        return;
-    };
+    let analysis = analyse();
 
     let mut by_identity: BTreeMap<NodeIdentity, u64> = BTreeMap::new();
     for node in analysis.graph.nodes() {
@@ -133,10 +129,8 @@ fn identity_does_not_track_the_graph_local_node_id() {
 #[test]
 #[ignore = "needs CARTOGRAPH_IDENTITY_REPO; the pinned corpora are not vendored"]
 fn repeated_analysis_reproduces_the_identity_set_exactly() {
-    let Some(first) = analyse() else {
-        return;
-    };
-    let second = analyse().expect("the second analysis runs");
+    let first = analyse();
+    let second = analyse();
 
     let left: Vec<String> = identities(&first)
         .keys()

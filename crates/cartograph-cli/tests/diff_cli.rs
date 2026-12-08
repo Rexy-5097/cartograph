@@ -340,9 +340,7 @@ fn a_json_mode_error_is_still_valid_json() {
 #[test]
 #[ignore = "needs CARTOGRAPH_DIFF_REPO; the pinned corpora are not vendored"]
 fn a_real_repository_diffs_against_an_edited_copy_of_itself() {
-    let Ok(source) = std::env::var("CARTOGRAPH_DIFF_REPO") else {
-        return;
-    };
+    let source = cartograph_testkit::required_env("CARTOGRAPH_DIFF_REPO");
     let source = PathBuf::from(source);
 
     let pair = Pair::new("real");

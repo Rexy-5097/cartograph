@@ -22,9 +22,16 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::layout::{Layout, LayoutParams, layout, layout_stable};
 use cartograph_pipeline::pipeline::{self, Analysis, Options};
 
-fn analyse(var: &str) -> Option<Analysis> {
-    let path = std::env::var(var).ok()?;
-    Some(pipeline::run(Path::new(&path), Options { quiet: true }).expect("the corpus analyses"))
+fn analyse(path: &str) -> Analysis {
+    pipeline::run(Path::new(path), Options { quiet: true }).expect("the corpus analyses")
+}
+
+/// Both revisions, analysed. Both variables are read before either analysis
+/// runs, so a missing one fails the test at once, not after a whole analysis.
+fn revisions() -> (Analysis, Analysis) {
+    let before = cartograph_testkit::required_env("CARTOGRAPH_LAYOUT_BEFORE");
+    let after = cartograph_testkit::required_env("CARTOGRAPH_LAYOUT_AFTER");
+    (analyse(&before), analyse(&after))
 }
 
 /// Positions keyed by identity — how a reader compares two revisions.
@@ -41,12 +48,7 @@ fn by_identity(graph: &ArchitectureGraph, placed: &Layout) -> BTreeMap<String, (
 #[test]
 #[ignore = "needs CARTOGRAPH_LAYOUT_BEFORE and _AFTER; the corpora are not vendored"]
 fn survivors_keep_their_positions_across_two_real_revisions() {
-    let (Some(before_analysis), Some(after_analysis)) = (
-        analyse("CARTOGRAPH_LAYOUT_BEFORE"),
-        analyse("CARTOGRAPH_LAYOUT_AFTER"),
-    ) else {
-        return;
-    };
+    let (before_analysis, after_analysis) = revisions();
 
     let params = LayoutParams::default();
     let previous = &before_analysis.graph;
@@ -131,12 +133,7 @@ fn survivors_keep_their_positions_across_two_real_revisions() {
 #[test]
 #[ignore = "needs CARTOGRAPH_LAYOUT_BEFORE and _AFTER; the corpora are not vendored"]
 fn correspondence_survives_real_node_id_renumbering() {
-    let (Some(before_analysis), Some(after_analysis)) = (
-        analyse("CARTOGRAPH_LAYOUT_BEFORE"),
-        analyse("CARTOGRAPH_LAYOUT_AFTER"),
-    ) else {
-        return;
-    };
+    let (before_analysis, after_analysis) = revisions();
 
     let previous = &before_analysis.graph;
     let current = &after_analysis.graph;
@@ -191,12 +188,7 @@ fn correspondence_survives_real_node_id_renumbering() {
 #[test]
 #[ignore = "needs CARTOGRAPH_LAYOUT_BEFORE and _AFTER; the corpora are not vendored"]
 fn the_real_stable_layout_is_deterministic() {
-    let (Some(before_analysis), Some(after_analysis)) = (
-        analyse("CARTOGRAPH_LAYOUT_BEFORE"),
-        analyse("CARTOGRAPH_LAYOUT_AFTER"),
-    ) else {
-        return;
-    };
+    let (before_analysis, after_analysis) = revisions();
 
     let params = LayoutParams::default();
     let before = layout(&before_analysis.graph, &params);

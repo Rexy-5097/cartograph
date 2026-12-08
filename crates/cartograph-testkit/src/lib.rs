@@ -19,8 +19,11 @@
 
 /// Canonical graph equality, for the M10 differential tests.
 pub mod canonical;
+/// The real-repository corpora that ignored tests take from the environment.
+pub mod corpus;
 
 pub use canonical::{CanonicalGraph, assert_graphs_equal, canonical, differences, node_identity};
+pub use corpus::required_env;
 
 use cartograph_core::{
     CommitId, Confidence, Edge, EdgeId, EdgeKind, Evidence, Node, NodeId, NodeKind, Provenance,

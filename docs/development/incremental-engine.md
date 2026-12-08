@@ -112,7 +112,7 @@ equal in both cases.
 Reproduce with:
 
 ```bash
-CARTOGRAPH_BENCH_REPO=/path/to/repo cargo test --release --bin cartograph -- --ignored --nocapture warm_cache
+CARTOGRAPH_BENCH_REPO=/path/to/repo cargo test --release -p cartograph-pipeline --lib -- --ignored --nocapture warm_cache
 ```
 
 The zulip result is **below** the ~4.0 s / 4× this document predicted before

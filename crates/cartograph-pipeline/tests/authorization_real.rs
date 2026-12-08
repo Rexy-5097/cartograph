@@ -30,8 +30,8 @@ use cartograph_pipeline::authorization::{
 };
 use cartograph_pipeline::pipeline::Options;
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name).ok().map(PathBuf::from)
+fn env_path(name: &str) -> PathBuf {
+    PathBuf::from(cartograph_testkit::required_env(name))
 }
 
 /// A session granted one identity and the trees named by the grant.
@@ -48,9 +48,7 @@ fn session(identity: &str, trees: Vec<PathBuf>) -> AuthorizedRepository {
 #[test]
 #[ignore = "needs CARTOGRAPH_AUTH_REPO; the pinned corpora are not vendored"]
 fn a_real_repository_analyses_only_when_the_session_granted_it() {
-    let Some(repo) = env_path("CARTOGRAPH_AUTH_REPO") else {
-        return;
-    };
+    let repo = env_path("CARTOGRAPH_AUTH_REPO");
 
     let session = session("corpus-identity", vec![repo.clone()]);
 
@@ -90,12 +88,10 @@ fn a_real_repository_analyses_only_when_the_session_granted_it() {
 #[test]
 #[ignore = "needs CARTOGRAPH_AUTH_BEFORE and CARTOGRAPH_AUTH_AFTER"]
 fn a_real_two_tree_diff_is_authorized_as_one_repository() {
-    let (Some(before), Some(after)) = (
+    let (before, after) = (
         env_path("CARTOGRAPH_AUTH_BEFORE"),
         env_path("CARTOGRAPH_AUTH_AFTER"),
-    ) else {
-        return;
-    };
+    );
 
     // The grant says these two trees are one repository. That claim comes from
     // whoever fetched them, not from the trees.
@@ -140,12 +136,10 @@ fn a_real_two_tree_diff_is_authorized_as_one_repository() {
 #[test]
 #[ignore = "needs CARTOGRAPH_AUTH_BEFORE and CARTOGRAPH_AUTH_AFTER"]
 fn one_session_cannot_reach_another_sessions_repository() {
-    let (Some(before), Some(after)) = (
+    let (before, after) = (
         env_path("CARTOGRAPH_AUTH_BEFORE"),
         env_path("CARTOGRAPH_AUTH_AFTER"),
-    ) else {
-        return;
-    };
+    );
 
     let first = session("repository-one", vec![before.clone()]);
     let second = session("repository-two", vec![after.clone()]);
@@ -169,9 +163,7 @@ fn one_session_cannot_reach_another_sessions_repository() {
 #[test]
 #[ignore = "needs CARTOGRAPH_AUTH_REPO; the pinned corpora are not vendored"]
 fn a_refusal_about_a_real_path_leaks_nothing_about_it() {
-    let Some(repo) = env_path("CARTOGRAPH_AUTH_REPO") else {
-        return;
-    };
+    let repo = env_path("CARTOGRAPH_AUTH_REPO");
 
     let session = session("corpus-identity", vec![PathBuf::from("granted-elsewhere")]);
     let refusal = session
@@ -206,9 +198,13 @@ fn a_refusal_about_a_real_path_leaks_nothing_about_it() {
 #[test]
 #[ignore = "needs CARTOGRAPH_AUTH_REPO; the pinned corpora are not vendored"]
 fn refusing_touches_no_filesystem() {
-    let Some(repo) = env_path("CARTOGRAPH_AUTH_REPO") else {
-        return;
-    };
+    let repo = env_path("CARTOGRAPH_AUTH_REPO");
+    // Without this the comparison below would be between two missing paths,
+    // and would pass having shown nothing.
+    assert!(
+        repo.is_dir(),
+        "precondition: CARTOGRAPH_AUTH_REPO names an existing tree"
+    );
 
     let session = session("corpus-identity", vec![PathBuf::from("granted-elsewhere")]);
 

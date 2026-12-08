@@ -373,9 +373,7 @@ fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
 #[test]
 #[ignore = "needs CARTOGRAPH_READSET_REPO; inspects rather than asserts"]
 fn read_sets_on_a_real_repository() {
-    let Ok(repo) = std::env::var("CARTOGRAPH_READSET_REPO") else {
-        return;
-    };
+    let repo = cartograph_testkit::required_env("CARTOGRAPH_READSET_REPO");
     let root = std::path::PathBuf::from(repo);
 
     let mut paths = Vec::new();
@@ -1002,13 +1000,17 @@ fn aggregation_preserves_incompleteness() {
 #[test]
 #[ignore = "needs CARTOGRAPH_READSET_REPO; inspects rather than asserts"]
 fn per_file_bundles_on_a_real_repository() {
-    let Ok(repo) = std::env::var("CARTOGRAPH_READSET_REPO") else {
-        return;
-    };
+    let repo = cartograph_testkit::required_env("CARTOGRAPH_READSET_REPO");
     let root = std::path::PathBuf::from(repo);
     let mut paths = Vec::new();
     walk(&root, &root, &mut paths);
     paths.sort();
+    // The walker skips a directory it cannot read, so a wrong path yields no
+    // files, and a report over none would pass having inspected nothing.
+    assert!(
+        !paths.is_empty(),
+        "precondition: CARTOGRAPH_READSET_REPO holds Python sources"
+    );
 
     let mut analyzer = Analyzer::new().expect("grammars load");
     let analyses: Vec<FileAnalysis> = paths
@@ -1738,9 +1740,7 @@ fn report_aliased_population(index: &ModuleIndex<'_>, analyses: &[FileAnalysis])
 #[test]
 #[ignore = "needs CARTOGRAPH_ALIAS_REPO; validates against a real pinned checkout"]
 fn alias_dependencies_on_a_real_repository() {
-    let Ok(repo) = std::env::var("CARTOGRAPH_ALIAS_REPO") else {
-        return;
-    };
+    let repo = cartograph_testkit::required_env("CARTOGRAPH_ALIAS_REPO");
     let root = std::path::PathBuf::from(repo);
     let files = load_typescript(&root);
     assert!(
@@ -1823,9 +1823,7 @@ fn alias_dependencies_on_a_real_repository() {
 #[test]
 #[ignore = "needs CARTOGRAPH_ALIAS_REPO; validates against a real pinned checkout"]
 fn alias_mutations_on_a_real_repository() {
-    let Ok(repo) = std::env::var("CARTOGRAPH_ALIAS_REPO") else {
-        return;
-    };
+    let repo = cartograph_testkit::required_env("CARTOGRAPH_ALIAS_REPO");
     let root = std::path::PathBuf::from(repo);
     let files = load_typescript(&root);
     let analyses = analyze_owned(&files);
@@ -2196,9 +2194,7 @@ fn walk_ts(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>)
 #[test]
 #[ignore = "needs CARTOGRAPH_READSET_REPO; measures rather than asserts"]
 fn module_index_cost_on_a_real_repository() {
-    let Ok(repo) = std::env::var("CARTOGRAPH_READSET_REPO") else {
-        return;
-    };
+    let repo = cartograph_testkit::required_env("CARTOGRAPH_READSET_REPO");
     let root = std::path::PathBuf::from(repo);
 
     let mut paths = Vec::new();
@@ -2207,6 +2203,12 @@ fn module_index_cost_on_a_real_repository() {
     // so the index is built over the same corpus the pipeline would give it.
     walk_ts(&root, &root, &mut paths);
     paths.sort();
+    // As above: a wrong path yields no files, and timing an index of nothing
+    // would pass having measured nothing.
+    assert!(
+        !paths.is_empty(),
+        "precondition: CARTOGRAPH_READSET_REPO holds Python or TypeScript sources"
+    );
 
     let mut analyzer = Analyzer::new().expect("grammars load");
     let analyses: Vec<FileAnalysis> = paths
