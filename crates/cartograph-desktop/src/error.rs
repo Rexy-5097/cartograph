@@ -75,6 +75,20 @@ pub enum DesktopErrorKind {
     /// distinct so a surface can put the message beside the box the text came
     /// from instead of beside the map.
     InvalidQuestion,
+    /// The analysis was run without the Architecture Overview, so it has no
+    /// group tree to cut (**experimental**, ADR-0025 proposed, R-4).
+    NoOverview,
+    /// A group named by an overview request is not in this analysis's tree
+    /// (**experimental**, ADR-0025 proposed, R-4).
+    UnknownGroup,
+    /// An overview cut expands a group whose parent it does not expand
+    /// (**experimental**, ADR-0025 proposed, R-4). The message names the
+    /// first such group.
+    InvalidCut,
+    /// An overview members query cannot be answered as asked: its endpoints
+    /// overlap, or its page is out of range (**experimental**, ADR-0025
+    /// proposed, R-4). Never silently corrected.
+    InvalidMembersQuery,
     /// A defect. Reaching this means Cartograph is wrong, not the user.
     Internal,
 }

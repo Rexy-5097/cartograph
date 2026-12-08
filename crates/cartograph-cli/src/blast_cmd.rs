@@ -70,7 +70,8 @@ pub struct BlastJson {
     /// The dependents, in the core's deterministic semantic order.
     pub reached: Vec<ReachedJson>,
     /// Always `false`: confidence is an uncalibrated prior (M08), not a
-    /// likelihood. Carried as data so a consumer cannot miss it.
+    /// likelihood. Carried as data so a consumer cannot miss it. Read from
+    /// [`cartograph_core::confidence::CALIBRATED`], the one source (D8).
     pub calibrated: bool,
     /// Always `"representative"`.
     ///
@@ -124,7 +125,7 @@ fn payload(analysis: &Analysis, target: NodeId, radius: &BlastRadius) -> BlastJs
                 via: entry.via.as_u64(),
             })
             .collect(),
-        calibrated: false,
+        calibrated: cartograph_core::confidence::CALIBRATED,
         routes: "representative",
     }
 }

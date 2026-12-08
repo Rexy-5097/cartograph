@@ -4,6 +4,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+/// Whether Cartograph's confidence values are calibrated probabilities.
+///
+/// **`false`.** Every [`Confidence`] is an uncalibrated prior selected by
+/// evidence class (see the type's documentation). M08 measured the priors
+/// against a labelled benchmark (ECE 0.18) and they have not been refitted
+/// since, so no surface may present a confidence as a likelihood.
+///
+/// This is the **one authoritative calibration status** (ADR-0025 decision
+/// D8). Every surface that reports calibration reads this value: the desktop
+/// evidence record, the desktop and CLI blast radius, and the Architecture
+/// Overview's evidence rows. No downstream crate defines its own flag, so the
+/// day calibration lands, one change here updates every surface at once and
+/// none is left claiming otherwise.
+///
+/// Changing it is a product decision, not a refactor: it must follow a
+/// published calibration, and every serialised `calibrated` field changes
+/// with it.
+pub const CALIBRATED: bool = false;
+
 /// A probability, in `[0.0, 1.0]`, that an edge is correct.
 ///
 /// # Calibration status
@@ -154,6 +173,13 @@ mod tests {
         // A hand-edited or corrupted graph file must not load an impossible
         // probability into memory.
         assert!(serde_json::from_str::<Confidence>("1.5").is_err());
+    }
+
+    #[test]
+    fn confidence_is_not_calibrated() {
+        // D8: the one calibration status. It stays `false` until a published
+        // calibration says otherwise; flipping it changes every surface.
+        const { assert!(!CALIBRATED) };
     }
 
     #[test]

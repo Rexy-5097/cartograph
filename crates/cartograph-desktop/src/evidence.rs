@@ -117,7 +117,8 @@ pub struct EvidenceRecord {
     /// with the data instead of relying on whoever writes the next client.
     pub confidence: f32,
     /// Always `false` today. Carried so the frontend states the caveat from
-    /// the data rather than hard-coding an assumption that may change.
+    /// the data rather than hard-coding an assumption that may change. Read
+    /// from [`cartograph_core::confidence::CALIBRATED`], the one source (D8).
     pub calibrated: bool,
     /// Which analysis produced the edge.
     pub provenance: cartograph_core::Provenance,
@@ -222,7 +223,11 @@ impl AnalysisSession {
 }
 
 /// Reads an edge into a record, resolving its endpoints.
-fn record(
+///
+/// The one construction of an [`EvidenceRecord`]: the single-edge lookup and
+/// the overview's member pages both call it, so a member row and
+/// [`AnalysisSession::evidence`] cannot disagree.
+pub(crate) fn record(
     analysis: AnalysisId,
     graph: &ArchitectureGraph,
     edge: &Edge,
@@ -238,9 +243,10 @@ fn record(
         source,
         target,
         confidence: edge.confidence().get(),
-        // Nothing in Cartograph is calibrated yet; M08 measured that and it has
-        // not changed. Stated as data so the interface cannot forget it.
-        calibrated: false,
+        // The one calibration status (D8): `false` until a published
+        // calibration changes it. Stated as data so the interface cannot
+        // forget it.
+        calibrated: cartograph_core::confidence::CALIBRATED,
         provenance: edge.provenance(),
         deterministic: edge.is_deterministic(),
         evidence: edge.evidence().as_str().to_owned(),

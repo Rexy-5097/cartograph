@@ -64,8 +64,10 @@
 //! every read file exactly one *home*: its file group when it is named,
 //! otherwise the group whose residual counts it. A group's counts are the sum
 //! of its own home counts and its children's counts, so for any cut through
-//! the tree, the displayed groups plus the residuals of the expanded ones
-//! account for every item exactly once.
+//! the tree, the displayed groups (and the displayed symbols, for nodes) plus
+//! the [`ContextCounts`] of the expanded ones account for every item exactly
+//! once. A folder-level group's context is its residual; a file group's is
+//! its own file, requests and diagnostics (R-4, 13.1 §14.2).
 //!
 //! Test classes come from [`crate::test_path`] (`path-test/1`): a read file's
 //! class is its [`ReadFile::test`], and a node, request or diagnostic takes
@@ -347,6 +349,82 @@ impl GroupCounts {
     }
 }
 
+/// What one group holds **directly**: its own figures, without any child
+/// group's (R-4; the context summary of 13.1 §14.2).
+///
+/// When a cut expands a group, its children are displayed and its own
+/// figures would otherwise belong to nothing on screen. This carries them:
+///
+/// - a repository, project or folder (structural or not) holds only its
+///   residual read files, with their failures and languages;
+/// - a file group holds the file itself, every request decision on it and
+///   every diagnostic on it;
+/// - an unlocated group holds nodes only, so everything here is zero;
+/// - a nested project holds its own residual, never its parent's.
+///
+/// It equals the group's [`GroupCounts`] minus the sum of its children's,
+/// over every figure here, and holds no node count: nodes are displayed as
+/// child groups or symbols, never as context. It is filter-independent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextCounts {
+    /// Read files held directly: the residual for a folder-level group, the
+    /// file itself (at most one) for a file group.
+    pub files_read: Split,
+    /// Of those, the ones the parser marked failed.
+    pub files_failed: Split,
+    /// Of those, the ones holding a node (only ever a file group's own).
+    pub files_with_parts: Split,
+    /// Of those, the ones with a diagnostic (only ever a file group's own).
+    pub files_with_diagnostics: Split,
+    /// The read files held directly, by language family.
+    pub languages: LanguageCounts,
+    /// Request decisions held directly (only ever on a file group).
+    pub requests: RequestCounts,
+    /// Diagnostic records held directly (only ever on a file group).
+    pub diagnostics: Split,
+}
+
+impl ContextCounts {
+    /// A group's home figures, read before any child is added.
+    const fn home(counts: &GroupCounts) -> Self {
+        Self {
+            files_read: counts.coverage.files_read,
+            files_failed: counts.coverage.files_failed,
+            files_with_parts: counts.coverage.files_with_parts,
+            files_with_diagnostics: counts.coverage.files_with_diagnostics,
+            languages: counts.languages,
+            requests: counts.requests,
+            diagnostics: counts.diagnostics,
+        }
+    }
+
+    /// Whether every figure is zero. A context with nothing in it is not
+    /// listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Adds another context's figures, component by component.
+    pub const fn absorb(&mut self, other: &Self) {
+        self.files_read.absorb(&other.files_read);
+        self.files_failed.absorb(&other.files_failed);
+        self.files_with_parts.absorb(&other.files_with_parts);
+        self.files_with_diagnostics
+            .absorb(&other.files_with_diagnostics);
+        self.languages.absorb(&other.languages);
+        self.requests.absorb(&other.requests);
+        self.diagnostics.absorb(&other.diagnostics);
+    }
+
+    /// The same figures, read from a group's subtree counts. Summed over a
+    /// cut's displayed groups and its contexts, they make the repository's.
+    #[must_use]
+    pub const fn of_subtree(counts: &GroupCounts) -> Self {
+        Self::home(counts)
+    }
+}
+
 /// Why a folder is a project: the manifests found in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectBasis {
@@ -394,6 +472,9 @@ pub struct Group {
     pub children: Vec<GroupIndex>,
     /// What the group holds.
     pub counts: GroupCounts,
+    /// What the group holds directly, shown as its context summary when a
+    /// cut expands it (R-4).
+    pub context: ContextCounts,
 }
 
 impl Group {
@@ -745,6 +826,7 @@ impl OverviewIndex {
             node_kind: None,
             children: Vec::new(),
             counts: GroupCounts::default(),
+            context: ContextCounts::default(),
         };
         let mut parent_id: BTreeMap<String, String> = BTreeMap::new();
 
@@ -890,6 +972,12 @@ impl OverviewIndex {
                 .coverage
                 .files_with_diagnostics
                 .add(class_of(file));
+        }
+
+        // Every home figure is in place and no child has been added yet, so
+        // this is exactly what each group holds directly: its context.
+        for group in &mut groups {
+            group.context = ContextCounts::home(&group.counts);
         }
 
         // Subtree figures: children before parents, so each child's totals
