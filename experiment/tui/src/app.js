@@ -234,7 +234,7 @@ export default function App({ start }) {
           ...(share.mostly
             ? [[s(`${share.tests} of the ${share.total} parts are in test code, so the map shows tests. Cartograph reads TypeScript and Python; other languages are not on it.`, { c: R.GOLD })]]
             : []),
-          [s("Scroll or pinch to zoom, drag to move, hover or click a dot, / to find a part.", { d: true })],
+          [s("The parts stand in floors: screens, API, server code, tables. Drag to turn, scroll to zoom, click a dot to follow its links, / to find a part.", { d: true })],
         ]),
         [s("")],
         ...R.section(R.KHAKI, "ON THIS COMPUTER ONLY", [

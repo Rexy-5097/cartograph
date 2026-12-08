@@ -16,6 +16,12 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PAGE = path.join(here, "map.html");
+/** The page's scripts, each on one exact route: the shared map (it lives with the website) and three.js. */
+const SCRIPTS = new Map([
+  ["/map3d.js", path.join(here, "../../../docs/.vitepress/theme/map3d/map3d.js")],
+  ["/vendor/three.module.js", path.join(here, "../node_modules/three/build/three.module.js")],
+  ["/vendor/addons/controls/OrbitControls.js", path.join(here, "../node_modules/three/examples/jsm/controls/OrbitControls.js")],
+]);
 /** A fixed port so the address stays the same between sessions; another if it is taken. */
 const PORT = 7317;
 
@@ -97,8 +103,11 @@ export function serveMap(data) {
         res.writeHead(405, headers).end();
       } else if (url.pathname === "/") {
         // Read on each request, so a change to the page shows on reload.
-        res.writeHead(200, { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" });
+        res.writeHead(200, { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:" });
         res.end(readFileSync(PAGE));
+      } else if (SCRIPTS.has(url.pathname)) {
+        res.writeHead(200, { ...headers, "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(readFileSync(SCRIPTS.get(url.pathname)));
       } else if (url.pathname === "/map.json") {
         res.writeHead(200, { ...headers, "Content-Type": "application/json; charset=utf-8" });
         res.end(current);

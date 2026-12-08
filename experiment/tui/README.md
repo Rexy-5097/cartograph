@@ -30,7 +30,7 @@ Anything you type goes to the prompt, as in a terminal:
 | `t <name>` or `trace <name>` | a diagram of where a function leads (boxes and arrows, a pulse running along the links), then each step with its proof |
 | `b <name>` or `blast <name>` | everything that depends on something |
 | `g` or `gaps` | connections it saw but could not prove, by reason |
-| `m` or `map` | the whole project as a map in your browser, the website's real-project map for the folder you are in: zoom, drag, hover or click a dot, find a part, filter by group, show tests. Served from 127.0.0.1 only (`src/mapserver.js`), loading nothing from the internet; the address is shown in the output pane |
+| `m` or `map` | the whole project as a map in your browser, the website's real-project map for the folder you are in, in layers: one floor each for screens, API endpoints, server code and tables, so a request reads top to bottom. Drag to turn, scroll to zoom, click a dot to follow what it uses and what uses it (with Back), find a part, browse by folder, filter by group, show tests, or switch to Flat for the map seen from above. Served from 127.0.0.1 only (`src/mapserver.js`), loading nothing from the internet (the map code and three.js are served from this computer too); the address is shown in the output pane |
 | `m <name>` | the browser map opened on one part, its links lit and its neighbours named |
 | | Test code is hidden at first, unless hiding it would leave nothing to see (no links, or under a tenth of the parts): then it is shown, and the map says why. Cartograph's own repository is like this: its code is Rust, which the engine does not read, so what it maps there is its test fixtures |
 | `tmap [name]` | the same map drawn in the terminal, full screen, in Braille dots, for when there is no browser (over SSH, say) |
@@ -69,6 +69,6 @@ The screen is redrawn line by line, only where something changed, in synchronize
 
 - **Decided:** the package and command are `cartograph-tui`, which was free on npm on 2026-12-03 (`cartograph` and `cartograph-cli` belong to other packages; see `npm/README.md`). A name is reserved only once something is published under it.
 - **Open:** whether the interface ships inside the launcher package or as its own package.
-- **Open:** the browser map's page (`src/map.html`) is a plain-JavaScript copy of the website's `MapCanvas.vue`; going mainstream, the two should share one source.
+- **Shared:** the browser map and the website's real-project map are one module, `docs/.vitepress/theme/map3d/map3d.js`; `src/map.html` is a thin page around it, and the local server serves it (and three.js from `node_modules`) on exact routes.
 - **Open:** the map helper is a second binary only because the `cartograph` command has no way to print positions. Shipping the map means either a `cartograph map --json` command or the helper as part of the engine package.
 - **Open:** how prebuilt engines reach users. The launcher looks for `vendor/<target>/cartograph`; per-platform optional packages are the usual route.
