@@ -84,6 +84,9 @@ use crate::discovery::{MANIFEST_RULE, ManifestInventory};
 use crate::pipeline::{Analysis, ReadFile};
 use crate::test_path::{self, TEST_PATH_RULE, TestClass};
 
+/// The first screen (**experimental**, R-5): 13.1 §6 with rules A and C.
+pub mod initial_cut;
+
 /// The position of a group in [`OverviewIndex::groups`], which is sorted by
 /// id. Scoped to one analysis.
 pub type GroupIndex = usize;

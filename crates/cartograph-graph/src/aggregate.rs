@@ -286,6 +286,15 @@ impl Grouping {
         self.leaves.get(&node).copied()
     }
 
+    /// Every node with its leaf group and class, in no particular order.
+    /// Callers that need an order sort what they read (the overview layout
+    /// does).
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, usize, PathClass)> + '_ {
+        self.leaves
+            .iter()
+            .map(|(&node, &(leaf, class))| (node, leaf, class))
+    }
+
     /// Whether `group` is `ancestor` or lies beneath it.
     #[must_use]
     pub fn within(&self, group: usize, ancestor: usize) -> bool {

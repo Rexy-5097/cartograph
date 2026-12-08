@@ -32,6 +32,7 @@
 
 use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind};
 use cartograph_graph::ArchitectureGraph;
+use cartograph_graph::layout::overview::OverviewLayout;
 use cartograph_pipeline::overview::OverviewIndex;
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +148,10 @@ pub struct AnalysisSession {
     /// ADR-0025 proposed, R-3). Built while the full analysis was alive and
     /// kept instead of it; `None` unless the analysis opted in.
     overview: Option<OverviewIndex>,
+    /// The overview's geometry (**experimental**, R-5): computed from the
+    /// graph and the index on first use, then kept, so it is computed once
+    /// per analysis and no cut can move it (I6).
+    pub(crate) overview_layout: std::sync::OnceLock<OverviewLayout>,
 }
 
 impl AnalysisSession {
@@ -157,6 +162,7 @@ impl AnalysisSession {
             id,
             graph,
             overview: None,
+            overview_layout: std::sync::OnceLock::new(),
         }
     }
 
@@ -166,6 +172,8 @@ impl AnalysisSession {
     #[must_use]
     pub fn with_overview(mut self, overview: OverviewIndex) -> Self {
         self.overview = Some(overview);
+        // Geometry belongs to one tree: never keep it past a new one.
+        self.overview_layout = std::sync::OnceLock::new();
         self
     }
 

@@ -35,6 +35,10 @@ use cartograph_pipeline::test_path::TestClass;
 use serde::{Deserialize, Serialize};
 
 pub use cartograph_graph::aggregate::{PathClass, TestFilter};
+pub use cartograph_graph::layout::overview::{OverviewLayout, OverviewParams, Region, SymbolPoint};
+pub use cartograph_pipeline::overview::initial_cut::{
+    InitialCut, InitialCutParams, InitialCutStep, PROVISIONAL_BUDGET, PROVISIONAL_CHILD_THRESHOLD,
+};
 
 use crate::error::{DesktopError, DesktopErrorKind};
 use crate::evidence::{AnalysisId, AnalysisSession, EvidenceRecord, record};
@@ -763,6 +767,52 @@ impl AnalysisSession {
             limit,
             rows,
         })
+    }
+}
+
+impl AnalysisSession {
+    /// The overview's geometry (**experimental**, ADR-0025 proposed, R-5):
+    /// one region per group, by group index, and one point per node.
+    ///
+    /// Computed on first use from the graph and the retained tree, then kept
+    /// for the life of the session: once per analysis, and never with a cut,
+    /// so expanding or collapsing cannot move anything (I6).
+    ///
+    /// # Errors
+    ///
+    /// [`DesktopErrorKind::StaleSelection`] or [`DesktopErrorKind::NoOverview`]
+    /// as for a cut; [`DesktopErrorKind::Internal`] if the graph and the tree
+    /// disagree, which would be a defect.
+    pub fn overview_layout(&self, analysis: AnalysisId) -> Result<&OverviewLayout, DesktopError> {
+        let index = self.current_overview(analysis)?;
+        if let Some(layout) = self.overview_layout.get() {
+            return Ok(layout);
+        }
+        let grouping = grouping(index)?;
+        let keys: Vec<String> = index.groups.iter().map(|g| g.id.clone()).collect();
+        let layout = cartograph_graph::layout::overview::overview(
+            self.graph(),
+            &grouping,
+            &keys,
+            &OverviewParams::default(),
+        )
+        .map_err(|e| DesktopError::internal(format!("The overview layout failed: {e}.")))?;
+        Ok(self.overview_layout.get_or_init(|| layout))
+    }
+
+    /// The first screen under K and N (**experimental**, R-5): 13.1 §6 with
+    /// rules A and C. Its `expanded` list is a valid cut for
+    /// [`AnalysisSession::overview_cut`].
+    ///
+    /// # Errors
+    ///
+    /// [`DesktopErrorKind::StaleSelection`] or [`DesktopErrorKind::NoOverview`].
+    pub fn overview_initial_cut(
+        &self,
+        analysis: AnalysisId,
+        params: InitialCutParams,
+    ) -> Result<InitialCut, DesktopError> {
+        Ok(self.current_overview(analysis)?.initial_cut(params))
     }
 }
 
