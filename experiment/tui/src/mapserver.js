@@ -98,16 +98,36 @@ export function serveMap(data) {
   return new Promise((resolve, reject) => {
     server = http.createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+      const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" };
+      // Only this server's own address may ask (ADR-0024): a page elsewhere that points its name at
+      // 127.0.0.1 (DNS rebinding) is refused, so it cannot read the map's file paths and names.
+      const port = server.address().port;
+      if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(req.headers.host ?? "")) {
+        res.writeHead(421, headers).end();
+        return;
+      }
+      /** A file from disk, or a short error page if it is missing (never a crash of the interface). */
+      const send = (file, type, extra = {}) => {
+        let body;
+        try {
+          body = readFileSync(file);
+        } catch {
+          res.writeHead(500, { ...headers, "Content-Type": "text/plain; charset=utf-8" });
+          res.end("The map's files are missing. Run npm install in experiment/tui, and keep the docs folder beside it.");
+          return;
+        }
+        res.writeHead(200, { ...headers, "Content-Type": type, ...extra });
+        res.end(body);
+      };
       if (req.method !== "GET") {
         res.writeHead(405, headers).end();
       } else if (url.pathname === "/") {
         // Read on each request, so a change to the page shows on reload.
-        res.writeHead(200, { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:" });
-        res.end(readFileSync(PAGE));
+        send(PAGE, "text/html; charset=utf-8", {
+          "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'",
+        });
       } else if (SCRIPTS.has(url.pathname)) {
-        res.writeHead(200, { ...headers, "Content-Type": "text/javascript; charset=utf-8" });
-        res.end(readFileSync(SCRIPTS.get(url.pathname)));
+        send(SCRIPTS.get(url.pathname), "text/javascript; charset=utf-8");
       } else if (url.pathname === "/map.json") {
         res.writeHead(200, { ...headers, "Content-Type": "application/json; charset=utf-8" });
         res.end(current);

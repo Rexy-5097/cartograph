@@ -73,7 +73,7 @@ const CSS = `
 .m3-help kbd{font:500 11px var(--m3-mono);padding:0 4px;border:1px solid rgba(237,223,238,.25);border-radius:3px;color:#eddfee}
 .m3-side{display:flex;flex-direction:column;gap:14px;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px;
   border-left:1px solid rgba(237,223,238,.1);background:#1b1b1b}
-.m3-h{margin:0 0 6px;font:500 10.5px var(--m3-mono);letter-spacing:.08em;text-transform:uppercase;color:rgba(237,223,238,.5)}
+.m3-h{margin:0 0 6px;font:500 10.5px var(--m3-mono);letter-spacing:.08em;text-transform:uppercase;color:rgba(237,223,238,.66)}
 .m3-search{position:relative}
 .m3-search input{width:100%;padding:8px 10px;border:1px solid rgba(237,223,238,.25);border-radius:8px;background:#222;color:#eddfee;
   font:13px var(--m3-mono);outline:none}
@@ -84,23 +84,25 @@ const CSS = `
   font:12.5px var(--m3-mono);text-align:left;cursor:pointer;min-width:0}
 .m3-row:hover,.m3-row.is-active{background:rgba(205,141,189,.14)}
 .m3-row .m3-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.m3-row em{font-style:normal;color:rgba(237,223,238,.45);font-size:11px;white-space:nowrap}
+.m3-row em{font-style:normal;color:rgba(237,223,238,.64);font-size:11px;white-space:nowrap}
 .m3-dot{flex:none;width:9px;height:9px;border-radius:50%}
 .m3-figure{margin:0;color:rgba(237,223,238,.7)}
 .m3-figure b{color:#eddfee;font:500 20px/1 var(--m3-sans,"Geist Variable",system-ui,sans-serif);letter-spacing:-.02em}
 .m3-legend{display:grid;gap:1px}
-.m3-legend .m3-row.is-off{opacity:.38}
+.m3-legend .m3-row.is-off{opacity:.62}
+.m3-legend .m3-row.is-off .m3-name{text-decoration:line-through}
+.m3-legend .m3-row.is-off .m3-dot{background:transparent!important;box-shadow:inset 0 0 0 1.5px rgba(237,223,238,.6)}
 .m3-kinds{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:rgba(237,223,238,.7)}
 .m3-kinds span{display:inline-flex;align-items:center;gap:6px}
 .m3-kinds i{display:inline-block;width:14px;height:2px;border-radius:1px}
 .m3-check{display:flex;align-items:center;gap:8px;font-size:13px;color:rgba(237,223,238,.85);cursor:pointer}
 .m3-check input{accent-color:#cd8dbd}
-.m3-check em{font:500 11px var(--m3-mono);font-style:normal;color:rgba(237,223,238,.45)}
+.m3-check em{font:500 11px var(--m3-mono);font-style:normal;color:rgba(237,223,238,.64)}
 .m3-card{display:grid;gap:8px;padding:11px;border:1px solid rgba(205,141,189,.45);border-radius:10px;background:#222}
 .m3-card[hidden]{display:none}
 .m3-card-top{display:flex;align-items:flex-start;gap:8px}
 .m3-card-top b{flex:1;min-width:0;font:500 15px var(--m3-mono);overflow-wrap:anywhere}
-.m3-card small{display:block;color:rgba(237,223,238,.55);font-size:12px;overflow-wrap:anywhere}
+.m3-card small{display:block;color:rgba(237,223,238,.66);font-size:12px;overflow-wrap:anywhere}
 .m3-card .m3-h{margin:4px 0 2px}
 .m3-list{display:grid;gap:1px;max-height:220px;overflow-y:auto}
 .m3-note{margin:0;padding:9px 11px;border:1px solid rgba(242,220,125,.35);border-radius:8px;background:rgba(242,220,125,.06);
@@ -115,10 +117,12 @@ const CSS = `
 .m3-tree details[open]>summary::before{transform:rotate(90deg)}
 .m3-tree summary:hover{background:rgba(237,223,238,.06)}
 .m3-tree summary .m3-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.m3-tree summary em{font-style:normal;font-size:11px;color:rgba(237,223,238,.4)}
+.m3-tree summary em{font-style:normal;font-size:11px;color:rgba(237,223,238,.64)}
 .m3-tree .m3-row{margin-left:14px;width:calc(100% - 14px)}
 .m3-empty{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;color:rgba(237,223,238,.65)}
-:is(.m3 button,.m3 summary,.m3 input):focus-visible{outline:2px solid #cd8dbd;outline-offset:2px}
+:is(.m3 button,.m3 summary,.m3 input,.m3 b[tabindex]):focus-visible{outline:2px solid #cd8dbd;outline-offset:2px}
+.m3-stage canvas:focus-visible{outline:2px solid #cd8dbd;outline-offset:-2px}
+.m3-sr{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (max-width:760px){
   .m3{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(360px,62vh) auto;height:auto}
   .m3-side{border-left:0;border-top:1px solid rgba(237,223,238,.1);max-height:none}
@@ -145,20 +149,21 @@ function fit(nodes, visible) {
   const dist = shown.map((i) => ({ i, r: Math.hypot(nodes[i][0] - mx, nodes[i][1] - my) })).sort((a, b) => a.r - b.r)
   const rank = new Map()
   dist.forEach(({ i }, j) => rank.set(i, Math.sqrt((j + 0.5) / Math.max(1, dist.length))))
+  // Parts on one floor that share a position are counted here and fanned out in `separate`.
   const shared = new Map()
   const out = nodes.map((n, i) => {
-    if (!visible[i]) return { x: 0, z: 0 }
+    if (!visible[i]) return { x: 0, z: 0, dup: 0 }
     const dx = n[0] - mx
     const dy = n[1] - my
     const r = Math.hypot(dx, dy)
-    const key = `${n[0].toFixed(3)},${n[1].toFixed(3)}`
+    const key = `${floorOf(n[2])}:${n[0].toFixed(3)},${n[1].toFixed(3)}`
     const dup = shared.get(key) ?? 0
     shared.set(key, dup + 1)
-    // Parts that share a position are fanned out (in scene units, below) so none hides another.
-    const dupOf = dup
     const rr = rank.get(i) ?? 0
-    return { x: (r ? dx / r : 0) * rr, z: (r ? dy / r : 0) * rr, dup: dupOf }
+    return { x: (r ? dx / r : 0) * rr, z: (r ? dy / r : 0) * rr, dup }
   })
+  // Nothing shown (every group hidden): nothing to spread.
+  if (!shown.length) return out.map(() => ({ x: 0, z: 0, dup: 0 }))
   let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
   for (const i of shown) {
     x0 = Math.min(x0, out[i].x); x1 = Math.max(x1, out[i].x)
@@ -167,11 +172,7 @@ function fit(nodes, visible) {
   const s = (2 * SPAN * 0.92) / Math.max(1e-6, x1 - x0, z1 - z0)
   const cx = (x0 + x1) / 2
   const cz = (z0 + z1) / 2
-  return out.map((p) => {
-    const fan = (p.dup ?? 0) * 2.39996
-    const spread = p.dup ? 2.6 * Math.sqrt(p.dup) : 0
-    return { x: (p.x - cx) * s + Math.cos(fan) * spread, z: (p.z - cz) * s + Math.sin(fan) * spread }
-  })
+  return out.map((p) => ({ x: (p.x - cx) * s, z: (p.z - cz) * s, dup: p.dup }))
 }
 
 /** The folder a file belongs to for the explorer: two levels below the folder all files share. */
@@ -192,8 +193,8 @@ function areaNamer(files) {
 }
 
 /**
- * Builds the map inside `host`. Returns `{ find, destroy }`.
- * options: `{ focus?: string, note?: string }`.
+ * Builds the map inside `host`. Returns `{ find, setMotion, destroy }`.
+ * options: `{ focus?: string, note?: string, still?: boolean, scrollZoom?: 'always' | 'click' }`.
  */
 export function createMap3D(host, data, options = {}) {
   if (!document.getElementById('m3-style')) {
@@ -203,6 +204,10 @@ export function createMap3D(host, data, options = {}) {
     document.head.append(style)
   }
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
+  let still = !!options.still // no travelling packets (the page's Pause motion); setMotion changes it
+  let userPaused = false // the map's own pause button
+  // On a page that scrolls (the home page), the wheel zooms only once you have clicked into the map, and only while the pointer stays on it.
+  const clickToZoom = options.scrollZoom === 'click'
   const N = data.nodes.length
   const filePath = (i) => (data.nodes[i][6] || '').replace(/:\d+$/, '')
   const isTest = (i) => data.nodes[i][3] === 1 || TEST.test(filePath(i))
@@ -230,7 +235,18 @@ export function createMap3D(host, data, options = {}) {
   renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2))
   const canvas = renderer.domElement
   canvas.setAttribute('role', 'img')
+  // Focusable, so the shortcuts work once you click or tab into the map (and only then).
+  canvas.tabIndex = 0
   stage.append(canvas)
+  /** Timers to clear on destroy. */
+  const timers = new Set()
+  const later = (fn, ms) => {
+    const t = setTimeout(() => {
+      timers.delete(t)
+      fn()
+    }, ms)
+    timers.add(t)
+  }
   const labelsLayer = el('div', 'm3-labels')
   const tip = el('div', 'm3-tip')
   tip.hidden = true
@@ -239,7 +255,7 @@ export function createMap3D(host, data, options = {}) {
   tools.setAttribute('aria-label', 'View')
   const help = el('div', 'm3-help')
   help.innerHTML =
-    '<b>Getting around.</b> Drag to turn · right-drag or <kbd>Shift</kbd>+drag to move · scroll or pinch to zoom · click a dot to go to it · ' +
+    '<b>Getting around.</b> Drag to turn · right-drag or <kbd>Shift</kbd>+drag to move · ' + (clickToZoom ? 'click the map, then scroll to zoom' : 'scroll or pinch to zoom') + ' · click a dot to go to it · ' +
     '<kbd>/</kbd> search · <kbd>F</kbd> fit · <kbd>T</kbd> stacked or flat · <kbd>Backspace</kbd> back · <kbd>Esc</kbd> clear.'
   help.hidden = true
   stage.append(labelsLayer, tip, tools, help)
@@ -264,7 +280,10 @@ export function createMap3D(host, data, options = {}) {
   controls.minDistance = 12
   controls.maxDistance = 420
   controls.maxPolarAngle = Math.PI * 0.495
-  controls.keys = { LEFT: 'ArrowLeft', UP: 'ArrowUp', RIGHT: 'ArrowRight', BOTTOM: 'ArrowDown' }
+  controls.enableZoom = !clickToZoom
+  // In click mode a finger dragging up or down scrolls the page until the map is tapped.
+  // (Set after the controls, which make it 'none' when they attach.)
+  if (clickToZoom) canvas.style.touchAction = 'pan-y'
   scene.add(new THREE.AmbientLight(0xffffff, 1.9))
   // The light travels with the camera, so every dot is lit from where you stand.
   const sun = new THREE.DirectionalLight(0xffffff, 1.3)
@@ -309,6 +328,7 @@ export function createMap3D(host, data, options = {}) {
   const nodeMat = new THREE.MeshLambertMaterial({ vertexColors: false })
   const nodes = new THREE.InstancedMesh(sphere, nodeMat, Math.max(1, N))
   nodes.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+  nodes.count = N // no phantom dot when there is nothing to draw
   scene.add(nodes)
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(1, 0.08, 8, 40),
@@ -318,12 +338,20 @@ export function createMap3D(host, data, options = {}) {
   scene.add(ring)
 
   // Links: a faint layer for all, a bright layer for the chosen part's.
+  // Each layer's buffers are made once, big enough for every link, and drawn up to the count in use.
+  const linkGeometry = () => {
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(Math.max(1, data.edges.length) * 6), 3).setUsage(THREE.DynamicDrawUsage))
+    g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(Math.max(1, data.edges.length) * 6), 3).setUsage(THREE.DynamicDrawUsage))
+    g.setDrawRange(0, 0)
+    return g
+  }
   const edgeBase = new THREE.LineSegments(
-    new THREE.BufferGeometry(),
+    linkGeometry(),
     new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.32, depthWrite: false }),
   )
   const edgeLit = new THREE.LineSegments(
-    new THREE.BufferGeometry(),
+    linkGeometry(),
     new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false }),
   )
   scene.add(edgeBase, edgeLit)
@@ -372,13 +400,22 @@ export function createMap3D(host, data, options = {}) {
 
   /**
    * Nudges dots on the same floor apart until none covers another. The layout
-   * often puts a class and the functions that use it almost on one spot; this
-   * moves each dot at most MAX_NUDGE units from its fitted place, so the map
-   * keeps the layout's shape (ADR-0015) and every part can still be seen and picked.
+   * often puts a class and the functions that use it almost on one spot, and
+   * some parts share one exactly. Those are first fanned out (at most 2
+   * units), then all are pushed apart; no dot ends more than MAX_NUDGE units
+   * from its fitted place, so the map keeps the layout's shape (ADR-0015) and
+   * every part can still be seen and picked.
    */
   function separate(p) {
     const MAX_NUDGE = 4
-    const home = p.map((q) => ({ ...q }))
+    const home = p.map((q) => ({ x: q.x, z: q.z }))
+    p.forEach((q) => {
+      if (!q.dup) return
+      const fan = q.dup * 2.39996
+      const spread = Math.min(2, 0.7 * Math.sqrt(q.dup))
+      q.x += Math.cos(fan) * spread
+      q.z += Math.sin(fan) * spread
+    })
     const byFloor = [[], [], [], []]
     for (let i = 0; i < N; i++) if (visible[i]) byFloor[floorOf(data.nodes[i][2])].push(i)
     const cell = 6
@@ -477,33 +514,31 @@ export function createMap3D(host, data, options = {}) {
   }
 
   const ca = new THREE.Color()
-  function edgeArrays(list, dim) {
-    const p = new Float32Array(list.length * 6)
-    const c = new Float32Array(list.length * 6)
-    const a = new THREE.Vector3()
-    const b = new THREE.Vector3()
+  const ea = new THREE.Vector3()
+  const eb = new THREE.Vector3()
+  /** Writes `list` into a layer's buffers in place (no new GPU buffers) and draws that many. */
+  function fillLinks(line, list) {
+    const P = line.geometry.attributes.position
+    const C = line.geometry.attributes.color
     list.forEach((e, k) => {
       const [s, t, kind] = data.edges[e]
-      world(s, a)
-      world(t, b)
-      p.set([a.x, a.y, a.z, b.x, b.y, b.z], k * 6)
-      ca.set(EDGE_COLOR[kind] ?? EDGE_COLOR[3]).multiplyScalar(dim)
-      c.set([ca.r, ca.g, ca.b, ca.r, ca.g, ca.b], k * 6)
+      world(s, ea)
+      world(t, eb)
+      P.array.set([ea.x, ea.y, ea.z, eb.x, eb.y, eb.z], k * 6)
+      ca.set(EDGE_COLOR[kind] ?? EDGE_COLOR[3])
+      C.array.set([ca.r, ca.g, ca.b, ca.r, ca.g, ca.b], k * 6)
     })
-    return [p, c]
+    P.needsUpdate = true
+    C.needsUpdate = true
+    line.geometry.setDrawRange(0, list.length * 2)
+    line.geometry.computeBoundingSphere()
   }
   function edges() {
     const focus = state.focus
     const lit = focus >= 0 ? visibleEdges.filter((e) => data.edges[e][0] === focus || data.edges[e][1] === focus) : []
-    const [bp, bc] = edgeArrays(visibleEdges, 1)
-    edgeBase.geometry.setAttribute('position', new THREE.BufferAttribute(bp, 3))
-    edgeBase.geometry.setAttribute('color', new THREE.BufferAttribute(bc, 3))
-    edgeBase.geometry.computeBoundingSphere()
+    fillLinks(edgeBase, visibleEdges)
     edgeBase.material.opacity = focus >= 0 ? 0.05 : 0.3
-    const [lp, lc] = edgeArrays(lit, 1)
-    edgeLit.geometry.setAttribute('position', new THREE.BufferAttribute(lp, 3))
-    edgeLit.geometry.setAttribute('color', new THREE.BufferAttribute(lc, 3))
-    edgeLit.geometry.computeBoundingSphere()
+    fillLinks(edgeLit, lit)
   }
 
   const dimColor = new THREE.Color('#3d3a41')
@@ -519,10 +554,11 @@ export function createMap3D(host, data, options = {}) {
     }
     if (nodes.instanceColor) nodes.instanceColor.needsUpdate = true
     ring.visible = focus >= 0
+    // Only a new choice changes sizes and links; hovering changes colours alone.
     if (placedFor !== focus) {
       placedFor = focus
       place()
-    } else edges()
+    }
     if (focus >= 0) {
       world(focus, ring.position)
       const r = radius(focus) + 0.9
@@ -636,6 +672,11 @@ export function createMap3D(host, data, options = {}) {
   canvas.addEventListener('pointerdown', (e) => {
     down = { x: e.clientX, y: e.clientY }
     help.hidden = true
+    canvas.focus({ preventScroll: true })
+    if (clickToZoom) {
+      controls.enableZoom = true
+      canvas.style.touchAction = 'none'
+    }
   })
   canvas.addEventListener('pointermove', (e) => {
     if (e.buttons) return
@@ -648,6 +689,7 @@ export function createMap3D(host, data, options = {}) {
     showTip(i, e.clientX, e.clientY)
   })
   canvas.addEventListener('pointerleave', () => {
+    if (clickToZoom) controls.enableZoom = false
     state.hover = -1
     tip.hidden = true
     stage.classList.remove('is-over')
@@ -698,6 +740,8 @@ export function createMap3D(host, data, options = {}) {
     paint()
     if (i >= 0 && fly) flyTo(i)
     details()
+    announcer.textContent =
+      i < 0 ? 'No part chosen.' : `${data.nodes[i][4]}: uses ${outLinks[i].length}, used by ${inLinks[i].length}.`
   }
   function back() {
     const i = state.history.pop()
@@ -841,7 +885,7 @@ export function createMap3D(host, data, options = {}) {
     const live = state.focus >= 0 ? visibleEdges.filter((e) => data.edges[e][0] === state.focus || data.edges[e][1] === state.focus) : visibleEdges
     const P = packetGeo.attributes.position.array
     const C = packetGeo.attributes.color.array
-    if (!reduced && live.length) {
+    if (!reduced && !still && !userPaused && live.length) {
       const want = Math.min(MAX_PACKETS, Math.max(6, Math.round(live.length / 8)))
       while (packets.length < want) packets.push({ e: live[(Math.random() * live.length) | 0], t: 0, speed: 0.3 + Math.random() * 0.4 })
       packets = packets.filter((p) => (p.t += dt * p.speed) < 1 && live.includes(p.e))
@@ -858,7 +902,7 @@ export function createMap3D(host, data, options = {}) {
       })
       moving = true
     }
-    packetGeo.setDrawRange(0, reduced ? 0 : packets.length)
+    packetGeo.setDrawRange(0, reduced || still || userPaused ? 0 : packets.length)
     packetGeo.attributes.position.needsUpdate = true
     packetGeo.attributes.color.needsUpdate = true
     if (state.focus >= 0) ring.lookAt(camera.position)
@@ -885,6 +929,11 @@ export function createMap3D(host, data, options = {}) {
   ro.observe(stage)
   const io = new IntersectionObserver(([entry]) => {
     onScreen = entry?.isIntersecting ?? true
+    // Scrolled away: the next visit starts in page-scrolling mode again.
+    if (!onScreen && clickToZoom) {
+      controls.enableZoom = false
+      canvas.style.touchAction = 'pan-y'
+    }
     wake()
   })
   io.observe(stage)
@@ -901,14 +950,16 @@ export function createMap3D(host, data, options = {}) {
   input.spellcheck = false
   const hits = el('ul', 'm3-hits')
   hits.hidden = true
-  hits.setAttribute('role', 'listbox')
   search.append(el('p', 'm3-h', 'Find a part'), input, hits)
 
   const note = el('p', 'm3-note')
   note.hidden = true
   const card = el('section', 'm3-card')
   card.hidden = true
-  card.setAttribute('aria-live', 'polite')
+  // A short announcement of each choice, not the whole card (its lists can run to hundreds of rows).
+  const announcer = el('p', 'm3-sr')
+  announcer.setAttribute('aria-live', 'polite')
+  root.append(announcer)
   const figure = el('p', 'm3-figure')
   const legendBox = el('div')
   const legend = el('div', 'm3-legend')
@@ -1009,13 +1060,16 @@ export function createMap3D(host, data, options = {}) {
 
   function details() {
     const i = state.focus
+    const hadFocus = card.contains(document.activeElement)
     if (i < 0) {
       card.hidden = true
+      if (hadFocus) input.focus()
       return
     }
     const n = data.nodes[i]
     const top = el('div', 'm3-card-top')
     const name = el('b', '', n[4])
+    name.tabIndex = -1
     const close = el('button', 'm3-btn', '×')
     close.type = 'button'
     close.setAttribute('aria-label', 'Clear the chosen part')
@@ -1054,12 +1108,15 @@ export function createMap3D(host, data, options = {}) {
     parts.push(nav)
     card.replaceChildren(...parts)
     card.hidden = false
+    // The button you pressed was replaced: keep your place by moving focus to the new part's name.
+    if (hadFocus) name.focus({ preventScroll: true })
   }
 
   function panel() {
     const shownN = visible.filter(Boolean).length
     figure.replaceChildren(el('b', '', fmt(shownN)), document.createTextNode(' parts and '), el('b', '', fmt(visibleEdges.length)), document.createTextNode(' proven links shown'))
     canvas.setAttribute('aria-label', `Cartograph's map of ${data.repository} in layers: ${fmt(shownN)} parts and ${fmt(visibleEdges.length)} proven links shown.`)
+    const focusedGroup = [...legend.children].indexOf(document.activeElement)
     legend.replaceChildren(
       ...data.groups.map((g, k) => {
         const count = data.nodes.filter((n, i) => n[2] === k && (state.tests || !isTest(i))).length
@@ -1077,6 +1134,7 @@ export function createMap3D(host, data, options = {}) {
         return b
       }),
     )
+    if (focusedGroup >= 0) legend.children[focusedGroup]?.focus({ preventScroll: true })
     testsBox.checked = state.tests
     testsCount.textContent = fmt(data.nodes.filter((_, i) => isTest(i)).length)
     areas = areaCentres()
@@ -1137,7 +1195,18 @@ export function createMap3D(host, data, options = {}) {
   tool('−', 'Zoom out', () => zoomBy(1 / 0.7))
   const helpBtn = tool('?', 'How to get around', () => {
     help.hidden = !help.hidden
+    helpBtn.setAttribute('aria-expanded', String(!help.hidden))
   })
+  // WCAG 2.2.2: the travelling packets can be paused here, as well as by the page (setMotion).
+  const pauseBtn = tool('❚❚', 'Pause the moving dots', () => {
+    userPaused = !userPaused
+    pauseBtn.setAttribute('aria-pressed', String(userPaused))
+    pauseBtn.textContent = userPaused ? '▶' : '❚❚'
+    if (userPaused) packets = []
+    wake()
+  })
+  pauseBtn.setAttribute('aria-pressed', 'false')
+  pauseBtn.hidden = reduced
   helpBtn.setAttribute('aria-expanded', 'false')
   stackBtn.setAttribute('aria-pressed', 'true')
   flatBtn.setAttribute('aria-pressed', 'false')
@@ -1145,9 +1214,12 @@ export function createMap3D(host, data, options = {}) {
     const sph = currentAngles()
     cameraTo(controls.target.clone(), Math.min(controls.maxDistance, Math.max(controls.minDistance, sph.radius * f)), sph.phi, sph.theta, 350)
   }
+  // Shortcuts act only while focus is in the map (WCAG 2.1.4), never with Ctrl, Alt or Cmd, and never while typing.
   const onKey = (e) => {
-    if (e.target instanceof HTMLInputElement || !root.isConnected) return
-    if (!root.matches(':hover') && !root.contains(document.activeElement)) return
+    if (!root.isConnected || !root.contains(document.activeElement)) return
+    if (e.ctrlKey || e.metaKey || e.altKey) return
+    const t = e.target
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t?.isContentEditable) return
     if (e.key === '/') {
       e.preventDefault()
       input.focus()
@@ -1175,13 +1247,13 @@ export function createMap3D(host, data, options = {}) {
     cameraTo(new THREE.Vector3(), v.dist, v.polar, v.azimuth, 0)
   } else {
     cameraTo(new THREE.Vector3(), 150, 0.001, 0, 0)
-    setTimeout(() => {
+    later(() => {
       gapTween = { from: 0, to: GAP, start: performance.now(), ms: 1400 }
       cameraTo(new THREE.Vector3(), v.dist, v.polar, v.azimuth, 1400)
     }, 450)
   }
   help.hidden = false
-  setTimeout(() => (help.hidden = true), 9000)
+  later(() => (help.hidden = true), 9000)
 
   function find(name) {
     const qy = name.trim().toLowerCase()
@@ -1191,21 +1263,40 @@ export function createMap3D(host, data, options = {}) {
     if (i < 0) return false
     input.value = data.nodes[i][4]
     // Wait for the unfold, then go.
-    setTimeout(() => choose(i), reduced ? 0 : 1900)
+    later(() => choose(i), reduced ? 0 : 1900)
     return true
   }
   if (options.focus) find(options.focus)
 
   return {
     find,
+    /** Stops or restarts the travelling packets (the page's Pause motion). */
+    setMotion(on) {
+      still = !on
+      if (still) packets = []
+      wake()
+    },
     destroy() {
       cancelAnimationFrame(frame)
+      for (const t of timers) clearTimeout(t)
+      timers.clear()
       ro.disconnect()
       io.disconnect()
       document.removeEventListener('visibilitychange', onVisibility)
       removeEventListener('keydown', onKey)
       controls.dispose()
+      // Free what the GPU holds, then the context itself, so reopening the map does not pile up contexts.
+      scene.traverse((o) => {
+        o.geometry?.dispose()
+        const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : []
+        mats.forEach((m) => {
+          m.map?.dispose()
+          m.dispose()
+        })
+      })
+      dotTex.dispose()
       renderer.dispose()
+      renderer.forceContextLoss()
       host.replaceChildren()
     },
   }

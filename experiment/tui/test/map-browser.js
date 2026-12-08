@@ -22,6 +22,13 @@ for (const p of ["/map3d.js", "/vendor/three.module.js", "/vendor/addons/control
   const r = await fetch(`${url}${p}`);
   console.log(`${p} ${r.status} ${r.headers.get("content-type") ?? ""} ${r.ok ? `${(await r.text()).length} bytes` : ""}`);
 }
+// A request naming another host (DNS rebinding) is refused.
+const http = await import("node:http");
+const port = new URL(url).port;
+const foreign = await new Promise((done) =>
+  http.get({ host: "127.0.0.1", port, path: "/map.json", headers: { Host: `evil.example:${port}` } }, (r) => done(r.statusCode)),
+);
+console.log(`foreign Host ${foreign}`);
 await type("m NoSuchPart"); app.stdin.write("\r"); await wait(300);
 console.log(pane().split("\n").slice(0, 3).join("\n"));
 app.unmount(); process.exit(0);
