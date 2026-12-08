@@ -25,13 +25,12 @@ use std::collections::BTreeSet;
 use cartograph_graph::blast::{blast_radius, is_dependency};
 use cartograph_pipeline::pipeline::{self, Options};
 
-/// Analyses the corpus named by `CARTOGRAPH_BLAST_REPO`, if it is set.
-fn corpus() -> Option<pipeline::Analysis> {
-    let path = std::env::var("CARTOGRAPH_BLAST_REPO").ok()?;
-    Some(
-        pipeline::run(std::path::Path::new(&path), Options { quiet: true })
-            .expect("the corpus analyses"),
-    )
+/// Analyses the corpus named by `CARTOGRAPH_BLAST_REPO`, failing the test if
+/// it is not set.
+fn corpus() -> pipeline::Analysis {
+    let path = cartograph_testkit::required_env("CARTOGRAPH_BLAST_REPO");
+    pipeline::run(std::path::Path::new(&path), Options { quiet: true })
+        .expect("the corpus analyses")
 }
 
 /// The blast radius of every node, checked against the invariants that must
@@ -42,9 +41,7 @@ fn corpus() -> Option<pipeline::Analysis> {
 #[test]
 #[ignore = "needs CARTOGRAPH_BLAST_REPO; the pinned corpora are not vendored"]
 fn every_blast_radius_on_a_real_repository_is_well_formed() {
-    let Some(analysis) = corpus() else {
-        return;
-    };
+    let analysis = corpus();
     let graph = &analysis.graph;
     assert!(
         graph.node_count() > 0,
@@ -116,12 +113,8 @@ fn every_blast_radius_on_a_real_repository_is_well_formed() {
 #[test]
 #[ignore = "needs CARTOGRAPH_BLAST_REPO; the pinned corpora are not vendored"]
 fn a_real_blast_radius_is_deterministic_across_analyses() {
-    let Some(first) = corpus() else {
-        return;
-    };
-    let Some(second) = corpus() else {
-        return;
-    };
+    let first = corpus();
+    let second = corpus();
 
     // The node with the largest fan-in, which is the most interesting target
     // and the one most likely to expose an ordering dependency.
@@ -178,9 +171,7 @@ fn a_real_blast_radius_is_deterministic_across_analyses() {
 #[test]
 #[ignore = "needs CARTOGRAPH_BLAST_REPO; measures rather than asserts"]
 fn report_the_largest_blast_radii() {
-    let Some(analysis) = corpus() else {
-        return;
-    };
+    let analysis = corpus();
     let graph = &analysis.graph;
 
     // Extension via `Path`, so the comparison is the one the platform makes
