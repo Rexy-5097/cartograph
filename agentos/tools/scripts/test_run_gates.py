@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Tests for QG-005 in run_gates.py. Standard library `unittest`; run directly.
+"""Tests for run_gates.py. Standard library `unittest`; run directly.
 
-Each case builds a throwaway git repository, points the gate at it, and reads
-what the gate reported. Credential-shaped strings are assembled at runtime and
-never written here as literals: QG-005 scans this file too, and a
-credential-shaped literal in a test is still one in the history.
+Each case builds a throwaway directory, usually a git repository, points the
+gates at it, and reads what they reported. Credential-shaped strings are
+assembled at runtime and never written here as literals: QG-005 scans this
+file too, and a credential-shaped literal in a test is still one in the
+history.
 """
 
 from __future__ import annotations
@@ -146,6 +147,65 @@ class Qg005(unittest.TestCase):
     def test_an_untracked_file_is_not_scanned(self):
         self.write("scratch/local.ts", f'const key = "{groq_key()}";\n')
         self.assertEqual(self.problems(), [])
+
+    def test_a_checkout_with_nothing_tracked_passes(self):
+        # git listed the files and there are none: nothing to report, and no
+        # reason to refuse.
+        self.assertEqual(self.problems(), [])
+
+
+class WhereGitCannotListFiles(unittest.TestCase):
+    """QG-001, QG-005 and QG-006 read the file list from `git ls-files`.
+
+    Outside a checkout git exits non-zero with nothing on stdout. Read as an
+    empty list, that let all three pass having checked nothing, over a tree
+    holding a credential and a prohibited dependency (onboarding finding
+    C-07, reproduced on a `git archive` export of this repository).
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="no-git-")
+        # Stop git from finding a repository above the temporary directory.
+        self.saved_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+        os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(self.dir)
+        self.saved_root = G.ROOT
+        G.ROOT = self.dir
+        os.makedirs(os.path.join(self.dir, "desktop"))
+        with open(os.path.join(self.dir, "desktop", "client.ts"), "w", encoding="utf-8") as fh:
+            fh.write(f'const key = "{groq_key()}";\n')
+        os.makedirs(os.path.join(self.dir, "crates", "x"))
+        with open(os.path.join(self.dir, "crates", "x", "Cargo.toml"), "w", encoding="utf-8") as fh:
+            fh.write('[package]\nname = "x"\n\n[dependencies]\nredis = "0.1"\n')
+
+    def tearDown(self):
+        G.ROOT = self.saved_root
+        if self.saved_ceiling is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = self.saved_ceiling
+        remove_tree(self.dir)
+
+    def run_gate(self, gate):
+        with redirect_stdout(io.StringIO()):
+            gate()
+        return G.RESULTS.pop()
+
+    def test_this_directory_is_not_a_checkout(self):
+        listed = subprocess.run(["git", "ls-files"], cwd=self.dir, capture_output=True)
+        self.assertNotEqual(listed.returncode, 0)
+
+    def test_each_gate_that_lists_files_through_git_fails(self):
+        for gate, gate_id in [(G.qg001, "QG-001"), (G.qg005, "QG-005"), (G.qg006, "QG-006")]:
+            with self.subTest(gate=gate_id):
+                reported_id, _, problems = self.run_gate(gate)
+                self.assertEqual(reported_id, gate_id)
+                self.assertTrue(any("git ls-files" in p for p in problems), problems)
+
+    def test_the_failure_says_what_to_do(self):
+        _, _, problems = self.run_gate(G.qg005)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("exited", problems[0])
+        self.assertIn("run the gates from a git checkout", problems[0])
 
 
 if __name__ == "__main__":

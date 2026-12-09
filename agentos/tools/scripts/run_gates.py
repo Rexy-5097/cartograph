@@ -72,8 +72,20 @@ def source_files(root, suffix):
 
 
 def tracked_files():
-    out = run(["git", "ls-files"]).stdout
-    return [line for line in out.splitlines() if line]
+    """The git-tracked files, repository-relative.
+
+    Raises when git cannot list them, so the gate that asked fails. Outside a
+    checkout git exits non-zero with nothing on stdout, and reading that as an
+    empty list let QG-001, QG-005 and QG-006 pass having checked nothing.
+    """
+    r = run(["git", "ls-files"])
+    if r.returncode != 0:
+        detail = (r.stderr.strip().splitlines() or ["no message"])[0]
+        raise RuntimeError(
+            f"`git ls-files` exited {r.returncode} ({detail}); "
+            "run the gates from a git checkout"
+        )
+    return [line for line in r.stdout.splitlines() if line]
 
 
 @gate("QG-001", "Repository integrity")

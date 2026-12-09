@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — three gates passed outside a git checkout having checked nothing
+
+QG-001, QG-005 and QG-006 take their file list from `git ls-files` and
+ignored its exit status. Outside a checkout git exits 128 with nothing on
+stdout, so the list was empty and all three passed. Reproduced on a
+`git archive` export of this repository with a Groq-shaped key and a
+prohibited `redis` dependency planted in it: three passes. Made into a
+checkout, the same tree fails QG-005 and QG-006.
+
+A failed listing now fails the gate that asked for it, with git's own
+message and "run the gates from a git checkout". A checkout with nothing
+tracked still passes. Four tests in `test_run_gates.py` cover it.
+
 ### Fixed — the secrets gate skipped every TypeScript file and had no Groq pattern
 
 QG-005's definition says it scans every tracked file. It read only files
