@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — looking up an edge by its id no longer scans every edge
+
+`ArchitectureGraph::edge` scanned all edges, which made its loop callers
+quadratic: `blast`'s text table looks up one edge per reached artefact, and an
+evidence bundle one per edge. Edges are now indexed by id as they are added,
+the way nodes already were. The new `edge_lookup` benchmark measured 1,000
+lookups at 311 µs on a 1,000-edge graph and 26.9 ms on a 50,000-edge graph;
+they now take about 10 µs at every size. The end-to-end gain is smaller,
+because analysis dominates. On a synthetic repository whose table reaches
+20,001 artefacts, `blast` took 5.24 s and now takes 5.04 s, of which analysis
+alone is 4.79 s. Output is byte-identical.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
