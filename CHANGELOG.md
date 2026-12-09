@@ -7,6 +7,34 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a variable holding a call's result was taken for its caller
+
+The client-call trace named the caller of a call by whichever recorded symbol
+spanned its line. In fastapi/full-stack-fastapi-template (`162344d`),
+`const user = await createUser(...)` sits in an anonymous Playwright test
+callback, and the trace drew "`user` calls `createUser`". `user` is what the
+call returns. Airflow's `export const test = base.extend({...})` was named the
+same way.
+
+Requests already take their enclosing function from the parser's scope rule:
+a function, a method, or a top-level `const` bound to a function (T-004), not
+a binding inside a callback (R-07) and not a `let` (S-11). Every call site now
+records that scope too (`CallSite::enclosing`), and the trace uses it. A
+request and the call that makes it can no longer disagree about which
+function they are in.
+
+Measured on the pinned corpus, old binary against new, `Call` edges only (no
+other kind changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| full-stack-fastapi `162344d` | 2 | 1 | `user calls createUser`, false |
+| Airflow `9b43d6a` | 945 | 943 | `test calls setAllTaskInstanceStates`, false; `DagRunSelect calls useGridRuns`, whose binding holds `forwardRef(...)`'s result |
+| Zulip `0ce8f62` | 120 | 115 | two callers bound with `export let`, which S-11 does not let name a function, and the three calls that reached a request only through them |
+
+The six true calls lost are callers the parser has never named for a request
+either.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's

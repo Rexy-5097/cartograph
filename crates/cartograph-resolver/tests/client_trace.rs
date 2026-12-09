@@ -330,3 +330,97 @@ fn a_call_to_a_function_nested_in_the_caller_is_not_followed() {
     )]);
     assert!(edges.is_empty(), "no edge may be drawn: {edges:?}");
 }
+
+// ── The caller is the function a call sits in, as the parser scopes it ──
+//
+// Requests take their enclosing function from the parser's scope rule; calls
+// took it from whichever recorded symbol spanned the line. A variable holding
+// a call's *result* spans the call, so it was taken for the function making
+// it.
+
+/// Reproduced from fastapi/full-stack-fastapi-template `162344d`,
+/// `frontend/tests/user-settings.spec.ts:95`. The call sits in an anonymous
+/// test callback; `user` is what it returns.
+#[test]
+fn a_variable_holding_a_calls_result_is_not_its_caller() {
+    let edges = call_edges(&[
+        (
+            "frontend/tests/utils/privateApi.ts",
+            "export const createUser = async (body) => fetch('/api/v1/private/users/', { method: 'POST' });\n",
+        ),
+        (
+            "frontend/tests/user-settings.spec.ts",
+            r#"
+import { test } from "@playwright/test";
+import { createUser } from "./utils/privateApi.ts";
+
+test.describe("Cancel edit actions", () => {
+  test("Cancel edit action restores original name", async ({ page }) => {
+    const user = await createUser({ email: "a", password: "b" });
+    await page.goto("/settings");
+  });
+});
+"#,
+        ),
+    ]);
+    assert!(
+        edges.is_empty(),
+        "the caller is an anonymous callback, which no node can name: {edges:?}"
+    );
+}
+
+#[test]
+fn a_module_constant_holding_a_calls_result_is_not_its_caller() {
+    let edges = call_edges(&[
+        (
+            "web/api.ts",
+            "export const loadConfig = () => fetch('/api/config');\n",
+        ),
+        (
+            "web/boot.ts",
+            "import { loadConfig } from './api';\n\nexport const config = loadConfig();\n",
+        ),
+    ]);
+    assert!(
+        edges.is_empty(),
+        "`config` is the result of the call, not a function that makes it: {edges:?}"
+    );
+}
+
+#[test]
+fn a_function_bound_inside_a_callback_is_not_a_file_level_caller() {
+    // Review R-07 refused to scope this `submit` as a module function. The
+    // call trace named it anyway, because the symbol spanned the line.
+    let edges = call_edges(&[
+        (
+            "web/api.ts",
+            "export const loadOrders = () => fetch('/api/orders');\n",
+        ),
+        (
+            "web/page.tsx",
+            "import { loadOrders } from './api';\n\nexport const Page = memo(() => {\n  const submit = () => loadOrders();\n  return submit;\n});\n",
+        ),
+    ]);
+    assert!(edges.is_empty(), "no edge may be drawn: {edges:?}");
+}
+
+#[test]
+fn an_object_literal_method_is_still_a_caller() {
+    // Zulip writes request callbacks as `success(data) { … }` inside a
+    // configuration object. The parser scopes each as a method, so the
+    // caller is known and the edge stands.
+    let edges = call_edges(&[
+        (
+            "web/src/api.ts",
+            "export const loadMessages = () => fetch('/json/messages');\n",
+        ),
+        (
+            "web/src/fetch.ts",
+            "import { loadMessages } from './api';\n\nchannel.get({\n  url: '/json/state',\n  success(data) {\n    loadMessages();\n  },\n});\n",
+        ),
+    ]);
+    assert_eq!(
+        edges,
+        vec![("success".to_owned(), "loadMessages".to_owned())]
+    );
+}
