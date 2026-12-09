@@ -16,7 +16,9 @@
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
 //! or to a build-tool alias. A call whose enclosing function is unknown, since
-//! an edge needs both ends. Nothing here matches on names alone.
+//! an edge needs both ends. A call to a name declared more than once in its
+//! file, since the graph merges those declarations into one node and the edge
+//! could not say which it reaches. Nothing here matches on names alone.
 
 use std::collections::HashMap;
 
@@ -180,9 +182,17 @@ fn reaching_functions(
     reaching
 }
 
+/// Where each named callable is declared, for the names declared once in their
+/// Where a named callable is first declared, and whether its file declares the
+/// name only once.
+struct Declaration {
+    line: u32,
+    once: bool,
+}
+
 /// Where each named callable is declared.
-fn declaration_lines(files: &[FileAnalysis]) -> HashMap<FunctionId, u32> {
-    let mut out = HashMap::new();
+fn declaration_lines(files: &[FileAnalysis]) -> HashMap<FunctionId, Declaration> {
+    let mut out: HashMap<FunctionId, Declaration> = HashMap::new();
     for file in files {
         for symbol in &file.symbols {
             if matches!(
@@ -190,11 +200,34 @@ fn declaration_lines(files: &[FileAnalysis]) -> HashMap<FunctionId, u32> {
                 SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
             ) {
                 out.entry((file.path.clone(), symbol.name.clone()))
-                    .or_insert(symbol.span.start_line);
+                    .and_modify(|declaration| declaration.once = false)
+                    .or_insert(Declaration {
+                        line: symbol.span.start_line,
+                        once: true,
+                    });
             }
         }
     }
     out
+}
+
+/// Whether a call names the declaration it reaches.
+///
+/// The graph names a function by `(kind, name, file)` (ADR-0011), so two
+/// declarations sharing a name in one file are one node. A generated client
+/// does this routinely: fastapi/full-stack-fastapi-template declares
+/// `createUser` in `UsersService` and `PrivateService`, Airflow declares
+/// `getExtraLinks` in `ExtraLinksService` and `TaskInstanceService`. A call to
+/// the second was drawn to the first, because it was first in the file. Which
+/// one a call to such a name reaches is unanswered, so it gets no edge, as the
+/// ORM resolver refuses a model name declared twice.
+///
+/// The caller may share its name: the call site, which the edge cites, says
+/// which declaration made the call, and Zulip's many `success` callbacks are
+/// each a real caller. Since such a name is never a callee, it cannot carry
+/// reachability from one of its declarations to another.
+fn names_its_callee(call: &ResolvedCall, declarations: &HashMap<FunctionId, Declaration>) -> bool {
+    declarations.contains_key(&call.from) && declarations.get(&call.to).is_some_and(|d| d.once)
 }
 
 /// Adds `Call` edges along every path that reaches a function issuing a request.
@@ -218,9 +251,15 @@ pub fn add_client_call_edges(
     if clients.is_empty() {
         return Ok(0);
     }
-    let calls = resolve_calls(files, modules);
-    let reaching = reaching_functions(&calls, &clients);
     let declarations = declaration_lines(files);
+    // A call that names no single callee is dropped before reachability is
+    // worked out, not only when edges are drawn: kept, it would let its caller
+    // appear to reach another declaration's request.
+    let calls: Vec<ResolvedCall> = resolve_calls(files, modules)
+        .into_iter()
+        .filter(|call| names_its_callee(call, &declarations))
+        .collect();
+    let reaching = reaching_functions(&calls, &clients);
 
     let mut seen: std::collections::HashSet<(FunctionId, FunctionId)> =
         std::collections::HashSet::new();
@@ -230,11 +269,11 @@ pub fn add_client_call_edges(
         if !reaching.contains(&call.to) || !seen.insert((call.from.clone(), call.to.clone())) {
             continue;
         }
-        let (Some(&from_line), Some(&to_line)) =
-            (declarations.get(&call.from), declarations.get(&call.to))
+        let (Some(from), Some(to)) = (declarations.get(&call.from), declarations.get(&call.to))
         else {
             continue;
         };
+        let (from_line, to_line) = (from.line, to.line);
 
         let source = graph
             .node_for(

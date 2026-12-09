@@ -7,6 +7,42 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a call edge drawn to the wrong one of two same-named methods
+
+The client-call trace looked a callee up by name in its file and took the
+first declaration. fastapi/full-stack-fastapi-template (`162344d`) declares
+`createUser` in both `UsersService` and `PrivateService` of its generated
+client. So a call to `PrivateService.createUser` (POST
+`/api/v1/private/users/`) was drawn, as deterministic, to
+`UsersService.createUser` (POST `/api/v1/users/`). Airflow (`9b43d6a`) does
+the same with `waitDagRunUntilFinished` and `getExtraLinks`.
+
+The graph names a function by `(kind, name, file)` (ADR-0011), so two such
+declarations are one node, and no edge can say which was meant. A call to a
+name declared more than once in its file now produces no edge, the same way
+the ORM resolver refuses a model name declared twice. The call is also dropped
+before reachability is worked out, so it no longer makes its caller look as if
+it reaches a request. That was the known limitation "a call to the function
+can appear to reach the method's requests", listed below.
+
+A caller may still share its name. The call site, which the edge cites, says
+which declaration made the call, and such a name is never a callee, so it
+cannot pass reachability on.
+
+Measured on the pinned corpus, old binary against new, `Call` edges only (no
+other kind changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| full-stack-fastapi `162344d` | 2 | 0 | 2, both false |
+| Airflow `9b43d6a` | 945 | 928 | 17: 8 cited the other class's declaration; 8 cited the right one in a merged node; 1 true call whose only path to a request ran through one of those |
+| Zulip `0ce8f62` | 120 | 120 | none; the whole output is byte-identical |
+
+The template's other edge, `user calls createUser`, existed only because of
+the first. It also has a defect of its own, which is not fixed here: `user` is
+a variable holding the call's result, and it was taken for the function making
+the call.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
@@ -367,7 +403,8 @@ Known limits that remain, each reproduced by the review:
   `/api`. *(Fixed by the third review's corrections, above.)*
 - A method and a module function of the same name in one file share a node
   (ADR-0011), so a call to the function can appear to reach the method's
-  requests.
+  requests. *(The second half is fixed above: no call edge is drawn to such a
+  name. The two still share a node.)*
 - Rebinding a name through a `for` target or `global` is not seen. *(For a
   TypeScript `for` target in scope at the call, fixed above. Still a limit for
   a Python URL conf or module constant, and for a TypeScript `for (var …)`

@@ -330,3 +330,133 @@ fn a_call_to_a_function_nested_in_the_caller_is_not_followed() {
     )]);
     assert!(edges.is_empty(), "no edge may be drawn: {edges:?}");
 }
+
+// ── One name declared twice in one file ─────────────────────────────
+//
+// The graph names a function by (kind, name, file) (ADR-0011), so two
+// declarations sharing a name in one file are one node. A call to either is a
+// call to that node, and which declaration it meant is unanswered.
+
+/// Reproduced from fastapi/full-stack-fastapi-template `162344d`, whose
+/// generated client declares `createUser` in two service classes. The call
+/// went to `PrivateService.createUser` (POST /api/v1/private/users/), and the
+/// edge named `UsersService.createUser` (POST /api/v1/users/), the first
+/// `createUser` in the file.
+const TWO_SERVICES: &str = r"
+export class UsersService {
+    public static createUser(options) {
+        return client.post({ url: '/api/v1/users/', ...options });
+    }
+}
+export class PrivateService {
+    public static createUser(options) {
+        return client.post({ url: '/api/v1/private/users/', ...options });
+    }
+}
+";
+
+#[test]
+fn a_call_to_a_name_declared_twice_in_its_file_produces_no_edge() {
+    let edges = call_edges(&[
+        ("frontend/src/client/sdk.gen.ts", TWO_SERVICES),
+        (
+            "frontend/tests/utils/privateApi.ts",
+            r#"
+import { PrivateService } from "../../src/client/sdk.gen";
+
+export const makeUser = async () => {
+  const response = await PrivateService.createUser({ body: {} });
+  return response.data;
+};
+"#,
+        ),
+    ]);
+    assert!(
+        edges.is_empty(),
+        "which `createUser` was called cannot be told apart in the graph: {edges:?}"
+    );
+}
+
+#[test]
+fn a_caller_does_not_reach_a_request_through_a_name_declared_twice() {
+    // `B.save` issues nothing, `A.save` does. Counting `save` as one function
+    // made `persist` look like it reached a request, and drew an edge to it
+    // from `onSubmit`: the known limitation recorded in CHANGELOG 0.x.
+    let edges = call_edges(&[
+        (
+            "web/store.ts",
+            r"
+export class A {
+    static save() { return fetch('/api/a'); }
+}
+export class B {
+    static save() { return 1; }
+}
+",
+        ),
+        (
+            "web/persist.ts",
+            "import { B } from './store';\n\nexport const persist = () => B.save();\n",
+        ),
+        (
+            "web/form.ts",
+            "import { persist } from './persist';\n\nexport const onSubmit = () => persist();\n",
+        ),
+    ]);
+    assert!(edges.is_empty(), "no edge may be drawn: {edges:?}");
+}
+
+/// Zulip `0ce8f62` declares many `success` callbacks in one file, each a real
+/// caller. The call site says which one made the call, so the edge stands. A
+/// call *to* `refresh` is still refused, so the shared name cannot carry
+/// reachability from one declaration to the other.
+#[test]
+fn a_caller_sharing_its_name_connects_but_is_never_a_callee() {
+    let edges = call_edges(&[
+        (
+            "web/api.ts",
+            "export const loadPools = () => fetch('/api/pools');\n",
+        ),
+        (
+            "web/views.ts",
+            r"
+import { loadPools } from './api';
+
+export class Grid {
+    static refresh() { return loadPools(); }
+}
+export class Chart {
+    static refresh() { return 0; }
+}
+",
+        ),
+        (
+            "web/page.ts",
+            "import { Chart } from './views';\n\nexport const redraw = () => Chart.refresh();\n",
+        ),
+    ]);
+    assert_eq!(
+        edges,
+        vec![("refresh".to_owned(), "loadPools".to_owned())],
+        "`refresh` → `loadPools` is cited at its call; `redraw` reaches nothing"
+    );
+}
+
+#[test]
+fn a_name_declared_once_beside_a_duplicate_still_connects() {
+    // Refusing `createUser` must not refuse the file's other methods.
+    let services = format!(
+        "{TWO_SERVICES}\nexport class ItemsService {{\n    public static readItems(options) {{\n        return client.get({{ url: '/api/v1/items/', ...options }});\n    }}\n}}\n"
+    );
+    let edges = call_edges(&[
+        ("frontend/src/client/sdk.gen.ts", &services),
+        (
+            "frontend/src/items.ts",
+            "import { ItemsService } from './client/sdk.gen';\n\nexport const loadItems = () => ItemsService.readItems({});\n",
+        ),
+    ]);
+    assert_eq!(
+        edges,
+        vec![("loadItems".to_owned(), "readItems".to_owned())]
+    );
+}
