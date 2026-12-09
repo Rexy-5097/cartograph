@@ -36,13 +36,15 @@ pub enum Provenance {
     TemplateEvaluation,
     /// An ORM model resolved to a database table.
     OrmResolution,
-    /// Proposed by the calibrated statistical edge classifier fitted at M08.
+    /// Reserved for a statistical edge classifier. No analysis produces it.
     ///
-    /// This is a logistic regression over structural features (path match,
-    /// method match, handler-name similarity, git co-change, and so on). It is
-    /// **not** a language model. No language model may propose, construct or
-    /// modify graph structure — see `PROJECT_RULES.md` RULE 007 and
-    /// `docs/adr/ADR-0007-no-llm-graph-construction.md`.
+    /// M08 was scoped to fit a logistic-regression calibration. It measured the
+    /// existing priors instead and shipped no product change (see its entry in
+    /// `agentos/artifacts/project-state.yaml`), so no fitted model stands
+    /// behind this variant. Whatever eventually produces it must be
+    /// statistical, **not** a language model. No language model may propose,
+    /// construct or modify graph structure — see `PROJECT_RULES.md` RULE 007
+    /// and `docs/adr/ADR-0007-no-llm-graph-construction.md`.
     ModelInference,
 }
 
