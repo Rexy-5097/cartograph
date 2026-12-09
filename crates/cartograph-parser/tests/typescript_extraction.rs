@@ -1331,3 +1331,90 @@ export function real() { return Ax('/api/real/'); }
     );
     assert_eq!(lines, vec![9]);
 }
+
+// ---- A call records the scope it sits in, by the rule requests use -------
+
+/// `(line, callee name, enclosing scope)` for every call in `source`.
+fn call_scopes(path: &str, source: &str) -> Vec<(u32, String, Option<String>)> {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer.analyze_source(path, source).expect("analyses");
+    analysis
+        .calls
+        .iter()
+        .map(|call| {
+            let name = match &call.callee {
+                Callee::Identifier { name } => name.clone(),
+                Callee::Member { property, .. } => property.clone(),
+            };
+            (call.span.start_line, name, call.enclosing.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_is_enclosed_only_by_a_scope_the_parser_names() {
+    let scopes = call_scopes(
+        "src/mixed.ts",
+        r#"export const load = () => get();
+export const data = get();
+function outer() { get(); }
+class Cart {
+  add() { get(); }
+}
+test("x", async () => {
+  const user = await get();
+});
+channel.post({ success(d) { get(); } });
+"#,
+    );
+    let get = |line: u32| {
+        scopes
+            .iter()
+            .find(|(l, name, _)| *l == line && name == "get")
+            .map(|(_, _, scope)| scope.clone())
+            .expect("a call to get on that line")
+    };
+    assert_eq!(get(1), Some("load".to_owned()), "a module function binding");
+    assert_eq!(get(2), None, "`data` holds the call's result");
+    assert_eq!(get(3), Some("outer".to_owned()));
+    assert_eq!(get(5), Some("add".to_owned()));
+    assert_eq!(
+        get(8),
+        None,
+        "`user` holds the result, in an anonymous callback"
+    );
+    assert_eq!(
+        get(10),
+        Some("success".to_owned()),
+        "an object-literal method"
+    );
+}
+
+#[test]
+fn every_request_and_its_call_site_share_one_scope() {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "src/api.ts",
+            r"export const a = () => fetch('/a');
+export async function b() { return fetch('/b'); }
+const c = await fetch('/c');
+describe(() => { const d = fetch('/d'); });
+export class S { static e() { return fetch('/e'); } }
+",
+        )
+        .expect("analyses");
+    assert_eq!(analysis.http_calls.len(), 5, "{:?}", analysis.http_calls);
+    for request in &analysis.http_calls {
+        let site = analysis
+            .calls
+            .iter()
+            .find(|call| call.span == request.span)
+            .expect("every request is a recorded call");
+        assert_eq!(
+            site.enclosing, request.enclosing,
+            "line {}: a call and the request it is must agree on their scope",
+            request.span.start_line
+        );
+    }
+}

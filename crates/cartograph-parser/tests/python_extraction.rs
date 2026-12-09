@@ -1084,3 +1084,23 @@ def build():
         "only the module-level `urlpatterns` is what Django serves"
     );
 }
+
+#[test]
+fn a_call_records_the_function_it_sits_in() {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "app/views.py",
+            "helper()\n\ndef handler():\n    helper()\n\nclass View:\n    def get(self):\n        helper()\n",
+        )
+        .expect("analyses");
+    let scopes: Vec<(u32, Option<&str>)> = analysis
+        .calls
+        .iter()
+        .map(|call| (call.span.start_line, call.enclosing.as_deref()))
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![(1, None), (4, Some("handler")), (8, Some("get"))]
+    );
+}

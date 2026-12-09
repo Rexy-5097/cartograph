@@ -574,6 +574,7 @@ impl Walker<'_> {
             is_new: false,
             argument_count,
             span: span_of(node),
+            enclosing: self.scope.last().cloned(),
         });
 
         self.extract_django_route(&callee, arguments, node);

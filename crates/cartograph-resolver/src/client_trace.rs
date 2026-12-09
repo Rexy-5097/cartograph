@@ -114,7 +114,11 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             continue;
         }
         for call in &file.calls {
-            let Some(origin) = enclosing_symbol(file, call.span.start_line) else {
+            // The parser's scope, the one a request written here would get.
+            // Which recorded symbol spans the line is not the same question:
+            // `const user = await createUser()` spans its call without making
+            // it.
+            let Some(origin) = &call.enclosing else {
                 continue; // an edge needs both ends
             };
             let (root, invoked) = match &call.callee {
@@ -141,7 +145,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 continue;
             };
 
-            let from = (file.path.clone(), origin.name.clone());
+            let from = (file.path.clone(), origin.clone());
             let to = (declaring_file, invoked);
             if from == to {
                 continue; // recursion is not a relationship worth an edge
@@ -277,24 +281,6 @@ pub fn add_client_call_edges(
         added += 1;
     }
     Ok(added)
-}
-
-/// The innermost callable containing a line.
-///
-/// Variables are included for the same reason as in
-/// [`enclosing_declaration`]: the binding of an arrow function is the function
-/// that makes the call.
-fn enclosing_symbol(file: &FileAnalysis, line: u32) -> Option<&Symbol> {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
-            )
-        })
-        .filter(|s| s.span.start_line <= line && s.span.end_line >= line)
-        .min_by_key(|s| s.span.end_line - s.span.start_line)
 }
 
 fn bad_node() -> GraphError {
