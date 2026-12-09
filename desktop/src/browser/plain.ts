@@ -250,10 +250,18 @@ export function findings(
   const frontLinked = front.filter((d) => d.status === "exact" || d.status === "strong").length;
   if (front.length > 0 && frontLinked === 0) {
     const noMatch = front.filter((d) => d.status === "no-match").length;
-    const unreadable = front.filter((d) => d.status === "unsupported").length;
+    const unplaced = front.filter(
+      (d) => d.status === "unsupported" && d.unsupportedReason === "RoutePrefixUnknown",
+    ).length;
+    const elsewhere = front.filter(
+      (d) => d.status === "unsupported" && d.unsupportedReason === "ClientTargetsAbsoluteHost",
+    ).length;
+    const unreadable = front.filter((d) => d.status === "unsupported").length - unplaced - elsewhere;
     const parts: string[] = [];
     if (noMatch > 0) parts.push(`${n(noMatch)} had no matching endpoint in the code`);
     if (unreadable > 0) parts.push(`${n(unreadable)} use an address that cannot be read from the code alone`);
+    if (elsewhere > 0) parts.push(`${n(elsewhere)} call another host`);
+    if (unplaced > 0) parts.push(`${n(unplaced)} fit an endpoint whose served address is unknown`);
     out.push({
       title: "The screens are not yet linked to the server.",
       body: `Cartograph found ${n(front.length)} web ${plural(front.length, "request", "requests")} in frontend code but could not prove where ${plural(front.length, "it goes", "they go")}${parts.length > 0 ? `: ${parts.join(", and ")}` : ""}. The map shows the two sides apart rather than guess a link.`,
@@ -281,7 +289,7 @@ export const PLAIN_STATUS: Record<RequestDecision["status"], string> = {
   strong: "Proven",
   ambiguous: "Several possible endpoints",
   "no-match": "No matching endpoint found",
-  unsupported: "Address can’t be read from the code",
+  unsupported: "Can’t be linked safely",
   other: "Other",
 };
 

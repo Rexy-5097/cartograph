@@ -983,3 +983,105 @@ fn among_equally_specific_routes_method_evidence_still_ranks() {
         Some("get_orders")
     );
 }
+
+// ── Converters ──────────────────────────────────────────────────────
+
+/// An `int` converter matches digits only, in Django (`[0-9]+`), Starlette
+/// (`[0-9]+`) and Flask (`\d+`). `InvenTree`'s tests call
+/// `/api/part/sale-price/`, a path its own `moved_path` helper serves; once
+/// `<int:pk>/` was composed under `api/part/`, the literal `sale-price` was
+/// bound to `pk` and drew a false edge to `PartDetail` (issue #122 review).
+/// A call only `int` routes could serve, with a literal that holds no digit,
+/// is no match, and keeps no candidate.
+#[test]
+fn a_call_only_int_routes_could_serve_with_a_digit_free_literal_is_no_match() {
+    for route in ["/api/part/<int:pk>/", "/api/part/{pk:int}"] {
+        let index = backend(&[(route, &[HttpMethodHint::Get], "detail")]);
+        let refused = go("/api/part/sale-price/", GET, &index);
+        assert_eq!(refused.status, MatchStatus::NoMatch, "{route}: {refused:?}");
+        assert!(refused.candidates.is_empty(), "{route}: {refused:?}");
+        let bound = go("/api/part/10000/", GET, &index);
+        assert_eq!(bound.status, MatchStatus::Strong, "{route}: {bound:?}");
+    }
+    // Only a literal with no digit is judged. Leading zeros are digits;
+    // `5.json` is DRF's `format_suffix_patterns` variant, which the index
+    // does not hold; `2024-05` faces `<int:year>-<int:month>`, a segment of
+    // two converters read as one `int`. Each keeps the result it had.
+    let index = backend(&[("/api/part/<int:pk>/", &[HttpMethodHint::Get], "detail")]);
+    for literal in ["007", "5.json", "2024-05", "%31"] {
+        let result = go(&format!("/api/part/{literal}/"), GET, &index);
+        assert_eq!(result.status, MatchStatus::Strong, "{literal}: {result:?}");
+    }
+    // Every other converter is preserved, not interpreted, including an `int`
+    // with arguments.
+    for route in ["/api/part/<slug:pk>/", "/api/part/<int(signed=True):pk>/"] {
+        let index = backend(&[(route, &[HttpMethodHint::Get], "detail")]);
+        assert_eq!(
+            go("/api/part/sale-price/", GET, &index).status,
+            MatchStatus::Strong,
+            "{route}"
+        );
+    }
+}
+
+/// Generated API clients (openapi-fetch, openapi-typescript-codegen, hey-api,
+/// zodios) send the path template and fill it in at run time, so `{id}` and
+/// `:id` are placeholders for a value, not literals the converter refuses.
+#[test]
+fn an_int_converter_still_binds_a_path_template_placeholder() {
+    let index = backend(&[("/api/orders/<int:pk>/", &[HttpMethodHint::Get], "detail")]);
+    for client in [
+        "/api/orders/{id}/",
+        "/api/orders/:id/",
+        "/api/orders/<id>/",
+        "/api/orders/{}/",
+        "/api/orders/{id}.json/",
+    ] {
+        let result = go(client, GET, &index);
+        assert_eq!(result.status, MatchStatus::Strong, "{client}: {result:?}");
+    }
+    // Beside a `slug` route the placeholder fits both, as before.
+    let index = backend(&[
+        ("/api/items/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/api/items/<slug:slug>/", &[HttpMethodHint::Get], "by_slug"),
+    ]);
+    assert_eq!(
+        go("/api/items/{id}/", GET, &index).status,
+        MatchStatus::Ambiguous
+    );
+}
+
+/// The `int` rule only ever removes an edge. When a rival remains it is not
+/// promoted: the framework may serve the path with a route declared earlier
+/// that the index never holds (a `re_path`, a `<path:>`), so a tie stays a
+/// tie, and an `int` route that ranks first on its own leaves the call
+/// undecided between it and the rival rather than joined to either.
+#[test]
+fn the_int_rule_never_promotes_a_rival() {
+    let index = backend(&[
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<str:name>/", &[HttpMethodHint::Get], "by_name"),
+    ]);
+    let result = go("/files/report/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+
+    // `<int:pk>/` outranks the `<path:>` route on specificity and was joined
+    // to `report` before; the call is now ambiguous between them.
+    let index = backend(&[
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<path:rest>", &[HttpMethodHint::Get], "serve"),
+    ]);
+    let result = go("/files/report/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(
+        result.candidates[0].route.provenance.handler.as_deref(),
+        Some("by_id")
+    );
+    // A literal the converter accepts is joined as before.
+    assert_eq!(
+        go("/files/12/", GET, &index).status,
+        MatchStatus::Strong,
+        "/files/12/"
+    );
+}

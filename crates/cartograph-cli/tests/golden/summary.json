@@ -18,15 +18,15 @@
     "orm_models": 0,
     "tables_resolved": 0,
     "nodes": 6,
-    "edges": 6,
+    "edges": 5,
     "cross_language_edges": 2,
-    "http_call_edges": 6,
+    "http_call_edges": 5,
     "client_call_edges": 0,
     "orm_edges": 0,
     "ambiguous": 6,
-    "no_match": 6,
+    "no_match": 7,
     "unsupported": 0,
-    "refused": 12,
+    "refused": 13,
     "diagnostics": 4,
     "files_failed": 2,
     "duration_ms": "<duration>",
@@ -94,7 +94,7 @@
       "kind": "http-call",
       "confidence": 0.71999997,
       "provenance": "route-matcher",
-      "evidence": "GET /orders/latest matched UNKNOWN /orders/{pk}/ at python/django_urls.py:8 (views.order_detail); route declared no method; trailing slash differs; 1 static segment(s) equal; declared parameter(s) at position(s) 1 bound to concrete values",
+      "evidence": "GET /orders/42 matched UNKNOWN /orders/{pk}/ at python/django_urls.py:8 (views.order_detail); route declared no method; trailing slash differs; 1 static segment(s) equal; declared parameter(s) at position(s) 1 bound to concrete values",
       "file": "http.ts",
       "line": 15
     },
@@ -130,17 +130,6 @@
       "evidence": "GET /health matched GET /health at python/fastapi_routes.py:28 (health); exact HTTP method; every path segment static and equal",
       "file": "python/http_calls.py",
       "line": 15
-    },
-    {
-      "id": 5,
-      "source": 3,
-      "target": 2,
-      "kind": "http-call",
-      "confidence": 0.71999997,
-      "provenance": "route-matcher",
-      "evidence": "POST /orders/from-unknown-object matched UNKNOWN /orders/{pk}/ at python/django_urls.py:8 (views.order_detail); route declared no method; trailing slash differs; 1 static segment(s) equal; declared parameter(s) at position(s) 1 bound to concrete values",
-      "file": "python/http_calls.py",
-      "line": 19
     }
   ],
   "diagnostics": [

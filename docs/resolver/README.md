@@ -63,9 +63,10 @@ On the server side, in Python:
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`
   mountings, which compose the path a route is actually served on;
-- Django mounts, `include(...)` and `*spread` into `urlpatterns`, which compose
-  the path a URL-conf entry is served on ([urlconf.md](urlconf.md)). A mount
-  is never a route.
+- Django mounts — `include(...)` of a module path, a list or a dotted name
+  bound by an import, and a list spliced into `urlpatterns` (`*spread`, `+`,
+  `+=`, `.extend()`) — which compose the path a URL-conf entry is served on
+  ([urlconf.md](urlconf.md)). A mount is never a route.
 
 ### URLs are constructed, not written
 

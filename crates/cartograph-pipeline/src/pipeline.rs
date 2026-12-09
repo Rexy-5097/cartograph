@@ -139,7 +139,8 @@ pub struct Totals {
     pub ambiguous: usize,
     /// Client observations with no candidate route at all.
     pub no_match: usize,
-    /// Client observations outside the supported subset.
+    /// Client observations that could not be linked safely: not comparable,
+    /// or the route they fit not known to be served there.
     pub unsupported: usize,
     /// Dynamic URLs the evaluator fully determined.
     pub dynamic_resolved: usize,
@@ -417,10 +418,17 @@ fn resolve(
             if composed.is_some() {
                 totals.routes_composed += 1;
             }
-            backend.push(normalize_route_declaration(
-                composed.as_ref().unwrap_or(route),
+            // Every URL-conf entry whose placement is not a path it is known to
+            // be served on is marked, so no request is joined to it (issue
+            // #122).
+            backend.push(urlconfs.mark_unknown_prefix(
                 &analysis.path,
-                analysis.language,
+                route,
+                normalize_route_declaration(
+                    composed.as_ref().unwrap_or(route),
+                    &analysis.path,
+                    analysis.language,
+                ),
             ));
         }
 

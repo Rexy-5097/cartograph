@@ -2870,10 +2870,14 @@ mod profile {
                 if composed.is_some() {
                     composed_count += 1;
                 }
-                backend.push(normalize_route_declaration(
-                    composed.as_ref().unwrap_or(route),
+                backend.push(urlconfs.mark_unknown_prefix(
                     &analysis.path,
-                    analysis.language,
+                    route,
+                    normalize_route_declaration(
+                        composed.as_ref().unwrap_or(route),
+                        &analysis.path,
+                        analysis.language,
+                    ),
                 ));
             }
             for call in &analysis.http_calls {

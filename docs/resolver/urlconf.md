@@ -26,11 +26,41 @@ is a module or a list inside one, and entries are placed by file and position.
 | Mount | Example | Mounted |
 |---|---|---|
 | A dotted module | `include("plane.license.urls")`, `include(("x.urls", "x"))` | every entry in that module |
-| An imported module | `from proj.shop import urls as shop_urls` … `include(shop_urls)` | every entry in that module |
-| An imported `urlpatterns` | `from .analytic import urlpatterns as analytic_urls` | every entry in that module |
+| An imported module | `from proj.shop import urls as shop_urls` or `import shop.urls as shop_urls`, then `include(shop_urls)` | every entry in that module |
+| A dotted name through an import | `import part.api` then `include(part.api.part_api_urls)`; `from shop import api` then `include(api.shop_urls)`; `from . import api` then `include(api.urls)` | that list, or that module |
+| A module's `urlpatterns` by name | `from .analytic import urlpatterns as analytic_urls`, `include(shop.urls.urlpatterns)` | every entry in that module, including any appended later |
 | An imported or local list | `include(extra_patterns)`, `include((_api_urlpatterns, app_name))` | the entries inside that list |
 | An inline list | `include([path(...), ...])` | the entries written inside it |
-| A spread into `urlpatterns` | `urlpatterns = [*analytic_urls]`, `urlpatterns += [*more]` | as above, with an empty prefix |
+| A list spliced into `urlpatterns` | `urlpatterns = [*analytic_urls]`, `urlpatterns = [...] + api_urls`, `urlpatterns += api_urls`, `urlpatterns.extend(api_urls)`, `urlpatterns = api_urls` | as above, with an empty prefix |
+
+A dotted name is read through what the file binds its first part to where the
+mount is: the module-level imports before it. An import inside a function or
+class binds nothing at module level. An import that binds the first part to a
+module (`import a.b`, `import a.b as c`, `from p import c`, relative or not)
+makes the name a module or a list in one, and it composes like any other
+mount. A first part the file declares itself (`api = DefaultRouter()`), or one
+an import binds to an object, is not a module, so `include(api.urls)` mounts
+nothing — however well some `api/urls.py` would fit the name. The same holds
+further along: with `c = Router()` in `pkg/__init__.py`, or
+`from .v2 import api` there, `include(pkg.c.urls)` and `include(pkg.api.urls)`
+mount nothing.
+
+A bare name is read the same way: every list the file assigns to it before the
+mount, and every module-level import before the mount that binds it. A mount
+written inside a function reads the names when the function is called, so for
+it every module-level binding counts, wherever it is in the file. The
+right-hand side of `urlpatterns = [path("api/", include(urlpatterns))]` reads
+the binding before the assignment, never the list it builds.
+
+When a name has more than one binding there, every one is mounted. Python takes
+one, but this analysis does not tell branches apart, and two bindings are
+usually alternatives: an optional app's `try: from extras.urls import
+extra_urls` / `except ImportError: extra_urls = []`, an edition switch
+`try: import ee.urls as edition_urls` / `except ImportError: import
+ce.urls as edition_urls`, or `api_urls = api_urls + [...]` after importing
+`api_urls`, or two assignments: `if`/`else`, `try`/`except`, or
+`api_urls = format_suffix_patterns(api_urls)`. Each is then served under the
+mount, and none is left looking like a root.
 
 Composition is plain string concatenation, as Django does it: `"api/"` +
 `"instances/"`, and `"api"` + `"x/"` really is `"apix/"`. Nothing adds or drops
@@ -47,17 +77,110 @@ exact. Any other regex is not interpreted.
 |---|---|
 | `Unresolved` | the mount's pattern is not a plain string, or is a regex other than an anchored literal |
 | `Unresolved` | mounts cycle, or nest deeper than twelve |
-| `Ambiguous` | a module or list is mounted in more than one place |
-| — | the target cannot be found: DRF's `router.urls`, an attribute of an object, a dotted path that matches no file or several |
+| `Ambiguous` | a module or list is mounted in more than one place, under prefixes that differ |
+| — | the target cannot be found: DRF's `router.urls`, an attribute of an object, a call such as `include(api.get_urls())`, a dotted path that matches no file or several |
 
 Every refusal leaves the entry **exactly as written**, as in
-[routers.md](routers.md): an unknown prefix never becomes an empty one. A
-`re_path` entry is never composed, because it is never interpreted.
+[routers.md](routers.md). A `re_path` entry whose pattern holds a regex
+character (`^ $ \ [ ] + ? ( )`) is never composed, because it is never
+interpreted; one without, such as `re_path(".*", ...)`, is composed like a
+`path` entry. A target that cannot be found mounts nothing, so the module or
+list it names is placed as though nothing mounted it.
 
-A module that nothing mounts is treated as a root and served as written. That is
-how the root URL conf (`ROOT_URLCONF`) is reached, since settings are not read.
-It is also what happens to a module mounted by a mechanism this analysis does
-not see.
+## Placed, and served
+
+Composition **places** each entry: it applies the prefix every chain of mounts
+the analysis can see agrees on, and a module no visible mount names is placed
+as a root. Two chains that agree — a module two app confs both include under
+`api/`, say — place it where both do.
+
+A mount written in a test module never places a production module or list
+that production also mounts. A test module is recognised by name: under a
+`tests` or `test` directory, or named like Django's default test pattern
+`test*.py` (`tests.py`, `test_views.py`), pytest's `*_test.py`, `*_tests.py`,
+or `conftest.py`. InvenTree's `test_serializers.py` has `urlpatterns +=
+backendpatterns`; Django serves that only while a test overrides
+`ROOT_URLCONF`, and counting it would move production entries from where
+production serves them. Production code that only test modules mount under a
+prefix — the root conf a test conf wraps at `testing/`, a reusable app its
+test conf mounts at `api/` — is served where settings say, which this analysis
+does not read, so its entries are marked, never joined at the test prefix or at
+the root. A test module's mounts of other test modules still count, and a test
+conf that splices the root conf with no prefix moves nothing.
+
+Placement is a best reading, not always a path Django serves. So each entry's
+placement is checked against **every path it can be served on**, one per chain
+of mounts that reaches it, where:
+
+- a chain through a mount whose pattern cannot be read, through a cycle, or
+  deeper than twelve mounts is served somewhere unknown;
+- a chain that ends at a module nothing visibly mounts is served from the root
+  only if that module could be `ROOT_URLCONF`: it binds `urlpatterns` at
+  module level, by assignment, by importing it, or by star-importing a module
+  that binds it. Settings are not read, so that is how the root URL conf is
+  recognised. Django serves a module on its own only as a root URL conf, so a
+  module that binds no `urlpatterns` and that nothing visibly mounts is mounted
+  by something this analysis did not resolve.
+
+More than 64 distinct paths are given up as unknown. A module that many
+chains pass through is walked once; that is for speed, and changes no answer.
+
+An entry whose placement is **not one of those paths** gets the note
+`MountPrefixUnknown`, and **no request is joined to it**. The note is not in
+any output; it is seen through the `RoutePrefixUnknown` reason when the entry
+is the route a call would have been joined to. It keeps its
+placement, so it still competes there as a rival: if it ranks first and the
+call would otherwise be `Exact` or `Strong`, the call is refused with
+`RoutePrefixUnknown` rather than handed to a less specific route behind it;
+if it ties, the result stays `Ambiguous` ([matching.md](matching.md)). A module
+mounted both at `""` and at `v1/` is served exactly where it is written, so its
+entries are not marked; mounted only at `a/` and `b/`, they are.
+
+Before issue #122 a module nothing visibly mounts was always served as a root.
+InvenTree mounts its API lists with `include(part.api.part_api_urls)` after
+`import part.api`, a form that was not composed. Each list looked mounted by
+nothing, and `GET /part/` was joined to `SupplierPartList`, which is served at
+`/api/company/part/` (issue #122,
+[BUG-0010](../../agentos/artifacts/bugs/ART-BUG-0010-unmounted-urlconf-served-at-root.md)).
+That form now composes, and a list module mounted by something that still
+cannot be resolved is marked instead of joined.
+
+Known limits:
+
+- A module that binds `urlpatterns` and is mounted only by something this
+  analysis cannot follow (an unrecognised mount callable such as the legacy
+  `url()`, an `include(...)` of a call, a dotted path that matches several
+  files) is still treated as a possible root, because nothing distinguishes it
+  from the root URL conf. Its entries are joined as placed.
+- The check is per module, not per list. A list in a module that can be a root,
+  or in a mounted module, takes that module's placement even when nothing
+  mounts the list itself.
+- `name += [...]`, `name.append(...)` and `name.extend([...])` on a list that
+  is mounted on its own add entries outside the list as written, and those are
+  placed with the module. When the module can be a root, they are joined at
+  their written path although Django serves them under the list's mount. This
+  predates issue #122.
+- A splice is taken to reach the module's final `urlpatterns`. When
+  `urlpatterns` is later rebound or wrapped
+  (`urlpatterns = [path("api/v1/", include(urlpatterns))]`), the spliced list
+  is served under the wrapper, but it is placed at the root and not marked.
+  Before issue #122 the splice was not read and the list was placed there
+  anyway.
+- A marked entry rivals only where it is placed. A generic route can still
+  capture the path the marked entry is really served on.
+- A name with several bindings mounts every one, so a dead binding is mounted
+  too: `from shop.api import api_urls` followed by an unconditional
+  `api_urls = [...]` mounts both lists, although Python serves only the
+  second.
+- Test modules are recognised by name only. What a production module named
+  like one (`testing.py`) alone mounts is marked rather than joined.
+- A dead binding of a mounted name is mounted too, and composed under the
+  mount: after `from shop import urls as shop_urls`, an unconditional
+  `shop_urls = [...]` leaves `shop/urls.py` joined under a prefix Python does
+  not serve it on.
+- Only Django URL-conf entries are checked. A `FastAPI` route under a router
+  whose prefix is unresolved or ambiguous is still matched at its written path
+  ([routers.md](routers.md)).
 
 ## What is out of scope
 
@@ -65,9 +188,13 @@ not see.
 - `path("admin/", admin.site.urls)`, which is still recorded as an entry whose
   handler is `admin.site.urls`.
 - `ROOT_URLCONF` and `urlconf=` overrides read from settings.
-- `i18n_patterns`.
-- A module mounted under two prefixes is ambiguous, although Django serves it
-  at both. This matches the router policy, and it is a known recall cost.
+- `i18n_patterns`. Entries written inside it are placed without the language
+  prefix Django adds, and are not marked.
+- A module mounted under two different prefixes is placed as written, because
+  it is ambiguous, although Django serves it at both. This matches the router
+  policy, and it is a known recall cost. Unless one of the two serves it as
+  written, its entries are marked, so no request is joined to them; a generic
+  route at one of the real paths can still capture it (see Known limits).
 
 ## Where the handler is declared
 
