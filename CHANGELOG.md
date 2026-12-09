@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — doc comments that described behaviour the code does not have
+
+Three doc comments disagreed with the code below them. `ModelInference` and
+`Confidence::MODEL_INFERENCE` described "the calibrated statistical edge
+classifier fitted at M08", but M08 shipped no product change, no classifier
+exists, and no analysis produces that provenance; both now say it is reserved,
+and the rule that no language model may build graph structure is kept. The
+`Confidence` type said no claim could be made "until M08 lands"; it now records
+what M08 found. `add_edge_for_match` said a call's source is always its file,
+because enclosing functions were not resolved; they have been since M07, and
+the doc now describes both cases, as the existing tests pin them. Comments
+only: no code changed.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's

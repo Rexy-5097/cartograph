@@ -9,13 +9,14 @@ use crate::error::CoreError;
 /// # Calibration status
 ///
 /// The associated constants below are the **starting priors** from the frozen
-/// specification. They are not calibrated. An edge marked `0.8` is not yet
-/// known to be correct 80% of the time — establishing that is the entire point
-/// of milestone M08, which fits these values against a labelled benchmark and
-/// publishes a reliability diagram and expected calibration error.
+/// specification. They are not calibrated. An edge marked `0.8` is not known
+/// to be correct 80% of the time. M08 measured these values against a labelled
+/// benchmark (expected calibration error 0.18, under-confident wherever it
+/// could be measured) and changed none of them, so they remain priors selected
+/// by evidence class.
 ///
-/// Until M08 lands, no accuracy claim may be made on the basis of these
-/// numbers. See `docs/benchmarks/README.md`.
+/// No accuracy claim may be made on the basis of these numbers. See
+/// `docs/benchmarks/README.md`.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct Confidence(f32);
@@ -33,10 +34,12 @@ impl Confidence {
     pub const CONSTANT_PROPAGATION: Self = Self(0.80);
     /// A template literal only partially evaluated; some segments unknown. `0.65`.
     pub const PARTIAL_TEMPLATE_MATCH: Self = Self(0.65);
-    /// Proposed by the calibrated statistical model. `0.45`.
+    /// The prior for [`crate::Provenance::ModelInference`], which no analysis
+    /// produces. `0.45`.
     ///
-    /// "Model" here means the logistic-regression edge classifier fitted at
-    /// M08 — never a language model. See [`crate::edge::Edge`] and RULE 007.
+    /// "Model" here means a statistical edge classifier, never a language
+    /// model, and none was fitted at M08. See [`crate::edge::Edge`] and
+    /// RULE 007.
     pub const MODEL_INFERENCE: Self = Self(0.45);
 
     /// Constructs a confidence, rejecting values outside `[0.0, 1.0]` and
