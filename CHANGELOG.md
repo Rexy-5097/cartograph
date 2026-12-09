@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — CI never ran the confidence-calibration tests
+
+`ci.yml` says it runs exactly what `make check` and `make gates` run. Since
+M08 (`37288f8`), `make gates` has also run `benchmarks/m08/test_calibration.py`
+and CI has not: the last green run on `main` (`cf354d5`) never mentions it. A
+calibration that swaps the Wilson interval for the normal approximation (the
+mistake `wilson`'s docstring warns against) passed every check CI ran; only
+this suite fails it. It now runs in CI on Linux and Windows, beside the other
+benchmark tests.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's

@@ -135,6 +135,14 @@ jobs:
           "$PYTHON" benchmarks/test_evaluate.py -v
           "$PYTHON" benchmarks/test_adversarial_checks.py -v
 
+      # `make gates` has run these since M08 and CI did not, so a broken
+      # confidence interval or edge labeller could merge with every check green.
+      - name: Confidence-calibration and labelling tests
+        shell: bash
+        run: |
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" benchmarks/m08/test_calibration.py -v
+
   release-build:
     name: release binary · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
