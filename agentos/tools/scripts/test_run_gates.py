@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Tests for QG-005 in run_gates.py. Standard library `unittest`; run directly.
+
+Each case builds a throwaway git repository, points the gate at it, and reads
+what the gate reported. Credential-shaped strings are assembled at runtime and
+never written here as literals: QG-005 scans this file too, and a
+credential-shaped literal in a test is still one in the history.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import run_gates as G  # noqa: E402
+
+
+def groq_key():
+    return "gsk" + "_" + "A1b2C3d4e5" * 5
+
+
+def github_fine_grained_token():
+    return "github" + "_pat_" + "11ABCDEFG0" * 4
+
+
+def github_classic_token():
+    return "ghp" + "_" + "x1Y2z3" * 6
+
+
+def machine_path():
+    return "/Users" + "/alice/projects/app/"
+
+
+def remove_tree(path):
+    # git writes its objects read-only, which `rmtree` refuses on Windows.
+    for here, _, files in os.walk(path):
+        for name in files:
+            os.chmod(os.path.join(here, name), stat.S_IREAD | stat.S_IWRITE)
+    shutil.rmtree(path)
+
+
+class Qg005(unittest.TestCase):
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="qg005-")
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        self.saved_root = G.ROOT
+        G.ROOT = self.repo
+
+    def tearDown(self):
+        G.ROOT = self.saved_root
+        remove_tree(self.repo)
+
+    def write(self, rel, content):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+    def track(self, rel, content):
+        self.write(rel, content)
+        subprocess.run(["git", "-C", self.repo, "add", "--", rel], check=True)
+
+    def problems(self):
+        with redirect_stdout(io.StringIO()):
+            G.qg005()
+        gate_id, _, problems = G.RESULTS.pop()
+        self.assertEqual(gate_id, "QG-005")
+        return problems
+
+    # What the gate must report.
+
+    def test_a_groq_key_in_a_typescript_file_is_reported(self):
+        # The one credential Cartograph handles (cartograph-ask, M16), in the
+        # language its desktop is written in. Before: neither the pattern nor
+        # the file type was checked.
+        self.track("desktop/src/client.ts", f'const key = "{groq_key()}";\n')
+        self.assertEqual(self.problems(), ["Groq API key pattern in desktop/src/client.ts"])
+
+    def test_a_groq_key_in_a_rust_file_is_reported(self):
+        self.track("crates/x/src/lib.rs", f'const KEY: &str = "{groq_key()}";\n')
+        self.assertEqual(self.problems(), ["Groq API key pattern in crates/x/src/lib.rs"])
+
+    def test_a_github_fine_grained_token_is_reported(self):
+        self.track("notes.md", f"token: {github_fine_grained_token()}\n")
+        self.assertEqual(self.problems(), ["GitHub fine-grained token pattern in notes.md"])
+
+    def test_every_tracked_file_is_scanned_whatever_its_extension(self):
+        # The definition says every tracked file. An extension list is what
+        # let 128 TypeScript, JavaScript, Vue, HTML and CSS files go unread.
+        for rel in ["web/a.ts", "web/b.tsx", "web/c.mts", "web/d.cts", "web/e.js",
+                    "web/f.mjs", "web/g.cjs", "web/h.vue", "web/i.html", "web/j.css",
+                    "web/k.svg", "Cargo.lock", "web/l.unknownext"]:
+            with self.subTest(rel=rel):
+                self.track(rel, f"x = '{github_classic_token()}'\n")
+                self.assertEqual(
+                    self.problems(), [f"GitHub personal access token pattern in {rel}"])
+                subprocess.run(["git", "-C", self.repo, "rm", "-q", "--cached", "--", rel],
+                               check=True)
+
+    def test_a_machine_path_in_an_html_file_is_reported(self):
+        self.track("site/index.html", f'<a href="file://{machine_path()}x">x</a>\n')
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("machine-specific path"), problems)
+        self.assertTrue(problems[0].endswith("in site/index.html"), problems)
+
+    def test_a_key_inside_a_binary_file_is_reported(self):
+        # Every tracked file means binary ones too: the text in a committed
+        # binary is in the history like any other.
+        self.track("assets/blob.bin", b"\x89PNG\x00\x00\xff\xfe" + groq_key().encode() + b"\x00")
+        self.assertEqual(self.problems(), ["Groq API key pattern in assets/blob.bin"])
+
+    def test_a_credential_shaped_file_is_still_reported(self):
+        self.track(".env", "NOTHING=here\n")
+        self.assertEqual(self.problems(), ["credential-shaped file tracked: .env"])
+
+    # What the gate must not report.
+
+    def test_a_clean_repository_passes(self):
+        self.track("web/app.ts", "export const add = (a: number, b: number) => a + b;\n")
+        self.track("web/logo.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_key_assembled_at_runtime_is_not_reported(self):
+        # The form the repository's own fixtures use, which keeps them clean.
+        self.track("tests/fixture.rs",
+                   'let key = format!("{}{}", "gsk_", "abcdefghijklmnopqrstuvwxyz0123456789");\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_a_prefix_without_a_key_is_not_reported(self):
+        self.track("docs/keys.md", "Groq keys start with `gsk_`; fine-grained "
+                   "GitHub tokens with `github_pat_`.\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_an_untracked_file_is_not_scanned(self):
+        self.write("scratch/local.ts", f'const key = "{groq_key()}";\n')
+        self.assertEqual(self.problems(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

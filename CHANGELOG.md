@@ -7,6 +7,23 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the secrets gate skipped every TypeScript file and had no Groq pattern
+
+QG-005's definition says it scans every tracked file. It read only files
+whose extension was on a list written before the desktop, the docs site and
+the npm wrapper existed: 128 of 858 tracked files went unread, including all
+77 TypeScript and 27 JavaScript files. It also had no pattern for a Groq key,
+the one credential Cartograph handles (`cartograph-ask`, M16), although the
+Groq tests assemble their fake key at runtime precisely because "QG-005 scans
+tracked files for exactly this shape".
+
+The gate now reads every tracked file and recognises Groq `gsk_` keys and
+GitHub fine-grained `github_pat_` tokens. On this tree it still passes: the
+newly read files hold nothing it looks for. Eleven tests, run by `make gates`
+and CI, prove it finds what it looks for in each file type, including binary
+ones, and stays quiet on a clean tree, a bare prefix and the fixtures' runtime
+form.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
