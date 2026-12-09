@@ -66,7 +66,9 @@ use crate::ArchitectureGraph;
 #[must_use]
 #[allow(
     clippy::match_same_arms,
-    reason = "the excluded kinds are listed separately from the non_exhaustive               fallback on purpose: the list records which relationships were               considered and rejected, which a merged arm would erase"
+    reason = "the excluded kinds are listed separately from the non_exhaustive \
+              fallback on purpose: the list records which relationships were \
+              considered and rejected, which a merged arm would erase"
 )]
 pub fn is_dependency(kind: EdgeKind) -> bool {
     match kind {

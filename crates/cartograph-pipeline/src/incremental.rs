@@ -2505,6 +2505,57 @@ mod atomicity {
         canonical(&analysis.graph)
     }
 
+    /// The refusal a person reads when an update is abandoned says what
+    /// happened, in plain text.
+    ///
+    /// The atomicity tests prove the state is right; this one proves the
+    /// words are. The hint once carried a 26-space gap from a line
+    /// continuation lost when the literal was joined.
+    #[test]
+    fn an_abandoned_update_is_explained_in_readable_text() {
+        let repo = Repo::new("abandoned-wording");
+        four_entries(&repo);
+        let mut state = IncrementalState::new();
+        baseline(&repo, &mut state);
+        repo.write(
+            "app/models.py",
+            &format!("{BASE}class Order(Base):\n    __tablename__ = 'mutated'\n"),
+        );
+        state.accesses.inject_failure(fail_after(0));
+
+        let Err(error) = repo.run(&mut state) else {
+            panic!("the run must fail, not answer");
+        };
+        let hint = error.hint.clone().expect("an abandoned update has a hint");
+
+        assert_eq!(error.code, ErrorCode::AnalysisFailed);
+        assert_eq!(
+            error.message,
+            "the incremental update failed and was abandoned"
+        );
+        assert!(
+            hint.starts_with("underlying cause: stage C recomputation failed for `"),
+            "the hint must lead with the cause: {hint:?}"
+        );
+        assert!(
+            hint.contains("injected failure"),
+            "the cause's reason must survive: {hint:?}"
+        );
+        assert!(
+            hint.ends_with(
+                "; the previous analysis was left untouched and no result is reported \
+                 for the current state"
+            ),
+            "the hint must say what was kept and what was withheld: {hint:?}"
+        );
+        for text in [&error.message, &hint] {
+            assert!(
+                !text.contains("  "),
+                "a run of spaces in user-facing text: {text:?}"
+            );
+        }
+    }
+
     /// PART 6 — failure before any entry is recomputed.
     #[test]
     fn a_failure_before_the_first_entry_publishes_nothing() {
