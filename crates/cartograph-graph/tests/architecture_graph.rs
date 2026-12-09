@@ -352,3 +352,88 @@ fn two_analyses_populating_one_graph_produce_a_connected_chain() {
     assert_eq!(hops, 2, "the chain is connected across both analyses");
     assert_eq!(graph.node(current).unwrap().name(), "Order");
 }
+
+/// An edge between `source` and `target`, distinguishable by `line`.
+fn call(source: cartograph_core::NodeId, target: cartograph_core::NodeId, line: u32) -> EdgeSpec {
+    EdgeSpec {
+        source,
+        target,
+        kind: EdgeKind::Call,
+        confidence: Confidence::LSP_EXACT_SYMBOL,
+        provenance: Provenance::LspSymbolResolution,
+        evidence: evidence("caller()"),
+        location: location("web/src/app.ts", line),
+        commit: None,
+    }
+}
+
+#[test]
+fn every_edge_is_found_by_its_own_id() {
+    // Lookup must answer exactly what a scan of every edge answers, for every
+    // id, including parallel edges that share both endpoints.
+    let mut graph = ArchitectureGraph::with_clock(fixed_clock);
+    let nodes: Vec<_> = (0..50)
+        .map(|i| {
+            graph
+                .add_node(NodeKind::Function, format!("f{i}"), None)
+                .expect("valid node")
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for line in 1..=600_u32 {
+        let source = nodes[line as usize % nodes.len()];
+        let target = nodes[(line as usize * 7) % nodes.len()];
+        ids.push(graph.add_edge(call(source, target, line)).expect("valid"));
+    }
+    assert_eq!(graph.edge_count(), 600);
+
+    for id in ids {
+        let found = graph.edge(id).expect("an issued id resolves");
+        let scanned = graph
+            .edges()
+            .find(|edge| edge.id() == id)
+            .expect("the scan finds it too");
+        assert_eq!(found.id(), id);
+        assert_eq!(found.source(), scanned.source());
+        assert_eq!(found.target(), scanned.target());
+        assert_eq!(found.location(), scanned.location());
+    }
+}
+
+#[test]
+fn an_id_this_graph_never_issued_finds_nothing() {
+    let mut graph = ArchitectureGraph::new();
+    assert!(graph.edge(cartograph_core::EdgeId::from_raw(0)).is_none());
+
+    let a = graph.add_node(NodeKind::Function, "a", None).unwrap();
+    let b = graph.add_node(NodeKind::Function, "b", None).unwrap();
+    let first = graph.add_edge(call(a, b, 1)).unwrap();
+
+    assert!(graph.edge(first).is_some());
+    assert!(graph.edge(cartograph_core::EdgeId::from_raw(1)).is_none());
+    assert!(
+        graph
+            .edge(cartograph_core::EdgeId::from_raw(u64::MAX))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_refused_edge_leaves_nothing_to_find() {
+    let mut graph = ArchitectureGraph::new();
+    let a = graph.add_node(NodeKind::Function, "a", None).unwrap();
+    let never_added = cartograph_core::NodeId::from_raw(u64::MAX);
+
+    assert!(graph.add_edge(call(a, never_added, 1)).is_err());
+    assert_eq!(graph.edge_count(), 0);
+    assert!(
+        graph.edge(cartograph_core::EdgeId::from_raw(0)).is_none(),
+        "a refusal must not leave an id behind"
+    );
+
+    // The next accepted edge takes the first id and is found by it.
+    let b = graph.add_node(NodeKind::Function, "b", None).unwrap();
+    let id = graph.add_edge(call(a, b, 2)).unwrap();
+    assert_eq!(id, cartograph_core::EdgeId::from_raw(0));
+    assert_eq!(graph.edge(id).map(|e| e.location().line()), Some(2));
+}
