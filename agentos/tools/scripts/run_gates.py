@@ -72,8 +72,20 @@ def source_files(root, suffix):
 
 
 def tracked_files():
-    out = run(["git", "ls-files"]).stdout
-    return [line for line in out.splitlines() if line]
+    """The git-tracked files, repository-relative.
+
+    Raises when git cannot list them, so the gate that asked fails. Outside a
+    checkout git exits non-zero with nothing on stdout, and reading that as an
+    empty list let QG-001, QG-005 and QG-006 pass having checked nothing.
+    """
+    r = run(["git", "ls-files"])
+    if r.returncode != 0:
+        detail = (r.stderr.strip().splitlines() or ["no message"])[0]
+        raise RuntimeError(
+            f"`git ls-files` exited {r.returncode} ({detail}); "
+            "run the gates from a git checkout"
+        )
+    return [line for line in r.stdout.splitlines() if line]
 
 
 @gate("QG-001", "Repository integrity")
@@ -123,7 +135,10 @@ def qg004():
 
 SECRET_PATTERNS = [
     (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "GitHub personal access token"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "GitHub fine-grained token"),
     (re.compile(r"gho_[A-Za-z0-9]{20,}"), "GitHub OAuth token"),
+    # The credential Cartograph itself handles: cartograph-ask sends it (M16).
+    (re.compile(r"gsk_[A-Za-z0-9]{20,}"), "Groq API key"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS access key"),
     (re.compile(r"-----BEGIN (RSA|OPENSSH|EC|DSA|PGP) PRIVATE KEY"), "private key block"),
     (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "Slack token"),
@@ -134,7 +149,6 @@ SECRET_PATTERNS = [
 # is not.
 MACHINE_PATH = re.compile(r"(/Users/[a-z][a-z0-9_.-]+/|/home/[a-z][a-z0-9_.-]+/|C:\\Users\\[A-Za-z][^\\]*\\)")
 ALLOWED_PATH_HINTS = ("dev/", "External/", "user/", "username/", "example", "<", "you/")
-TEXT_EXT = {".rs", ".toml", ".md", ".yml", ".yaml", ".py", ".json", ".sh", ".txt", ""}
 
 
 @gate("QG-005", "Security & secrets")
@@ -144,8 +158,10 @@ def qg005():
         base = os.path.basename(f)
         if base == ".env" or base.endswith((".pem", ".key", ".p12")) or base == "credentials.json":
             problems.append(f"credential-shaped file tracked: {f}")
-        if os.path.splitext(f)[1] not in TEXT_EXT:
-            continue
+        # Every tracked file, as the definition says. An extension allowlist
+        # went stale as the desktop, the docs site and the npm wrapper arrived,
+        # and left 128 tracked TypeScript, JavaScript, Vue, HTML and CSS files
+        # unread.
         text = read_text(os.path.join(ROOT, f))
         for pat, label in SECRET_PATTERNS:
             if pat.search(text):

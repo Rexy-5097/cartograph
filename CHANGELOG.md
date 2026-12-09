@@ -7,6 +7,36 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — three gates passed outside a git checkout having checked nothing
+
+QG-001, QG-005 and QG-006 take their file list from `git ls-files` and
+ignored its exit status. Outside a checkout git exits 128 with nothing on
+stdout, so the list was empty and all three passed. Reproduced on a
+`git archive` export of this repository with a Groq-shaped key and a
+prohibited `redis` dependency planted in it: three passes. Made into a
+checkout, the same tree fails QG-005 and QG-006.
+
+A failed listing now fails the gate that asked for it, with git's own
+message and "run the gates from a git checkout". A checkout with nothing
+tracked still passes. Four tests in `test_run_gates.py` cover it.
+
+### Fixed — the secrets gate skipped every TypeScript file and had no Groq pattern
+
+QG-005's definition says it scans every tracked file. It read only files
+whose extension was on a list written before the desktop, the docs site and
+the npm wrapper existed: 128 of 858 tracked files went unread, including all
+77 TypeScript and 27 JavaScript files. It also had no pattern for a Groq key,
+the one credential Cartograph handles (`cartograph-ask`, M16), although the
+Groq tests assemble their fake key at runtime precisely because "QG-005 scans
+tracked files for exactly this shape".
+
+The gate now reads every tracked file and recognises Groq `gsk_` keys and
+GitHub fine-grained `github_pat_` tokens. On this tree it still passes: the
+newly read files hold nothing it looks for. Eleven tests, run by `make gates`
+and CI, prove it finds what it looks for in each file type, including binary
+ones, and stays quiet on a clean tree, a bare prefix and the fixtures' runtime
+form.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's

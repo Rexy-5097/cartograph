@@ -83,6 +83,11 @@ jobs:
           key: cargo-gates-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-gates-${{ runner.os }}-
 
+      # QG-005 is a scan whose silence means "clean"; these tests prove it
+      # still finds what it looks for.
+      - name: Gate tests
+        run: python3 agentos/tools/scripts/test_run_gates.py -v
+
       - name: Run gates
         run: python3 agentos/tools/scripts/run_gates.py
 
