@@ -406,8 +406,12 @@ export class B {
     assert!(edges.is_empty(), "no edge may be drawn: {edges:?}");
 }
 
+/// Zulip `0ce8f62` declares many `success` callbacks in one file, each a real
+/// caller. The call site says which one made the call, so the edge stands. A
+/// call *to* `refresh` is still refused, so the shared name cannot carry
+/// reachability from one declaration to the other.
 #[test]
-fn a_call_from_a_name_declared_twice_in_its_file_produces_no_edge() {
+fn a_caller_sharing_its_name_connects_but_is_never_a_callee() {
     let edges = call_edges(&[
         (
             "web/api.ts",
@@ -419,17 +423,22 @@ fn a_call_from_a_name_declared_twice_in_its_file_produces_no_edge() {
 import { loadPools } from './api';
 
 export class Grid {
-    refresh() { return loadPools(); }
+    static refresh() { return loadPools(); }
 }
 export class Chart {
-    refresh() { return 0; }
+    static refresh() { return 0; }
 }
 ",
         ),
+        (
+            "web/page.ts",
+            "import { Chart } from './views';\n\nexport const redraw = () => Chart.refresh();\n",
+        ),
     ]);
-    assert!(
-        edges.is_empty(),
-        "the caller is one of two `refresh` methods, and the graph cannot say which: {edges:?}"
+    assert_eq!(
+        edges,
+        vec![("refresh".to_owned(), "loadPools".to_owned())],
+        "`refresh` → `loadPools` is cited at its call; `redraw` reaches nothing"
     );
 }
 
