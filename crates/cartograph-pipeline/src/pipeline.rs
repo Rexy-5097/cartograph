@@ -490,7 +490,8 @@ fn resolve(
                         "the incremental update failed and was abandoned",
                     )
                     .with_hint(format!(
-                        "underlying cause: {error}; the previous analysis was left                          untouched and no result is reported for the current state"
+                        "underlying cause: {error}; the previous analysis was left \
+                         untouched and no result is reported for the current state"
                     ))
                 },
             )?
