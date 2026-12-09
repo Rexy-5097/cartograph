@@ -64,6 +64,8 @@ The screen is redrawn line by line, only where something changed, in synchronize
 - `node test/map.js <folder> [name]`: the terminal map (`tmap`) and its keys (the name defaults to Flagsmith's `FFAdminUser`).
 - `node test/map-draw.js <folder> [cols] [rows] [name]`: the map as drawn at a given terminal size.
 - `node test/screen.js`: the screen writer sends only changed lines and never erases (no blinking).
+- `node test/files.js`: the folder scan skips folders exactly as discovery does, one case per clause of the rule: a folder named `build`, `dist`, `coverage` or `target` is read when `__init__.py`, or TypeScript source without a compiled twin, sits in it and no pip `*.dist-info` folder does. It reads the name lists from `discovery.rs` and checks that the scan's own lists hold the same names, both ways.
+- `node test/summary.js`: the summary's "not read:" row: the paths first, so a name shows at 80 columns, five named and the rest counted, and the rule word for word as `discovery.rs` states it.
 
 ## Decisions and open questions
 

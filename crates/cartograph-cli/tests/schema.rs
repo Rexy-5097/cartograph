@@ -2,7 +2,7 @@
 //!
 //! # Why the schema is executed rather than described
 //!
-//! `docs/architecture/cartograph-output-1.2.schema.json` is the contract a
+//! `docs/architecture/cartograph-output-1.3.schema.json` is the contract a
 //! future MCP server, editor plugin or CI integration will be written against.
 //! A schema file that nothing checks is a wish, and it drifts from the code the
 //! first time a field is renamed. These tests load that exact file and validate
@@ -41,7 +41,7 @@ fn schema() -> Value {
         .unwrap()
         .parent()
         .unwrap()
-        .join("docs/architecture/cartograph-output-1.2.schema.json");
+        .join("docs/architecture/cartograph-output-1.3.schema.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     serde_json::from_str(&text).expect("the published schema is valid JSON")
@@ -360,11 +360,12 @@ fn the_diff_document_conforms() {
     );
 }
 
-/// The compatibility promise of 1.2, checked rather than asserted: a trace
-/// document produced today still matches the branch 1.1 defined for it, so the
-/// addition of `diff` widened the contract without moving it.
+/// The compatibility promise, checked rather than asserted: a trace document
+/// produced today still matches the branch 1.1 defined for it, so adding
+/// `diff` (1.2) and the skipped directories (1.3) widened the contract without
+/// moving it.
 #[test]
-fn a_trace_document_still_matches_only_the_trace_branch_under_1_2() {
+fn a_trace_document_still_matches_only_the_trace_branch_under_1_3() {
     let document = json_of(&["trace", "http.ts", "--json", "--path", "<fixtures>"]);
     let result = document.get("result").expect("trace emits a result");
 
@@ -419,6 +420,88 @@ fn a_trace_document_does_not_match_the_blast_branch() {
     );
 }
 
+/// The 1.3 additions, with something in them. The fixtures hold no
+/// build-named directory, so every command runs again over a copy that adds
+/// one discovery skips and one it reads: each document must still conform,
+/// and each must carry both lists.
+#[test]
+fn every_document_conforms_with_build_named_directories() {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("copy directory");
+        for entry in std::fs::read_dir(from)
+            .expect("fixtures readable")
+            .flatten()
+        {
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("copy file");
+            }
+        }
+    }
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = Removed(
+        std::env::temp_dir().join(format!("cartograph-schema-skipped-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    copy(&fixtures(), &root.0);
+    std::fs::create_dir_all(root.0.join("web/dist")).expect("dist");
+    std::fs::write(root.0.join("web/dist/index.js"), "export {};\n").expect("output");
+    std::fs::create_dir_all(root.0.join("extra/build")).expect("build");
+    std::fs::write(root.0.join("extra/build/__init__.py"), "").expect("package");
+    let tree = root.0.to_str().expect("UTF-8 temp path");
+
+    for (label, args) in [
+        ("summary", vec!["--json", tree]),
+        ("trace", vec!["trace", "http.ts", "--json", "--path", tree]),
+        ("blast", vec!["blast", "http.ts", "--json", "--path", tree]),
+        ("diff", vec!["diff", tree, tree, "--json"]),
+        ("parse", vec!["parse", "--json", tree]),
+        ("normalize", vec!["normalize", "--json", tree]),
+        ("match", vec!["match", "--json", tree]),
+    ] {
+        let document = json_of(&args);
+        assert_conforms(label, &document);
+        assert_eq!(
+            document["repository"]["skipped_directories"],
+            serde_json::json!(["web/dist"]),
+            "{label}"
+        );
+        assert_eq!(
+            document["repository"]["read_build_named_directories"],
+            serde_json::json!(["extra/build"]),
+            "{label}"
+        );
+    }
+    let diff = json_of(&["diff", tree, tree, "--json"]);
+    assert_eq!(
+        diff["result"]["skipped"],
+        serde_json::json!({ "before": ["web/dist"], "after": ["web/dist"] })
+    );
+}
+
+/// The schema states the rule discovery applies, in the words every report
+/// uses: a consumer reading the contract learns the same rule a person reading
+/// the summary does.
+#[test]
+fn the_schema_states_the_skip_rule_word_for_word() {
+    let rule = cartograph_pipeline::discovery::SKIP_RULE;
+    let sentence = format!("{}{}.", rule[..1].to_uppercase(), &rule[1..]);
+    let description =
+        schema()["properties"]["repository"]["properties"]["skipped_directories"]["description"]
+            .as_str()
+            .expect("a description")
+            .to_owned();
+    assert!(description.contains(&sentence), "{description}");
+}
+
 #[test]
 fn the_error_document_conforms() {
     assert_conforms(
@@ -432,7 +515,7 @@ fn the_per_stage_documents_carry_the_envelope() {
     for command in ["parse", "normalize", "match"] {
         let document = json_of(&[command, "--json", "<fixtures>"]);
         assert_conforms(command, &document);
-        assert_eq!(document["schema_version"], "1.2", "{command}");
+        assert_eq!(document["schema_version"], "1.3", "{command}");
         assert_eq!(document["command"], command);
     }
 }

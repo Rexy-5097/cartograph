@@ -42,6 +42,9 @@ const STATUS = {
 
 const n = (v) => Number(v ?? 0).toLocaleString("en-GB");
 const s = (t, style = {}) => ({ t: String(t), ...style });
+/** discovery.rs `SKIP_RULE`, word for word; test/summary.js fails if they drift apart. */
+export const SKIP_RULE =
+  "such a directory is read only when __init__.py, or a TypeScript file that is not a declaration and has no compiled JavaScript of the same name beside it, sits directly inside it, and no pip *.dist-info directory does";
 const blank = () => [s("")];
 const pad = (t, w) => {
   const str = String(t);
@@ -94,6 +97,14 @@ export function summary(json, ms) {
     .filter(Boolean)
     .join(", ");
   lines.push([s(json.repository?.name ?? "project", { c: LIGHT, b: true }), s(`   ${n(sm.files)} files read`, { d: true }), s(langText ? `  (${langText})` : "", { d: true }), s(`   ${(ms / 1000).toFixed(1)} s`, { d: true })]);
+  // Named, as the summary command names them, so "files read" never implies the whole tree was (#123).
+  // The paths lead, so a narrow terminal that cuts the row still shows a name.
+  const skipped = json.repository?.skipped_directories ?? [];
+  if (skipped.length > 0) {
+    const shown = skipped.slice(0, 5).join(", ") + (skipped.length > 5 ? `, and ${n(skipped.length - 5)} more` : "");
+    const noun = skipped.length === 1 ? "folder" : "folders";
+    lines.push([s(`not read: ${shown} (${n(skipped.length)} ${noun} named build, dist, coverage or target; ${SKIP_RULE})`, { d: true })]);
+  }
   lines.push(blank());
 
   lines.push(
@@ -136,7 +147,7 @@ export function summary(json, ms) {
     ],
   ];
   if ((sm.diagnostics ?? 0) > 0) {
-    const whole = sm.files_failed ? `, and ${n(sm.files_failed)} files not at all` : "; every file was read";
+    const whole = sm.files_failed ? `, and ${n(sm.files_failed)} files not at all` : "; every analysed file was read";
     unproven.push([s("         "), s(`${n(sm.diagnostics)} small parts of files could not be read${whole}`, { d: true })]);
   }
   lines.push(...section(C.unproven, "Not proven", unproven));
