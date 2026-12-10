@@ -3076,4 +3076,120 @@ mod tests {
             );
         }
     }
+
+    /// Test 60, in-process, where the admission controller's own counters
+    /// can be read: one key of 100,000 members (200 functions x 500 fetches
+    /// of one route, as desktop test 55 builds it), and a burst of 32
+    /// members requests at once over TCP, with the approved 2 / 8 / 2 s.
+    /// Every reply is a complete 200 page or `503 busy`; no more than 2 run
+    /// and 8 wait. Ignored by default (the analysis is slow in debug); run
+    /// it in release with `--ignored --nocapture` to see the record.
+    #[test]
+    #[ignore = "slow in debug; run in release"]
+    fn a_members_burst_on_a_100k_key_is_bounded() {
+        let repo = Repo::new("t60");
+        repo.service(0, 1);
+        let fetches = [(0, 0); 500];
+        let functions = vec![&fetches[..]; 200];
+        repo.client("web000/c.ts", &functions);
+        let server = serve(
+            repo,
+            OverviewLimits::DEFAULT,
+            Admission::new(MAX_ACTIVE_HEAVY, MAX_QUEUED_HEAVY, MAX_HEAVY_WAIT),
+        );
+        let (_, key) = members_target(&server, 0, 1);
+        let current = server.current();
+        let total = current
+            .session
+            .overview_members(current.id, &key, TestFilter::Include, 0, 1)
+            .expect("R-4")
+            .total;
+        assert_eq!(total, 100_000);
+        // Fixed seed: the same 32 (offset, limit) pairs on every run.
+        let mut seed: u64 = 60;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let plans: Vec<(usize, usize)> = (0..32)
+            .map(|_| {
+                let offset = usize::try_from(next()).expect("fits") % total;
+                let limit = [1, 100, 500][usize::try_from(next()).expect("fits") % 3];
+                (offset, limit)
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(plans.len());
+        let replies = Mutex::new(Vec::new());
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for &(offset, limit) in &plans {
+                let (server, barrier, replies) = (&server, &barrier, &replies);
+                scope.spawn(move || {
+                    let (target, _) = members_target(server, offset, limit);
+                    barrier.wait();
+                    let sent = Instant::now();
+                    let reply = server.get(&target);
+                    replies
+                        .lock()
+                        .expect("lock")
+                        .push((reply, offset, limit, sent.elapsed()));
+                });
+            }
+        });
+        let elapsed = started.elapsed();
+        let replies = replies.into_inner().expect("lock");
+        let mut outcomes = HashMap::<String, usize>::new();
+        let mut slowest_served = Duration::ZERO;
+        for (reply, offset, limit, took) in &replies {
+            match reply.status {
+                200 => {
+                    let page = reply.json();
+                    let rows = page["rows"].as_array().expect("rows").len();
+                    assert_eq!(rows, (*limit).min(total - offset), "a complete page");
+                    assert_eq!(page["total"], total);
+                    slowest_served = slowest_served.max(*took);
+                    *outcomes.entry("200".to_owned()).or_default() += 1;
+                }
+                503 => {
+                    assert_eq!(reply.kind(), "busy");
+                    assert!(reply.head.contains("\r\nRetry-After: 1"), "{}", reply.head);
+                    let reason = reply.json()["reason"]
+                        .as_str()
+                        .expect("a reason")
+                        .to_owned();
+                    assert!(
+                        reason == "queue-full" || reason == "wait-expired",
+                        "{reason}"
+                    );
+                    *outcomes.entry(format!("503 {reason}")).or_default() += 1;
+                }
+                other => panic!("status {other}: {}", reply.body),
+            }
+        }
+        assert_eq!(replies.len(), 32);
+        let state = server.shared.admission.slots();
+        assert!(
+            state.most_active <= MAX_ACTIVE_HEAVY,
+            "{}",
+            state.most_active
+        );
+        assert!(
+            state.most_queued <= MAX_QUEUED_HEAVY,
+            "{}",
+            state.most_queued
+        );
+        assert_eq!((state.active, state.queue.len()), (0, 0));
+        assert!(outcomes.get("200").copied().unwrap_or(0) >= MAX_ACTIVE_HEAVY);
+        println!(
+            "test 60 burst: 32 requests on a key of {total} members; outcomes {outcomes:?}; \
+             most active {}, most queued {}; active and queued afterwards {} and {}; \
+             slowest served {slowest_served:?}; all in {elapsed:?}",
+            state.most_active,
+            state.most_queued,
+            state.active,
+            state.queue.len(),
+        );
+    }
 }
