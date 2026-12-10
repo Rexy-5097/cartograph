@@ -20,6 +20,18 @@ import OriginStory from './graphics/OriginStory.vue'
 import TraceChain from './graphics/TraceChain.vue'
 // Loaded only when it is first opened, so the home page does not carry it.
 const Visualizer = defineAsyncComponent(() => import('./Visualizer.vue'))
+// The live map in the product section, and the figures beside it (from the map's own data).
+const Map3D = defineAsyncComponent(() => import('./Map3D.vue'))
+type MapFigures = {
+  repository: string
+  commit?: string
+  files: number
+  totals: { nodes: number; edges: number; refused: number }
+  nodes: unknown[][]
+}
+const mapData = ref<MapFigures | null>(null)
+const testParts = computed(() => mapData.value?.nodes.filter((n) => n[3] === 1).length ?? 0)
+const fmt = (v: number) => v.toLocaleString('en-GB')
 import { cursor, idleOffscreen, magnetic, reveals, scrollScene } from './motion'
 
 const REPO = 'https://github.com/Rexy-5097/cartograph'
@@ -478,6 +490,8 @@ onBeforeUnmount(() => {
         <span>Cartograph</span>
       </a>
       <div class="cg-header-actions">
+        <a class="cg-header-link" :href="REPO">GitHub <span aria-hidden="true">↗</span></a>
+        <a class="cg-get" :href="page('/releases/v0.1.0')">Get started</a>
         <!-- WCAG 2.2.2: everything that moves on its own can be paused. -->
         <button class="cg-motion-toggle" type="button" :aria-pressed="still" @click="toggleMotion">
           <i aria-hidden="true">{{ still ? '▶' : '‖' }}</i>
@@ -589,6 +603,64 @@ onBeforeUnmount(() => {
         problem the rest of the page answers.
       -->
       <OriginStory :paused="!motionOn" />
+
+      <!--
+        The product itself: Cartograph's real map of an open-source project,
+        live, in layers (Map3D, built only when it nears the screen). The
+        figures come from the same data file as the map.
+      -->
+      <section id="map" class="cg-product cg-section" aria-labelledby="cg-product-title">
+        <div class="cg-head">
+          <div>
+            <p id="cg-product-title" class="cg-label" data-reveal>See it on a real project</p>
+            <SplitWords class="cg-h" :lines="['Your system,', 'floor by floor.']" />
+          </div>
+          <a class="cg-button" :href="page('/visualizer')" data-reveal>
+            <i aria-hidden="true">+</i>How it works
+          </a>
+        </div>
+        <div class="cg-product-intro">
+          <div class="cg-product-copy" data-reveal>
+            <p class="cg-product-lead">
+              Point Cartograph at a repository and it maps the functions, classes, routes and tables in its TypeScript
+              and Python code, with every link between them it can prove. Here they stand in floors, in the order a
+              request travels.
+            </p>
+            <ul class="cg-product-points">
+              <li><b>Follow any link.</b> Click a part to see what it uses and what uses it, then keep going.</li>
+              <li><b>Find anything.</b> Search by name, or browse the code folder by folder.</li>
+              <li><b>Trust what you see.</b> Every line is a link Cartograph proved. What it could not prove is counted, never drawn.</li>
+            </ul>
+          </div>
+          <!-- Always on the page, so the reveal finds it; the figures fill in when the data arrives. -->
+          <div class="cg-stats-wrap" data-reveal>
+            <dl v-if="mapData" class="cg-stats">
+              <div>
+                <dt>Files read</dt>
+                <dd>{{ fmt(mapData.files) }}</dd>
+              </div>
+              <div>
+                <dt>Parts found</dt>
+                <dd>{{ fmt(mapData.totals.nodes) }}</dd>
+              </div>
+              <div>
+                <dt>Links proved</dt>
+                <dd>{{ fmt(mapData.totals.edges) }}</dd>
+              </div>
+              <div>
+                <dt>Seen, not proved</dt>
+                <dd>{{ fmt(mapData.totals.refused) }}</dd>
+              </div>
+            </dl>
+            <p v-if="mapData" class="cg-stats-note">
+              {{ mapData.repository }}<template v-if="mapData.commit"> at commit {{ mapData.commit }}</template>, as Cartograph
+              mapped it. The figures include its test code ({{ fmt(testParts) }} of the parts); the map starts with tests
+              hidden.
+            </p>
+          </div>
+        </div>
+        <Map3D class="cg-product-map" lazy scroll-zoom="click" :still="!motionOn" @data="mapData = $event" />
+      </section>
 
       <!-- Manilla sheet: surfaces, approach, field -->
       <div class="cg-sheet" data-scroll="enter">
@@ -1813,6 +1885,192 @@ html.cg-loading .cg-hero :deep(.cg-globe) {
 }
 
 /* ---------- Proof (white) ---------- */
+
+/* ---------- The product: the live map ---------- */
+
+.cg-product {
+  border-top: 1px solid rgba(237, 223, 238, 0.08);
+  scroll-margin-top: 60px;
+}
+
+.cg-product-intro {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: clamp(2rem, 1rem + 4vw, 6rem);
+  align-items: end;
+  margin-bottom: clamp(1.75rem, 1.2rem + 1.5vw, 2.75rem);
+}
+
+.cg-product-lead {
+  margin: 0 0 1.5rem;
+  max-width: 34ch;
+  font-size: clamp(1.15rem, 0.95rem + 0.7vw, 1.55rem);
+  line-height: 1.35;
+  color: var(--cg-light-pink);
+}
+
+.cg-product-points {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-width: 52ch;
+  color: rgba(237, 223, 238, 0.72);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.cg-product-points li {
+  position: relative;
+  padding-left: 1.4rem;
+}
+
+.cg-product-points li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.55em;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cg-pink);
+}
+
+.cg-product-points b {
+  color: var(--cg-light-pink);
+  font-weight: 600;
+}
+
+.cg-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid rgba(237, 223, 238, 0.14);
+}
+
+.cg-stats > div {
+  padding: 1rem 0 1.1rem;
+  border-bottom: 1px solid rgba(237, 223, 238, 0.14);
+}
+
+.cg-stats > div:nth-child(odd) {
+  padding-right: 1rem;
+  border-right: 1px solid rgba(237, 223, 238, 0.14);
+}
+
+.cg-stats > div:nth-child(even) {
+  padding-left: 1.25rem;
+}
+
+.cg-stats dt {
+  font-family: var(--cg-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(237, 223, 238, 0.55);
+}
+
+.cg-stats dd {
+  margin: 0.35rem 0 0;
+  font-size: clamp(1.9rem, 1.4rem + 1.6vw, 3rem);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--cg-light-pink);
+}
+
+.cg-stats > div:last-child dd {
+  color: var(--cg-pink);
+}
+
+.cg-stats-note {
+  margin: 0.8rem 0 0;
+  font-family: var(--cg-font-mono);
+  font-size: 11px;
+  color: rgba(237, 223, 238, 0.66);
+}
+
+@media (max-width: 860px) {
+  .cg-product-intro {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+/* ---------- Header: source and the way in ---------- */
+
+.cg-header-link {
+  display: inline-flex;
+  gap: 0.35rem;
+  padding: 0.5rem 0;
+  color: var(--cg-light-pink);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  transition: color 0.25s var(--cg-ease);
+}
+
+.cg-header-link:hover {
+  color: var(--cg-pink);
+}
+
+.cg-get {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 0.95rem;
+  border-radius: 0.35em;
+  background: var(--cg-pink);
+  color: var(--cg-black);
+  font-family: var(--cg-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: background-color 0.25s var(--cg-ease);
+}
+
+.cg-get:hover {
+  background: var(--cg-light-pink);
+}
+
+.cg-header-link:focus-visible,
+.cg-get:focus-visible {
+  outline: 2px solid var(--cg-pink);
+  outline-offset: 3px;
+}
+
+@media (max-width: 760px) {
+  .cg-header-link {
+    display: none;
+  }
+}
+
+/* On a phone the way in stays; the menu keeps its icon and its name for assistive technology. */
+@media (max-width: 480px) {
+  .cg-header-actions {
+    gap: 0.75rem;
+  }
+
+  .cg-get {
+    height: 30px;
+    padding: 0 0.7rem;
+  }
+
+  .cg-menu-button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
 
 .cg-proof {
   position: relative;

@@ -17,7 +17,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { withBase } from 'vitepress'
 import CartographMark from './CartographMark.vue'
 // The real project's map loads only when its step is reached.
-const MapCanvas = defineAsyncComponent(() => import('./MapCanvas.vue'))
+const Map3D = defineAsyncComponent(() => import('./Map3D.vue'))
 
 const props = withDefaults(defineProps<{ overlay?: boolean }>(), { overlay: false })
 const emit = defineEmits<{ close: [] }>()
@@ -411,7 +411,7 @@ onBeforeUnmount(() => {
 
           <!-- Step 6: the same idea on a real codebase. -->
           <Transition name="cv-fade">
-            <MapCanvas v-if="showReal" class="cv-real" />
+            <Map3D v-if="showReal" class="cv-real" />
           </Transition>
 
           <!-- Steps 4 and 5: the map Cartograph produces. -->
