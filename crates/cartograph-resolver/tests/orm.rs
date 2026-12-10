@@ -1805,3 +1805,142 @@ fn an_option_is_read_whatever_its_spacing_or_form() {
     assert_eq!(a.models["Ch"].table.name(), Some("chained"));
     assert_ne!(a.models["Op"].table.name(), Some("t"));
 }
+
+// ── A class or function declared inside the calling function ────────
+//
+// Python makes a name bound anywhere in a function local to all of it, and
+// visible to the functions nested in it. M08's one false positive (PostHog
+// `products/batch_exports/backend/tests/temporal/destinations/workflows/
+// test_utils.py:29`, recorded as FW-12) was a test that declared
+// `class Element: pass` inside a function and constructed it: the access was
+// attributed to PostHog's `Element` model, because a nested declaration is not
+// a module-scope binding and the name fell through to the permissive branch.
+
+/// (handler, expression) of every access the analysis attributes.
+fn accesses(files: &[(&str, &str)]) -> Vec<(Option<String>, String)> {
+    orm(files)
+        .accesses
+        .into_iter()
+        .map(|a| (a.handler, a.expression))
+        .collect()
+}
+
+#[test]
+fn a_class_declared_in_the_calling_function_is_not_the_model() {
+    // The PostHog shape: no import binds the name.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "def test_export():\n    class Invoice:\n        pass\n    return Invoice()\n",
+        ),
+    ];
+    assert!(
+        orm(&files).models.contains_key("Invoice"),
+        "the model was discovered"
+    );
+    assert_eq!(
+        accesses(&files),
+        vec![],
+        "`Invoice()` builds the local class"
+    );
+}
+
+#[test]
+fn a_class_declared_in_the_calling_function_wins_over_an_import() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "from api.models import Invoice\n\ndef test_export():\n    class Invoice:\n        pass\n    return Invoice()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_function_declared_in_the_calling_function_is_not_the_model() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "def test_export():\n    def Invoice(**kw):\n        return kw\n    return Invoice(number=1)\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_class_declared_in_a_test_method_is_not_the_model() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_export.py",
+            "class TestExport:\n    def test_a(self):\n        class Invoice:\n            pass\n        return Invoice()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_class_declared_in_an_outer_function_shadows_in_a_nested_one() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "def outer():\n    class Invoice:\n        pass\n    def inner():\n        return Invoice()\n    return inner\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_class_declared_in_another_function_does_not_hide_the_model_here() {
+    // Shadowing is per function, not per file: `real` still uses the model.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "from api.models import Invoice\n\ndef fake():\n    class Invoice:\n        pass\n    return Invoice()\n\ndef real():\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("real".to_owned()), "Invoice.objects.all".to_owned())]
+    );
+}
+
+#[test]
+fn a_class_nested_in_a_class_body_does_not_shadow_the_function() {
+    // `class Invoice` inside `Holder` binds `Holder.Invoice`; in `build` the
+    // name is still the imported model.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_utils.py",
+            "from api.models import Invoice\n\ndef build():\n    class Holder:\n        class Invoice:\n            pass\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("build".to_owned()), "Invoice.objects.all".to_owned())]
+    );
+}
+
+#[test]
+fn a_class_declared_in_a_same_named_method_elsewhere_does_not_hide_the_model() {
+    // Two test classes each with a `setup`: the local class lives in the
+    // first, and the second still uses the model. Scope names alone cannot
+    // tell them apart; where the declaration sits can.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_export.py",
+            "from api.models import Invoice\n\nclass TestOne:\n    def setup(self):\n        class Invoice:\n            pass\n        return Invoice()\n\nclass TestTwo:\n    def setup(self):\n        return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("setup".to_owned()), "Invoice.objects.all".to_owned())]
+    );
+}

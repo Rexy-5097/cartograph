@@ -7,6 +7,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a class declared inside a function was taken for the model of that name
+
+M08's one false positive (FW-12, left unfixed then on purpose): a PostHog
+test declares `class Element: pass` inside a function and constructs it, and
+the ORM resolver drew the access to PostHog's `Element` model. Name resolution
+only sees module-scope declarations, so the nested class left the name looking
+unbound, and an unbound name is allowed through.
+
+Python makes a name bound anywhere in a function local to all of it and to
+the functions nested in it. A `class` or `def` of the model's name declared
+directly in a function containing the access now shadows the model there,
+including over an import. Elsewhere in the file the model still resolves, and
+a class nested in a class body does not count.
+
+Measured on the pinned corpus, old binary against new (`orm-access` edges
+only; nothing else changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| PostHog `2dd790a` (Python files) | 21,363 | 21,361 | `Element` (FW-12), and `setUp` → `Node`, where `setUp` declares `class Node(AssistantNode)`; both false |
+| Zulip `0ce8f62` | 3,044 | 3,044 | none; output byte-identical |
+| full-stack-fastapi `162344d` | 0 | 0 | none; output byte-identical |
+
+Still not seen: an assignment or a parameter of the model's name inside a
+function, which the parser does not record (`docs/resolver/orm.md`).
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
