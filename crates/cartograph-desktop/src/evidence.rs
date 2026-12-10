@@ -152,6 +152,15 @@ pub struct AnalysisSession {
     /// graph and the index on first use, then kept, so it is computed once
     /// per analysis and no cut can move it (I6).
     pub(crate) overview_layout: std::sync::OnceLock<OverviewLayout>,
+    /// The start set's relationship decision (**experimental**, R-6): its
+    /// entry count depends only on the analysis, never on the test filter,
+    /// so it is recorded after the first start-set aggregation and later
+    /// start-set requests are answered from it. A dense start set is
+    /// therefore aggregated at most once per analysis.
+    pub(crate) start_set: std::sync::OnceLock<crate::overview::StartSetRecord>,
+    /// How many overview aggregations this session has run. Observability
+    /// only: it lets a test prove that a refusal ran no aggregation.
+    pub(crate) aggregations: std::sync::atomic::AtomicUsize,
 }
 
 impl AnalysisSession {
@@ -163,6 +172,8 @@ impl AnalysisSession {
             graph,
             overview: None,
             overview_layout: std::sync::OnceLock::new(),
+            start_set: std::sync::OnceLock::new(),
+            aggregations: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -172,8 +183,10 @@ impl AnalysisSession {
     #[must_use]
     pub fn with_overview(mut self, overview: OverviewIndex) -> Self {
         self.overview = Some(overview);
-        // Geometry belongs to one tree: never keep it past a new one.
+        // Geometry and the start-set decision belong to one tree: never keep
+        // either past a new one.
         self.overview_layout = std::sync::OnceLock::new();
+        self.start_set = std::sync::OnceLock::new();
         self
     }
 

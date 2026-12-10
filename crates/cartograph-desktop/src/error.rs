@@ -89,6 +89,26 @@ pub enum DesktopErrorKind {
     /// overlap, or its page is out of range (**experimental**, ADR-0025
     /// proposed, R-4). Never silently corrected.
     InvalidMembersQuery,
+    /// An overview cut other than the start set would display more elements
+    /// than one view may (**experimental**, ADR-0025 proposed, R-6). Carries
+    /// [`DesktopError::cut_limit`]. Expanding less fixes it.
+    CutTooLarge,
+    /// The repository's top level alone is wider than the overview can show
+    /// (**experimental**, R-6). Carries [`DesktopError::cut_limit`] with
+    /// [`CutForm::StartSet`]. No request can fix it; a narrower folder can.
+    RepositoryTooWide,
+    /// The repository's top level carries more relationships than one view
+    /// may (**experimental**, R-6). Carries
+    /// [`DesktopError::relationship_limit`] with [`CutForm::StartSet`]. The
+    /// tree is still served; no cut can fix it, a narrower folder can.
+    RepositoryTooDense,
+    /// An overview cut other than the start set carries more relationships
+    /// than one view may (**experimental**, R-6). Carries
+    /// [`DesktopError::relationship_limit`]. Expanding less fixes it.
+    CutTooDense,
+    /// The overview tree is larger than the overview sends (**experimental**,
+    /// R-6). Carries [`DesktopError::tree_limit`]. A narrower folder fixes it.
+    OverviewTooLarge,
     /// A defect. Reaching this means Cartograph is wrong, not the user.
     Internal,
 }
@@ -112,7 +132,63 @@ impl DesktopErrorKind {
     }
 }
 
+/// Which form of overview cut a limit refused (**experimental**, R-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CutForm {
+    /// A cut listing its expanded groups, other than the start set.
+    Expanded,
+    /// Every group expanded.
+    ExpandAll,
+    /// The start set: only the repository expanded, however it was written.
+    StartSet,
+}
+
+/// An element limit that refused a cut (**experimental**, R-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutLimit {
+    /// The elements the cut would display: exact, counted from the tree.
+    pub requested_elements: usize,
+    /// The most allowed: the element cap, or for the start set its ceiling.
+    pub max_elements: usize,
+    /// Which form of cut was refused.
+    pub form: CutForm,
+}
+
+/// The relationship limit that refused a cut (**experimental**, R-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationshipLimit {
+    /// Where counting stopped: always `max_relationships + 1`. A lower bound
+    /// on the cut's relationship entries, never their total.
+    pub relationships_at_least: usize,
+    /// The most one view may carry.
+    pub max_relationships: usize,
+    /// Which form of cut was refused.
+    pub form: CutForm,
+}
+
+/// The size limit that refused the overview tree (**experimental**, R-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeLimit {
+    /// A lower bound on the tree's serialised size, never its exact size:
+    /// the tree is never built in full to learn it.
+    pub bytes_at_least: usize,
+    /// The most the overview sends.
+    pub max_bytes: usize,
+    /// The tree's groups.
+    pub groups: usize,
+    /// The tree's nodes.
+    pub nodes: usize,
+}
+
 /// A failure, ready to be shown and ready to be branched on.
+///
+/// At most one of the structured limit fields is present, and each is
+/// serialised only when present, so every error without one keeps its
+/// original bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopError {
@@ -126,6 +202,20 @@ pub struct DesktopError {
     /// The next action, when there is an obvious one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// The element limit behind [`DesktopErrorKind::CutTooLarge`] and
+    /// [`DesktopErrorKind::RepositoryTooWide`].
+    ///
+    /// The three limits are boxed so an error stays small: every fallible
+    /// call in the crate returns one. A box serialises as what it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_limit: Option<Box<CutLimit>>,
+    /// The relationship limit behind [`DesktopErrorKind::CutTooDense`] and
+    /// [`DesktopErrorKind::RepositoryTooDense`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_limit: Option<Box<RelationshipLimit>>,
+    /// The size limit behind [`DesktopErrorKind::OverviewTooLarge`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_limit: Option<Box<TreeLimit>>,
 }
 
 impl DesktopError {
@@ -136,7 +226,31 @@ impl DesktopError {
             kind,
             message: message.into(),
             hint: None,
+            cut_limit: None,
+            relationship_limit: None,
+            tree_limit: None,
         }
+    }
+
+    /// Attaches the element limit that refused a cut.
+    #[must_use]
+    pub fn with_cut_limit(mut self, limit: CutLimit) -> Self {
+        self.cut_limit = Some(Box::new(limit));
+        self
+    }
+
+    /// Attaches the relationship limit that refused a cut.
+    #[must_use]
+    pub fn with_relationship_limit(mut self, limit: RelationshipLimit) -> Self {
+        self.relationship_limit = Some(Box::new(limit));
+        self
+    }
+
+    /// Attaches the size limit that refused the tree.
+    #[must_use]
+    pub fn with_tree_limit(mut self, limit: TreeLimit) -> Self {
+        self.tree_limit = Some(Box::new(limit));
+        self
     }
 
     /// Adds the next action.
@@ -183,6 +297,9 @@ impl From<CliError> for DesktopError {
             kind,
             message: error.message,
             hint: error.hint,
+            cut_limit: None,
+            relationship_limit: None,
+            tree_limit: None,
         }
     }
 }
