@@ -19,7 +19,7 @@ use cartograph_core::{
 };
 use cartograph_graph::aggregate::{
     self, AggregateError, Aggregation, ClassMatrix, Cut, Element, Grouping, PathClass, TestFilter,
-    is_test_involved,
+    TooManyEntries, WithinError, aggregate_within, is_test_involved,
 };
 use cartograph_graph::{ArchitectureGraph, EdgeSpec};
 use cartograph_testkit::fixed_clock;
@@ -1367,5 +1367,698 @@ fn shuffled_insertion_changes_nothing_but_the_arbitrary_ids() {
                 .collect()
         };
         assert_eq!(group_keys(&result), group_keys(&expected));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R-6: the bounded aggregation API (`aggregate_within`, ADR-0025 proposed).
+//
+// `aggregate()` and `aggregate_within()` share one loop, so comparing them
+// with each other cannot catch a change to that loop. Test 51 therefore pins
+// `aggregate()` itself to fingerprints captured from the untouched R-4
+// implementation (commit c386d93), and the differential tests also run the
+// naive oracle above.
+
+/// 64-bit FNV-1a, so the golden table needs no dependency.
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// A denser random repository than [`random_spec`]: more nodes and edges per
+/// group, so cuts carry many entries of every sort.
+fn dense_spec(rng: &mut Lcg) -> Spec {
+    let groups = 4 + rng.below(10);
+    let mut parents = vec![None];
+    for g in 1..groups {
+        parents.push(Some(rng.below(g)));
+    }
+    let node_count = 20 + rng.below(40);
+    let nodes = (0..node_count)
+        .map(|i| {
+            let class = PathClass::ALL[rng.below(3)];
+            let file = (class != PathClass::Unknown).then(|| format!("d{}.py", rng.below(7)));
+            (format!("n{i}"), rng.below(groups), class, file)
+        })
+        .collect();
+    let edges = (0..300 + rng.below(500))
+        .map(|_| EdgeDef {
+            from: format!("n{}", rng.below(node_count)),
+            to: format!("n{}", rng.below(node_count)),
+            kind: KINDS[rng.below(KINDS.len())],
+            confidence: VALUES[rng.below(VALUES.len())],
+            provenance: PROVENANCES[rng.below(PROVENANCES.len())],
+            file: format!("d{}.py", rng.below(6)),
+            line: 1 + u32::try_from(rng.below(40)).expect("fits"),
+            column: rng
+                .coin()
+                .then(|| 1 + u32::try_from(rng.below(3)).expect("fits")),
+        })
+        .collect();
+    Spec {
+        parents,
+        nodes,
+        edges,
+    }
+}
+
+/// Every group with a parent: the expand-all cut, closed by construction.
+fn all_groups(parents: &[Option<usize>]) -> Vec<usize> {
+    (1..parents.len()).collect()
+}
+
+/// The golden cases: a label and, per case, the fingerprint of `aggregate()`'s
+/// `Debug` output over three cuts and both filters.
+fn golden_digests() -> Vec<(String, u64)> {
+    use std::fmt::Write as _;
+    let mut out = Vec::new();
+    let mut digest = |label: String, spec: &Spec, cuts: &[Vec<usize>]| {
+        let built = spec.build();
+        let mut text = String::new();
+        for cut_list in cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                let result = aggregate::aggregate(&built.graph, &built.grouping, &cut, filter);
+                writeln!(text, "{cut_list:?} {filter:?} {result:?}").expect("a String accepts");
+            }
+        }
+        out.push((label, fnv1a(&text)));
+    };
+    let fixture = fixture();
+    digest(
+        "fixture".to_owned(),
+        &fixture,
+        &[
+            vec![],
+            vec![A],
+            vec![A, A_PY],
+            vec![WEB, X_TS, X_TEST],
+            vec![A, A_PY, B_PY, WEB, X_TS, X_TEST, TESTS, T_PY],
+            all_groups(&fixture.parents),
+        ],
+    );
+    for seed in 0..48_u64 {
+        let mut rng = Lcg(0x6011_d000 + seed);
+        let spec = random_spec(&mut rng);
+        let cuts = [
+            vec![],
+            random_cut(&spec.parents, &mut rng),
+            all_groups(&spec.parents),
+        ];
+        digest(format!("random {seed}"), &spec, &cuts);
+    }
+    for seed in 0..12_u64 {
+        let mut rng = Lcg(0xde75_e000 + seed);
+        let spec = dense_spec(&mut rng);
+        let cuts = [
+            vec![],
+            random_cut(&spec.parents, &mut rng),
+            all_groups(&spec.parents),
+        ];
+        digest(format!("dense {seed}"), &spec, &cuts);
+    }
+    // The refusal: a graph node the grouping does not hold.
+    let built = fixture.build();
+    let partial = Grouping::new(
+        vec![None, Some(0)],
+        [(built.ids["a1"], 1, PathClass::NonTest)],
+    )
+    .expect("grouping");
+    let cut = Cut::new(&partial, []).expect("cut");
+    let refused = aggregate::aggregate(&built.graph, &partial, &cut, TestFilter::Include);
+    out.push(("unmapped".to_owned(), fnv1a(&format!("{refused:?}"))));
+    out
+}
+
+/// `aggregate()`'s fingerprints, captured from commit c386d93 (before R-6)
+/// with Rust 1.97.1, the pinned toolchain. Each covers three cuts under both
+/// filters. **Never regenerate these to make a change pass:** a mismatch means
+/// `aggregate()`'s output changed.
+const GOLDEN: &[(&str, u64)] = &[
+    ("fixture", 0xa63f_bcb9_e67c_3ec0),
+    ("random 0", 0x4c9f_8702_d3ac_5357),
+    ("random 1", 0x4683_9c36_066c_f37c),
+    ("random 2", 0x664c_c682_3b96_59cf),
+    ("random 3", 0x1a2c_1a2a_12a7_24ac),
+    ("random 4", 0x65f5_702c_bd8b_50e8),
+    ("random 5", 0xa6d9_c4be_57a1_d89b),
+    ("random 6", 0xf8a0_d1e3_6292_873f),
+    ("random 7", 0x48f3_8426_f308_4e8c),
+    ("random 8", 0x74e1_8cc1_bac6_f689),
+    ("random 9", 0xe14c_40ed_49b2_7d9f),
+    ("random 10", 0xdf33_5538_a795_cc5c),
+    ("random 11", 0x4101_cb90_36dc_62e7),
+    ("random 12", 0xb1e0_3cb6_3e9d_b3b4),
+    ("random 13", 0x9689_c3cb_d689_fa13),
+    ("random 14", 0x8ba5_3708_6079_5dd6),
+    ("random 15", 0x8cc0_00fc_9d93_d087),
+    ("random 16", 0x1460_7b07_dfd7_e96e),
+    ("random 17", 0x081c_7fa6_476f_834b),
+    ("random 18", 0x590a_60eb_8554_2784),
+    ("random 19", 0x1d1d_d7e1_08ad_5b71),
+    ("random 20", 0x6760_f8cc_97a6_f108),
+    ("random 21", 0x1b61_73d3_50bf_66e4),
+    ("random 22", 0x072a_4c5c_5678_e0d5),
+    ("random 23", 0x0f82_a41b_2f69_d3ff),
+    ("random 24", 0xec2c_b431_6816_cbf4),
+    ("random 25", 0x291f_2f9f_0fde_88bd),
+    ("random 26", 0x40a8_53a5_d3d6_ac67),
+    ("random 27", 0xbc7c_d225_55e1_ffce),
+    ("random 28", 0x5608_6ec6_a60a_1ca1),
+    ("random 29", 0x9ea6_9b63_6ddb_4453),
+    ("random 30", 0x1316_5533_5d1e_9e07),
+    ("random 31", 0x581f_6250_3be8_cb9c),
+    ("random 32", 0xe7c1_8753_ce44_f5a6),
+    ("random 33", 0xf764_fb64_2059_ad51),
+    ("random 34", 0x5f7a_5bdf_a156_98d5),
+    ("random 35", 0xc711_8048_e439_2886),
+    ("random 36", 0x20f1_d1e9_8da3_a3ac),
+    ("random 37", 0xafe0_275d_db5e_73ac),
+    ("random 38", 0x370d_b8a4_e314_fb14),
+    ("random 39", 0x20c0_634d_ff3d_7fbe),
+    ("random 40", 0x1fe3_8a28_5962_65d5),
+    ("random 41", 0xe847_4088_17c4_1930),
+    ("random 42", 0x95f9_7ef5_b545_d466),
+    ("random 43", 0x8ccf_142a_e5f7_05a0),
+    ("random 44", 0x6b45_ffdb_c896_9c82),
+    ("random 45", 0x69d1_d982_3d51_afd8),
+    ("random 46", 0xa0c8_b9cf_63f3_7bd1),
+    ("random 47", 0x5555_e3ae_f60b_f64c),
+    ("dense 0", 0x7e76_cf39_666e_dac3),
+    ("dense 1", 0x9e82_b573_8eb8_bb39),
+    ("dense 2", 0x78ed_559a_2607_2254),
+    ("dense 3", 0xfed1_1515_5a42_ec91),
+    ("dense 4", 0x8383_f4c0_586f_2662),
+    ("dense 5", 0x947f_9ea8_c457_cda0),
+    ("dense 6", 0x7988_68a3_3d5f_89bf),
+    ("dense 7", 0xf1f1_1de5_f022_ba87),
+    ("dense 8", 0xb3bb_bc85_2276_c2f4),
+    ("dense 9", 0xc618_7719_e579_fd0a),
+    ("dense 10", 0x11c2_b817_51d3_2884),
+    ("dense 11", 0x31f3_b2aa_f86f_feaa),
+    ("unmapped", 0x7962_5c31_863d_4374),
+];
+
+/// Test 51: R-4's tests above are unmodified, and `aggregate()` still
+/// produces exactly the output it produced at c386d93.
+#[test]
+fn aggregate_is_unchanged_by_the_shared_loop() {
+    let digests = golden_digests();
+    assert_eq!(digests.len(), GOLDEN.len(), "the golden case list changed");
+    for ((label, hash), (golden_label, golden_hash)) in digests.iter().zip(GOLDEN) {
+        assert_eq!(label, golden_label, "the golden case order changed");
+        assert_eq!(
+            *hash, *golden_hash,
+            "aggregate() output for {label} differs from c386d93"
+        );
+    }
+}
+
+fn entries(result: &Aggregation) -> usize {
+    result.aggregates.len() + result.hidden_relationships.len() + result.internal.len()
+}
+
+fn too_many(limit: usize) -> WithinError {
+    WithinError::TooManyEntries(TooManyEntries {
+        at_least: limit + 1,
+        limit,
+    })
+}
+
+/// Random repositories with seeds, for tests 33–37 and 52.
+fn random_cases(seed: u64, count: u64) -> impl Iterator<Item = (u64, Spec, Vec<Vec<usize>>)> {
+    (0..count).map(move |i| {
+        let mut rng = Lcg(seed + i);
+        let spec = if i % 4 == 3 {
+            dense_spec(&mut rng)
+        } else {
+            random_spec(&mut rng)
+        };
+        let cuts = vec![
+            vec![],
+            random_cut(&spec.parents, &mut rng),
+            random_cut(&spec.parents, &mut rng),
+            all_groups(&spec.parents),
+        ];
+        (seed + i, spec, cuts)
+    })
+}
+
+/// Test 33: an accepted result is exactly `aggregate()`'s, under both filters.
+#[test]
+fn aggregate_within_equals_aggregate_when_accepted() {
+    for (seed, spec, cuts) in random_cases(0x3300_0000, 60) {
+        let built = spec.build();
+        for cut_list in &cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                let full = aggregate::aggregate(&built.graph, &built.grouping, &cut, filter)
+                    .expect("aggregates");
+                let total = entries(&full);
+                for limit in [total, total + 1, usize::MAX] {
+                    let within =
+                        aggregate_within(&built.graph, &built.grouping, &cut, filter, limit);
+                    assert_eq!(
+                        within.as_ref(),
+                        Ok(&full),
+                        "seed {seed}, cut {cut_list:?}, {filter:?}, limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Test 34: the boundary is exact, and a refusal reports `limit + 1`.
+#[test]
+fn aggregate_within_refuses_exactly_above_the_limit() {
+    for (seed, spec, cuts) in random_cases(0x3400_0000, 40) {
+        let built = spec.build();
+        for cut_list in &cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                let total = entries(
+                    &aggregate::aggregate(&built.graph, &built.grouping, &cut, filter)
+                        .expect("aggregates"),
+                );
+                let mut limits: Vec<usize> = if total <= 120 {
+                    (0..=total + 1).collect()
+                } else {
+                    vec![
+                        0,
+                        1,
+                        total / 3,
+                        total / 2,
+                        total - 2,
+                        total - 1,
+                        total,
+                        total + 1,
+                    ]
+                };
+                limits.push(usize::MAX);
+                for limit in limits {
+                    let within =
+                        aggregate_within(&built.graph, &built.grouping, &cut, filter, limit);
+                    if limit >= total {
+                        assert!(
+                            within.is_ok(),
+                            "seed {seed}: {total} entries within {limit}"
+                        );
+                    } else {
+                        assert_eq!(within, Err(too_many(limit)), "seed {seed}, {total} entries");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The cut's entry count, and the accept/refuse decision at every limit
+/// near it and at a few far from it. Test 34 sweeps every limit; this
+/// samples, so the order and filter tests stay fast on the dense specs.
+fn decisions(built: &Built, cut_list: &[usize], filter: TestFilter) -> (usize, Vec<bool>) {
+    let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+    let total = entries(
+        &aggregate::aggregate(&built.graph, &built.grouping, &cut, filter).expect("aggregates"),
+    );
+    let limits = [
+        0,
+        1,
+        total / 2,
+        total.saturating_sub(1),
+        total,
+        total + 1,
+        usize::MAX,
+    ];
+    let decided = limits
+        .iter()
+        .map(|&limit| aggregate_within(&built.graph, &built.grouping, &cut, filter, limit).is_ok())
+        .collect();
+    (total, decided)
+}
+
+/// Test 35: insertion order changes no decision.
+#[test]
+fn aggregate_within_decision_ignores_edge_order() {
+    for (seed, spec, cuts) in random_cases(0x3500_0000, 30) {
+        let built = spec.build();
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut nodes: Vec<usize> = (0..spec.nodes.len()).collect();
+        let mut edges: Vec<usize> = (0..spec.edges.len()).collect();
+        rng.shuffle(&mut nodes);
+        rng.shuffle(&mut edges);
+        let shuffled = spec.build_in(&nodes, &edges);
+        for cut_list in &cuts {
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                assert_eq!(
+                    decisions(&built, cut_list, filter),
+                    decisions(&shuffled, cut_list, filter),
+                    "seed {seed}, cut {cut_list:?}, {filter:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Test 36: a defect is reported exactly as `aggregate()` reports it, even
+/// when it lies after the point where counting stops.
+#[test]
+fn aggregate_within_reports_defects_like_aggregate() {
+    // Ten distinct keys first (n0 → n1 … n0 → n10), then one edge from a
+    // node the grouping does not hold, last in edge order.
+    let class = PathClass::NonTest;
+    let mut spec = Spec {
+        parents: vec![None],
+        nodes: (0..=11)
+            .map(|i| (format!("n{i}"), 0, class, Some(format!("f{i}.py"))))
+            .collect(),
+        edges: (1..=10)
+            .map(|i| {
+                edge(
+                    "n0",
+                    &format!("n{i}"),
+                    EdgeKind::Call,
+                    0.9,
+                    Provenance::LspSymbolResolution,
+                    "f0.py",
+                    1,
+                )
+            })
+            .collect(),
+    };
+    spec.edges.push(edge(
+        "n11",
+        "n0",
+        EdgeKind::Call,
+        0.9,
+        Provenance::LspSymbolResolution,
+        "f11.py",
+        1,
+    ));
+    let built = spec.build();
+    // The grouping holds every node but n11.
+    let held = Grouping::new(
+        vec![None],
+        (0..=10).map(|i| (built.ids[&format!("n{i}")], 0, class)),
+    )
+    .expect("grouping");
+    // Expand the root: every node is its own symbol, so each edge is a key.
+    let cut = Cut::new(&held, []).expect("cut");
+    let expected = aggregate::aggregate(&built.graph, &held, &cut, TestFilter::Include)
+        .expect_err("n11 is unmapped");
+    assert_eq!(expected, AggregateError::UnmappedNode(built.ids["n11"]));
+    for limit in [0, 1, 5, 9, 10, 11, usize::MAX] {
+        for filter in [TestFilter::Include, TestFilter::Exclude] {
+            assert_eq!(
+                aggregate_within(&built.graph, &held, &cut, filter, limit),
+                Err(WithinError::Aggregate(expected.clone())),
+                "limit {limit}, {filter:?}"
+            );
+        }
+    }
+
+    // The same defect first in edge order is reported the same way.
+    let mut first = spec.clone();
+    first.edges.rotate_right(1);
+    let built = first.build();
+    let held = Grouping::new(
+        vec![None],
+        (0..=10).map(|i| (built.ids[&format!("n{i}")], 0, class)),
+    )
+    .expect("grouping");
+    let cut = Cut::new(&held, []).expect("cut");
+    let expected = aggregate::aggregate(&built.graph, &held, &cut, TestFilter::Include)
+        .expect_err("n11 is unmapped");
+    for limit in [0, 3, usize::MAX] {
+        assert_eq!(
+            aggregate_within(&built.graph, &held, &cut, TestFilter::Include, limit),
+            Err(WithinError::Aggregate(expected.clone()))
+        );
+    }
+
+    // Groupings and cuts are refused by their constructors, before either
+    // function runs, exactly as before R-6.
+    let fixture = fixture().build();
+    assert_eq!(
+        Cut::new(&fixture.grouping, [A_PY, 99]),
+        Err(AggregateError::UnknownGroup(99))
+    );
+    assert_eq!(
+        Cut::new(&fixture.grouping, [T_PY, A_PY]),
+        Err(AggregateError::NotClosed(A_PY))
+    );
+    assert!(matches!(
+        Grouping::new(vec![None, None], []),
+        Err(AggregateError::MalformedGrouping(_))
+    ));
+    let n = NodeId::from_raw(0);
+    assert_eq!(
+        Grouping::new(vec![None], [(n, 0, class), (n, 0, class)]).err(),
+        Some(AggregateError::DuplicateNode(n))
+    );
+}
+
+/// Test 37: the filter changes visibility, never the entry count.
+#[test]
+fn aggregate_within_ignores_the_test_filter() {
+    for (seed, spec, cuts) in random_cases(0x3700_0000, 40) {
+        let built = spec.build();
+        for cut_list in &cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            let count = |filter| {
+                entries(
+                    &aggregate::aggregate(&built.graph, &built.grouping, &cut, filter)
+                        .expect("aggregates"),
+                )
+            };
+            assert_eq!(
+                count(TestFilter::Include),
+                count(TestFilter::Exclude),
+                "seed {seed}"
+            );
+            assert_eq!(
+                decisions(&built, cut_list, TestFilter::Include),
+                decisions(&built, cut_list, TestFilter::Exclude),
+                "seed {seed}, cut {cut_list:?}"
+            );
+        }
+    }
+}
+
+/// Test 38: counting stops at the first entry beyond the limit, wherever it
+/// falls, and updates to an existing entry are never charged, so a refusal
+/// never holds more than `limit` entries. (The workspace forbids `unsafe`, so
+/// no counting allocator is installed here; the peak-memory side of this
+/// test was measured outside the repository.)
+#[test]
+fn a_refusal_never_builds_the_oversized_result() {
+    let class = PathClass::NonTest;
+    let lsp = Provenance::LspSymbolResolution;
+    // n0 → n1 … n0 → n20 are twenty keys; then 2,000 parallel edges onto the
+    // first key, which add members but no entry.
+    let mut spec = Spec {
+        parents: vec![None],
+        nodes: (0..=20)
+            .map(|i| (format!("n{i}"), 0, class, Some(format!("f{i}.py"))))
+            .collect(),
+        edges: (1..=20)
+            .map(|i| edge("n0", &format!("n{i}"), EdgeKind::Call, 0.9, lsp, "f0.py", 1))
+            .collect(),
+    };
+    for line in 0..2_000 {
+        spec.edges.push(edge(
+            "n0",
+            "n1",
+            EdgeKind::Call,
+            0.9,
+            lsp,
+            "f0.py",
+            2 + line,
+        ));
+    }
+    let built = spec.build();
+    let cut = Cut::new(&built.grouping, []).expect("cut");
+    for limit in 0..20 {
+        assert_eq!(
+            aggregate_within(
+                &built.graph,
+                &built.grouping,
+                &cut,
+                TestFilter::Include,
+                limit
+            ),
+            Err(too_many(limit))
+        );
+    }
+    let accepted = aggregate_within(&built.graph, &built.grouping, &cut, TestFilter::Include, 20)
+        .expect("20 entries fit");
+    assert_eq!(entries(&accepted), 20);
+    assert_eq!(
+        accepted.aggregates[0].count, 2_001,
+        "updates are never charged"
+    );
+
+    // The adversarial order: the twentieth key is the very last edge, after
+    // every parallel edge. It is still refused at exactly 19 + 1.
+    let mut late = spec.clone();
+    let last_key = late.edges.remove(19);
+    late.edges.push(last_key);
+    let built = late.build();
+    let cut = Cut::new(&built.grouping, []).expect("cut");
+    assert_eq!(
+        aggregate_within(&built.graph, &built.grouping, &cut, TestFilter::Include, 19),
+        Err(too_many(19))
+    );
+}
+
+/// Test 52: the differential test, also against the independent naive
+/// oracle (`check`), so the shared loop is not only compared with itself.
+#[test]
+fn aggregate_within_agrees_with_aggregate_differentially() {
+    let mut cases = 0;
+    for (seed, spec, cuts) in random_cases(0x5200_0000, 120) {
+        let built = spec.build();
+        let mut rng = Lcg(seed ^ 0x52);
+        for cut_list in &cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                cases += 1;
+                let oracle = check(&spec, &built, cut_list, filter);
+                let total = entries(&oracle);
+                let accepted = aggregate_within(&built.graph, &built.grouping, &cut, filter, total);
+                assert_eq!(accepted.as_ref(), Ok(&oracle), "seed {seed}, {filter:?}");
+                if total > 0 {
+                    assert_eq!(
+                        aggregate_within(&built.graph, &built.grouping, &cut, filter, total - 1),
+                        Err(too_many(total - 1)),
+                        "seed {seed}, {filter:?}"
+                    );
+                }
+                let probe = rng.below(total + 2);
+                let result = aggregate_within(&built.graph, &built.grouping, &cut, filter, probe);
+                if probe >= total {
+                    assert_eq!(result.as_ref(), Ok(&oracle));
+                } else {
+                    assert_eq!(result, Err(too_many(probe)));
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 120 * 4 * 2);
+}
+
+/// Test 53: the count is aggregates + hidden relationships + internal entries,
+/// and a cut made only of hidden, or only of internal, entries is limited the
+/// same way.
+#[test]
+fn the_count_is_aggregates_plus_hidden_plus_internal() {
+    let lsp = Provenance::LspSymbolResolution;
+    // Hidden only: every edge is test-involved, so under `exclude` every key
+    // is a hidden relationship and nothing is drawable.
+    let hidden = Spec {
+        parents: vec![None, Some(0), Some(0), Some(0)],
+        nodes: vec![
+            (
+                "t1".to_owned(),
+                1,
+                PathClass::Test,
+                Some("t/a.py".to_owned()),
+            ),
+            (
+                "t2".to_owned(),
+                2,
+                PathClass::Test,
+                Some("t/b.py".to_owned()),
+            ),
+            (
+                "t3".to_owned(),
+                3,
+                PathClass::Test,
+                Some("t/c.py".to_owned()),
+            ),
+        ],
+        edges: vec![
+            edge("t1", "t2", EdgeKind::Call, 0.9, lsp, "t/a.py", 1),
+            edge("t2", "t3", EdgeKind::Call, 0.9, lsp, "t/b.py", 1),
+            edge("t3", "t1", EdgeKind::Import, 0.9, lsp, "t/c.py", 1),
+        ],
+    }
+    .build();
+    let cut = Cut::new(&hidden.grouping, []).expect("cut");
+    let full = aggregate::aggregate(&hidden.graph, &hidden.grouping, &cut, TestFilter::Exclude)
+        .expect("aggregates");
+    assert!(full.aggregates.is_empty() && full.internal.is_empty());
+    assert_eq!(full.hidden_relationships.len(), 3);
+    let at = |limit| {
+        aggregate_within(
+            &hidden.graph,
+            &hidden.grouping,
+            &cut,
+            TestFilter::Exclude,
+            limit,
+        )
+    };
+    assert_eq!(at(3).as_ref(), Ok(&full));
+    assert_eq!(at(2), Err(too_many(2)));
+
+    // Internal only: every edge stays inside one collapsed group.
+    let internal = Spec {
+        parents: vec![None, Some(0)],
+        nodes: vec![
+            (
+                "a".to_owned(),
+                1,
+                PathClass::NonTest,
+                Some("g/a.py".to_owned()),
+            ),
+            (
+                "b".to_owned(),
+                1,
+                PathClass::Test,
+                Some("g/b.py".to_owned()),
+            ),
+        ],
+        edges: vec![
+            edge("a", "b", EdgeKind::Call, 0.9, lsp, "g/a.py", 1),
+            edge("b", "a", EdgeKind::Import, 0.9, lsp, "g/b.py", 1),
+            edge("a", "a", EdgeKind::HttpCall, 0.9, lsp, "g/a.py", 2),
+        ],
+    }
+    .build();
+    let cut = Cut::new(&internal.grouping, []).expect("cut");
+    for filter in [TestFilter::Include, TestFilter::Exclude] {
+        let full = aggregate::aggregate(&internal.graph, &internal.grouping, &cut, filter)
+            .expect("aggregates");
+        assert!(full.aggregates.is_empty() && full.hidden_relationships.is_empty());
+        assert_eq!(full.internal.len(), 3, "one entry per kind, {filter:?}");
+        let at = |limit| aggregate_within(&internal.graph, &internal.grouping, &cut, filter, limit);
+        assert_eq!(at(3).as_ref(), Ok(&full));
+        assert_eq!(at(2), Err(too_many(2)));
+    }
+
+    // Mixed: on random cuts the boundary sits at exactly the sum of the three.
+    for (seed, spec, cuts) in random_cases(0x5300_0000, 30) {
+        let built = spec.build();
+        for cut_list in &cuts {
+            let cut = Cut::new(&built.grouping, cut_list.iter().copied()).expect("closed");
+            for filter in [TestFilter::Include, TestFilter::Exclude] {
+                let full = aggregate::aggregate(&built.graph, &built.grouping, &cut, filter)
+                    .expect("aggregates");
+                let sum =
+                    full.aggregates.len() + full.hidden_relationships.len() + full.internal.len();
+                assert!(aggregate_within(&built.graph, &built.grouping, &cut, filter, sum).is_ok());
+                if sum > 0 {
+                    assert_eq!(
+                        aggregate_within(&built.graph, &built.grouping, &cut, filter, sum - 1),
+                        Err(too_many(sum - 1)),
+                        "seed {seed}"
+                    );
+                }
+            }
+        }
     }
 }

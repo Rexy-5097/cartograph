@@ -52,6 +52,7 @@
 //! not drawable: it is reported as a [`HiddenRelationship`], which has no
 //! count, confidence or `direct` field to draw or rank by.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
@@ -665,14 +666,158 @@ pub fn aggregate(
     cut: &Cut,
     filter: TestFilter,
 ) -> Result<Aggregation, AggregateError> {
+    aggregate_with(graph, grouping, cut, filter, &Unlimited).map_err(|stop| match stop {
+        Stop::Error(error) => error,
+        Stop::Over(never) => match never {},
+    })
+}
+
+/// [`aggregate`], refusing as soon as the cut's relationship entries would
+/// exceed `limit`.
+///
+/// An entry is a cross-element key, which becomes exactly one aggregate or
+/// one hidden relationship, or an internal `(element, kind)` entry. So the
+/// count is `aggregates + hidden_relationships + internal`, whatever the
+/// filter. It only grows as edges are read, so the first entry beyond
+/// `limit` proves the whole cut is over it: the decision is exactly the one
+/// a full aggregation followed by a count would make.
+///
+/// An accepted result is exactly [`aggregate`]'s. A refused one allocates no
+/// entry beyond the limit and returns no partial data.
+///
+/// # Errors
+///
+/// - [`WithinError::Aggregate`] with exactly the error [`aggregate`] returns
+///   for the same input. A defect anywhere in the graph is reported even
+///   when the limit is passed first: after stopping, the remaining edges are
+///   still resolved, without counting.
+/// - [`WithinError::TooManyEntries`] when the entries exceed `limit`, with
+///   `at_least = limit + 1`: where counting stopped, never a total.
+pub fn aggregate_within(
+    graph: &ArchitectureGraph,
+    grouping: &Grouping,
+    cut: &Cut,
+    filter: TestFilter,
+    limit: usize,
+) -> Result<Aggregation, WithinError> {
+    aggregate_with(graph, grouping, cut, filter, &AtMost(limit)).map_err(|stop| match stop {
+        Stop::Error(error) => WithinError::Aggregate(error),
+        Stop::Over(over) => WithinError::TooManyEntries(over),
+    })
+}
+
+/// Proof that a cut has more relationship entries than a limit allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyEntries {
+    /// The count reached when counting stopped: always `limit + 1`. A lower
+    /// bound on the cut's entries, never their total.
+    pub at_least: usize,
+    /// The limit that was passed.
+    pub limit: usize,
+}
+
+/// Why [`aggregate_within`] returned no aggregation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithinError {
+    /// The error [`aggregate`] returns for the same input.
+    Aggregate(AggregateError),
+    /// More relationship entries than the limit allows.
+    TooManyEntries(TooManyEntries),
+}
+
+impl fmt::Display for WithinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Aggregate(error) => error.fmt(f),
+            Self::TooManyEntries(over) => write!(
+                f,
+                "more than {} relationship entries (at least {})",
+                over.limit, over.at_least
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WithinError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Aggregate(error) => Some(error),
+            Self::TooManyEntries(_) => None,
+        }
+    }
+}
+
+/// How many relationship entries one aggregation may create.
+trait EntryBudget {
+    /// What passing the budget yields: uninhabited when it cannot happen.
+    type Over;
+
+    /// Called before an entry is created, with the count it would make.
+    fn admit(&self, entries: usize) -> Result<(), Self::Over>;
+}
+
+/// [`aggregate`]'s budget. Its `Over` is uninhabited, so the check compiles
+/// away and [`aggregate`] gains no error path.
+struct Unlimited;
+
+impl EntryBudget for Unlimited {
+    type Over = std::convert::Infallible;
+
+    #[inline]
+    fn admit(&self, _entries: usize) -> Result<(), Self::Over> {
+        Ok(())
+    }
+}
+
+/// [`aggregate_within`]'s budget: at most `.0` entries.
+struct AtMost(usize);
+
+impl EntryBudget for AtMost {
+    type Over = TooManyEntries;
+
+    #[inline]
+    fn admit(&self, entries: usize) -> Result<(), TooManyEntries> {
+        if entries > self.0 {
+            Err(TooManyEntries {
+                at_least: entries,
+                limit: self.0,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why the shared loop stopped without a result.
+enum Stop<O> {
+    /// A defect in the input, as [`aggregate`] reports it.
+    Error(AggregateError),
+    /// The budget was passed.
+    Over(O),
+}
+
+/// The one aggregation loop behind [`aggregate`] and [`aggregate_within`].
+///
+/// The budget is consulted only when an entry would be created, never when
+/// an existing one is updated, so entries are counted one at a time and a
+/// refusal stops at exactly the first entry beyond the budget.
+fn aggregate_with<B: EntryBudget>(
+    graph: &ArchitectureGraph,
+    grouping: &Grouping,
+    cut: &Cut,
+    filter: TestFilter,
+    budget: &B,
+) -> Result<Aggregation, Stop<B::Over>> {
     let resolver = Resolver::new(grouping, cut);
     let mut keys: HashMap<(EdgeKind, Element, Element), Pending> = HashMap::new();
     let mut inside: HashMap<(Element, EdgeKind), Members> = HashMap::new();
     let mut kinds: HashMap<EdgeKind, KindSummary> = HashMap::new();
+    let mut over = None;
 
-    for edge in graph.edges() {
-        let (from, source) = resolver.resolve(edge.source())?;
-        let (to, target) = resolver.resolve(edge.target())?;
+    let mut edges = graph.edges();
+    for edge in edges.by_ref() {
+        let (from, source) = resolver.resolve(edge.source()).map_err(Stop::Error)?;
+        let (to, target) = resolver.resolve(edge.target()).map_err(Stop::Error)?;
         let kind = edge.kind();
         let summary = kinds.entry(kind).or_insert(KindSummary {
             kind,
@@ -687,8 +832,19 @@ pub fn aggregate(
             summary.test_involved += 1;
         }
 
+        let entries = keys.len() + inside.len();
+
         if from == to {
-            let entry = inside.entry((from, kind)).or_default();
+            let entry = match inside.entry((from, kind)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match budget.admit(entries + 1) {
+                    Ok(()) => entry.insert(Members::default()),
+                    Err(passed) => {
+                        over = Some(passed);
+                        break;
+                    }
+                },
+            };
             if entry.add(source, target, filter) {
                 summary.internal += 1;
             } else {
@@ -697,7 +853,16 @@ pub fn aggregate(
             continue;
         }
 
-        let pending = keys.entry((kind, from, to)).or_default();
+        let pending = match keys.entry((kind, from, to)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => match budget.admit(entries + 1) {
+                Ok(()) => entry.insert(Pending::default()),
+                Err(passed) => {
+                    over = Some(passed);
+                    break;
+                }
+            },
+        };
         if pending.members.add(source, target, filter) {
             summary.aggregated += 1;
             pending.sources.insert(edge.source());
@@ -710,6 +875,15 @@ pub fn aggregate(
         } else {
             summary.excluded += 1;
         }
+    }
+
+    if let Some(passed) = over {
+        // Nothing partial survives: the maps go before the rest is read.
+        drop((keys, inside, kinds));
+        return Err(match first_unmapped(&resolver, edges) {
+            Some(error) => Stop::Error(error),
+            None => Stop::Over(passed),
+        });
     }
 
     let mut aggregates = Vec::new();
@@ -741,6 +915,23 @@ pub fn aggregate(
         internal: finish_internal(inside),
         per_kind,
     })
+}
+
+/// After an early stop: the first defect among the edges not yet read, in
+/// the order [`aggregate`] would meet it, so the guard never masks one.
+fn first_unmapped<'g>(
+    resolver: &Resolver<'_>,
+    rest: impl Iterator<Item = &'g Edge>,
+) -> Option<AggregateError> {
+    for edge in rest {
+        if let Err(error) = resolver.resolve(edge.source()) {
+            return Some(error);
+        }
+        if let Err(error) = resolver.resolve(edge.target()) {
+            return Some(error);
+        }
+    }
+    None
 }
 
 impl Pending {
