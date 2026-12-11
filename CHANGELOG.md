@@ -53,7 +53,8 @@ regression test (the terminal interface's are scripts run by hand):
   worktree, gets no warning. The warning names five directories and counts
   the rest. Markdown puts each path, and the rule's `__init__.py` and
   `*.dist-info`, in a code span, whose fence is longer than any run of
-  backticks in the path.
+  backticks in the path; a control character in a path (a line break) is
+  shown as its Unicode control picture, so it cannot end the note.
 - **`cdk.out` is skipped whatever it holds.** `cdk synth` copies each Lambda
   function's code into `cdk.out/asset.<hash>/`, and reading the copy made
   every route and model it duplicates ambiguous. This predates the rule above.

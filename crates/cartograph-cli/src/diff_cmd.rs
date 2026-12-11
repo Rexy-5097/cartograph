@@ -258,8 +258,19 @@ fn read_under(files: &[String], dir: &str) -> bool {
 /// one that opened it, so the fence is one backtick longer than the longest
 /// run in the path. A path that starts or ends with a backtick is padded
 /// with a space on each side, which `CommonMark` strips, so its backtick is not
-/// read as part of the fence.
+/// read as part of the fence. C0 control characters and DEL appear as their
+/// Unicode control pictures (`␊` for a line feed): a directory name may hold a
+/// line break, and a raw one would end the blockquote the note sits in and
+/// let the name write Markdown of its own.
 fn code(path: &str) -> String {
+    let path: String = path
+        .chars()
+        .map(|ch| match ch {
+            '\u{0}'..='\u{1F}' => char::from_u32(0x2400 + u32::from(ch)).unwrap_or('\u{FFFD}'),
+            '\u{7F}' => '\u{2421}',
+            other => other,
+        })
+        .collect();
     let longest = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest + 1);
     let pad = if path.starts_with('`') || path.ends_with('`') {
@@ -641,6 +652,15 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::code;
+
+    /// Review finding (issue #123, fourth review): a line break in a directory
+    /// name would end the note's blockquote; it is shown as a control picture.
+    #[test]
+    fn control_characters_in_a_path_are_shown_not_obeyed() {
+        let rendered = code("a\n\n[x](https://example.invalid)\r\tb\u{7f}/build");
+        assert_eq!(rendered, "`a␊␊[x](https://example.invalid)␍␉b␡/build`");
+        assert!(!rendered.chars().any(char::is_control));
+    }
 
     #[test]
     fn a_path_without_backticks_gets_one_backtick() {

@@ -166,7 +166,11 @@ erased both of a fixture's correct edges. The rule now is:
     `__init__.py` as bold "init.py". `diff_cmd::code` makes each fence one
     backtick longer than the longest run of backticks in the path, and pads a
     path that starts or ends with a backtick with a space on each side, so no
-    path can close its span early.
+    path can close its span early. After the fourth review (one reviewer, no
+    critical or major findings), C0 control characters and DEL are shown as
+    their Unicode control pictures, as #118's `code_span` does, so a line
+    break in a directory name cannot end the blockquote and write Markdown
+    (`control_characters_in_a_path_are_shown_not_obeyed`).
 - `discovery::skip` is public. The incremental engine's test walker
   (`copy_sources`) calls it on the original tree instead of keeping its own
   list, and copies files by `SourceLanguage::from_path`, so a `Models.PY`
