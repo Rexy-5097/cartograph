@@ -649,8 +649,9 @@ fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('|', "\\|")
 }
 
+// Named apart from `tests` so it can sit beside the escaping tests of PR #118.
 #[cfg(test)]
-mod tests {
+mod code_tests {
     use super::code;
 
     /// Review finding (issue #123, fourth review): a line break in a directory
