@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type DefaultTheme, type HeadConfig } from 'vitepress'
-import { SITE_BASE } from './site-base.mjs'
+import { SITE_BASE, SITE_ORIGIN } from './site-base.mjs'
 
 // The site is built from the Markdown in docs/, the same files GitHub renders.
 // Nothing here forks that content: two adaptations are made at build time, and
@@ -144,6 +144,7 @@ export default defineConfig({
   description:
     'Compute the architecture. Prove the relationships. A local-first, cross-language architecture graph with the evidence behind every edge.',
   base: SITE_BASE,
+  sitemap: { hostname: SITE_ORIGIN },
   lang: 'en-GB',
   // The site's palette is set in .vitepress/theme/style.css; dark is its
   // native field, and the light appearance is manilla paper.
@@ -153,13 +154,34 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#222222' }],
     ['script', {}, loadingScreen],
   ],
-  // Preload the Latin subsets of the two faces every page opens with, as the
-  // default theme does for its own Inter; the file names are content-hashed,
-  // so they are read from the build rather than written here.
-  transformHead({ assets }) {
-    return assets
+  transformHead({ pageData, assets, title, description }) {
+    // The site is published at the domain root, even when previewed under a subpath.
+    const page = pageData.relativePath
+    const tags: HeadConfig[] = assets
       .filter((file) => /geist(-mono)?-latin-wght-normal\.[\w-]+\.woff2$/.test(file))
       .map((href): HeadConfig => ['link', { rel: 'preload', href, as: 'font', type: 'font/woff2', crossorigin: '' }])
+
+    if (page === '404.md') return tags
+
+    const route = page.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '.html')
+    const url = new URL(route, SITE_ORIGIN).href
+    tags.push(
+      ['link', { rel: 'canonical', href: url }],
+      ['meta', { property: 'og:site_name', content: 'Cartograph' }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: url }],
+    )
+
+    if (page === 'index.md') {
+      tags.push(['script', { type: 'application/ld+json' }, JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'WebSite',
+        name: 'Cartograph',
+        url,
+      })])
+    }
+    return tags
   },
 
   // docs/README.md is the index GitHub shows for this directory; on the site
