@@ -172,6 +172,13 @@ Known limits:
   too: `from shop.api import api_urls` followed by an unconditional
   `api_urls = [...]` mounts both lists, although Python serves only the
   second.
+- Every assignment of a mounted name before the mount is mounted, so after
+  `extra = [a]` and then an unconditional `extra = [b]`, `include(extra)`
+  serves both lists although Python serves only `b`; this analysis does not
+  tell a rebinding from an `if`/`else` branch.
+- A test conf that mounts an app with no prefix is trusted: if production
+  mounts that app only through something this analysis cannot follow
+  (`include(settings.API_URLS)`), the app is placed at the root unmarked.
 - Test modules are recognised by name only. What a production module named
   like one (`testing.py`) alone mounts is marked rather than joined.
 - A dead binding of a mounted name is mounted too, and composed under the

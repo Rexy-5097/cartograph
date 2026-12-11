@@ -360,6 +360,13 @@ The mutation table above is v4's and was not rerun for v5.
   was not read, and the list was placed there anyway.
 - A marked entry rivals only where it is placed, so a generic route can still
   capture the path it is really served on. This predates the fix.
+- Every assignment of a mounted name before the mount is mounted, so after
+  `extra = [a]` and then an unconditional `extra = [b]`, `include(extra)`
+  serves both lists although Python serves only `b`; this analysis does not
+  tell a rebinding from an `if`/`else` branch.
+- A test conf that mounts an app with no prefix is trusted: if production
+  mounts that app only through something this analysis cannot follow
+  (`include(settings.API_URLS)`), the app is placed at the root unmarked.
 - Test modules are recognised by name only. What a production module named
   like one (`testing.py`) alone mounts is marked rather than joined.
 - A name with several bindings at a mount mounts every one, including a dead
