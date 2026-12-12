@@ -21,6 +21,14 @@ fn cartograph() -> Command {
 
 /// A repository whose shape is known: a TypeScript client calling a Python
 /// route that touches a model.
+///
+/// The tree is committed and read-only. It used to be written here at run
+/// time, which left it untracked, and `cartograph-pipeline`'s
+/// `evidence_bundle_real.rs` analyses the same tree: on a fresh checkout,
+/// `cargo test -p cartograph-pipeline` failed all of its tests, and
+/// `cargo test --workspace` passed only because this binary runs first.
+/// Nothing may write here. A test that needs a different tree builds its own
+/// in a temporary directory, as the ambiguity and spaced-path tests below do.
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -28,60 +36,8 @@ fn fixtures() -> PathBuf {
         .join("blast")
 }
 
-/// Writes the fixture repository, exactly once per test binary.
-///
-/// The `Once` is not an optimisation. Tests run in parallel, and rewriting a
-/// tree while another test's analyser is walking it means a reader can observe
-/// a half-written file — which showed up as `the_text_and_json_forms_report_the_same_count`
-/// failing on Linux while passing on Windows, purely on timing.
-fn ensure_fixture() -> PathBuf {
-    static WRITTEN: std::sync::Once = std::sync::Once::new();
-    let root = fixtures();
-
-    WRITTEN.call_once(|| {
-        let web = root.join("web");
-        let api = root.join("api");
-        std::fs::create_dir_all(&web).expect("fixture directory");
-        std::fs::create_dir_all(&api).expect("fixture directory");
-
-        std::fs::write(
-            web.join("client.ts"),
-            "export async function loadOrders() {
-               return fetch('/api/orders');
-}
-",
-        )
-        .expect("write");
-        std::fs::write(
-            api.join("routes.py"),
-            "from flask import Flask
-             from .models import Order
-
-             app = Flask(__name__)
-
-             @app.route('/api/orders')
-             def list_orders():
-                 return Order.objects.all()
-",
-        )
-        .expect("write");
-        std::fs::write(
-            api.join("models.py"),
-            "from django.db import models
-
-             class Order(models.Model):
-                 class Meta:
-                     db_table = 'orders'
-",
-        )
-        .expect("write");
-    });
-
-    root
-}
-
 fn run(args: &[&str]) -> (String, String, i32) {
-    let root = ensure_fixture();
+    let root = fixtures();
     let mut command = cartograph();
     for arg in args {
         if *arg == "<repo>" {

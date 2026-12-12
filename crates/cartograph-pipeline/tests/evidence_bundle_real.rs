@@ -22,14 +22,17 @@ use std::path::PathBuf;
 use cartograph_graph::bundle::EvidenceBundle;
 use cartograph_pipeline::pipeline::{self, Options};
 
-/// The cross-language fixture, analysed.
+/// The cross-language fixture, shared with `cartograph-cli`'s `blast_cli.rs`.
 ///
 /// Located from `CARGO_MANIFEST_DIR` rather than the working directory, so the
 /// test does not depend on where cargo was invoked from.
+fn fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cartograph-cli/tests/fixtures/blast")
+}
+
+/// The cross-language fixture, analysed.
 fn analysed() -> pipeline::Analysis {
-    let root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cartograph-cli/tests/fixtures/blast");
-    pipeline::run(&root, Options { quiet: true }).expect("the fixture analyses")
+    pipeline::run(&fixture_root(), Options { quiet: true }).expect("the fixture analyses")
 }
 
 /// Every edge the analysis produced, bundled.
@@ -109,8 +112,7 @@ fn a_real_bundle_carries_no_machine_path_and_no_source_file() {
     let bundle = bundle_of(&analysis);
 
     // The fixture's own source, which the bundle must not have copied.
-    let root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cartograph-cli/tests/fixtures/blast");
+    let root = fixture_root();
     let client = std::fs::read_to_string(root.join("web/client.ts")).expect("fixture readable");
     let models = std::fs::read_to_string(root.join("api/models.py")).expect("fixture readable");
 
@@ -158,4 +160,41 @@ fn a_real_bundle_carries_no_machine_path_and_no_source_file() {
         !rendered.contains(models.trim()),
         "bundle carries the contents of models.py"
     );
+}
+
+/// The fixture is committed, never produced by another crate's tests.
+///
+/// It was once written at run time by `blast_cli.rs` and left untracked, so
+/// this file passed only when that binary had already run: on a fresh
+/// checkout, `cargo test -p cartograph-pipeline` failed every test here with
+/// "`blast` does not exist", while `cargo test --workspace` passed because
+/// cartograph-cli's binaries run first. `include_str!` makes a missing fixture
+/// a compile error, and cargo builds every test binary before it runs any, so
+/// no test order can satisfy this guard. Comparing with the tree read at run
+/// time catches a test that rewrites the fixture.
+#[test]
+fn the_fixture_is_committed_rather_than_written_by_another_test() {
+    let committed = [
+        (
+            "web/client.ts",
+            include_str!("../../cartograph-cli/tests/fixtures/blast/web/client.ts"),
+        ),
+        (
+            "api/routes.py",
+            include_str!("../../cartograph-cli/tests/fixtures/blast/api/routes.py"),
+        ),
+        (
+            "api/models.py",
+            include_str!("../../cartograph-cli/tests/fixtures/blast/api/models.py"),
+        ),
+    ];
+
+    let root = fixture_root();
+    for (relative, expected) in committed {
+        let on_disk = std::fs::read_to_string(root.join(relative)).expect("fixture readable");
+        assert_eq!(
+            on_disk, expected,
+            "{relative} changed after compilation: nothing may write the fixture"
+        );
+    }
 }
