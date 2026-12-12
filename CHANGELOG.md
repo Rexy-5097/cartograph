@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
+
+`cartograph-pipeline`'s `evidence_bundle_real.rs` analyses the cross-language
+fixture in `crates/cartograph-cli/tests/fixtures/blast`, which its header calls
+vendored. It was not: `blast_cli.rs` wrote it at run time, and `.gitignore`
+kept it out of the repository. `cargo test --workspace` passed only because
+cartograph-cli's test binaries run before cartograph-pipeline's; on a fresh
+checkout, `cargo test -p cartograph-pipeline` failed all five of those tests
+with "`blast` does not exist". The three files are now committed, byte for
+byte as the test wrote them, and `blast_cli.rs` reads them rather than writing
+them, so no test writes into the source tree. A regression test reads them
+with `include_str!`: a missing fixture is a compile error, which no test order
+can avoid.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
