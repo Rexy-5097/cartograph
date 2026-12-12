@@ -42,6 +42,7 @@ use cartograph_graph::trace::{self, Stop, SymbolError, TraceStep};
 use cartograph_resolver::MatchStatus;
 use serde::Serialize;
 
+use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, JsonEdge, JsonNode, Summary};
 use crate::pipeline::{self, Analysis};
@@ -137,7 +138,7 @@ pub fn run(
     as_json: bool,
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
-    let start = resolve_symbol(&analysis.graph, symbol)?;
+    let start = resolve_symbol(&analysis, symbol)?;
 
     let walk = trace::trace(&analysis.graph, start, max_depth);
     let steps = render_steps_of(&analysis, &walk.steps);
@@ -161,7 +162,7 @@ pub fn run(
     let text = if as_json {
         render_json(&analysis, &result)?
     } else {
-        render_text(&analysis, &result)
+        with_skipped(render_text(&analysis, &result), &analysis)
     };
 
     Ok((text, ExitCode::Success))
@@ -174,9 +175,15 @@ pub fn run(
 /// The lookup itself is [`trace::resolve_symbol`]; what is here is how a
 /// failure is *said*. The graph returns candidate [`NodeId`]s precisely so
 /// that this decision stays in the client.
-pub(crate) fn resolve_symbol(graph: &ArchitectureGraph, query: &str) -> Result<NodeId, CliError> {
+pub(crate) fn resolve_symbol(analysis: &Analysis, query: &str) -> Result<NodeId, CliError> {
+    let graph = &analysis.graph;
     trace::resolve_symbol(graph, query).map_err(|error| match error {
-        SymbolError::NotFound { near } => not_found(graph, query, &near),
+        SymbolError::NotFound { near } => not_found(
+            graph,
+            query,
+            &near,
+            &analysis.repository.skipped_directories,
+        ),
         SymbolError::Ambiguous { matches } => CliError::new(
             ErrorCode::AmbiguousSymbol,
             format!("`{query}` matches {} symbols", matches.len()),
@@ -197,8 +204,15 @@ fn describe_all(graph: &ArchitectureGraph, ids: &[NodeId]) -> Vec<String> {
         .collect()
 }
 
-/// The not-found error, with near-misses when there are any.
-fn not_found(graph: &ArchitectureGraph, query: &str, near: &[NodeId]) -> CliError {
+/// The not-found error, with near-misses when there are any, and the
+/// directories discovery skipped when it skipped any: the symbol may be in
+/// one of them (#123).
+fn not_found(
+    graph: &ArchitectureGraph,
+    query: &str,
+    near: &[NodeId],
+    skipped: &[String],
+) -> CliError {
     // Sorted, de-duplicated and capped on the *rendered* description: two
     // nodes can describe identically, and the list a person reads is what must
     // not repeat itself.
@@ -212,17 +226,33 @@ fn not_found(graph: &ArchitectureGraph, query: &str, near: &[NodeId]) -> CliErro
         format!("no symbol named `{query}` is in the graph"),
     );
 
-    if near.is_empty() {
-        error.with_hint(
+    let (error, mut hint) = if near.is_empty() {
+        (
+            error,
             "the graph contains only symbols that participate in a resolved relationship; \
              run `cartograph .` to see what was found, and note that an observation the \
-             resolver refused produces no node",
+             resolver refused produces no node"
+                .to_owned(),
         )
     } else {
-        error
-            .with_candidates(near)
-            .with_hint("one of the above may be the symbol you meant")
+        (
+            error.with_candidates(near),
+            "one of the above may be the symbol you meant".to_owned(),
+        )
+    };
+    if let Some(line) = discovery::describe_skipped(skipped) {
+        let _ = write!(hint, ". Skipped: {line}");
     }
+    error.with_hint(hint)
+}
+
+/// Text output with the directories discovery skipped named at the end, when
+/// it skipped any, so no answer implies the whole tree was read (#123).
+pub(crate) fn with_skipped(mut text: String, analysis: &Analysis) -> String {
+    if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
+        let _ = writeln!(text, "\nSkipped: {line}.");
+    }
+    text
 }
 
 fn describe_node(node: &cartograph_core::Node) -> String {

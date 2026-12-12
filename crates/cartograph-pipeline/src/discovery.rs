@@ -16,21 +16,29 @@
 //! repository that links to a tree elsewhere on the disk would otherwise pull
 //! source from outside the path the user named, and paths outside the analysis
 //! root cannot be expressed repository-relative anyway.
+//!
+//! # What is skipped
+//!
+//! Hidden directories, dependency and interpreter trees, generated
+//! migrations and AWS CDK's cloud assembly are never the project's own
+//! source, and are skipped silently. A directory named like build output
+//! (`build`, `dist`, `coverage`, `target`) is read only when [`SKIP_RULE`]
+//! says so. Every one skipped is reported, because the name alone is not
+//! proof (issue #123), and so is every one read, because what a directory
+//! holds is not proof either: a stale copy of the project's source in
+//! `build/` meets the rule.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cartograph_parser::model::SourceLanguage;
 
 use crate::error::{CliError, ErrorCode};
 
-/// Directories never worth descending into.
-const SKIP_DIRS: [&str; 11] = [
+/// Directories never worth descending into, whatever they hold.
+const ALWAYS_SKIPPED: [&str; 8] = [
     "node_modules",
     ".git",
-    "dist",
-    "build",
-    "coverage",
-    "target",
     // Python equivalents: vendored or generated trees whose contents are not
     // the project's own source.
     "__pycache__",
@@ -38,18 +46,282 @@ const SKIP_DIRS: [&str; 11] = [
     "venv",
     ".venv",
     "migrations",
+    // AWS CDK's cloud assembly. `cdk synth` copies each Lambda function's
+    // code into `cdk.out/asset.<hash>/`; read, the copy makes every route and
+    // model it duplicates ambiguous.
+    "cdk.out",
 ];
+
+/// The names build tools give their output.
+///
+/// A name is not proof. `InvenTree`'s manufacturing app is a Django package
+/// called `build`, and its frontend has `pages/build/`; Sentry has a
+/// `sentry.build` package. Skipping these by name alone dropped them without a
+/// word (issue #123). So a directory with one of these names is skipped only
+/// when [`holds_source`] says it does not hold the project's own source.
+const OUTPUT_NAMES: [&str; 4] = ["build", "dist", "coverage", "target"];
+
+/// What a path holds for analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The analysis root.
+    pub root: PathBuf,
+    /// Repository-relative candidate files, sorted, with forward slashes.
+    pub files: Vec<String>,
+    /// Repository-relative directories named like build output that
+    /// [`SKIP_RULE`] skipped, sorted. Reported so a summary never implies the
+    /// whole tree was read.
+    pub skipped: Vec<String>,
+    /// Repository-relative directories named like build output that
+    /// [`SKIP_RULE`] read because they hold source, sorted. Reported too: the
+    /// rule reads what a directory holds, not how it was made, so a stale
+    /// copy of the project's source in `build/` is read, and this list is
+    /// where it shows.
+    pub read_build_named: Vec<String>,
+}
+
+impl Sources {
+    /// Puts every list in byte order, whatever order the file system listed
+    /// them in, so the same tree gives the same output on every machine.
+    fn sort(&mut self) {
+        self.files.sort();
+        self.skipped.sort();
+        self.read_build_named.sort();
+    }
+}
+
+/// Why discovery does not descend into a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// Hidden, a dependency or interpreter tree, generated migrations, or
+    /// AWS CDK's cloud assembly: never the project's own source, so not
+    /// reported.
+    Always,
+    /// Named like build output and not read under [`SKIP_RULE`]. Reported,
+    /// because the name alone is not proof.
+    BuildOutput,
+}
+
+/// Whether discovery skips the directory `dir`, whose name is `name`.
+///
+/// Public because it is a rule: a walker that mirrors discovery, such as the
+/// incremental engine's tests copying a repository's sources, must skip
+/// exactly what discovery skips.
+#[must_use]
+pub fn skip(dir: &Path, name: &str) -> Option<Skip> {
+    if name.starts_with('.') || ALWAYS_SKIPPED.contains(&name) {
+        Some(Skip::Always)
+    } else if OUTPUT_NAMES.contains(&name) && !holds_source(dir) {
+        Some(Skip::BuildOutput)
+    } else {
+        None
+    }
+}
+
+/// The rule for a directory named like build output, in the words every
+/// report uses: the summary, `diff`, the no-sources hint, the JSON schema and
+/// the terminal interface. It states the test, not a conclusion about what
+/// the directory holds, so it stays true for a directory whose source sits
+/// only in subdirectories and for one that could not be listed at all.
+pub const SKIP_RULE: &str = "such a directory is read only when __init__.py, or a TypeScript \
+     file that is not a declaration and has no compiled JavaScript of the same name beside \
+     it, sits directly inside it, and no pip *.dist-info directory does";
+
+/// The file names [`SKIP_RULE`] states, which a writer of Markdown must keep
+/// out of the prose: `__init__.py` would render as bold "init.py".
+const RULE_NAMES: [&str; 2] = ["__init__.py", "*.dist-info"];
+
+/// Whether `dir` holds the project's own source directly, by [`SKIP_RULE`].
+///
+/// Only `dir` itself is read, not what is below it: setuptools copies a whole
+/// package, `__init__.py` included, into `build/lib/`, and tsc mirrors `src/`
+/// into `dist/`.
+///
+/// - **Python**: `__init__.py`, which makes `dir` a regular package, as
+///   `InvenTree`'s `build` app and `sentry.build` are. A loose `.py` file is
+///   not enough: mypyc's `build/setup.py`, protoc's `*_pb2.py` and a staged
+///   handler are loose files in output.
+/// - **TypeScript**: a `.ts`, `.tsx`, `.mts` or `.cts` file that is not a
+///   declaration and has no compiled JavaScript twin of the same name beside
+///   it (`index.ts` with `index.js`).
+/// - **Not when pip installed into it**: a `*.dist-info` directory directly in
+///   `dir` is the record `pip install -t` leaves beside each package it
+///   installs, and a project's own package never holds one. A function staged
+///   for deployment (`cp -r src/* build/`, then `pip install -r
+///   requirements.txt -t build/`) carries `src`'s `__init__.py` into `build/`;
+///   reading it would read a duplicate of every module and model, which makes
+///   each of them ambiguous and erases the edges into the real ones. An
+///   `.egg-info` does not count: setuptools writes one beside a project's own
+///   `setup.py`.
+fn holds_source(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if kind.is_dir() && is_install_record(&name) {
+            return false;
+        }
+        if kind.is_file() {
+            files.push(name);
+        }
+    }
+    files.iter().any(|name| name == "__init__.py")
+        || files
+            .iter()
+            .any(|name| is_typescript_source(name) && !has_javascript_twin(name, &files))
+}
+
+/// The record pip leaves beside each package it installs,
+/// `fastapi-0.110.0.dist-info`. Case-insensitive, for a case-insensitive file
+/// system.
+fn is_install_record(name: &str) -> bool {
+    name.len() > ".dist-info".len() && name.to_ascii_lowercase().ends_with(".dist-info")
+}
+
+/// A TypeScript file discovery reads that is not a declaration.
+fn is_typescript_source(name: &str) -> bool {
+    matches!(
+        SourceLanguage::from_path(name),
+        Some(SourceLanguage::TypeScript | SourceLanguage::Tsx)
+    ) && !is_declaration(name)
+}
+
+/// Whether compiled JavaScript of the same name sits beside `name` in
+/// `files`: `index.ts` beside `index.js`, `app.mts` beside `app.mjs`.
+fn has_javascript_twin(name: &str, files: &[String]) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    files.iter().any(|other| {
+        other
+            .rsplit_once('.')
+            .is_some_and(|(other_stem, extension)| {
+                other_stem.eq_ignore_ascii_case(stem)
+                    && ["js", "mjs", "cjs", "jsx"]
+                        .iter()
+                        .any(|js| extension.eq_ignore_ascii_case(js))
+            })
+    })
+}
+
+/// A TypeScript declaration file: the types of code that lives elsewhere.
+/// `.d.ts`, `.d.mts`, `.d.cts`, and TypeScript 5's declarations for other
+/// file types, `styles.d.css.ts`. Case-insensitive, as
+/// [`SourceLanguage::from_path`] is: a file it reads as TypeScript must not
+/// count as source here only because of its case.
+fn is_declaration(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return true;
+    }
+    // `<base>.d.<ext>.ts`: strip `.ts` and the other extension, then the
+    // last part left must be `d`. Already lower-cased above.
+    name.strip_suffix(".ts")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .and_then(|(rest, extension)| (!extension.is_empty()).then_some(rest))
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(_, marker)| marker == "d")
+}
+
+/// The build-output directories discovery skipped, in one line: how many,
+/// the first five by name, and [`SKIP_RULE`]. `None` when none was.
+///
+/// One wording for every place that names them, so the rule is stated, not a
+/// conclusion. The paths come before the rule, so a narrow screen that cuts
+/// the line still shows a name.
+#[must_use]
+pub fn describe_skipped(skipped: &[String]) -> Option<String> {
+    describe_skipped_with(skipped, str::to_owned)
+}
+
+/// [`describe_skipped`], with each path, and each file name the rule states,
+/// written by `path`: Markdown puts them in code spans, so `__init__.py`
+/// is not read as emphasis.
+#[must_use]
+pub fn describe_skipped_with(skipped: &[String], path: impl Fn(&str) -> String) -> Option<String> {
+    describe(skipped, "not analysed", path)
+}
+
+/// The build-named directories discovery read because they hold source, in
+/// one line of the same form as [`describe_skipped`]: how many, the first
+/// five by name, and the rule that read them. `None` when none was.
+///
+/// The rule reads what a directory holds, not how it was made, so a stale
+/// copy of the project's source in `build/` is read, and its routes and
+/// models give edges into the copy. This line is where such a copy shows.
+#[must_use]
+pub fn describe_read(read: &[String]) -> Option<String> {
+    describe(read, "analysed", str::to_owned)
+}
+
+/// One line for [`describe_skipped_with`] and [`describe_read`]: `verb` says
+/// what happened to the directories, and `path` writes each path and each of
+/// [`RULE_NAMES`].
+fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Option<String> {
+    const SHOWN: usize = 5;
+    if dirs.is_empty() {
+        return None;
+    }
+    let noun = if dirs.len() == 1 {
+        "directory"
+    } else {
+        "directories"
+    };
+    let mut line = format!(
+        "{} {noun} named build, dist, coverage or target {verb}: {}",
+        dirs.len(),
+        dirs.iter()
+            .take(SHOWN)
+            .map(|p| path(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if dirs.len() > SHOWN {
+        let _ = write!(line, ", and {} more", dirs.len() - SHOWN);
+    }
+    let rule = RULE_NAMES.iter().fold(SKIP_RULE.to_owned(), |rule, name| {
+        rule.replace(name, &path(name))
+    });
+    let _ = write!(line, "; {rule}");
+    Some(line)
+}
+
+/// The hint for an analysis that found nothing to read: what Cartograph
+/// reads, what it skips by design, and — when discovery skipped any — the
+/// build-output directories by name, since they may be where the source was.
+#[must_use]
+pub fn no_sources_hint(skipped: &[String]) -> String {
+    let mut hint = format!(
+        "Cartograph analyses {SUPPORTED} files. Vendored and generated trees \
+         (node_modules, __pycache__, .venv, migrations) are skipped by design."
+    );
+    if let Some(line) = describe_skipped(skipped) {
+        let _ = write!(hint, " Also skipped: {line}.");
+    }
+    hint
+}
 
 /// The file extensions Cartograph reads, for error messages.
 const SUPPORTED: &str = ".ts, .tsx, .mts, .cts, .py, .pyi";
 
-/// Finds the analysis root and the repository-relative candidate files.
+/// Finds the analysis root, the repository-relative candidate files, and the
+/// build-output directories skipped on the way.
 ///
 /// # Errors
 ///
 /// [`ErrorCode::InvalidPath`] when the path does not exist, cannot be read, or
 /// is a file in a language Cartograph does not parse.
-pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
+pub fn discover(path: &Path) -> Result<Sources, CliError> {
     let shown = display(path);
 
     let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
@@ -85,7 +357,12 @@ pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
             )
             .with_hint(format!("supported extensions are {SUPPORTED}")));
         }
-        return Ok((root, vec![name]));
+        return Ok(Sources {
+            root,
+            files: vec![name],
+            skipped: Vec::new(),
+            read_build_named: Vec::new(),
+        });
     }
 
     if !metadata.is_dir() {
@@ -95,10 +372,15 @@ pub fn discover(path: &Path) -> Result<(PathBuf, Vec<String>), CliError> {
         ));
     }
 
-    let mut files = Vec::new();
-    walk(path, path, &mut files)?;
-    files.sort();
-    Ok((path.to_path_buf(), files))
+    let mut sources = Sources {
+        root: path.to_path_buf(),
+        files: Vec::new(),
+        skipped: Vec::new(),
+        read_build_named: Vec::new(),
+    };
+    walk(path, path, &mut sources)?;
+    sources.sort();
+    Ok(sources)
 }
 
 /// Whether a path names a location outside the repository, and so must never
@@ -141,7 +423,7 @@ fn display(path: &Path) -> String {
     }
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CliError> {
+fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         CliError::new(
             ErrorCode::InvalidPath,
@@ -151,9 +433,14 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CliError> 
     })?;
 
     for entry in entries {
-        // A single unreadable entry does not abort the walk: the rest of the
-        // repository is still analysable, and refusing all of it because of
-        // one bad directory entry would be the wrong trade.
+        // An entry that cannot be read, or whose type cannot be, is passed
+        // over and the walk goes on. A directory that cannot be listed is
+        // different: the `read_dir` above fails, and the recursive call's `?`
+        // carries that failure up, so an unlistable subdirectory fails the
+        // whole walk with `InvalidPath`. Two kinds never do, because the walk
+        // never lists them: an always-skipped directory, which is not entered,
+        // and a build-named one, which `holds_source` cannot list and so
+        // counts as holding no source: it is skipped and reported.
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -170,14 +457,27 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CliError> 
         }
 
         if file_type.is_dir() {
-            if name.starts_with('.') || SKIP_DIRS.contains(&name) {
-                continue;
+            match skip(&path, name) {
+                Some(Skip::Always) => {}
+                Some(Skip::BuildOutput) => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.skipped.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+                None => {
+                    if OUTPUT_NAMES.contains(&name) {
+                        if let Ok(rel) = path.strip_prefix(root) {
+                            out.read_build_named
+                                .push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                    walk(root, &path, out)?;
+                }
             }
-            walk(root, &path, out)?;
         } else if SourceLanguage::from_path(name).is_some() {
             if let Ok(rel) = path.strip_prefix(root) {
                 // Forward slashes: these are repository-relative fact paths.
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                out.files.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -304,8 +604,9 @@ mod tests {
             .parent()
             .unwrap()
             .join("cartograph-parser/tests/fixtures/http.ts");
-        let (_, files) = discover(&fixture).expect("a .ts file is analysable");
-        assert_eq!(files, vec!["http.ts".to_owned()]);
+        let sources = discover(&fixture).expect("a .ts file is analysable");
+        assert_eq!(sources.files, vec!["http.ts".to_owned()]);
+        assert!(sources.skipped.is_empty());
     }
 
     #[test]
@@ -314,7 +615,7 @@ mod tests {
             .parent()
             .unwrap()
             .join("cartograph-parser/tests/fixtures");
-        let (_, files) = discover(&fixtures).expect("fixtures exist");
+        let files = discover(&fixtures).expect("fixtures exist").files;
         assert!(!files.is_empty());
         for file in &files {
             assert!(!file.contains('\\'), "backslash in {file}");
@@ -330,7 +631,7 @@ mod tests {
             .parent()
             .unwrap()
             .join("cartograph-parser/tests/fixtures");
-        let (_, files) = discover(&fixtures).expect("fixtures exist");
+        let files = discover(&fixtures).expect("fixtures exist").files;
         let language = |name: &str| SourceLanguage::from_path(name);
         assert!(
             files
@@ -343,6 +644,591 @@ mod tests {
                 .iter()
                 .any(|f| language(f) == Some(SourceLanguage::TypeScript)),
             "no TypeScript found"
+        );
+    }
+
+    /// A tree of empty files under the system temporary directory, removed
+    /// when dropped.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(label: &str, files: &[&str]) -> Self {
+            // A counter, not a timestamp: two trees made in the same
+            // millisecond must not collide.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join("cartograph-discovery")
+                .join(format!("{label}-{}-{unique}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("fixture root");
+            for file in files {
+                let path = root.join(file);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).expect("fixture directory");
+                }
+                std::fs::write(&path, "").expect("fixture file");
+            }
+            Self(root)
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Issue #123. `InvenTree`'s manufacturing app is a Django package named
+    /// `build`, its frontend has `pages/build/`, and Sentry has a
+    /// `sentry.build` package. Each was dropped whole, without a word.
+    #[test]
+    fn a_directory_named_like_build_output_that_holds_source_is_analysed() {
+        let tree = Tree::new(
+            "source",
+            &[
+                "backend/build/__init__.py",
+                "backend/build/models.py",
+                "backend/build/api/views.py",
+                "frontend/src/pages/build/BuildDetail.tsx",
+                "frontend/src/tables/dist/Table.ts",
+                "frontend/src/tables/dist/Table.d.ts",
+                "src/sentry/target/__init__.py",
+                // Case-insensitive, as `SourceLanguage::from_path` is.
+                "web/coverage/Report.MTS",
+                "web/coverage/legacy.CTS",
+                // A `.tsx` file alone, with no twin.
+                "web/dist/App.tsx",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(
+            sources.files,
+            [
+                "backend/build/__init__.py",
+                "backend/build/api/views.py",
+                "backend/build/models.py",
+                "frontend/src/pages/build/BuildDetail.tsx",
+                "frontend/src/tables/dist/Table.d.ts",
+                "frontend/src/tables/dist/Table.ts",
+                "src/sentry/target/__init__.py",
+                "web/coverage/Report.MTS",
+                "web/coverage/legacy.CTS",
+                "web/dist/App.tsx",
+            ]
+        );
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+        // Each one read is reported too, so a copy read by mistake shows.
+        assert_eq!(
+            sources.read_build_named,
+            [
+                "backend/build",
+                "frontend/src/pages/build",
+                "frontend/src/tables/dist",
+                "src/sentry/target",
+                "web/coverage",
+                "web/dist",
+            ]
+        );
+    }
+
+    /// What build tools write holds no package and no TypeScript source of
+    /// its own, and is skipped. It is reported, because the name alone is not
+    /// proof.
+    #[test]
+    fn build_output_holding_no_source_is_skipped_and_reported() {
+        let tree = Tree::new(
+            "output",
+            &[
+                "app/main.py",
+                // tsc and tsup: JavaScript beside declaration files, in every
+                // declaration form.
+                "web/dist/index.js",
+                "web/dist/index.d.ts",
+                "web/dist/index.d.mts",
+                "web/dist/index.d.cts",
+                "web/dist/LEGACY.D.TS",
+                "web/dist/styles.d.css.ts",
+                "web/dist/types/api.d.ts",
+                // setuptools copies the package a level down, `__init__.py`
+                // and all.
+                "build/lib/app/__init__.py",
+                "build/lib/app/main.py",
+                "coverage/lcov.info",
+                "target/release/cartograph.d",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["app/main.py"]);
+        assert_eq!(sources.skipped, ["build", "coverage", "target", "web/dist"]);
+        assert!(
+            sources.read_build_named.is_empty(),
+            "{:?}",
+            sources.read_build_named
+        );
+    }
+
+    /// Loose Python files are not a package. Packaging a function with
+    /// `pip install -t build/`, staging a service for `docker build build/`,
+    /// and mypyc's `build/setup.py` all put `.py` files directly in an output
+    /// directory; reading such a copy beside the real source would make every
+    /// module it duplicates ambiguous.
+    #[test]
+    fn loose_python_files_in_build_output_are_not_a_package() {
+        let tree = Tree::new(
+            "loose",
+            &[
+                "functions/handler.py",
+                // pip -t: the handler beside third-party packages.
+                "functions/build/handler.py",
+                "functions/build/requests/__init__.py",
+                "functions/build/requests-2.32.3.dist-info/METADATA",
+                // A staged copy of the service.
+                "service/manage.py",
+                "service/shop/__init__.py",
+                "service/build/manage.py",
+                "service/build/shop/__init__.py",
+                // mypyc.
+                "tools/build/setup.py",
+                // A stub alone is not a package either, nor is a package's
+                // stub: only `__init__.py` counts.
+                "typed/dist/api.pyi",
+                "stubs/build/__init__.pyi",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(
+            sources.files,
+            [
+                "functions/handler.py",
+                "service/manage.py",
+                "service/shop/__init__.py",
+            ]
+        );
+        assert_eq!(
+            sources.skipped,
+            [
+                "functions/build",
+                "service/build",
+                "stubs/build",
+                "tools/build",
+                "typed/dist"
+            ]
+        );
+        assert!(
+            sources.read_build_named.is_empty(),
+            "{:?}",
+            sources.read_build_named
+        );
+    }
+
+    /// A build that copies its TypeScript sources next to the JavaScript it
+    /// emits, so source maps can point at them, still wrote output: each
+    /// source file has a compiled twin. `tsc` compiling in place makes the
+    /// same pair in source, which is skipped too: a known limit.
+    #[test]
+    fn typescript_beside_its_compiled_twin_is_output() {
+        let tree = Tree::new(
+            "twins",
+            &[
+                "src/index.ts",
+                "web/dist/index.ts",
+                "web/dist/index.js",
+                "web/dist/App.tsx",
+                "web/dist/App.jsx",
+                "web/dist/esm/index.mts",
+                "web/dist/esm/index.mjs",
+                // Name and extension are both compared in ASCII case.
+                "lib/target/worker.CTS",
+                "lib/target/WORKER.cjs",
+                "lib/coverage/report.ts",
+                "lib/coverage/report.JS",
+                // One file without a twin is source, whatever sits beside it.
+                "app/build/index.ts",
+                "app/build/index.js",
+                "app/build/extra.ts",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(
+            sources.files,
+            ["app/build/extra.ts", "app/build/index.ts", "src/index.ts"]
+        );
+        assert_eq!(sources.skipped, ["lib/coverage", "lib/target", "web/dist"]);
+        assert_eq!(sources.read_build_named, ["app/build"]);
+    }
+
+    /// Discovery's reports are sorted, whatever order the file system lists
+    /// directories in.
+    #[test]
+    fn the_directory_lists_are_sorted() {
+        let tree = Tree::new(
+            "sorted",
+            &[
+                "zeta/dist/index.js",
+                "alpha/build/out.js",
+                "Mid/coverage/lcov.info",
+                "alpha/target/x.d",
+                "zeta/build/__init__.py",
+                "beta/dist/main.ts",
+                "Mid/target/__init__.py",
+                "app.py",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        for list in [&sources.skipped, &sources.read_build_named] {
+            let mut sorted = list.clone();
+            sorted.sort();
+            assert_eq!(*list, sorted);
+        }
+        assert_eq!(sources.skipped.len(), 4);
+        assert_eq!(sources.read_build_named.len(), 3);
+    }
+
+    /// The output names are matched exactly, as the always-skipped names are:
+    /// `Build` and `DIST` are ordinary directories, read whatever they hold
+    /// and not reported.
+    #[test]
+    fn an_output_name_is_matched_exactly() {
+        let tree = Tree::new(
+            "exact",
+            &[
+                "app/Build/handler.py",
+                "lib/DIST/index.ts",
+                "lib/DIST/index.js",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["app/Build/handler.py", "lib/DIST/index.ts"]);
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+        assert!(
+            sources.read_build_named.is_empty(),
+            "{:?}",
+            sources.read_build_named
+        );
+    }
+
+    /// A build-named directory that cannot be listed counts as holding no
+    /// source, so it is skipped and reported, and the walk goes on. Any other
+    /// directory that cannot be listed fails the walk. Unix only: it needs
+    /// a mode that denies listing, and the check is skipped when the mode
+    /// does not, as for root.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_build_named_directory_is_skipped_and_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Gives the directory its mode back, so the tree can be removed even
+        /// when an assertion fails. Dropped before the tree.
+        struct Listable(PathBuf);
+        impl Drop for Listable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tree = Tree::new(
+            "unlistable",
+            &[
+                "app/main.py",
+                "shop/build/__init__.py",
+                "shop/build/models.py",
+            ],
+        );
+        let build = Listable(tree.0.join("shop/build"));
+        std::fs::set_permissions(&build.0, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read_dir(&build.0).is_ok() {
+            return; // root lists it anyway: nothing to check
+        }
+        let sources = discover(&tree.0).expect("an unlistable build-named directory is skipped");
+        assert_eq!(sources.files, ["app/main.py"]);
+        assert_eq!(sources.skipped, ["shop/build"]);
+        drop(build);
+
+        let other = Listable(tree.0.join("shop/other"));
+        std::fs::create_dir_all(&other.0).expect("directory");
+        std::fs::set_permissions(&other.0, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let error = discover(&tree.0).expect_err("any other unlistable directory fails the walk");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    /// Dependency and interpreter trees, hidden directories and migrations are
+    /// skipped whatever they hold, and are not reported: none is ever the
+    /// project's own source to lose.
+    #[test]
+    fn dependency_and_generated_trees_are_skipped_without_a_report() {
+        let tree = Tree::new(
+            "always",
+            &[
+                "app/main.py",
+                "node_modules/lib/index.ts",
+                "venv/lib/site.py",
+                ".venv/lib/site.py",
+                "lib/site-packages/pkg/__init__.py",
+                "app/migrations/0001_initial.py",
+                "app/__pycache__/main.py",
+                ".github/scripts/release.py",
+                // `cdk synth`'s copy of a Lambda function.
+                "cdk.out/asset.3f2a1b/__init__.py",
+                "cdk.out/asset.3f2a1b/main.py",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["app/main.py"]);
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+        assert!(
+            sources.read_build_named.is_empty(),
+            "{:?}",
+            sources.read_build_named
+        );
+    }
+
+    /// The rule is public so a walker that mirrors discovery cannot drift from
+    /// it. Each answer is checked against what `discover` did with the same
+    /// directory.
+    #[test]
+    fn skip_names_each_reason() {
+        let tree = Tree::new(
+            "rule",
+            &[
+                "pkg/build/__init__.py",
+                "web/dist/index.js",
+                "node_modules/x/index.ts",
+                ".git/hooks/x.py",
+                "pkg/main.py",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(skip(&tree.0.join("pkg/build"), "build"), None);
+        assert!(sources.files.contains(&"pkg/build/__init__.py".to_owned()));
+        assert_eq!(
+            skip(&tree.0.join("web/dist"), "dist"),
+            Some(Skip::BuildOutput)
+        );
+        assert_eq!(sources.skipped, ["web/dist"]);
+        assert_eq!(
+            skip(&tree.0.join("node_modules"), "node_modules"),
+            Some(Skip::Always)
+        );
+        assert_eq!(skip(&tree.0.join(".git"), ".git"), Some(Skip::Always));
+        assert_eq!(skip(&tree.0.join("cdk.out"), "cdk.out"), Some(Skip::Always));
+        assert_eq!(sources.read_build_named, ["pkg/build"]);
+        assert!(
+            !sources
+                .files
+                .iter()
+                .any(|f| f.starts_with("node_modules/") || f.starts_with(".git/"))
+        );
+        assert_eq!(skip(&tree.0.join("pkg"), "pkg"), None);
+    }
+
+    #[test]
+    fn declarations_are_recognised_in_every_form() {
+        for declaration in [
+            "index.d.ts",
+            "index.d.mts",
+            "index.d.cts",
+            "LEGACY.D.TS",
+            "styles.d.css.ts",
+            "Icon.D.SVG.TS",
+        ] {
+            assert!(is_declaration(declaration), "{declaration}");
+        }
+        for source in ["index.ts", "d.ts", "a.b.ts", "card.dts", "x.d.tsx"] {
+            assert!(!is_declaration(source), "{source}");
+        }
+    }
+
+    /// One line names every skipped directory up to five, then counts the
+    /// rest, then states the rule; the noun agrees with the count.
+    #[test]
+    fn the_skipped_line_names_five_and_counts_the_rest() {
+        let dirs = |n: usize| (1..=n).map(|i| format!("d{i}/dist")).collect::<Vec<_>>();
+        let named = "named build, dist, coverage or target not analysed";
+        assert_eq!(describe_skipped(&[]), None);
+        assert_eq!(
+            describe_skipped(&dirs(1)).unwrap(),
+            format!("1 directory {named}: d1/dist; {SKIP_RULE}")
+        );
+        assert_eq!(
+            describe_skipped(&dirs(2)).unwrap(),
+            format!("2 directories {named}: d1/dist, d2/dist; {SKIP_RULE}")
+        );
+        assert_eq!(
+            describe_skipped(&dirs(5)).unwrap(),
+            format!(
+                "5 directories {named}: d1/dist, d2/dist, d3/dist, d4/dist, d5/dist; {SKIP_RULE}"
+            )
+        );
+        assert_eq!(
+            describe_skipped(&dirs(6)).unwrap(),
+            format!(
+                "6 directories {named}: d1/dist, d2/dist, d3/dist, d4/dist, d5/dist, \
+                 and 1 more; {SKIP_RULE}"
+            )
+        );
+        // Markdown: the paths and the rule's file names in code spans, so
+        // `__init__.py` is not rendered as bold "init.py".
+        assert_eq!(
+            describe_skipped_with(&dirs(1), |p| format!("`{p}`")).unwrap(),
+            format!(
+                "1 directory {named}: `d1/dist`; such a directory is read only when \
+                 `__init__.py`, or a TypeScript file that is not a declaration and has no \
+                 compiled JavaScript of the same name beside it, sits directly inside it, \
+                 and no pip `*.dist-info` directory does"
+            )
+        );
+    }
+
+    /// The directories read because they hold source get the same line:
+    /// five named, the rest counted, and the rule that read them.
+    #[test]
+    fn the_read_line_names_five_and_counts_the_rest() {
+        let dirs = |n: usize| (1..=n).map(|i| format!("d{i}/build")).collect::<Vec<_>>();
+        let named = "named build, dist, coverage or target analysed";
+        assert_eq!(describe_read(&[]), None);
+        assert_eq!(
+            describe_read(&dirs(1)).unwrap(),
+            format!("1 directory {named}: d1/build; {SKIP_RULE}")
+        );
+        assert_eq!(
+            describe_read(&dirs(6)).unwrap(),
+            format!(
+                "6 directories {named}: d1/build, d2/build, d3/build, d4/build, d5/build, \
+                 and 1 more; {SKIP_RULE}"
+            )
+        );
+    }
+
+    /// The rule is written once, and it is the rule the code applies.
+    #[test]
+    fn the_stated_rule_names_every_clause() {
+        for clause in [
+            "__init__.py",
+            "TypeScript",
+            "not a declaration",
+            "compiled JavaScript of the same name",
+            "directly inside",
+            "*.dist-info",
+        ] {
+            assert!(SKIP_RULE.contains(clause), "{clause}");
+        }
+        // Each name Markdown must put in a code span is in the rule to find.
+        for name in RULE_NAMES {
+            assert_eq!(SKIP_RULE.matches(name).count(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_no_sources_hint_names_skipped_directories_only_when_there_are_some() {
+        let plain = no_sources_hint(&[]);
+        assert!(plain.contains(".pyi"), "{plain}");
+        assert!(!plain.contains("Also skipped"), "{plain}");
+        let named = no_sources_hint(&["web/dist".to_owned()]);
+        assert!(named.starts_with(&plain), "{named}");
+        assert!(
+            named.ends_with(&format!(
+                " Also skipped: 1 directory named build, dist, coverage or target not \
+                 analysed: web/dist; {SKIP_RULE}."
+            )),
+            "{named}"
+        );
+    }
+
+    /// A function staged for deployment: `cp -r src/* build/` carries the
+    /// package's `__init__.py` into `build/`, and `pip install -t build/`
+    /// vendors its dependencies there, each with a `*.dist-info` record. The
+    /// record marks the directory as output, `__init__.py` or not.
+    #[test]
+    fn a_directory_pip_installed_into_is_output_even_with_init() {
+        let tree = Tree::new(
+            "pip-target",
+            &[
+                "src/__init__.py",
+                "src/app.py",
+                "build/__init__.py",
+                "build/app.py",
+                "build/fastapi/__init__.py",
+                "build/fastapi-0.110.0.dist-info/METADATA",
+                // Case-insensitive, for a case-insensitive file system.
+                "lambda/dist/__init__.py",
+                "lambda/dist/Requests-2.32.3.DIST-INFO/METADATA",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["src/__init__.py", "src/app.py"]);
+        assert_eq!(sources.skipped, ["build", "lambda/dist"]);
+        assert!(
+            sources.read_build_named.is_empty(),
+            "{:?}",
+            sources.read_build_named
+        );
+    }
+
+    /// Only a pip record counts. setuptools writes `<name>.egg-info` beside a
+    /// project's own `setup.py`, and a file named like a record is not one.
+    #[test]
+    fn an_egg_info_or_a_file_named_like_a_record_does_not_make_output() {
+        let tree = Tree::new(
+            "not-a-record",
+            &[
+                "tools/build/__init__.py",
+                "tools/build/setup.py",
+                "tools/build/buildtools.egg-info/PKG-INFO",
+                "web/dist/__init__.py",
+                "web/dist/notes.dist-info",
+                // pip names a record `<name>-<version>.dist-info`: the
+                // suffix alone is not one.
+                "app/target/__init__.py",
+                "app/target/.dist-info/METADATA",
+            ],
+        );
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(
+            sources.files,
+            [
+                "app/target/__init__.py",
+                "tools/build/__init__.py",
+                "tools/build/setup.py",
+                "web/dist/__init__.py",
+            ]
+        );
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+        assert_eq!(
+            sources.read_build_named,
+            ["app/target", "tools/build", "web/dist"]
+        );
+    }
+
+    /// The sort itself, given lists in an order no file system guarantees:
+    /// `the_directory_lists_are_sorted` only sees the order the platform's
+    /// file system lists in.
+    #[test]
+    fn sources_sort_into_byte_order() {
+        let mut sources = Sources {
+            root: PathBuf::new(),
+            files: vec!["b.py".to_owned(), "B.py".to_owned(), "a.py".to_owned()],
+            skipped: vec![
+                "zeta/dist".to_owned(),
+                "alpha/build".to_owned(),
+                "Mid/coverage".to_owned(),
+            ],
+            read_build_named: vec![
+                "zeta/build".to_owned(),
+                "beta/dist".to_owned(),
+                "Mid/target".to_owned(),
+            ],
+        };
+        sources.sort();
+        assert_eq!(sources.files, ["B.py", "a.py", "b.py"]);
+        assert_eq!(
+            sources.skipped,
+            ["Mid/coverage", "alpha/build", "zeta/dist"]
+        );
+        assert_eq!(
+            sources.read_build_named,
+            ["Mid/target", "beta/dist", "zeta/build"]
         );
     }
 }

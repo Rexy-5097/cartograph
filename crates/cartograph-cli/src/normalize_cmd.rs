@@ -62,7 +62,9 @@ struct JsonReport {
 /// [`ErrorCode::InvalidPath`] when the path cannot be analysed, and
 /// [`ErrorCode::AnalysisFailed`] when extraction itself breaks.
 pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
-    let (root, files) = discovery::discover(path)?;
+    let sources = discovery::discover(path)?;
+    let repository = crate::pipeline::Repository::describe(path, &sources);
+    let discovery::Sources { root, files, .. } = sources;
     let mut analyzer = Analyzer::new().map_err(|error| {
         CliError::new(
             ErrorCode::AnalysisFailed,
@@ -114,7 +116,7 @@ pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
         let report = JsonReport {
             schema_version: SCHEMA_VERSION,
             command: "normalize",
-            repository: crate::pipeline::Repository::describe(path, &root),
+            repository,
             totals,
             canonical_routes: canonical,
         };

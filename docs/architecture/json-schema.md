@@ -1,7 +1,7 @@
 # The `--json` output contract
 
-**Schema:** [`cartograph-output-1.0.schema.json`](cartograph-output-1.0.schema.json)
-· **Version:** `1.0` · **Since:** M09 / v0.1.0
+**Schema:** [`cartograph-output-1.3.schema.json`](cartograph-output-1.3.schema.json)
+· **Version:** `1.3` · **Since:** M09 / v0.1.0
 
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
@@ -14,20 +14,36 @@ described. The document and the program cannot disagree without a test failing.
 
 `schema_version` is present in every document.
 
-- **Minor** (`1.0` → `1.1`) for additive changes: a new optional field, a new
-  enum member. A consumer written against `1.0` keeps working.
+- **Minor** (`1.0` → `1.1`) adds fields or enum members and changes nothing
+  already there. A consumer written against an earlier minor can ignore what
+  it does not know, and keeps working. An added field may be required where
+  it appears in the new minor's documents: every 1.3 document that describes
+  a repository (every success document) has
+  `repository.skipped_directories` and
+  `repository.read_build_named_directories`, and every 1.3 `diff` result has
+  `skipped`. An error document has no `repository` and no `result`, so it
+  carries none of them. Each schema file pins its own `schema_version`, so a validator uses
+  the file for the version it reads.
 - **Major** (`1.0` → `2.0`) for anything a consumer could break on: a removed
   field, a renamed field, a changed type or meaning.
+
+Every version so far has been additive. `1.1` added the `blast` command and
+`1.2` the `diff` command. `1.3` added the build-named directories discovery
+skipped, `repository.skipped_directories`, and the ones it read because they
+hold source, `repository.read_build_named_directories`; the `diff` result's
+`skipped` carries both trees' skipped lists.
 
 ## Shape
 
 ```jsonc
 {
-  "schema_version": "1.0",
-  "command": "summary",            // summary | trace | parse | normalize | match
+  "schema_version": "1.3",
+  "command": "summary",            // summary | trace | blast | diff | parse | normalize | match
   "repository": {
     "name": "my-app",              // the repository's own directory name
-    "requested": "."               // as typed; "<absolute>" for any rooted path
+    "requested": ".",              // as typed; "<absolute>" for any rooted path
+    "skipped_directories": [],     // build, dist, coverage, target not analysed; since 1.3
+    "read_build_named_directories": []  // the same names, analysed: they hold source; since 1.3
   },
   "languages": { "typescript": 39, "tsx": 70, "python": 47 },
   "summary": { "files": 156, "edges": 663, /* … */ "duration_ms": 5300 },
@@ -35,7 +51,7 @@ described. The document and the program cannot disagree without a test failing.
   "edges":  [ /* … */ ],
   "diagnostics": [ /* … */ ],
   "errors": [],                    // present and empty on success
-  "result": { /* trace only */ }
+  "result": { /* trace, blast and diff only */ }
 }
 ```
 
@@ -50,7 +66,7 @@ still emits JSON on stdout, so a consumer never has to decide whether to parse:
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.3",
   "command": "trace",
   "errors": [
     {

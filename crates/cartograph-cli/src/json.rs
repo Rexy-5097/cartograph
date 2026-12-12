@@ -28,6 +28,15 @@
 //! change is purely additive: `result` became a `oneOf` discriminated by
 //! `command`, and the `trace` branch is byte-identical to 1.0, so a consumer
 //! written against 1.0 keeps validating every `trace` document unchanged.
+//! **1.2** — M13 adds the `diff` command and its `result` branch. **1.3** —
+//! `repository` gains `skipped_directories`: the directories named `build`,
+//! `dist`, `coverage` or `target` that discovery did not read, under the
+//! rule [`crate::discovery::SKIP_RULE`] states (issue #123), and
+//! `read_build_named_directories`, the ones it read because they hold source.
+//! The `diff` result carries the skipped list for both of its trees. Only a
+//! document that describes a repository carries `repository`; an error
+//! document carries neither list. Additive: every 1.2 field is unchanged, and
+//! a 1.2 consumer can ignore the new ones.
 //!
 //! # Compatibility
 //!
@@ -47,7 +56,7 @@ use crate::pipeline::{FileDiagnostic, Languages, Repository, Totals};
 ///
 /// Bump the minor part for additive changes, the major part for anything a
 /// consumer could be broken by. Documented in `docs/architecture/json-schema.md`.
-pub const SCHEMA_VERSION: &str = "1.2";
+pub const SCHEMA_VERSION: &str = "1.3";
 
 /// One graph node.
 #[derive(Debug, Clone, Serialize)]
@@ -269,7 +278,7 @@ mod tests {
 
     #[test]
     fn the_schema_version_is_declared() {
-        assert_eq!(SCHEMA_VERSION, "1.2");
+        assert_eq!(SCHEMA_VERSION, "1.3");
     }
 
     #[test]
@@ -279,7 +288,7 @@ mod tests {
         let text = serde_json::to_string(&envelope).expect("serialises");
         let value: serde_json::Value = serde_json::from_str(&text).expect("round-trips");
 
-        assert_eq!(value["schema_version"], "1.2");
+        assert_eq!(value["schema_version"], "1.3");
         assert_eq!(value["command"], "trace");
         assert_eq!(value["errors"][0]["code"], "symbol-not-found");
         assert_eq!(value["errors"][0]["message"], "no such symbol");

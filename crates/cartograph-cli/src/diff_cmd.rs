@@ -22,6 +22,14 @@
 //! makes every reported edge explain itself rather than only those that
 //! survived.
 //!
+//! The envelope's languages, summary and diagnostics are the after tree's
+//! too; the before tree's are not reported. One of its facts is, in
+//! `result.skipped`: which directories its discovery skipped, beside the after
+//! tree's. Discovery decides by what a directory holds (issue #123), so a
+//! build-named directory can be read in one tree and skipped in the other,
+//! and every relationship below it then looks added or removed although no
+//! code changed. The text and Markdown forms warn whenever that happens.
+//!
 //! # Exit codes
 //!
 //! `0` when the comparison succeeds, whether or not anything differs — an
@@ -35,6 +43,7 @@ use cartograph_core::Provenance;
 use serde::Serialize;
 
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
+use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
 
@@ -88,6 +97,15 @@ pub struct ChangeJson {
     pub after: FactsJson,
 }
 
+/// The directories each tree's discovery skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedJson {
+    /// The earlier tree's `repository.skipped_directories`.
+    pub before: Vec<String>,
+    /// The later tree's, the same list the envelope's `repository` carries.
+    pub after: Vec<String>,
+}
+
 /// The `diff` section of the document.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +125,8 @@ pub struct DiffJson {
     /// Correspondence is by stable `(kind, name, file)` identity, never by
     /// `NodeId`. Stated on the wire so a consumer need not infer it.
     pub correspondence: &'static str,
+    /// The directories each tree's discovery skipped. Added in 1.3.
+    pub skipped: SkippedJson,
 }
 
 fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
@@ -119,10 +139,10 @@ fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
     }
 }
 
-fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson {
+fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
     DiffJson {
-        before: before_name.to_owned(),
-        after: after_name.to_owned(),
+        before: left.repository.name.clone(),
+        after: right.repository.name.clone(),
         added: result
             .added
             .iter()
@@ -157,7 +177,108 @@ fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson 
             .collect(),
         unchanged: result.unchanged,
         correspondence: "stable-identity",
+        skipped: SkippedJson {
+            before: left.repository.skipped_directories.clone(),
+            after: right.repository.skipped_directories.clone(),
+        },
     }
+}
+
+/// What each tree's discovery skipped, for the text and Markdown forms: a
+/// line per tree that skipped anything, then a warning naming the
+/// directories skipped in one tree and read in the other. Each path, and
+/// each file name the rule states, is written by `path`, so Markdown can put
+/// it in a code span.
+///
+/// "Read in the other" is checked against that tree's files, not inferred
+/// from the two lists. A directory missing from the other tree, or sitting
+/// under one it skipped, was read in neither, and changed nothing: a fresh
+/// worktree compared with a checkout holding untracked `target/` or `dist/`
+/// is the usual case, and it gets no warning.
+fn skipped_notes(
+    left: &Analysis,
+    right: &Analysis,
+    path: impl Fn(&str) -> String,
+) -> (Vec<String>, Option<String>) {
+    use std::fmt::Write as _;
+
+    const SHOWN: usize = 5;
+    let before = &left.repository.skipped_directories;
+    let after = &right.repository.skipped_directories;
+    let notes = [("Before", before), ("After", after)]
+        .into_iter()
+        .filter_map(|(side, skipped)| {
+            describe_skipped_with(skipped, &path).map(|line| format!("{side}: {line}."))
+        })
+        .collect();
+    let one_side: Vec<String> = before
+        .iter()
+        .filter(|d| !after.contains(d) && read_under(&right.files, d))
+        .map(|d| format!("{} (read only in the after tree)", path(d)))
+        .chain(
+            after
+                .iter()
+                .filter(|d| !before.contains(d) && read_under(&left.files, d))
+                .map(|d| format!("{} (read only in the before tree)", path(d))),
+        )
+        .collect();
+    let warning = (!one_side.is_empty()).then(|| {
+        let mut named = one_side
+            .iter()
+            .take(SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if one_side.len() > SHOWN {
+            let _ = write!(named, ", and {} more", one_side.len() - SHOWN);
+        }
+        format!(
+            "discovery read {} in one tree only, so relationships below {} may be \
+             reported as added or removed although the code did not change: {named}.",
+            if one_side.len() == 1 {
+                "a directory"
+            } else {
+                "directories"
+            },
+            if one_side.len() == 1 { "it" } else { "them" },
+        )
+    });
+    (notes, warning)
+}
+
+/// Whether the analysis read a file below `dir`.
+fn read_under(files: &[String], dir: &str) -> bool {
+    let prefix = format!("{dir}/");
+    files.iter().any(|file| file.starts_with(&prefix))
+}
+
+/// A path as one Markdown code span, whatever backticks it holds.
+///
+/// `CommonMark` ends a code span at the first run of backticks as long as the
+/// one that opened it, so the fence is one backtick longer than the longest
+/// run in the path. A path that starts or ends with a backtick is padded
+/// with a space on each side, which `CommonMark` strips, so its backtick is not
+/// read as part of the fence. C0 control characters and DEL appear as their
+/// Unicode control pictures (`␊` for a line feed): a directory name may hold a
+/// line break, and a raw one would end the blockquote the note sits in and
+/// let the name write Markdown of its own.
+fn code(path: &str) -> String {
+    let path: String = path
+        .chars()
+        .map(|ch| match ch {
+            '\u{0}'..='\u{1F}' => char::from_u32(0x2400 + u32::from(ch)).unwrap_or('\u{FFFD}'),
+            '\u{7F}' => '\u{2421}',
+            other => other,
+        })
+        .collect();
+    let longest = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if path.starts_with('`') || path.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{path}{pad}{fence}")
 }
 
 /// Which rendering of the comparison the caller asked for.
@@ -165,7 +286,7 @@ fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson 
 pub enum Form {
     /// The human form, for a terminal.
     Text,
-    /// The machine form, against schema 1.2.
+    /// The machine form, against schema 1.3.
     Json,
     /// The architecture review, as Markdown for a pull request comment.
     Markdown,
@@ -189,7 +310,7 @@ pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode)
     let text = match form {
         Form::Json => render_json(&left, &right, &result)?,
         Form::Text => render_text(&left, &right, &result),
-        Form::Markdown => render_markdown(&result),
+        Form::Markdown => render_markdown(&left, &right, &result),
     };
     // An empty diff is a true answer about two identical trees, so the exit
     // code says success either way. A script asking "did anything change?"
@@ -198,7 +319,7 @@ pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode)
 }
 
 fn render_json(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Result<String, CliError> {
-    let section = payload(&left.repository.name, &right.repository.name, result);
+    let section = payload(left, right, result);
     let envelope = Envelope {
         schema_version: json::SCHEMA_VERSION,
         command: "diff",
@@ -232,6 +353,13 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
 
     let mut out = String::new();
     let _ = writeln!(out, "{} -> {}", left.repository.name, right.repository.name);
+    let (notes, warning) = skipped_notes(left, right, str::to_owned);
+    for note in notes {
+        let _ = writeln!(out, "{note}");
+    }
+    if let Some(warning) = warning {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
 
     if result.is_empty() {
         let _ = writeln!(
@@ -379,12 +507,24 @@ fn provenance_token(provenance: Provenance) -> &'static str {
 /// the same pair of trees always produces byte-identical Markdown. That
 /// matters more than usual here: a comment that reshuffled between runs would
 /// make every re-run look like a change.
-fn render_markdown(result: &GraphDiff) -> String {
+fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
     let _ = writeln!(out, "## Cartograph — architecture review");
     let _ = writeln!(out);
+
+    // Before any count, because a directory read in one tree only changes
+    // what the counts mean.
+    let (notes, warning) = skipped_notes(left, right, code);
+    let notes: Vec<String> = notes
+        .into_iter()
+        .chain(warning.map(|w| format!("**Warning:** {w}")))
+        .collect();
+    if !notes.is_empty() {
+        let _ = writeln!(out, "> {}", notes.join("\n>\n> "));
+        let _ = writeln!(out);
+    }
 
     if result.is_empty() {
         let _ = writeln!(
@@ -507,4 +647,46 @@ fn changed_table(out: &mut String, entries: &[ChangedEdge]) {
 /// paths, which the analyser already guarantees are relative (RULE 015).
 fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('|', "\\|")
+}
+
+// Named apart from `tests` so it can sit beside the escaping tests of PR #118.
+#[cfg(test)]
+mod code_tests {
+    use super::code;
+
+    /// Review finding (issue #123, fourth review): a line break in a directory
+    /// name would end the note's blockquote; it is shown as a control picture.
+    #[test]
+    fn control_characters_in_a_path_are_shown_not_obeyed() {
+        let rendered = code("a\n\n[x](https://example.invalid)\r\tb\u{7f}/build");
+        assert_eq!(rendered, "`a␊␊[x](https://example.invalid)␍␉b␡/build`");
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_path_without_backticks_gets_one_backtick() {
+        assert_eq!(code("shop/build"), "`shop/build`");
+    }
+
+    /// The fence is one longer than the longest run of backticks in the path,
+    /// so no run inside it can close the span.
+    #[test]
+    fn a_path_holding_backticks_stays_in_one_code_span() {
+        assert_eq!(code("a`b/dist"), "``a`b/dist``");
+        assert_eq!(code("a``b/dist"), "```a``b/dist```");
+        assert_eq!(
+            code("x``[pwned](evil)``y/dist"),
+            "```x``[pwned](evil)``y/dist```"
+        );
+        assert_eq!(code("a`b```c/dist"), "````a`b```c/dist````");
+    }
+
+    /// A backtick at either end is padded with a space, which `CommonMark`
+    /// strips: without it the backtick would join the fence.
+    #[test]
+    fn a_backtick_at_either_end_is_padded() {
+        assert_eq!(code("`a/dist"), "`` `a/dist ``");
+        assert_eq!(code("a/dist`"), "`` a/dist` ``");
+        assert_eq!(code("``"), "``` `` ```");
+    }
 }
