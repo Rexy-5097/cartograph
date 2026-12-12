@@ -44,5 +44,7 @@ pub mod discovery;
 pub mod error;
 pub mod incremental;
 pub mod map;
+pub mod overview;
 pub mod pipeline;
 pub mod redaction;
+pub mod test_path;

@@ -58,6 +58,7 @@ pub mod evidence;
 pub mod inspect;
 pub mod keychain;
 pub mod optin;
+pub mod overview;
 pub mod report;
 pub mod repository;
 pub mod scene;

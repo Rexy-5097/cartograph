@@ -71,7 +71,8 @@ pub struct BlastPayload {
     /// The dependents, in the core's deterministic semantic order.
     pub reached: Vec<ImpactedNode>,
     /// Always `false`. Confidence is an uncalibrated prior (M08), and the
-    /// caveat travels with the data so no surface has to remember it.
+    /// caveat travels with the data so no surface has to remember it. Read
+    /// from [`cartograph_core::confidence::CALIBRATED`], the one source (D8).
     pub calibrated: bool,
     /// Always `"representative"`: one route per artefact, the best-supported
     /// one. Others may exist and are not enumerated.
@@ -145,7 +146,7 @@ pub fn radius(
                 via: entry.via,
             })
             .collect(),
-        calibrated: false,
+        calibrated: cartograph_core::confidence::CALIBRATED,
         routes: "representative",
     })
 }

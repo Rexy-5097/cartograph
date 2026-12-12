@@ -57,6 +57,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ArchitectureGraph;
 
+/// The Architecture Overview's hierarchical geometry (**experimental**,
+/// ADR-0025 proposed, R-5). Separate from, and never used by, [`layout`].
+pub mod overview;
+
 /// Handle to a cluster within one [`Layout`].
 ///
 /// Dense and assigned by sorting cluster labels, so it is a property of the

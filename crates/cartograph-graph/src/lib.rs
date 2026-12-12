@@ -16,6 +16,7 @@
 //!
 //! See `docs/adr/ADR-0003-cartograph-owns-the-graph.md`.
 
+pub mod aggregate;
 pub mod blast;
 pub mod bundle;
 pub mod diff;
