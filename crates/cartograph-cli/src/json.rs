@@ -165,7 +165,8 @@ pub struct Summary {
     pub ambiguous: usize,
     /// Observations with no candidate route at all.
     pub no_match: usize,
-    /// Observations outside the supported subset.
+    /// Observations that could not be linked safely: not comparable, or the
+    /// route they fit not known to be served there.
     pub unsupported: usize,
     /// Observations the resolver declined to turn into an edge, in total.
     pub refused: usize,

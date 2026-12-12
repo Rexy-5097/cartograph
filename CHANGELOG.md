@@ -7,6 +7,84 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — Django URL lists mounted through a dotted name are composed, and an entry not known to be served where it is placed is never joined (#122)
+
+Evaluating InvenTree found three false HTTP edges: `GET /part/` joined to
+`SupplierPartList`, which is served at `/api/company/part/`, and two calls to
+`/user/` joined to `UserSettingsList`. InvenTree mounts its API lists with
+`include(part.api.part_api_urls)` after `import part.api`, a form the URL-conf
+composition did not resolve, so each list looked mounted by nothing and was
+served at the root. Corrected, each with a regression test:
+
+- **A name in `include(...)` is read through the bindings in force at the
+  mount.** The module-level imports before it bind a dotted name's first
+  part: `import a.b`, `import a.b as c`, `from p import c` and relative imports
+  bind a module, so `include(part.api.part_api_urls)` mounts that list, and
+  `include(shop.urls.urlpatterns)` the whole module. A bare name is also the
+  list the file assigns to it before the mount (every one, as alternatives),
+  so
+  `urlpatterns = [path("api/", include(urlpatterns))]` mounts the earlier
+  binding, never itself. A name with several bindings — an import and an
+  assignment, or two imports in `try`/`except ImportError` or `if`/`else` —
+  mounts every one, since this analysis does not tell branches apart. An
+  import inside a function binds nothing; a mount inside a function reads
+  every module-level binding. A name that is an object — declared
+  in the file, imported as one, or an attribute a package declares or rebinds
+  by import — still mounts nothing.
+- **A list spliced into `urlpatterns` is a mount.** `urlpatterns = [...] +
+  api_urls`, `urlpatterns += api_urls`, `urlpatterns.extend(api_urls)` and
+  `urlpatterns = api_urls` mount the list with no prefix, as a `*spread` does,
+  and a lone `[*a.b]` is read as a spread.
+- **Mounts that agree compose, and test modules never move production code.**
+  A module or list every mount places under the same prefix is placed there,
+  where before it was placed as written. A mount written in a test module
+  (`tests/`, `test*.py`, `*_test.py`, …) never places a production module or
+  list production also mounts: InvenTree's `test_serializers.py` has
+  `urlpatterns += backendpatterns`. Production code only test modules mount
+  under a prefix (a root conf wrapped at `testing/`, a reusable app its test
+  conf mounts) is marked, never joined at the test prefix or the root.
+- **An entry not known to be served where it is placed is never joined to a
+  request.** Each entry's placement is checked against every path it can be
+  served on. A module nothing visibly mounts is served from the root only if it
+  binds `urlpatterns` at module level (assigned, imported, or star-imported
+  from a module that binds it) and so could be `ROOT_URLCONF`. An entry placed
+  elsewhere than those paths — under a module mounted by something unresolved,
+  a regex or variable mount, a cycle, or mounted twice under other prefixes —
+  carries `MountPrefixUnknown`. It still rivals where it is placed. When the
+  call would be `Exact` or `Strong` with it ranked first, the call is refused
+  with the new `RoutePrefixUnknown` reason instead of being handed to the route
+  behind it, and the text `match` output names that route. The summary now
+  describes `unsupported` as "could not be linked safely".
+- **A call is never joined to an `int` parameter that faces a literal with no
+  digit.** Django, Starlette and Flask match `int` against digits only.
+  Composing InvenTree's part API correctly would otherwise have joined its
+  tests' calls to `/api/part/sale-price/` (served by InvenTree's own
+  `moved_path` helper) to `<int:pk>/`. When every candidate is refused the call
+  is no match; when the best is, it is ambiguous. No rival is promoted. A
+  literal with a digit (`5.json`, `2024-05`) and a placeholder (`{id}`, `:id`)
+  keep the result they had.
+
+Measured with `match --json` before and after, on six repositories: InvenTree
+goes from 14 HTTP edges to 20. It loses the three false edges and two
+(`/barcode/`, `/plugins/{}/activate/`) that reached the right view only because
+client and route both lacked the same `/api/`. It gains eleven, all correct:
+its own API tests' calls to `/api/part/{pk}/`, `/api/bom/{pk}/`, `/api/action/`
+and `/api/webhook/{endpoint}/`, which now meet the routes at the paths Django
+serves. Routes composed rise from 208 to 249. Plane, Label Studio,
+Paperless-ngx, Sentry and Redash are unchanged edge for edge and in every
+total. The new refusal fired on none of them; it guards the case where an
+entry not known to be served where it is placed outranks a known route
+([BUG-0010](agentos/artifacts/bugs/ART-BUG-0010-unmounted-urlconf-served-at-root.md)).
+
+Known limits: a module that binds `urlpatterns` and is mounted only by
+something this analysis cannot follow (the legacy `url()`, an `include(...)` of
+a call, a dotted path that matches several files) is still a possible root;
+a dead binding of a mounted name is mounted too; test modules are recognised
+by name; entries appended to a mounted list with `+=` or `.append()` are
+placed with the module; `i18n_patterns` entries are placed without the
+language prefix; and a `FastAPI` route under an unresolved router prefix is
+still matched as written ([urlconf.md](docs/resolver/urlconf.md)).
+
 ### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
 
 `cartograph-pipeline`'s `evidence_bundle_real.rs` analyses the cross-language

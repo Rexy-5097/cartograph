@@ -37,6 +37,11 @@ router declared in one module and mounted in another composes correctly.
 **Composition can only make a path more complete.** Every refusal above leaves
 the route exactly as declared. An unknown prefix never becomes an empty one.
 
+A route left as declared is still matched at that path. Django URL-conf entries
+are checked against every path they can be served on, and one placed where none
+of them is never gets an edge ([urlconf.md](urlconf.md)); routes under a router
+whose prefix is unresolved or ambiguous are not, and are a known limit.
+
 A trailing slash survives composition, because M03 keeps `/items` and `/items/`
 distinct: `@router.post("")` under `/pools` serves `/pools`, and
 `@router.get("/")` serves `/pools/`.

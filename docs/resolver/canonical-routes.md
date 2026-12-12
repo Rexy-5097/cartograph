@@ -56,8 +56,12 @@ facts; flattening them would destroy evidence M04 needs.
 
 Converter order differs by framework — Flask and Django write
 `<converter:name>`, Starlette writes `{name:converter}` — and both are read
-correctly. Converters are preserved, never interpreted: an `int` constraint is
-recorded, not used to validate anything.
+correctly. Converters are preserved. Matching interprets exactly one: a call
+is never joined to an `int` parameter that faces a literal with no digit in it
+(a placeholder such as `{id}` is not such a literal), because Django,
+Starlette and Flask all match `int` against digits only
+([matching.md](matching.md)). Every other converter is recorded, not used to
+validate anything.
 
 All parameter dialects share the shape `/orders/{*}`, which is the form the
 specification writes.
@@ -115,7 +119,10 @@ unknown) · `Unsupported` (no structure asserted).
 
 Notes describe **the transformation** — `QuerySeparated`,
 `TemplatePrefixUnknown`, `RegexNotInterpreted` and so on. They are not
-confidence: confidence attaches to edges, and M03 produces none.
+confidence: confidence attaches to edges, and M03 produces none. One note
+describes composition rather than transformation: `MountPrefixUnknown` marks a
+Django URL-conf entry not known to be served where it is placed, so no request
+is joined to it ([urlconf.md](urlconf.md)).
 
 ## Provenance
 

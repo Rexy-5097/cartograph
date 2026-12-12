@@ -6,7 +6,8 @@
 //!
 //! Accepted matches, and equally importantly the ones that were refused: an
 //! ambiguous result lists its rival candidates, and an unsupported one says
-//! why it could not be compared. A resolver is only as trustworthy as its
+//! why no edge was drawn — the client could not be compared, or the route it
+//! fits is not known to be served at that path. A resolver is only as trustworthy as its
 //! refusals, so the refusals are on screen rather than filtered out.
 //!
 //! # Why the payload shape is frozen
@@ -21,7 +22,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use cartograph_resolver::{MatchResult, MatchStatus};
+use cartograph_resolver::{MatchResult, MatchStatus, UnsupportedReason};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -337,6 +338,25 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         .unsupported_reason
                         .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
                 );
+                // The client was compared; the route it fits is what is in
+                // doubt, so name it.
+                if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
+                    if let Some(best) = result.candidates.first() {
+                        let _ = writeln!(
+                            out,
+                            "      route {}:{}  {}{}  (not known to be served at this path)",
+                            best.route.provenance.file,
+                            best.route.provenance.span.start_line,
+                            best.route,
+                            best.route
+                                .provenance
+                                .handler
+                                .as_ref()
+                                .map(|h| format!("  → {h}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
             }
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");

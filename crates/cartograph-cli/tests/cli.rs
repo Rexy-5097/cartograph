@@ -1125,3 +1125,60 @@ fn serialised_paths_are_repository_relative_with_forward_slashes() {
         assert!(!file.contains('\\'), "backslash in edge path: {file}");
     }
 }
+
+/// Issue #122: when a call is refused because its best route is not known to
+/// be served where it is placed, the text output names that route — the
+/// client was compared, and the route is what is in doubt.
+#[test]
+fn a_route_prefix_unknown_refusal_names_the_route() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-prefix-unknown-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "proj/urls.py",
+            "from django.urls import include, path\nfrom shop import api\n\
+             urlpatterns = [\n    path(\"items/<str:slug>/\", BySlug.as_view()),\n    \
+             path(\"shop/\", include(api.get_urls())),\n]\n",
+        ),
+        (
+            "shop/api.py",
+            "from django.urls import include, path\n\
+             item_urls = [path(\"all/\", AllItems.as_view())]\n\
+             shop_urls = [path(\"items/\", include(item_urls))]\n",
+        ),
+        (
+            "web/client.ts",
+            "import axios from \"axios\";\nexport const all = () => axios.get(\"/items/all/\");\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("UNSUPPORTED — RoutePrefixUnknown"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("route shop/api.py:2")
+            && stdout.contains("→ AllItems.as_view")
+            && stdout.contains("(not known to be served at this path)"),
+        "{stdout}"
+    );
+}

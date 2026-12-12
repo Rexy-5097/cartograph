@@ -28,7 +28,9 @@
 //! - **Unresolvable inputs are refused.** An unknown template prefix
 //!   (`` `${BASE}/orders` ``) means the path's own length is unknown, so no
 //!   comparison is safe. That is [`MatchStatus::Unsupported`] until M05
-//!   evaluates the constant.
+//!   evaluates the constant. So is a call that would be `Exact` or `Strong`
+//!   but whose best candidate is a Django URL-conf entry not known to be
+//!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]).
 //!
 //! # Not in this module
 //!
@@ -63,8 +65,11 @@ pub enum MatchStatus {
     Ambiguous,
     /// No backend route is compatible.
     NoMatch,
-    /// The client observation could not be compared safely — an
-    /// uncanonicalisable path, or one whose prefix is unknown.
+    /// No edge can be built safely. The client observation could not be
+    /// compared — an uncanonicalisable path, one whose prefix is unknown, or
+    /// an absolute host — or the route it would be joined to is not known to
+    /// be served where it is placed. [`MatchResult::unsupported_reason`] says
+    /// which.
     Unsupported,
 }
 
@@ -229,7 +234,8 @@ impl MatchResult {
     }
 }
 
-/// Why a client observation could not be compared.
+/// Why no edge can be built: the client observation could not be compared,
+/// or the route it fits cannot be joined to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UnsupportedReason {
@@ -242,6 +248,11 @@ pub enum UnsupportedReason {
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.
     ClientTargetsAbsoluteHost,
+    /// The best candidate, which the call would otherwise be joined to as
+    /// `Exact` or `Strong`, is a Django URL-conf entry not known to be served
+    /// where it is placed (`NormalizationNote::MountPrefixUnknown`). The
+    /// candidates are kept as the evidence.
+    RoutePrefixUnknown,
 }
 
 /// Uncalibrated starting priors for M04.
@@ -389,7 +400,59 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             .then_with(|| a.route.path.to_string().cmp(&b.route.path.to_string()))
     });
 
+    // Every candidate needs an `int` converter to accept a literal with no
+    // digit in it: the framework serves this path with none of them (see
+    // `int_converter_refuses`).
+    if !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|candidate| int_converter_refuses(client, &candidate.route))
+    {
+        return MatchResult {
+            client: client.clone(),
+            status: MatchStatus::NoMatch,
+            candidates: Vec::new(),
+            unsupported_reason: None,
+        };
+    }
+
     let status = classify(&candidates);
+    // The route ranked first needs an `int` converter to accept such a
+    // literal, and a rival remains. The framework would try the rival, but
+    // ranking it is not evidence enough to join the call to it, so the call
+    // stays undecided between them. Like the refusal below, this can only
+    // remove an edge, never promote a candidate into one.
+    if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
+        && candidates
+            .first()
+            .is_some_and(|best| int_converter_refuses(client, &best.route))
+    {
+        return MatchResult {
+            client: client.clone(),
+            status: MatchStatus::Ambiguous,
+            candidates,
+            unsupported_reason: None,
+        };
+    }
+    // A route not known to be served where it is placed (issue #122). It
+    // stays a rival — a tie it causes is still `Ambiguous`, and when it ranks
+    // first the route behind it is not promoted — but a request is never
+    // joined to it. Refusing here, after classification, can only ever remove
+    // an edge, never promote another candidate into one.
+    if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
+        && candidates.first().is_some_and(|best| {
+            best.route
+                .notes
+                .contains(&NormalizationNote::MountPrefixUnknown)
+        })
+    {
+        return MatchResult {
+            client: client.clone(),
+            status: MatchStatus::Unsupported,
+            candidates,
+            unsupported_reason: Some(UnsupportedReason::RoutePrefixUnknown),
+        };
+    }
     MatchResult {
         client: client.clone(),
         status,
@@ -457,6 +520,44 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
         confidence: confidence_for(path, method),
         discriminating,
     })
+}
+
+/// Whether `route` needs an `int` converter to accept a client literal that
+/// holds no digit at all.
+///
+/// Django and Starlette match `int` against `[0-9]+` and Flask against `\d+`,
+/// so none of them routes `/api/part/sale-price/` to `<int:pk>/`. Only a
+/// literal with no ASCII digit is judged: `5.json` (a `format_suffix_patterns`
+/// variant the index does not hold) and `2024-05` (a segment of two
+/// converters, read as one) keep the result they had. So does a segment
+/// shaped like a path-template placeholder (`{id}`, `:id`, `<id>`): generated
+/// API clients send the template and fill it in at run time. Every other
+/// converter is preserved, not interpreted.
+fn int_converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> bool {
+    client
+        .path
+        .segments
+        .iter()
+        .zip(&route.path.segments)
+        .any(|pair| match pair {
+            (
+                Segment::Static { value },
+                Segment::Parameter {
+                    constraint: Some(converter),
+                    ..
+                },
+            ) => converter == "int" && never_an_int(value),
+            _ => false,
+        })
+}
+
+/// A literal segment no `int` converter accepts: not empty, no ASCII digit,
+/// and nothing that may be a placeholder (`{`, `<`, or a leading `:`).
+fn never_an_int(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.bytes().any(|b| b.is_ascii_digit())
+        && !segment.contains(['{', '<'])
+        && !segment.starts_with(':')
 }
 
 /// Compares a client path against a server route path, client-to-server.

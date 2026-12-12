@@ -15,7 +15,8 @@
 //! - **resolved** — the resolver determined this from the observations. A
 //!   model that resolved to a table; a call that matched a route.
 //! - **refused** — the resolver declined to claim a relationship, because the
-//!   candidates were ambiguous, absent, or outside the supported subset.
+//!   candidates were ambiguous or absent, or the call could not be linked
+//!   safely (not comparable, or its route not known to be served there).
 //!
 //! Those three are reported side by side, at the same weight. A tool that
 //! prints its successes prominently and its refusals in small type is telling
@@ -225,7 +226,7 @@ fn render_text(analysis: &Analysis) -> String {
     );
     let _ = writeln!(
         out,
-        "  unsupported           {:>7}   outside the supported subset",
+        "  unsupported           {:>7}   could not be linked safely",
         totals.unsupported
     );
     let _ = writeln!(out);

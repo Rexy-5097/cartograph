@@ -53,7 +53,9 @@ pub enum Segment {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// A declared type constraint — Flask/Django converters such as
-        /// `int`, `uuid`, `slug`. Preserved, never interpreted.
+        /// `int`, `uuid`, `slug`. Preserved; matching interprets only `int`:
+        /// a call is never joined to an `int` parameter that faces a literal
+        /// with no digit in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         constraint: Option<String>,
     },
@@ -198,7 +200,9 @@ pub enum NormalizationStatus {
 ///
 /// Notes describe **the transformation**, not how much to trust a
 /// cross-stack relationship. There is no confidence here; confidence attaches
-/// to edges, and M03 produces none.
+/// to edges, and M03 produces none. The one note added after normalisation,
+/// [`NormalizationNote::MountPrefixUnknown`], records what URL-conf
+/// composition could not confirm about where the route is served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -221,6 +225,12 @@ pub enum NormalizationNote {
     RegexNotInterpreted,
     /// The observation's path was not a literal or template at all.
     DynamicPathNotInterpreted,
+    /// A Django URL-conf entry not known to be served where it is placed:
+    /// its module is mounted by something this analysis did not resolve,
+    /// under a pattern it cannot read, or only under prefixes other than the
+    /// placed one. A request is never joined to it; it still rivals other
+    /// routes where it is placed. Serialised as `mount-prefix-unknown`.
+    MountPrefixUnknown,
 }
 
 /// Where a canonical route came from.

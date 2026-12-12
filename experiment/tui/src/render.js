@@ -37,7 +37,7 @@ const DEPTH = [RED, ORANGE, GOLD, KHAKI];
 const STATUS = {
   ambiguous: { label: "Several possible endpoints", c: GOLD },
   "no-match": { label: "No matching endpoint in the code", c: RED },
-  unsupported: { label: "Address can't be read from the code", c: ORANGE },
+  unsupported: { label: "Can't be linked safely", c: ORANGE },
 };
 
 const n = (v) => Number(v ?? 0).toLocaleString("en-GB");
@@ -132,7 +132,7 @@ export function summary(json, ms) {
       s(n(sm.no_match), { c: STATUS["no-match"].c }),
       s(" no matching route  ·  ", { d: true }),
       s(n(sm.unsupported), { c: STATUS.unsupported.c }),
-      s(" address unreadable", { d: true }),
+      s(" can't be linked safely", { d: true }),
     ],
   ];
   if ((sm.diagnostics ?? 0) > 0) {
