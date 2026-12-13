@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — M17 analysis and reporting audit
+
+- Track branch commits in CLI builds, report match diagnostics and honour strict
+  parsing across analysis commands, including both trees in a diff.
+- Distinguish HTTP calls made from test paths. Mark unconfirmed router mounts
+  and uncalibrated match scores in JSON.
+- Refuse incompatible bare fetch requests, compose literal Axios client bases
+  and compare canonical HTTP contracts even when both functions keep their names.
+- Trace direct same-file Python returns to ORM helpers. Resolve a guarded
+  TypeScript URL helper with a single string enum argument.
+- Compose literal FastAPI application prefixes. A settings default yields
+  review candidates only. See the [verification record](docs/development/m17-audit.md).
+
 ### Fixed — directories named `build`, `dist`, `coverage` or `target` are analysed when they hold the project's own source directly (#123)
 
 Discovery skipped every directory with one of those names, at any depth, as
@@ -187,8 +200,7 @@ a call, a dotted path that matches several files) is still a possible root;
 a dead binding of a mounted name is mounted too; test modules are recognised
 by name; entries appended to a mounted list with `+=` or `.append()` are
 placed with the module; `i18n_patterns` entries are placed without the
-language prefix; and a `FastAPI` route under an unresolved router prefix is
-still matched as written ([urlconf.md](docs/resolver/urlconf.md)).
+language prefix ([urlconf.md](docs/resolver/urlconf.md)).
 
 ### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
 

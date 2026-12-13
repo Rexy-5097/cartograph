@@ -43,6 +43,10 @@ accept GET at runtime, but that is framework semantics — inference, not
 observation. It excludes nothing, so it weakens the claim rather than
 constraining it.
 
+A string passed to an unshadowed fetch with no method option rules out
+a route declared only for a non-GET method. Its method hint remains unknown.
+Dynamic options or a spread cannot prove that a method was omitted.
+
 ### Path
 
 Compared **client-to-server**; the direction is not symmetric.
@@ -158,9 +162,7 @@ when it ties, the result stays `Ambiguous`; when a known route outranks it, that
 route is joined as before. Refusing after classification can only ever remove
 an edge. The candidates are kept, as the evidence for the refusal.
 
-This applies to Django URL-conf entries only. A `FastAPI` route under a router
-whose prefix is unresolved or ambiguous is still matched at its written path
-([routers.md](routers.md)).
+The same refusal applies to unresolved [router mounts](routers.md).
 
 ## Confidence
 

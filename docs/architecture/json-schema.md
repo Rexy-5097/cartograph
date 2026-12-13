@@ -10,6 +10,12 @@ lockstep with the analyser, so the contract is versioned and the schema file is
 **executed** by `crates/cartograph-cli/tests/schema.rs` rather than merely
 described. The document and the program cannot disagree without a test failing.
 
+The schema 1.3 diff also allows the changed field token
+`http-contract`. It compares canonical methods and paths independently
+of the line numbers in the evidence. The match report adds parse diagnostics,
+test path counts, a calibration flag, and a flag for unresolved candidate
+mounts. The [CLI reference](../development/cli.md) explains the fields.
+
 ## Versioning
 
 `schema_version` is present in every document.

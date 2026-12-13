@@ -185,9 +185,8 @@ Known limits:
   mount: after `from shop import urls as shop_urls`, an unconditional
   `shop_urls = [...]` leaves `shop/urls.py` joined under a prefix Python does
   not serve it on.
-- Only Django URL-conf entries are checked. A `FastAPI` route under a router
-  whose prefix is unresolved or ambiguous is still matched at its written path
-  ([routers.md](routers.md)).
+- [Router mounts](routers.md) have a separate prefix resolver. Both
+  resolvers refuse to link routes with unconfirmed mounts.
 
 ## What is out of scope
 

@@ -327,7 +327,23 @@ A partial analysis is **not** an error by default. Real repositories contain
 files no parser handles; the counts are reported in the summary and in
 `summary.files_failed`, and the run still exits `0`.
 
-### What `--strict` actually keys on
+### Audit fields and strict mode
+
+In match JSON, client_test_path marks conventional test paths and
+totals.test_path_http_edges counts the HTTP edges from them. Other paths
+may also contain tests. The diagnostics array and totals.files_failed
+show parse problems. confidence_calibrated is false. A candidate with
+mount_prefix_unresolved cannot produce an edge, regardless of its score.
+
+The diff field http-contract signals that the canonical request or route
+changed while the same two symbols remained connected. Source line moves
+alone do not count.
+
+Strict mode applies to summary, parse, normalize, match, trace, blast and
+both diff inputs. An otherwise successful partial result is still emitted,
+with a partial-analysis error and exit code 7.
+
+### What strict mode actually keys on
 
 `--strict` fires on `files_failed` — files that could not be read or parsed
 **at all**, such as one that is not valid UTF-8. It does **not** fire on syntax
