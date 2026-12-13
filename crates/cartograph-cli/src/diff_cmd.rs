@@ -449,13 +449,12 @@ fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]
     for entry in entries {
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {:.2} | `{}:{}` |",
-            escape(&short(&entry.identity.source)),
-            escape(&short(&entry.identity.target)),
+            "| {} | {} | `{}` | {:.2} | {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             entry.facts.confidence,
-            escape(&entry.facts.file),
-            entry.facts.line
+            code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
         );
     }
 }
@@ -482,29 +481,191 @@ fn changed_table(out: &mut String, entries: &[ChangedEdge]) {
         let fields: Vec<&str> = entry.fields.iter().map(|f| f.token()).collect();
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {} | {:.2} {} `{}:{}` | {:.2} {} `{}:{}` |",
-            escape(&short(&entry.identity.source)),
-            escape(&short(&entry.identity.target)),
+            "| {} | {} | `{}` | {} | {:.2} {} {} | {:.2} {} {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             fields.join(", "),
             entry.before.confidence,
             provenance_token(entry.before.provenance),
-            escape(&entry.before.file),
-            entry.before.line,
+            code_span(&format!("{}:{}", entry.before.file, entry.before.line)),
             entry.after.confidence,
             provenance_token(entry.after.provenance),
-            escape(&entry.after.file),
-            entry.after.line
+            code_span(&format!("{}:{}", entry.after.file, entry.after.line)),
         );
     }
 }
 
-/// Makes a value safe inside a Markdown table cell.
+/// Renders a name or path as one inert inline code span for a table cell.
 ///
-/// A `|` in an artefact name would otherwise split the row and silently
-/// misalign every column after it, and a backslash could escape the pipe that
-/// follows. Source is never quoted here — only names and repository-relative
-/// paths, which the analyser already guarantees are relative (RULE 015).
-fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('|', "\\|")
+/// Names and paths come from the analysed code, which in a review means from
+/// the pull request's author. As plain table text, a table name such as
+/// `[docs](https://…)`, `![x](https://…)`, `<img src=…>` or `@someone` rendered
+/// as a link, an image or a live mention in the comment the bot posts. Inside a
+/// code span GitHub interprets none of it. Three things keep the span intact,
+/// each checked against GitHub's renderer:
+///
+/// - The fence is one backtick longer than the longest run of backticks in the
+///   value, so a backtick in a name cannot close it. The value is padded with a
+///   space when it begins or ends with a backtick, or with spaces, because
+///   Markdown strips one space from each end of such a span.
+/// - `|` is written `\|`. GFM splits a table row into cells before it parses
+///   code spans, and unescapes `\|` inside the cell, so the span shows `|`.
+///   Backslashes are literal in a code span and are left alone.
+/// - C0 control characters and DEL appear as their Unicode control pictures
+///   (`␊` for a line feed). A raw line break would end the table row, and a
+///   file name may contain one.
+///
+/// Source is never quoted here, only names and repository-relative paths
+/// (RULE 015).
+fn code_span(value: &str) -> String {
+    let mut body = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '|' => body.push_str("\\|"),
+            '\u{0}'..='\u{1F}' => {
+                body.push(char::from_u32(0x2400 + u32::from(ch)).unwrap_or('\u{FFFD}'));
+            }
+            '\u{7F}' => body.push('\u{2421}'),
+            other => body.push(other),
+        }
+    }
+    if body.is_empty() {
+        return "` `".to_owned();
+    }
+
+    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run + 1);
+    let pad = body.starts_with('`')
+        || body.ends_with('`')
+        || (body.starts_with(' ') && body.ends_with(' ') && body.chars().any(|c| c != ' '));
+    if pad {
+        format!("{fence} {body} {fence}")
+    } else {
+        format!("{fence}{body}{fence}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_span;
+
+    /// What GitHub displays for a cell holding exactly one code span, by the
+    /// rules `code_span` relies on. `None` means the cell is not one span.
+    fn displayed(cell: &str) -> Option<String> {
+        let fence = cell.chars().take_while(|&c| c == '`').count();
+        if fence == 0 || cell.len() < 2 * fence + 1 || !cell.ends_with(&"`".repeat(fence)) {
+            return None;
+        }
+        let inner = &cell[fence..cell.len() - fence];
+        if inner.ends_with('`') {
+            return None;
+        }
+        let mut run = 0;
+        for ch in inner.chars().chain(std::iter::once(' ')) {
+            if ch == '`' {
+                run += 1;
+            } else {
+                if run == fence {
+                    return None;
+                }
+                run = 0;
+            }
+        }
+        // GFM's cell splitter: an unescaped `|` would have ended the cell.
+        let mut previous = '\0';
+        for ch in inner.chars() {
+            if ch == '|' && previous != '\\' {
+                return None;
+            }
+            previous = ch;
+        }
+        let shown = if inner.len() > 1
+            && inner.starts_with(' ')
+            && inner.ends_with(' ')
+            && inner.chars().any(|c| c != ' ')
+        {
+            &inner[1..inner.len() - 1]
+        } else {
+            inner
+        };
+        Some(shown.replace("\\|", "|"))
+    }
+
+    #[test]
+    fn a_plain_name_is_one_span() {
+        assert_eq!(
+            code_span("Order (class in api/models.py)"),
+            "`Order (class in api/models.py)`"
+        );
+    }
+
+    /// The exact forms probed against GitHub's renderer.
+    #[test]
+    fn the_forms_github_was_checked_against() {
+        assert_eq!(code_span("a|b"), "`a\\|b`");
+        assert_eq!(code_span("back\\|slash"), "`back\\\\|slash`");
+        assert_eq!(code_span("c:\\dir"), "`c:\\dir`");
+        assert_eq!(code_span("a`b"), "``a`b``");
+        assert_eq!(code_span("`x`"), "`` `x` ``");
+        assert_eq!(code_span("  pad  "), "`   pad   `");
+        assert_eq!(
+            code_span("[docs](https://example.com/x)"),
+            "`[docs](https://example.com/x)`"
+        );
+    }
+
+    #[test]
+    fn the_fence_outgrows_the_longest_backtick_run() {
+        assert_eq!(code_span("a```b`c"), "````a```b`c````");
+        assert_eq!(code_span("``"), "``` `` ```");
+    }
+
+    /// A line break would end the table row and smuggle in a row of its own.
+    #[test]
+    fn control_characters_are_shown_never_emitted() {
+        let span = code_span("x\n| forged | row |\r\t\u{0}\u{1B}\u{7F}");
+        assert!(!span.chars().any(char::is_control), "{span:?}");
+        assert_eq!(span, "`x␊\\| forged \\| row \\|␍␉␀␛␡`");
+    }
+
+    #[test]
+    fn an_empty_value_is_still_one_span() {
+        assert_eq!(displayed(&code_span("")).as_deref(), Some(" "));
+    }
+
+    /// Every value comes back exactly as written: the span hides nothing,
+    /// adds nothing, and is never anything but one span.
+    #[test]
+    fn what_github_shows_is_what_the_code_says() {
+        for value in [
+            "Order",
+            "or|ders",
+            "a\\|b",
+            "\\",
+            "|",
+            "`",
+            "a`b",
+            "``x",
+            "x``",
+            "` `",
+            " lead",
+            "trail ",
+            "  both  ",
+            "   ",
+            "[docs](https://example.com/x)",
+            "![pixel](https://example.com/p.png)",
+            "<img src=https://example.com/i.png>",
+            "x<!-- hidden -->y",
+            "@octocat #1 **b** _e_ ~~s~~",
+            "梅Ω→ (table)",
+        ] {
+            let span = code_span(value);
+            assert_eq!(
+                displayed(&span).as_deref(),
+                Some(value),
+                "{value:?} rendered as {span:?}"
+            );
+        }
+    }
 }
