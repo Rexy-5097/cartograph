@@ -45,6 +45,7 @@ struct Totals {
     no_match: usize,
     unsupported: usize,
     edges: usize,
+    test_path_http_edges: usize,
     /// ORM models discovered, and how many resolved a table (M06).
     orm_models: usize,
     orm_tables: usize,
@@ -74,6 +75,7 @@ impl Totals {
             no_match: totals.no_match,
             unsupported: totals.unsupported,
             edges: totals.http_call_edges,
+            test_path_http_edges: totals.test_path_http_edges,
             orm_models: totals.orm_models,
             orm_tables: totals.orm_tables,
             orm_edges: totals.orm_edges,
@@ -90,6 +92,7 @@ impl Totals {
 #[derive(Debug, Serialize)]
 struct JsonMatch {
     client_file: String,
+    client_test_path: bool,
     client_line: u32,
     client_route: String,
     status: String,
@@ -151,6 +154,7 @@ struct JsonReport<'a> {
     elapsed_ms: u128,
     errors: Vec<&'a CliError>,
     diagnostics: &'a [pipeline::FileDiagnostic],
+    confidence_calibrated: bool,
     totals: Totals,
     /// The graph itself, so traversal can be checked rather than assumed.
     graph: JsonGraph,
@@ -216,6 +220,7 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
         elapsed_ms: analysis.elapsed.as_millis(),
         errors: complaint.into_iter().collect(),
         diagnostics: &analysis.diagnostics,
+        confidence_calibrated: false,
         totals: Totals::from_pipeline(&analysis.totals),
         graph: JsonGraph {
             node_count: analysis.graph.node_count(),
@@ -253,6 +258,7 @@ fn status_name(status: MatchStatus) -> &'static str {
 fn json_match(result: &MatchResult) -> JsonMatch {
     JsonMatch {
         client_file: result.client.provenance.file.clone(),
+        client_test_path: pipeline::is_test_path(&result.client.provenance.file),
         client_line: result.client.provenance.span.start_line,
         client_route: result.client.to_string(),
         status: status_name(result.status).to_owned(),
@@ -382,6 +388,13 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
         totals.client_call_edges
     );
     let _ = writeln!(out, "HttpCall edges     {}", totals.edges);
+    if totals.test_path_http_edges > 0 {
+        let _ = writeln!(
+            out,
+            "  from test paths  {} (by filename or directory)",
+            totals.test_path_http_edges
+        );
+    }
     let _ = writeln!(
         out,
         "ORM                {} models ({} with a resolved table), {} edges",

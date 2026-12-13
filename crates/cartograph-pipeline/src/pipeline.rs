@@ -178,6 +178,8 @@ pub struct Totals {
     pub edges: usize,
     /// `HttpCall` edges, the HTTP boundary crossings.
     pub http_call_edges: usize,
+    /// Subset originating in conventionally named test files or directories.
+    pub test_path_http_edges: usize,
     /// `Call` edges into a function that issues a request.
     pub client_call_edges: usize,
     /// `OrmAccess` and `Queries` edges.
@@ -487,6 +489,8 @@ fn resolve(
             .is_some()
         {
             totals.http_call_edges += 1;
+            totals.test_path_http_edges +=
+                usize::from(is_test_path(&result.client.provenance.file));
         }
     }
 
@@ -530,6 +534,43 @@ fn resolve(
     totals.orm_edges = add_orm_edges(&mut graph, &orm, None).map_err(|e| graph_failure(&e))?;
 
     Ok((graph, results, orm, totals))
+}
+
+/// A naming convention only. Keep every edge and never infer that an
+/// unmarked file is production code.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default();
+    parts.any(|p| matches!(p, "test" | "tests" | "__tests__"))
+        || (file.ends_with(".py")
+            && (file == "tests.py" || file.starts_with("test_") || file.ends_with("_test.py")))
+        || file.rsplit_once('.').is_some_and(|(stem, ext)| {
+            matches!(ext, "ts" | "tsx" | "mts" | "cts")
+                && (stem.ends_with(".spec") || stem.ends_with(".test"))
+        })
+}
+
+#[test]
+fn inventree_audit_test_names_do_not_classify_similar_application_paths() {
+    for path in [
+        "app/tests.py",
+        "part/test_api.py",
+        "feature/tests/a.ts",
+        "a.spec.tsx",
+        r"src\__tests__\a.ts",
+    ] {
+        assert!(is_test_path(path));
+    }
+    for path in [
+        "contest/client.ts",
+        "testsuite/api.py",
+        "latest.py",
+        "testimonials.ts",
+        "api/test_results.ts",
+    ] {
+        assert!(!is_test_path(path));
+    }
 }
 
 fn graph_failure(error: &cartograph_graph::GraphError) -> CliError {

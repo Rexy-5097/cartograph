@@ -1549,6 +1549,8 @@ fn audit_match_shows_the_same_parse_diagnostics_as_summary() {
     };
     let report = read(&["match"]);
     assert_eq!(report["diagnostics"], read(&[])["diagnostics"]);
+    assert_eq!(report["confidence_calibrated"], false);
+    assert_eq!(report["totals"]["test_path_http_edges"], 0);
     assert_eq!(report["totals"]["files_failed"], 2);
     let output = cartograph()
         .arg("match")
