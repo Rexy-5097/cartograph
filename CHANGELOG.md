@@ -29,6 +29,16 @@ A caller may still share its name. The call site, which the edge cites, says
 which declaration made the call, and such a name is never a callee, so it
 cannot pass reachability on.
 
+A function declared inside another does not make its name ambiguous to a call
+from elsewhere: nothing outside that function can import or reach it. It still
+counts for a call made inside the function that holds it, which may mean it,
+and for every call if it makes calls of its own, since those are credited to
+the name it shares. Review found the first version refusing
+`import { save } from './api'; save()` because `api.ts` also had a `save`
+nested in another function, an edge `main` drew correctly. The edge now cites
+the declaration the call reaches, not the first in the file. No edge on the
+pinned corpus changed with this refinement: every one compared identical.
+
 Measured on the pinned corpus, old binary against new, `Call` edges only (no
 other kind changes):
 

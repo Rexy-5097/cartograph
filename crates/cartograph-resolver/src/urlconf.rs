@@ -314,7 +314,7 @@ fn imported_module(modules: &ModuleIndex<'_>, file: &FileAnalysis, name: &str) -
 }
 
 /// Whether `outer` encloses `inner` (or is it).
-fn contains(outer: Span, inner: Span) -> bool {
+pub(crate) fn contains(outer: Span, inner: Span) -> bool {
     (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
