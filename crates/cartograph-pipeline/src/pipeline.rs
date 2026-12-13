@@ -533,6 +533,8 @@ fn resolve(
     totals.orm_ambiguous = orm.ambiguous.len();
     totals.orm_edges = add_orm_edges(&mut graph, &orm, None).map_err(|e| graph_failure(&e))?;
 
+    cartograph_resolver::client_trace::add_python_return_edges(&mut graph, analyses, &orm)
+        .map_err(|e| graph_failure(&e))?;
     Ok((graph, results, orm, totals))
 }
 

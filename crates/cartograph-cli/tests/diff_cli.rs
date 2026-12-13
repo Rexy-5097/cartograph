@@ -649,3 +649,31 @@ fn audit_http_contract_changes_even_if_both_functions_keep_their_names() {
         }
     }
 }
+
+#[test]
+fn audit_trace_python_helper_requires_a_unique_unshadowed_local_return() {
+    let pair = Pair::new("python-return-trace");
+    pair.write("before", "models.py", MODELS);
+    pair.write(
+        "before",
+        "web.ts",
+        "function load(){return fetch('/orders');}",
+    );
+    for (param, extra, expected) in [
+        ("", "", true),
+        ("helper", "", false),
+        ("", "def helper(): return 1", false),
+        ("", "helper = other", false),
+        ("", "from other import helper", false),
+    ] {
+        pair.write("before","api.py",&format!("from fastapi import FastAPI\nfrom models import Order\napp=FastAPI()\ndef helper(): return Order()\n@app.get('/orders')\ndef orders({param}): return helper()\n{extra}\n"));
+        let out = cartograph()
+            .args(["trace", "load", "--path"])
+            .arg(pair.before())
+            .arg("--json")
+            .output()
+            .expect("run");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(report["result"]["reaches_table"], expected, "{report}");
+    }
+}

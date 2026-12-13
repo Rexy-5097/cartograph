@@ -311,6 +311,9 @@ impl std::fmt::Display for Callee {
 /// worse than an absent one (RULE 009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallSite {
+    /// Top-level Python function returning this unshadowed local call directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_return_from: Option<String>,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.
