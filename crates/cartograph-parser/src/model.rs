@@ -463,6 +463,14 @@ pub enum UrlObservation {
     },
 }
 
+/// Request options evidenced separately from an explicit method or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestContext {
+    /// A string fetch with no method option and no local fetch binding.
+    FetchWithoutMethod,
+}
+
 /// A syntactically HTTP-looking call site.
 ///
 /// **This is an observation, not a claim.** It asserts only that the file
@@ -476,6 +484,9 @@ pub enum UrlObservation {
 /// later against real routes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpCallObservation {
+    /// Optional constraints from the syntax surrounding this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<RequestContext>,
     /// The callee as written, e.g. `fetch` or `axios.get`.
     pub callee: String,
     /// Method suggested by the callee name or a literal `method:` property.

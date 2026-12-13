@@ -44,6 +44,7 @@ fn backend(routes: &[(&str, &[HttpMethodHint], &str)]) -> RouteIndex {
 
 fn client(url: &str, method: Option<HttpMethodHint>) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: None,
         enclosing: None,
         callee: "axios.post".into(),
         method_hint: method,
@@ -210,6 +211,7 @@ fn an_unknown_client_value_aligns_with_a_parameter_but_stays_undetermined() {
     let index = backend(&[("/orders/{id}", &[HttpMethodHint::Post], "replace")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.post".into(),
             method_hint: POST,
@@ -391,6 +393,7 @@ fn an_unresolved_client_prefix_is_refused_rather_than_suffix_matched() {
     let index = backend(&[("/orders/{id}", &[HttpMethodHint::Post], "replace")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.post".into(),
             method_hint: POST,
@@ -429,6 +432,7 @@ fn a_client_path_that_could_not_be_canonicalised_is_refused() {
     let index = backend(&[("/orders", &[HttpMethodHint::Post], "create")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "requests.post".into(),
             method_hint: POST,
@@ -519,6 +523,7 @@ fn an_unknown_client_value_against_a_literal_is_possible_but_never_an_edge() {
     let index = backend(&[("/orders/latest", &[HttpMethodHint::Get], "latest")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.get".into(),
             method_hint: GET,
@@ -771,6 +776,7 @@ fn templated(url: &str, method: Option<HttpMethodHint>) -> MatchResultInput {
         });
     }
     MatchResultInput(HttpCallObservation {
+        request_context: None,
         enclosing: None,
         callee: "axios.request".into(),
         method_hint: method,
@@ -982,4 +988,42 @@ fn among_equally_specific_routes_method_evidence_still_ranks() {
         result.candidates[0].route.provenance.handler.as_deref(),
         Some("get_orders")
     );
+}
+
+#[test]
+fn audit_bare_fetch_cannot_post_and_dynamic_method_stays_unknown() {
+    let mut parser = cartograph_parser::Analyzer::new().expect("parser");
+    let file = parser
+        .analyze_source(
+            "web.ts",
+            r#"
+        fetch("/orders");
+        fetch("/orders", { headers: {} });
+        fetch("/orders", { method: "POST" });
+        fetch("/orders", { method: variable });
+        fetch("/orders", { ...options });
+        function shadow(fetch: any) { fetch("/orders"); }
+    "#,
+        )
+        .expect("parse");
+    let calls: Vec<_> = file
+        .http_calls
+        .iter()
+        .map(|c| normalize_client_call(c, "web.ts", file.language))
+        .collect();
+    let post = backend(&[("/orders", &[HttpMethodHint::Post], "post")]);
+    let get = backend(&[("/orders", &[HttpMethodHint::Get], "get")]);
+    for c in &calls[..2] {
+        assert!(!c.methods.is_known());
+        assert_eq!(match_client(c, &post).status, MatchStatus::NoMatch);
+        assert_eq!(match_client(c, &get).status, MatchStatus::Strong);
+    }
+    assert_eq!(match_client(&calls[2], &post).status, MatchStatus::Exact);
+    for c in &calls[3..] {
+        assert!(!c.methods.is_known());
+        assert!(
+            !c.notes
+                .contains(&cartograph_resolver::NormalizationNote::FetchWithoutMethod)
+        );
+    }
 }

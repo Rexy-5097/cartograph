@@ -96,12 +96,19 @@ pub fn normalize_client_call(
         .method_hint
         .map_or(Methods::Unknown, |m| Methods::from_hints(&[m]));
 
-    canonicalize(
+    let mut route = canonicalize(
         &observation.url,
         methods,
         provenance,
         ParameterSyntax::Literal,
-    )
+    );
+    if matches!(
+        observation.request_context,
+        Some(cartograph_parser::model::RequestContext::FetchWithoutMethod)
+    ) {
+        route.notes.push(NormalizationNote::FetchWithoutMethod);
+    }
+    route
 }
 
 /// Whether route-parameter syntax should be recognised in a path.

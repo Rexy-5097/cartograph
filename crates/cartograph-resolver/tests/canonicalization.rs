@@ -67,6 +67,7 @@ fn url_conf(path: &str) -> CanonicalRoute {
 fn call(url: &str, method: Option<HttpMethodHint>) -> CanonicalRoute {
     normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "fetch".into(),
             method_hint: method,
@@ -84,6 +85,7 @@ fn call(url: &str, method: Option<HttpMethodHint>) -> CanonicalRoute {
 fn call_template(parts: Vec<TemplatePart>, method: Option<HttpMethodHint>) -> CanonicalRoute {
     normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "fetch".into(),
             method_hint: method,
@@ -625,6 +627,7 @@ fn an_unsupported_route_shares_a_shape_with_nothing() {
 fn a_dynamic_url_is_not_interpreted() {
     let route = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "requests.post".into(),
             method_hint: Some(HttpMethodHint::Post),

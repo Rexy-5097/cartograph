@@ -423,6 +423,15 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
 
 /// Assesses one client/route pair, or rejects it.
 fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> {
+    // An omitted Fetch init cannot send a POST. Keep the method undeclared
+    // (including the confidence discount) and only exclude impossible routes.
+    if client
+        .notes
+        .contains(&NormalizationNote::FetchWithoutMethod)
+        && matches!(&route.methods, Methods::Declared(methods) if !methods.contains(&cartograph_parser::model::HttpMethodHint::Get))
+    {
+        return None;
+    }
     let method = MethodCompatibility::of(&client.methods, &route.methods);
     if !method.is_possible() {
         return None;

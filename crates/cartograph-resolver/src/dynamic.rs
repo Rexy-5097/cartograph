@@ -302,6 +302,7 @@ pub fn with_resolved_url(
     resolved: &ResolvedUrl,
 ) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: call.request_context.clone(),
         callee: call.callee.clone(),
         method_hint: call.method_hint,
         url: resolved.observation.clone(),

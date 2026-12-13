@@ -137,6 +137,20 @@ impl TypeScriptExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
+            local_fetch: declares(root, "fetch", source) || {
+                let mut cursor = root.walk();
+                root.named_children(&mut cursor).any(|n| {
+                    matches!(
+                        n.kind(),
+                        "import_statement" | "export_statement" | "ambient_declaration"
+                    ) && (n.kind() == "import_statement"
+                        && n.utf8_text(source.as_bytes())
+                            .unwrap_or_default()
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|part| part == "fetch")
+                        || declares(n, "fetch", source))
+                })
+            },
         };
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
@@ -173,6 +187,7 @@ impl ExportContext {
 }
 
 struct Walker<'a> {
+    local_fetch: bool,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -1006,7 +1021,10 @@ impl Walker<'_> {
     fn observe_http(&mut self, callee: &Callee, arguments: Option<Node<'_>>, call_node: Node<'_>) {
         let Some(args) = arguments else { return };
         let mut cursor = args.walk();
-        let arg_nodes: Vec<_> = args.named_children(&mut cursor).collect();
+        let arg_nodes: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
         let Some(first) = arg_nodes.first().copied() else {
             return;
         };
@@ -1033,6 +1051,7 @@ impl Walker<'_> {
                 Callee::Identifier { .. } => None,
             });
             self.analysis.http_calls.push(HttpCallObservation {
+                request_context: None,
                 callee: callee.to_string(),
                 method_hint: method,
                 url,
@@ -1115,7 +1134,16 @@ impl Walker<'_> {
             },
         };
 
+        let request_context = (matches!(callee, Callee::Identifier { name } if name == "fetch")
+            && matches!(first.kind(), "string" | "template_string")
+            && !call_node.has_error()
+            && (arg_nodes.len() == 1
+                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1])))
+            && !is_shadowed("fetch", call_node, self.source)
+            && !self.local_fetch)
+            .then_some(crate::model::RequestContext::FetchWithoutMethod);
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context,
             callee: callee.to_string(),
             method_hint,
             url,
@@ -1200,6 +1228,7 @@ impl Walker<'_> {
             .map_or_else(|| "(unnamed)".to_owned(), |p| self.text(p));
         let method = method.or_else(|| HttpMethodHint::from_name(&callee));
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context: None,
             callee,
             method_hint: method,
             url,
@@ -1302,6 +1331,23 @@ impl Walker<'_> {
     }
 
     /// `{ method: "POST", … }` → the hinted method, if literally present.
+    fn plain_options_without_method(&self, node: Node<'_>) -> bool {
+        if node.kind() != "object" {
+            return false;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).all(|pair| {
+            if pair.kind() == "comment" {
+                return true;
+            }
+            pair.kind() == "pair"
+                && pair.child_by_field_name("key").is_some_and(|k| {
+                    k.kind() == "property_identifier"
+                        && !matches!(self.text(k).as_str(), "method" | "__proto__")
+                })
+        })
+    }
+
     fn literal_method_property(&self, node: Node<'_>) -> Option<HttpMethodHint> {
         if node.kind() != "object" {
             return None;

@@ -203,6 +203,8 @@ pub enum NormalizationStatus {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum NormalizationNote {
+    /// Bare string fetch excludes endpoints that require a non-GET method.
+    FetchWithoutMethod,
     /// A query string was separated from the path and kept as metadata.
     QuerySeparated,
     /// A fragment was separated from the path.

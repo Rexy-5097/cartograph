@@ -1042,6 +1042,7 @@ impl Walker<'_> {
         }
 
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context: None,
             callee: callee.to_string(),
             method_hint: Some(verb),
             url: self.url_observation(first),
