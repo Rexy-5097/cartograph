@@ -1534,3 +1534,26 @@ def legacy_report():
     );
     assert!(!text.contains("  skipped  "), "{text}");
 }
+
+#[test]
+fn audit_match_shows_the_same_parse_diagnostics_as_summary() {
+    let read = |args: &[&str]| -> serde_json::Value {
+        let output = cartograph()
+            .args(args)
+            .arg(parser_fixtures())
+            .arg("--json")
+            .output()
+            .expect("run");
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).expect("json")
+    };
+    let report = read(&["match"]);
+    assert_eq!(report["diagnostics"], read(&[])["diagnostics"]);
+    assert_eq!(report["totals"]["files_failed"], 2);
+    let output = cartograph()
+        .arg("match")
+        .arg(parser_fixtures())
+        .output()
+        .expect("run");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("invalid_utf8.py"));
+}

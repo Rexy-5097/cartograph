@@ -35,6 +35,7 @@ use crate::pipeline::{self, Analysis};
 /// them. Renaming one silently invalidates a measurement.
 #[derive(Debug, Default, Serialize)]
 struct Totals {
+    files_failed: usize,
     files: usize,
     backend_routes: usize,
     client_calls: usize,
@@ -63,6 +64,7 @@ impl Totals {
     /// Projects the pipeline's counts onto this command's frozen field names.
     fn from_pipeline(totals: &pipeline::Totals) -> Self {
         Self {
+            files_failed: totals.files_failed,
             files: totals.files,
             backend_routes: totals.routes,
             client_calls: totals.http_observations,
@@ -147,6 +149,7 @@ struct JsonReport<'a> {
     repository: &'a crate::pipeline::Repository,
     /// Wall-clock time for extraction, resolution and graph construction.
     elapsed_ms: u128,
+    diagnostics: &'a [pipeline::FileDiagnostic],
     totals: Totals,
     /// The graph itself, so traversal can be checked rather than assumed.
     graph: JsonGraph,
@@ -209,6 +212,7 @@ fn render_json(analysis: &Analysis) -> Result<String, CliError> {
         command: "match",
         repository: &analysis.repository,
         elapsed_ms: analysis.elapsed.as_millis(),
+        diagnostics: &analysis.diagnostics,
         totals: Totals::from_pipeline(&analysis.totals),
         graph: JsonGraph {
             node_count: analysis.graph.node_count(),
@@ -271,6 +275,9 @@ fn render_text(analysis: &Analysis) -> String {
     let totals = Totals::from_pipeline(&analysis.totals);
     let mut out = String::with_capacity(4096);
     render_decisions(&mut out, analysis);
+    if !analysis.diagnostics.is_empty() {
+        crate::summary_cmd::render_diagnostics(&mut out, analysis);
+    }
     render_totals(&mut out, &totals, analysis.elapsed);
     out
 }
