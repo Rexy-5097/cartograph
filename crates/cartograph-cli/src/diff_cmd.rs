@@ -459,6 +459,9 @@ fn changes(out: &mut String, entries: &[ChangedEdge]) {
                 facts.file,
                 facts.line
             );
+            if let Some((request, served)) = &facts.http_contract {
+                let _ = writeln!(out, "             {request} → {served}");
+            }
         }
     }
 }

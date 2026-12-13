@@ -621,3 +621,31 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn audit_http_contract_changes_even_if_both_functions_keep_their_names() {
+    let pair = Pair::new("rename-contract");
+    for (method, path, changed) in [
+        ("get", "orders", false),
+        ("get", "purchases", true),
+        ("post", "orders", true),
+    ] {
+        for (side, verb, url, pad) in [
+            ("before", "get", "orders", ""),
+            ("after", method, path, "\n\n"),
+        ] {
+            pair.write(side,"app.py",&format!("{pad}from fastapi import FastAPI\napp = FastAPI()\n@app.{verb}('/{url}')\ndef orders(): return []\n"));
+            pair.write(side,"client.ts",&format!("{pad}import axios from 'axios';\nfunction load() {{ return axios.{verb}('/{url}'); }}\n"));
+        }
+        let result = &pair.json()["result"];
+        if changed {
+            assert_eq!(
+                result["changed"][0]["fields"],
+                serde_json::json!(["http-contract"])
+            );
+            assert_eq!(result["unchanged"], 0);
+        } else {
+            assert_eq!(result["unchanged"], 1);
+        }
+    }
+}
