@@ -23,6 +23,34 @@ that test since it moved to `cartograph-pipeline`, so it ran no test at all; it
 now names the crate that does. Default runs are unchanged: these tests stay
 ignored, and CI runs none of them.
 
+### Fixed — a name in the architecture-review comment can no longer inject Markdown
+
+`cartograph diff --markdown` wrote artefact names into its tables as plain
+text, escaping only `\` and `|`. Names come from the analysed code, which in
+the architecture-review Action means from the pull request's author. A Django
+table named `[docs](https://…)`, `![x](https://…)` or `<img src=…>`, or named
+after a GitHub user, rendered as a link, an image or a live @-mention in the
+comment the bot posts, and GitHub's own renderer confirmed each one. A
+backtick in a file name also closed the code span around the "Observed at"
+path. Every name and path is now one inert code span. Its fence is longer
+than any run of backticks inside it, `|` is escaped the way GFM tables
+require, and a control character, which could end a table row, is shown as
+its Unicode control picture. The comment shows exactly what the code says.
+
+### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
+
+`cartograph-pipeline`'s `evidence_bundle_real.rs` analyses the cross-language
+fixture in `crates/cartograph-cli/tests/fixtures/blast`, which its header calls
+vendored. It was not: `blast_cli.rs` wrote it at run time, and `.gitignore`
+kept it out of the repository. `cargo test --workspace` passed only because
+cartograph-cli's test binaries run before cartograph-pipeline's; on a fresh
+checkout, `cargo test -p cartograph-pipeline` failed all five of those tests
+with "`blast` does not exist". The three files are now committed, byte for
+byte as the test wrote them, and `blast_cli.rs` reads them rather than writing
+them, so no test writes into the source tree. A regression test reads them
+with `include_str!`: a missing fixture is a compile error, which no test order
+can avoid.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
