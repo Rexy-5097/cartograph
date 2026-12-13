@@ -20,8 +20,8 @@
 //! structure, and every later stage would inherit the fabrication.
 
 use cartograph_parser::model::{
-    HttpCallObservation, HttpMethodHint, RouteDeclarationStyle, RouteObservation, SourceLanguage,
-    Span, TemplatePart, UrlObservation,
+    HttpCallObservation, HttpMethodHint, RequestContext, RouteDeclarationStyle, RouteObservation,
+    SourceLanguage, Span, TemplatePart, UrlObservation,
 };
 
 use crate::canonical::{
@@ -96,19 +96,72 @@ pub fn normalize_client_call(
         .method_hint
         .map_or(Methods::Unknown, |m| Methods::from_hints(&[m]));
 
-    let mut route = canonicalize(
-        &observation.url,
-        methods,
-        provenance,
-        ParameterSyntax::Literal,
-    );
+    let composed;
+    let url = match &observation.request_context {
+        Some(RequestContext::AxiosBase(base)) => {
+            composed = match axios_url(base, &observation.url) {
+                Some(url) => url,
+                None => {
+                    return unsupported(
+                        provenance,
+                        methods,
+                        NormalizationNote::AxiosBaseUnresolved,
+                        observation.span,
+                    );
+                }
+            };
+            &composed
+        }
+        Some(RequestContext::AxiosBaseUnresolved) => {
+            return unsupported(
+                provenance,
+                methods,
+                NormalizationNote::AxiosBaseUnresolved,
+                observation.span,
+            );
+        }
+        _ => &observation.url,
+    };
+    let mut route = canonicalize(url, methods, provenance, ParameterSyntax::Literal);
     if matches!(
         observation.request_context,
         Some(cartograph_parser::model::RequestContext::FetchWithoutMethod)
     ) {
         route.notes.push(NormalizationNote::FetchWithoutMethod);
     }
+    if matches!(
+        observation.request_context,
+        Some(RequestContext::AxiosBase(_))
+    ) {
+        route.notes.push(NormalizationNote::AxiosBaseComposed);
+    }
     route
+}
+
+fn axios_url(base: &str, url: &UrlObservation) -> Option<UrlObservation> {
+    let mut joined = url.clone();
+    let head = match &mut joined {
+        UrlObservation::Literal { value } => value,
+        UrlObservation::Template { parts } => {
+            let TemplatePart::Text { value } = parts.first_mut()? else {
+                return None;
+            };
+            value
+        }
+        UrlObservation::Dynamic { .. } => return None,
+    };
+    if head.starts_with("//")
+        || head.contains([':', '\\'])
+        || head.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return None;
+    }
+    *head = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        head.trim_start_matches('/')
+    );
+    Some(joined)
 }
 
 /// Whether route-parameter syntax should be recognised in a path.

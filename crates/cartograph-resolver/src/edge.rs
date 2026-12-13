@@ -239,6 +239,12 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
     }
     summary.push_str("; ");
     summary.push_str(&describe(&candidate.reasons, candidate.method));
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::AxiosBaseComposed)
+    {
+        summary.push_str("; local Axios baseURL composed with request path");
+    }
 
     // Evidence rejects an empty summary, and the format above cannot be empty.
     Evidence::new(summary)

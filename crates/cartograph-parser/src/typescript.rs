@@ -137,6 +137,7 @@ impl TypeScriptExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
+            axios_bases: std::collections::HashMap::new(),
             local_fetch: declares(root, "fetch", source) || {
                 let mut cursor = root.walk();
                 root.named_children(&mut cursor).any(|n| {
@@ -152,6 +153,7 @@ impl TypeScriptExtractor {
                 })
             },
         };
+        walker.index_clients(root);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -188,6 +190,7 @@ impl ExportContext {
 
 struct Walker<'a> {
     local_fetch: bool,
+    axios_bases: std::collections::HashMap<String, Option<String>>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -498,7 +501,7 @@ impl Walker<'_> {
     fn visit<'t>(&mut self, node: Node<'t>, export: ExportContext, next: &mut Vec<Step<'t>>) {
         match node.kind() {
             "import_statement" => {
-                self.extract_import(node);
+                // Top-level imports were collected before client bindings.
                 // Do not descend: the specifier string is recorded on the
                 // Import, not duplicated as a string fact.
                 return;
@@ -594,6 +597,150 @@ impl Walker<'_> {
     }
 
     // ── Imports ──────────────────────────────────────────────────────
+
+    // Imports are hoisted. A wrapper can precede its client declaration.
+    fn index_clients(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        for node in root
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "import_statement")
+        {
+            self.extract_import(node);
+        }
+        for node in root.named_children(&mut cursor) {
+            let declaration = node.child_by_field_name("declaration").unwrap_or(node);
+            if !matches!(
+                declaration.kind(),
+                "lexical_declaration" | "variable_declaration"
+            ) {
+                continue;
+            }
+            let mut inner = declaration.walk();
+            for binding in declaration.named_children(&mut inner) {
+                if let Some((name, base)) = self.axios_binding(binding) {
+                    self.axios_bases
+                        .entry(name)
+                        .and_modify(|b| *b = None)
+                        .or_insert(base);
+                }
+            }
+        }
+    }
+
+    fn axios_binding(&self, binding: Node<'_>) -> Option<(String, Option<String>)> {
+        let name = binding.child_by_field_name("name")?;
+        let value = binding.child_by_field_name("value")?;
+        if name.kind() != "identifier" || value.kind() != "call_expression" {
+            return None;
+        }
+        let Callee::Member { object, property } =
+            self.callee_shape(value.child_by_field_name("function")?)?
+        else {
+            return None;
+        };
+        if property != "create" || object.len() != 1 || !self.bound_to_http_client(&object[0]) {
+            return None;
+        }
+        let name = self.text(name);
+        let args = value.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let args: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let base = match args.as_slice() {
+            _ if !is_top_level_declarator(binding) || value.has_error() => None,
+            [] => Some(String::new()),
+            [config] => self.config_base(*config),
+            _ => None,
+        };
+        Some((name, base))
+    }
+
+    // A spread, computed key or duplicate can change which base is effective.
+    fn config_base(&self, config: Node<'_>) -> Option<String> {
+        if config.kind() != "object" {
+            return None;
+        }
+        let mut cursor = config.walk();
+        let mut base = None;
+        for pair in config.named_children(&mut cursor) {
+            if pair.kind() == "comment" {
+                continue;
+            }
+            if pair.kind() != "pair" {
+                return None;
+            }
+            let key = pair.child_by_field_name("key")?;
+            let name = match key.kind() {
+                "property_identifier" => self.text(key),
+                "string" => string_content(key, self.source),
+                _ => return None,
+            };
+            if name.contains('\\') || name == "__proto__" {
+                return None;
+            }
+            if name != "baseURL" {
+                continue;
+            }
+            let val = pair.child_by_field_name("value")?;
+            if val.kind() != "string" || base.is_some() {
+                return None;
+            }
+            let path = string_content(val, self.source);
+            if !path.is_empty()
+                && (!path.starts_with('/')
+                    || path.starts_with("//")
+                    || path.contains(['?', '#', '\\'])
+                    || path.split('/').any(|s| matches!(s, "." | "..")))
+            {
+                return None;
+            }
+            base = Some(path);
+        }
+        Some(base.unwrap_or_default())
+    }
+
+    fn axios_context(
+        &self,
+        callee: &Callee,
+        args: &[Node<'_>],
+        call: Node<'_>,
+    ) -> Option<crate::model::RequestContext> {
+        use crate::model::RequestContext::{AxiosBase, AxiosBaseUnresolved};
+        let Callee::Member { object, property } = callee else {
+            return None;
+        };
+        if object.len() != 1 {
+            return None;
+        }
+        let name = &object[0];
+        let base = self.axios_bases.get(name)?;
+        let config_index = if matches!(property.as_str(), "put" | "post" | "patch") {
+            2
+        } else {
+            1
+        };
+        let config = if args.first()?.kind() == "object" {
+            args.first()
+        } else {
+            args.get(config_index)
+        };
+        if is_shadowed(name, call, self.source)
+            || call.has_error()
+            || config.is_some_and(|c| {
+                self.config_base(*c).as_deref() != Some("")
+                    || self.literal_property(*c, &["baseURL"]).is_some()
+            })
+        {
+            return Some(AxiosBaseUnresolved);
+        }
+        match base {
+            Some(path) if path.is_empty() => None,
+            Some(path) => Some(AxiosBase(path.clone())),
+            None => Some(AxiosBaseUnresolved),
+        }
+    }
 
     fn extract_import(&mut self, node: Node<'_>) {
         let Some(source_node) = node.child_by_field_name("source") else {
@@ -1042,6 +1189,7 @@ impl Walker<'_> {
         //
         // The evidence is the literal URL itself, so this does not depend on
         // recognising a generator, a client library or a callee name.
+        let axios_context = self.axios_context(callee, &arg_nodes, call_node);
         if let Some((url, method)) = self.request_config(&arg_nodes) {
             // A literal `method` property wins. Failing that, a callee named
             // for a verb states the method just as plainly: `client.get({url})`
@@ -1051,7 +1199,7 @@ impl Walker<'_> {
                 Callee::Identifier { .. } => None,
             });
             self.analysis.http_calls.push(HttpCallObservation {
-                request_context: None,
+                request_context: axios_context,
                 callee: callee.to_string(),
                 method_hint: method,
                 url,
@@ -1085,7 +1233,8 @@ impl Walker<'_> {
                     return;
                 };
                 let known_client = object.len() == 1
-                    && (HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
+                    && (self.axios_bases.contains_key(&object[0])
+                        || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
                         || (self.bound_to_http_client(&object[0])
                             && !is_shadowed(&object[0], call_node, self.source)));
                 // Express and Hono register a route by passing handlers,
@@ -1143,7 +1292,7 @@ impl Walker<'_> {
             && !self.local_fetch)
             .then_some(crate::model::RequestContext::FetchWithoutMethod);
         self.analysis.http_calls.push(HttpCallObservation {
-            request_context,
+            request_context: request_context.or(axios_context),
             callee: callee.to_string(),
             method_hint,
             url,

@@ -1027,3 +1027,45 @@ fn audit_bare_fetch_cannot_post_and_dynamic_method_stays_unknown() {
         );
     }
 }
+
+#[test]
+fn audit_axios_base_does_not_link_to_an_unprefixed_handler() {
+    let mut parser = cartograph_parser::Analyzer::new().expect("parser");
+    let file = parser
+        .analyze_source(
+            "web.ts",
+            r#"
+        import ax from "axios";
+        function load(){ return api.get("/orders"); }
+        const api = ax.create({baseURL:"/v2/"});
+        api.get("orders");
+        const other = ax.create({baseURL: config});
+        other.get("/orders");
+        api.get("/orders", {baseURL:"/v1"});
+        api.get("https://external.example/orders");
+        function shadow(api:any){ api.get("/orders"); }
+        const unknown = ax.create({baseURL:"/v2",...opts});
+        unknown.get("/orders");
+    "#,
+        )
+        .expect("parse");
+    let index = backend(&[
+        ("/orders", &[HttpMethodHint::Get], "root"),
+        ("/v2/orders", &[HttpMethodHint::Get], "versioned"),
+    ]);
+    let calls: Vec<_> = file
+        .http_calls
+        .iter()
+        .map(|c| match_client(&normalize_client_call(c, "web.ts", file.language), &index))
+        .collect();
+    assert_eq!(calls.len(), 7);
+    for c in &calls[..2] {
+        assert_eq!(
+            c.accepted().unwrap().route.provenance.handler.as_deref(),
+            Some("versioned")
+        );
+    }
+    for c in &calls[2..] {
+        assert_eq!(c.status, MatchStatus::Unsupported);
+    }
+}

@@ -205,6 +205,10 @@ pub enum NormalizationStatus {
 pub enum NormalizationNote {
     /// Bare string fetch excludes endpoints that require a non-GET method.
     FetchWithoutMethod,
+    /// Local instance base URL combined with a client path.
+    AxiosBaseComposed,
+    /// Configured base path or call-specific override is not safely known.
+    AxiosBaseUnresolved,
     /// A query string was separated from the path and kept as metadata.
     QuerySeparated,
     /// A fragment was separated from the path.

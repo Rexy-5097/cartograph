@@ -469,6 +469,10 @@ pub enum UrlObservation {
 pub enum RequestContext {
     /// A string fetch with no method option and no local fetch binding.
     FetchWithoutMethod,
+    /// A module-level axios.create binding with a literal local base path.
+    AxiosBase(String),
+    /// A configured client whose base cannot be determined safely.
+    AxiosBaseUnresolved,
 }
 
 /// A syntactically HTTP-looking call site.
