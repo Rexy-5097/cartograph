@@ -150,6 +150,8 @@ pub struct Totals {
     pub routes: usize,
     /// Routes whose served path was composed from enclosing router prefixes.
     pub routes_composed: usize,
+    /// Routes excluded from matching because their mount is unresolved.
+    pub unresolved_mounts: usize,
     /// Syntactically HTTP-looking call sites observed in source.
     pub http_observations: usize,
     /// Client observations matched exactly.
@@ -430,14 +432,16 @@ fn resolve(
         let scope = scope_for_file(analysis, &exported);
 
         for route in &analysis.routes {
-            // An unresolved or ambiguous prefix leaves the route exactly as
-            // declared, so composition can only ever make a path more complete
-            // — never replace a known path with a guessed one.
-            let composed = route
+            let mount = route
                 .receiver
                 .as_ref()
-                .and_then(|r| routers.prefix_for(&analysis.path, r))
-                .and_then(|resolution| with_composed_prefix(route, resolution))
+                .and_then(|r| routers.prefix_for(&analysis.path, r));
+            if mount.is_some_and(|m| m.known().is_none()) {
+                totals.unresolved_mounts += 1;
+                continue;
+            }
+            let composed = mount
+                .and_then(|m| with_composed_prefix(route, m))
                 .or_else(|| urlconfs.served(&analysis.path, route));
             if composed.is_some() {
                 totals.routes_composed += 1;
@@ -538,43 +542,7 @@ fn resolve(
     Ok((graph, results, orm, totals))
 }
 
-/// A naming convention only. Keep every edge and never infer that an
-/// unmarked file is production code.
-#[must_use]
-pub fn is_test_path(path: &str) -> bool {
-    let mut parts = path.rsplit(['/', '\\']);
-    let file = parts.next().unwrap_or_default();
-    parts.any(|p| matches!(p, "test" | "tests" | "__tests__"))
-        || file.rsplit_once('.').is_some_and(|(stem, ext)| match ext {
-            "py" => stem == "tests" || stem.starts_with("test_") || stem.ends_with("_test"),
-            "ts" | "tsx" | "cts" | "mts" => {
-                matches!(stem.rsplit_once('.'), Some((_, "spec" | "test")))
-            }
-            _ => false,
-        })
-}
-
-#[test]
-fn inventree_audit_test_names_do_not_classify_similar_application_paths() {
-    for path in [
-        "app/tests.py",
-        "part/test_api.py",
-        "feature/tests/a.ts",
-        "a.spec.tsx",
-        r"src\__tests__\a.ts",
-    ] {
-        assert!(is_test_path(path));
-    }
-    for path in [
-        "contest/client.ts",
-        "testsuite/api.py",
-        "latest.py",
-        "testimonials.ts",
-        "api/test_results.ts",
-    ] {
-        assert!(!is_test_path(path));
-    }
-}
+pub use cartograph_resolver::routers::is_test_path;
 
 fn graph_failure(error: &cartograph_graph::GraphError) -> CliError {
     CliError::new(

@@ -688,7 +688,16 @@ impl Walker<'_> {
             Some(Callee::Member { property, .. }) => property,
             None => return,
         };
-        if !constructor.ends_with("Router") {
+        let application = constructor == "FastAPI"
+            && self.scope.is_empty()
+            && function.kind() == "identifier"
+            && self.analysis.imports.iter().any(|i| {
+                i.specifier == "fastapi"
+                    && i.named
+                        .iter()
+                        .any(|n| n.imported == "FastAPI" && n.local.is_none())
+            });
+        if !constructor.ends_with("Router") && !application {
             return;
         }
         let arguments = right.child_by_field_name("arguments");

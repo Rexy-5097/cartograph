@@ -53,6 +53,7 @@ struct Totals {
     orm_ambiguous: usize,
     /// Routes whose served path was composed from enclosing router prefixes.
     routes_composed: usize,
+    unresolved_mounts: usize,
     /// Calls from a caller into a client wrapper that issues a request.
     client_call_edges: usize,
     /// Dynamic URLs the evaluator fully determined (M05).
@@ -81,6 +82,7 @@ impl Totals {
             orm_edges: totals.orm_edges,
             orm_ambiguous: totals.orm_ambiguous,
             routes_composed: totals.routes_composed,
+            unresolved_mounts: totals.unresolved_mounts,
             client_call_edges: totals.client_call_edges,
             dynamic_resolved: totals.dynamic_resolved,
             dynamic_partial: totals.dynamic_partial,
@@ -387,6 +389,13 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
         "Client wrappers    {} call edge(s) into a function that issues a request",
         totals.client_call_edges
     );
+    if totals.unresolved_mounts > 0 {
+        let _ = writeln!(
+            out,
+            "Unresolved mounts  {} routes withheld from matching (dynamic or ambiguous prefix)",
+            totals.unresolved_mounts
+        );
+    }
     let _ = writeln!(out, "HttpCall edges     {}", totals.edges);
     if totals.test_path_http_edges > 0 {
         let _ = writeln!(

@@ -31,6 +31,44 @@ use cartograph_parser::model::{FileAnalysis, RouteObservation, UrlObservation};
 
 use crate::imports::{ModuleIndex, Resolution};
 
+/// A naming convention only. Keep every edge and never infer that an
+/// unmarked file is production code.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default();
+    parts.any(|p| matches!(p, "test" | "tests" | "__tests__"))
+        || file.rsplit_once('.').is_some_and(|(stem, ext)| match ext {
+            "py" => stem == "tests" || stem.starts_with("test_") || stem.ends_with("_test"),
+            "ts" | "tsx" | "cts" | "mts" => {
+                matches!(stem.rsplit_once('.'), Some((_, "spec" | "test")))
+            }
+            _ => false,
+        })
+}
+
+#[test]
+fn inventree_audit_test_names_do_not_classify_similar_application_paths() {
+    for path in [
+        "app/tests.py",
+        "part/test_api.py",
+        "feature/tests/a.ts",
+        "a.spec.tsx",
+        r"src\__tests__\a.ts",
+    ] {
+        assert!(is_test_path(path));
+    }
+    for path in [
+        "contest/client.ts",
+        "testsuite/api.py",
+        "latest.py",
+        "testimonials.ts",
+        "api/test_results.ts",
+    ] {
+        assert!(!is_test_path(path));
+    }
+}
+
 /// A router's composed prefix, or why there is not one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefixResolution {
@@ -129,6 +167,11 @@ impl RouterIndex {
                 ) else {
                     continue; // a router this project does not declare
                 };
+                // A test app mounting a production router is not evidence
+                // about its deployed path. Do not mix these two contexts.
+                if is_test_path(&file.path) && !is_test_path(&child.0) {
+                    continue;
+                }
                 parents.entry(child).or_default().push((
                     parent,
                     inclusion.prefix.clone(),
@@ -178,6 +221,31 @@ fn resolve_router(
     name: &str,
     declared: &HashMap<RouterId, OwnPrefix>,
 ) -> Option<RouterId> {
+    // from app.api.routes import users as accounts
+    // api_router.include_router(accounts.router)
+    if let Some((binding, attribute)) = name.split_once('.') {
+        if attribute.contains('.') || file.symbols.iter().any(|s| s.name == binding) {
+            return None;
+        }
+        let mut imports = file
+            .imports
+            .iter()
+            .flat_map(|i| i.named.iter().map(move |n| (i, n)))
+            .filter(|(_, n)| n.local.as_deref().unwrap_or(&n.imported) == binding);
+        let (import, named) = imports.next()?;
+        if imports.next().is_some() {
+            return None;
+        }
+        let join = if import.specifier.ends_with('.') {
+            ""
+        } else {
+            "."
+        };
+        let module = format!("{}{join}{}", import.specifier, named.imported);
+        let path = modules.resolve_python_module(&module, &file.path)?;
+        let id = (path, attribute.to_owned());
+        return declared.contains_key(&id).then_some(id);
+    }
     let here = (file.path.clone(), name.to_owned());
     if declared.contains_key(&here) {
         return Some(here);

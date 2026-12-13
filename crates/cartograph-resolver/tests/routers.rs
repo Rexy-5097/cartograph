@@ -382,19 +382,9 @@ router.include_router(customer_router)
     assert_eq!(served.as_deref(), Some("/v1/customers/{id}"));
 }
 
-/// Not yet: a prefix passed to the application.
-///
-/// `app = FastAPI()` is not recorded as a router, so `app.include_router(…,
-/// prefix=…)` composes nothing, and the route keeps the prefix its own router
-/// states rather than a guessed one (RULE 009). Counting every `FastAPI()` as
-/// a parent was tried and measured: test files build their own applications
-/// and mount production routers on them, so those routers looked mounted
-/// twice. On Significant-Gravitas/AutoGPT `601093d` that cost 15 correct
-/// edges (8 became ambiguous, 7 matched nothing) for 14 gained. Composing the
-/// application's prefix needs a model of which application serves which
-/// call; until then this pins the refusal.
+/// The application must be imported from FastAPI and own the mount.
 #[test]
-fn a_prefix_passed_to_the_application_is_not_yet_composed() {
+fn literal_application_prefix_is_composed_for_an_imported_router() {
     let served = served(
         &[
             (
@@ -420,11 +410,7 @@ app.include_router(users_router, prefix="/api/v1")
         ],
         "app/users.py",
     );
-    assert_eq!(
-        served.as_deref(),
-        Some("/users/me"),
-        "the router's own prefix, and nothing guessed beyond it",
-    );
+    assert_eq!(served.as_deref(), Some("/api/v1/users/me"),);
 }
 
 /// An alias names one router; the module's other router is not it.
@@ -492,4 +478,31 @@ api.include_router(cart)
         "shop/cart/endpoints.py",
     );
     assert_eq!(served.as_deref(), Some("/v2/cart"));
+}
+
+#[test]
+fn audit_generated_sdk_dotted_router_ignores_test_app_but_refuses_dynamic_mount() {
+    let routes = "router=APIRouter(prefix='/items')\n@router.get('/')\ndef items(): pass";
+    for prefix in ["'/api/v1'", "settings.API_V1_STR"] {
+        let main = format!(
+            "from fastapi import FastAPI\nfrom api.routes import items\napp=FastAPI()\napp.include_router(items.router,prefix={prefix})"
+        );
+        let resolved = resolution(
+            &[
+                ("api/routes/items.py", routes),
+                ("main.py", &main),
+                (
+                    "tests/example.py",
+                    "from fastapi import FastAPI\nfrom api.routes import items\napp=FastAPI()\napp.include_router(items.router,prefix='/test')",
+                ),
+            ],
+            "api/routes/items.py",
+            "router",
+        );
+        if prefix.starts_with("settings") {
+            assert!(resolved.known().is_none());
+        } else {
+            assert_eq!(resolved.known(), Some("/api/v1/items"));
+        }
+    }
 }
