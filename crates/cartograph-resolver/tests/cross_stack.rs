@@ -324,9 +324,10 @@ async def by_slug(slug: str):
 
 #[test]
 fn fixture_g_unknown_client_method_is_not_an_exact_match() {
-    // `fetch("/api/orders")` with no options declares no method.
+    // A runtime options object can contain any method. A bare string fetch
+    // is covered separately and cannot match this POST-only endpoint.
     let fixture = Fixture::build(
-        r#"await fetch("/api/orders");"#,
+        r#"await fetch("/api/orders", options);"#,
         "web/src/Orders.tsx",
         FASTAPI_ORDERS,
         "api/orders.py",
@@ -466,4 +467,16 @@ async def create_order(payload: dict):
     assert_eq!(edge.kind(), EdgeKind::HttpCall);
     assert_eq!(edge.provenance(), Provenance::RouteMatcher);
     assert_eq!(edge.confidence().to_string(), "0.98");
+}
+
+#[test]
+fn audit_bare_fetch_does_not_create_an_edge_to_fixture_g_post() {
+    let fixture = Fixture::build(
+        r#"await fetch("/api/orders");"#,
+        "web/src/Orders.tsx",
+        FASTAPI_ORDERS,
+        "api/orders.py",
+    );
+    assert_eq!(fixture.only().status, MatchStatus::NoMatch);
+    assert_eq!(fixture.edges, 0);
 }
