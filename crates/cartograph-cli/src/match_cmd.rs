@@ -149,6 +149,7 @@ struct JsonReport<'a> {
     repository: &'a crate::pipeline::Repository,
     /// Wall-clock time for extraction, resolution and graph construction.
     elapsed_ms: u128,
+    errors: Vec<&'a CliError>,
     diagnostics: &'a [pipeline::FileDiagnostic],
     totals: Totals,
     /// The graph itself, so traversal can be checked rather than assumed.
@@ -164,19 +165,20 @@ struct JsonReport<'a> {
 /// # Errors
 ///
 /// Whatever the pipeline could not do; see [`pipeline::run`].
-pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
+pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: json })?;
 
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if json {
-        render_json(&analysis)?
+        render_json(&analysis, complaint.as_ref())?
     } else {
         render_text(&analysis)
     };
 
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), json)))
 }
 
-fn render_json(analysis: &Analysis) -> Result<String, CliError> {
+fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<String, CliError> {
     let orm = &analysis.orm;
 
     let mut orm_rows: Vec<JsonOrm> = orm
@@ -212,6 +214,7 @@ fn render_json(analysis: &Analysis) -> Result<String, CliError> {
         command: "match",
         repository: &analysis.repository,
         elapsed_ms: analysis.elapsed.as_millis(),
+        errors: complaint.into_iter().collect(),
         diagnostics: &analysis.diagnostics,
         totals: Totals::from_pipeline(&analysis.totals),
         graph: JsonGraph {

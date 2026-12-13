@@ -51,6 +51,7 @@ struct Totals {
 /// frozen M07/M08 benchmark harness, so it is extended rather than reshaped.
 #[derive(Debug, Serialize)]
 struct JsonReport {
+    errors: Vec<CliError>,
     schema_version: &'static str,
     command: &'static str,
     /// What was analysed. Never the absolute path (PART 12).
@@ -66,7 +67,7 @@ struct JsonReport {
 /// [`ErrorCode::InvalidPath`] or [`ErrorCode::NoSupportedSources`] when the
 /// path cannot be analysed, [`ErrorCode::AnalysisFailed`] when extraction
 /// itself breaks.
-pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
+pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
     let sources = discovery::discover(path)?;
     let repository = crate::pipeline::Repository::describe(path, &sources);
     let discovery::Sources { root, files, .. } = sources;
@@ -105,8 +106,11 @@ pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
     let totals = tally(&results);
     debug!(files = totals.files, ?elapsed, "extraction finished");
 
+    let complaint = crate::partial_error(strict, totals.failed);
+    let code = crate::analysis_exit(complaint.as_ref(), json);
     if json {
         let report = JsonReport {
+            errors: complaint.into_iter().collect(),
             schema_version: SCHEMA_VERSION,
             command: "parse",
             repository,
@@ -121,9 +125,9 @@ pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
             .with_hint(format!("underlying cause: {error}"))
         })?;
         text.push('\n');
-        Ok((text, ExitCode::Success))
+        Ok((text, code))
     } else {
-        Ok((print_summary(&results, &totals, elapsed), ExitCode::Success))
+        Ok((print_summary(&results, &totals, elapsed), code))
     }
 }
 

@@ -52,34 +52,14 @@ pub fn run(
     // trees contain files no parser handles. It becomes an error only when the
     // caller asked for that with `--strict` — and even then the analysis is
     // still reported in full, because the results found are still results.
-    let partial = strict && analysis.is_partial();
-    let complaint = partial.then(|| {
-        CliError::new(
-            ErrorCode::PartialAnalysis,
-            format!(
-                "{} file(s) could not be parsed, and --strict treats that as a failure",
-                analysis.totals.files_failed
-            ),
-        )
-        .with_hint("run `cartograph parse` on the repository to see which files, or drop --strict")
-    });
-
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if as_json {
         render_json(&analysis, complaint.as_ref())?
     } else {
         render_text(&analysis)
     };
 
-    if let Some(complaint) = &complaint {
-        if !as_json {
-            // stdout keeps the result; the reason for the exit status goes to
-            // stderr so a pipe still receives a clean summary.
-            crate::output::emit_error(&complaint.to_string());
-        }
-        return Ok((text, ExitCode::Partial));
-    }
-
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
 }
 
 fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<String, CliError> {

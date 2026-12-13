@@ -298,7 +298,12 @@ pub enum Form {
 ///
 /// Propagates the analyser's error for either path — an unreadable tree is an
 /// input problem and exits `3`, the same as for every other command.
-pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode), CliError> {
+pub fn run(
+    before: &Path,
+    after: &Path,
+    form: Form,
+    strict: bool,
+) -> Result<(String, ExitCode), CliError> {
     // Progress chatter belongs on a terminal. Both machine forms are consumed
     // by something that parses or posts them, so the analyser stays quiet.
     let quiet = form != Form::Text;
@@ -307,18 +312,28 @@ pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode)
 
     let result = diff(&left.graph, &right.graph);
 
+    let complaint =
+        crate::partial_error(strict, left.totals.files_failed + right.totals.files_failed);
     let text = match form {
-        Form::Json => render_json(&left, &right, &result)?,
+        Form::Json => render_json(&left, &right, &result, complaint.as_ref())?,
         Form::Text => render_text(&left, &right, &result),
         Form::Markdown => render_markdown(&left, &right, &result),
     };
     // An empty diff is a true answer about two identical trees, so the exit
     // code says success either way. A script asking "did anything change?"
     // reads the counts, not the status.
-    Ok((text, ExitCode::Success))
+    Ok((
+        text,
+        crate::analysis_exit(complaint.as_ref(), form == Form::Json),
+    ))
 }
 
-fn render_json(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Result<String, CliError> {
+fn render_json(
+    left: &Analysis,
+    right: &Analysis,
+    result: &GraphDiff,
+    complaint: Option<&CliError>,
+) -> Result<String, CliError> {
     let section = payload(left, right, result);
     let envelope = Envelope {
         schema_version: json::SCHEMA_VERSION,
@@ -329,7 +344,7 @@ fn render_json(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Result<
         nodes: json::nodes(&right.graph),
         edges: json::edges(&right.graph),
         diagnostics: &right.diagnostics,
-        errors: Vec::new(),
+        errors: complaint.into_iter().collect(),
         result: Some(&section),
     };
 

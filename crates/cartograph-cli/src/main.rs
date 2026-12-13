@@ -218,6 +218,28 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(code.code() as u8)
 }
 
+/// Keep successful partial results available even when CI asks for exit 7.
+fn partial_error(strict: bool, failed: usize) -> Option<CliError> {
+    (strict && failed > 0).then(|| {
+        CliError::new(
+            error::ErrorCode::PartialAnalysis,
+            format!("{failed} file(s) could not be parsed, and --strict treats that as a failure"),
+        )
+        .with_hint("run `cartograph parse` on the repository to see which files, or drop --strict")
+    })
+}
+
+fn analysis_exit(complaint: Option<&CliError>, json: bool) -> ExitCode {
+    if let Some(error) = complaint {
+        if !json {
+            output::emit_error(&error.to_string());
+        }
+        ExitCode::Partial
+    } else {
+        ExitCode::Success
+    }
+}
+
 /// Runs the requested command, returning what to print and how to exit.
 fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
     match &cli.command {
@@ -225,8 +247,8 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             symbol,
             path,
             max_depth,
-        }) => trace_cmd::run(path, symbol, *max_depth, cli.json),
-        Some(Command::Blast { symbol, path }) => blast_cmd::run(path, symbol, cli.json),
+        }) => trace_cmd::run(path, symbol, *max_depth, cli.json, cli.strict),
+        Some(Command::Blast { symbol, path }) => blast_cmd::run(path, symbol, cli.json, cli.strict),
         Some(Command::Diff {
             before,
             after,
@@ -241,11 +263,11 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             } else {
                 diff_cmd::Form::Text
             };
-            diff_cmd::run(before, after, form)
+            diff_cmd::run(before, after, form, cli.strict)
         }
-        Some(Command::Parse { path }) => parse_cmd::run(path, cli.json),
-        Some(Command::Normalize { path }) => normalize_cmd::run(path, cli.json),
-        Some(Command::Match { path }) => match_cmd::run(path, cli.json),
+        Some(Command::Parse { path }) => parse_cmd::run(path, cli.json, cli.strict),
+        Some(Command::Normalize { path }) => normalize_cmd::run(path, cli.json, cli.strict),
+        Some(Command::Match { path }) => match_cmd::run(path, cli.json, cli.strict),
         Some(Command::Version) => version::run(cli.json).map(|text| (text, ExitCode::Success)),
         // Nothing to do and nothing named: show how to use the tool. That is
         // a usage error, not a silent success, so it exits 2.

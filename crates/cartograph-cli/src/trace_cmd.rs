@@ -136,6 +136,7 @@ pub fn run(
     symbol: &str,
     max_depth: usize,
     as_json: bool,
+    strict: bool,
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
     let start = resolve_symbol(&analysis, symbol)?;
@@ -159,13 +160,14 @@ pub fn run(
         max_depth,
     };
 
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if as_json {
-        render_json(&analysis, &result)?
+        render_json(&analysis, &result, complaint.as_ref())?
     } else {
         with_skipped(render_text(&analysis, &result), &analysis)
     };
 
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
 }
 
 // ── symbol resolution ───────────────────────────────────────────────
@@ -400,7 +402,11 @@ fn refusals_near(analysis: &Analysis, node: NodeId) -> Vec<Refusal> {
 
 // ── rendering ───────────────────────────────────────────────────────
 
-fn render_json(analysis: &Analysis, result: &TraceResult) -> Result<String, CliError> {
+fn render_json(
+    analysis: &Analysis,
+    result: &TraceResult,
+    complaint: Option<&CliError>,
+) -> Result<String, CliError> {
     let envelope = Envelope {
         schema_version: json::SCHEMA_VERSION,
         command: "trace",
@@ -410,7 +416,7 @@ fn render_json(analysis: &Analysis, result: &TraceResult) -> Result<String, CliE
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
-        errors: Vec::new(),
+        errors: complaint.into_iter().collect(),
         result: Some(result),
     };
 

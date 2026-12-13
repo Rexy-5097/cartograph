@@ -1557,3 +1557,35 @@ fn audit_match_shows_the_same_parse_diagnostics_as_summary() {
         .expect("run");
     assert!(String::from_utf8_lossy(&output.stdout).contains("invalid_utf8.py"));
 }
+
+#[test]
+fn audit_strict_rejects_failed_files_in_every_analysis_command() {
+    let fixtures = parser_fixtures();
+    let path = fixtures.to_str().expect("path");
+    let clean = fixtures.join("http.ts");
+    let one = clean.to_str().expect("file");
+    for args in [
+        vec!["match", path],
+        vec!["normalize", path],
+        vec!["parse", path],
+        vec!["trace", "http.ts", "--path", path],
+        vec!["blast", "http.ts", "--path", path],
+        vec!["diff", one, path],
+        vec!["diff", path, one],
+    ] {
+        let out = cartograph()
+            .args(&args)
+            .args(["--strict", "--json"])
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(exit::PARTIAL), "{args:?} {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(report["errors"][0]["code"], "partial-analysis");
+        assert!(report.get("totals").is_some() || report.get("result").is_some());
+    }
+    let clean_run = cartograph()
+        .args(["match", one, "--strict"])
+        .output()
+        .expect("run");
+    assert!(clean_run.status.success());
+}
