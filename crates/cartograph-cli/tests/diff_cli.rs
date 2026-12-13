@@ -677,3 +677,35 @@ fn audit_trace_python_helper_requires_a_unique_unshadowed_local_return() {
         assert_eq!(report["result"]["reaches_table"], expected, "{report}");
     }
 }
+
+#[test]
+fn audit_fastapi_settings_defaults_remain_candidates_never_edges() {
+    let pair = Pair::new("settings-default");
+    pair.write(
+        "before",
+        "config.py",
+        "class Settings(BaseSettings):\n    ROOT: str = '/api/v1'\nsettings = Settings()\n",
+    );
+    pair.write("before","api.py","from fastapi import FastAPI\nfrom config import settings\napp=FastAPI()\nrouter=APIRouter(prefix='/items')\n@router.get('/')\ndef items(): pass\napp.include_router(router,prefix=settings.ROOT)\n");
+    pair.write("before", "web.ts", "client.get('/api/v1/items/');");
+    let out = cartograph()
+        .arg("match")
+        .arg(pair.before())
+        .arg("--json")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["totals"]["edges"], 0);
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["mount_prefix_unresolved"],
+        true
+    );
+    assert_eq!(
+        report["matches"][0]["unsupported_reason"], "RoutePrefixUnknown",
+        "{report}"
+    );
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["route"],
+        "GET /api/v1/items/"
+    );
+}

@@ -701,6 +701,9 @@ pub enum IncludedUrlConf {
 /// One router being mounted inside another: `parent.include_router(child)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
+    /// The binding and field in a simple prefix reference like settings.BASE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_attribute: Option<(String, String)>,
     /// The router being mounted into.
     pub parent: String,
     /// The router being mounted.

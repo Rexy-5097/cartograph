@@ -1490,7 +1490,7 @@ impl Walker<'_> {
         head.starts_with('/') || head.starts_with("http://") || head.starts_with("https://")
     }
 
-    /// `{ method: "POST", … }` → the hinted method, if literally present.
+    /// Only a plain object whose keys rule out a method override.
     fn plain_options_without_method(&self, node: Node<'_>) -> bool {
         if node.kind() != "object" {
             return false;

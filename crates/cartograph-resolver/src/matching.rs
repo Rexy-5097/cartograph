@@ -29,7 +29,7 @@
 //!   (`` `${BASE}/orders` ``) means the path's own length is unknown, so no
 //!   comparison is safe. That is [`MatchStatus::Unsupported`] until M05
 //!   evaluates the constant. So is a call that would be `Exact` or `Strong`
-//!   but whose best candidate is a Django URL-conf entry not known to be
+//!   but whose best candidate is a route not known to be
 //!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]).
 //!
 //! # Not in this module

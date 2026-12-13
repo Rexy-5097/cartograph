@@ -320,7 +320,7 @@ pub fn run(
         Form::Markdown => render_markdown(&left, &right, &result),
     };
     // An empty diff is a true answer about two identical trees, so the exit
-    // code says success either way. A script asking "did anything change?"
+    // code depends only on strict parsing. A script asking "did anything change?"
     // reads the counts, not the status.
     Ok((
         text,

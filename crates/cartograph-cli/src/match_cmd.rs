@@ -106,6 +106,7 @@ struct JsonMatch {
 
 #[derive(Debug, Serialize)]
 struct JsonCandidate {
+    mount_prefix_unresolved: bool,
     route: String,
     file: String,
     line: u32,
@@ -270,6 +271,10 @@ fn json_match(result: &MatchResult) -> JsonMatch {
             .candidates
             .iter()
             .map(|c| JsonCandidate {
+                mount_prefix_unresolved: c
+                    .route
+                    .notes
+                    .contains(&cartograph_resolver::NormalizationNote::MountPrefixUnknown),
                 route: c.route.to_string(),
                 file: c.route.provenance.file.clone(),
                 line: c.route.provenance.span.start_line,
@@ -412,7 +417,7 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
     if totals.unresolved_mounts > 0 {
         let _ = writeln!(
             out,
-            "Unresolved mounts  {} routes withheld from matching (dynamic or ambiguous prefix)",
+            "Unresolved mounts  {} routes ineligible for edges (dynamic or ambiguous prefix)",
             totals.unresolved_mounts
         );
     }

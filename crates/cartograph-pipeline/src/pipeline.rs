@@ -407,6 +407,57 @@ pub fn run_with_cache(
     })
 }
 
+fn collect_routes(
+    analysis: &FileAnalysis,
+    routers: &RouterIndex,
+    urlconfs: &UrlConfIndex,
+    backend: &mut Vec<cartograph_resolver::CanonicalRoute>,
+    totals: &mut Totals,
+) {
+    for route in &analysis.routes {
+        let mount = route
+            .receiver
+            .as_ref()
+            .and_then(|r| routers.prefix_for(&analysis.path, r));
+        if mount.is_some_and(|m| m.known().is_none()) {
+            totals.unresolved_mounts += 1;
+            let conditional = route
+                .receiver
+                .as_ref()
+                .and_then(|r| routers.conditional_prefix(&analysis.path, r))
+                .and_then(|m| with_composed_prefix(route, m));
+            let mut candidate = normalize_route_declaration(
+                conditional.as_ref().unwrap_or(route),
+                &analysis.path,
+                analysis.language,
+            );
+            candidate
+                .notes
+                .push(cartograph_resolver::NormalizationNote::MountPrefixUnknown);
+            backend.push(candidate);
+            continue;
+        }
+        let composed = mount
+            .and_then(|m| with_composed_prefix(route, m))
+            .or_else(|| urlconfs.served(&analysis.path, route));
+        if composed.is_some() {
+            totals.routes_composed += 1;
+        }
+        // Every URL-conf entry whose placement is not a path it is known to
+        // be served on is marked, so no request is joined to it (issue
+        // #122).
+        backend.push(urlconfs.mark_unknown_prefix(
+            &analysis.path,
+            route,
+            normalize_route_declaration(
+                composed.as_ref().unwrap_or(route),
+                &analysis.path,
+                analysis.language,
+            ),
+        ));
+    }
+}
+
 fn collect_clients(
     analysis: &FileAnalysis,
     modules: &ModuleIndex<'_>,
@@ -463,35 +514,7 @@ fn resolve(
     for analysis in analyses {
         let scope = scope_for_file(analysis, &exported);
 
-        for route in &analysis.routes {
-            let mount = route
-                .receiver
-                .as_ref()
-                .and_then(|r| routers.prefix_for(&analysis.path, r));
-            if mount.is_some_and(|m| m.known().is_none()) {
-                totals.unresolved_mounts += 1;
-                continue;
-            }
-            let composed = mount
-                .and_then(|m| with_composed_prefix(route, m))
-                .or_else(|| urlconfs.served(&analysis.path, route));
-            if composed.is_some() {
-                totals.routes_composed += 1;
-            }
-            // Every URL-conf entry whose placement is not a path it is known to
-            // be served on is marked, so no request is joined to it (issue
-            // #122).
-            backend.push(urlconfs.mark_unknown_prefix(
-                &analysis.path,
-                route,
-                normalize_route_declaration(
-                    composed.as_ref().unwrap_or(route),
-                    &analysis.path,
-                    analysis.language,
-                ),
-            ));
-        }
-
+        collect_routes(analysis, &routers, &urlconfs, &mut backend, &mut totals);
         collect_clients(analysis, &modules, &scope, &mut clients, &mut totals);
     }
 

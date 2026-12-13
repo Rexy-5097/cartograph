@@ -765,7 +765,24 @@ impl Walker<'_> {
             return;
         };
         let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
+        let prefix_attribute = args.named_children(&mut cursor).find_map(|arg| {
+            if arg.kind() != "keyword_argument"
+                || self.text(arg.child_by_field_name("name")?) != "prefix"
+            {
+                return None;
+            }
+            let value = arg.child_by_field_name("value")?;
+            let object = value.child_by_field_name("object")?;
+            if value.kind() != "attribute" || object.kind() != "identifier" {
+                return None;
+            }
+            Some((
+                self.text(object),
+                self.text(value.child_by_field_name("attribute")?),
+            ))
+        });
         self.analysis.router_inclusions.push(RouterInclusion {
+            prefix_attribute,
             parent: object.join("."),
             child: self.text(*child),
             prefix,
