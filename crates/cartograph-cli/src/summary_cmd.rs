@@ -332,6 +332,42 @@ fn label_provenance(provenance: Provenance) -> &'static str {
     }
 }
 
+pub(crate) fn render_diagnostics(out: &mut String, analysis: &Analysis) {
+    let totals = &analysis.totals;
+    let _ = writeln!(out, "DIAGNOSTICS");
+    if totals.diagnostics == 0 {
+        let _ = writeln!(out, "  none — every analysed file parsed cleanly");
+    } else {
+        let _ = writeln!(
+            out,
+            "  {} diagnostic(s) across {} file(s); {} file(s) could not be parsed",
+            totals.diagnostics, totals.files_with_diagnostics, totals.files_failed
+        );
+        for diagnostic in analysis.diagnostics.iter().take(DIAGNOSTIC_PREVIEW) {
+            match diagnostic.line {
+                Some(line) => {
+                    let _ = writeln!(
+                        out,
+                        "    {}:{}  {}",
+                        diagnostic.file, line, diagnostic.message
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "    {}  {}", diagnostic.file, diagnostic.message);
+                }
+            }
+        }
+        if analysis.diagnostics.len() > DIAGNOSTIC_PREVIEW {
+            let _ = writeln!(
+                out,
+                "    … and {} more (see `cartograph parse` for the full list)",
+                analysis.diagnostics.len() - DIAGNOSTIC_PREVIEW
+            );
+        }
+    }
+    let _ = writeln!(out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,40 +415,4 @@ mod tests {
             );
         }
     }
-}
-
-pub(crate) fn render_diagnostics(out: &mut String, analysis: &Analysis) {
-    let totals = &analysis.totals;
-    let _ = writeln!(out, "DIAGNOSTICS");
-    if totals.diagnostics == 0 {
-        let _ = writeln!(out, "  none — every analysed file parsed cleanly");
-    } else {
-        let _ = writeln!(
-            out,
-            "  {} diagnostic(s) across {} file(s); {} file(s) could not be parsed",
-            totals.diagnostics, totals.files_with_diagnostics, totals.files_failed
-        );
-        for diagnostic in analysis.diagnostics.iter().take(DIAGNOSTIC_PREVIEW) {
-            match diagnostic.line {
-                Some(line) => {
-                    let _ = writeln!(
-                        out,
-                        "    {}:{}  {}",
-                        diagnostic.file, line, diagnostic.message
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "    {}  {}", diagnostic.file, diagnostic.message);
-                }
-            }
-        }
-        if analysis.diagnostics.len() > DIAGNOSTIC_PREVIEW {
-            let _ = writeln!(
-                out,
-                "    … and {} more (see `cartograph parse` for the full list)",
-                analysis.diagnostics.len() - DIAGNOSTIC_PREVIEW
-            );
-        }
-    }
-    let _ = writeln!(out);
 }

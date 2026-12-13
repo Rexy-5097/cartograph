@@ -545,11 +545,12 @@ pub fn is_test_path(path: &str) -> bool {
     let mut parts = path.rsplit(['/', '\\']);
     let file = parts.next().unwrap_or_default();
     parts.any(|p| matches!(p, "test" | "tests" | "__tests__"))
-        || (file.ends_with(".py")
-            && (file == "tests.py" || file.starts_with("test_") || file.ends_with("_test.py")))
-        || file.rsplit_once('.').is_some_and(|(stem, ext)| {
-            matches!(ext, "ts" | "tsx" | "mts" | "cts")
-                && (stem.ends_with(".spec") || stem.ends_with(".test"))
+        || file.rsplit_once('.').is_some_and(|(stem, ext)| match ext {
+            "py" => stem == "tests" || stem.starts_with("test_") || stem.ends_with("_test"),
+            "ts" | "tsx" | "cts" | "mts" => {
+                matches!(stem.rsplit_once('.'), Some((_, "spec" | "test")))
+            }
+            _ => false,
         })
 }
 

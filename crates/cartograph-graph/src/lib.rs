@@ -190,7 +190,7 @@ impl ArchitectureGraph {
     /// Insert an HTTP match with its location-independent route evidence.
     ///
     /// # Errors
-    /// Returns the same endpoint errors as [Self::add_edge].
+    /// Returns the same endpoint errors as [`Self::add_edge`].
     pub fn add_http_edge(
         &mut self,
         spec: EdgeSpec,
