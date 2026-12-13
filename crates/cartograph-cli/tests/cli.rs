@@ -33,6 +33,30 @@ fn version_prints_the_binary_and_specification_versions() {
 }
 
 #[test]
+fn audit_version_tracks_commits_on_the_same_branch() {
+    if std::env::var("CARTOGRAPH_BUILD_COMMIT").is_ok() {
+        return;
+    }
+    let Ok(head) = std::process::Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if head.status.success() {
+        let output = cartograph()
+            .args(["version", "--json"])
+            .output()
+            .expect("version");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(
+            value["commit"],
+            String::from_utf8_lossy(&head.stdout).trim()
+        );
+    }
+}
+
+#[test]
 fn version_json_is_parseable() {
     let output = cartograph()
         .args(["version", "--json"])
