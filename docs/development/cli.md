@@ -50,7 +50,8 @@ are used precisely:
 - **resolved** — the resolver determined this from the observations. A model
   that resolved to a table; a call that matched a route.
 - **refused** — the resolver declined to claim a relationship, because the
-  candidates were ambiguous, absent, or outside the supported subset.
+  candidates were ambiguous or absent, or the call could not be linked safely
+  (not comparable, or its route not known to be served there).
 
 Refusals are printed at the same weight as results. A tool that shows its
 successes prominently and its refusals in small type is misrepresenting its own

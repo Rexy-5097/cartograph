@@ -62,6 +62,36 @@ the routes it cannot see: on the 2026-10-30 corpus, Paperless-ngx's
 matched `/api/token/`, and every other such match rested on a loop variable, a
 test parameter or an enum-typed field.
 
+**A call no route's `int` converter could accept is never joined to one.**
+Django and Starlette match `int` against `[0-9]+`, and Flask against `\d+`, so
+none of them routes `/api/part/sale-price/` to `<int:pk>/`. A route is refused
+for a call when an `int` parameter faces a literal segment with **no ASCII
+digit in it**. When every candidate is refused, the call is `NoMatch`, with no
+candidate. When the best candidate is refused and the call would otherwise be
+`Exact` or `Strong`, it is `Ambiguous`, candidates kept. Without this,
+composing InvenTree's part API under `api/part/` (issue #122) drew five false
+edges from its tests' `sale-price` calls, which its own `moved_path` helper
+serves, to `PartDetail`.
+
+- **It never promotes a rival.** A refused route is not removed: the result
+  is what it would be without the rule, or no edge at all. Removing
+  `<int:pk>/` from a tie with `<str:name>/` would leave `<str:name>/` alone,
+  but the framework may serve the path with a route declared earlier that the
+  index does not hold, such as a `re_path` or a `<path:>`.
+- **Only a literal with no digit is judged.** `5.json` is served by the
+  `<int:pk><format>` variant DRF's `format_suffix_patterns` adds, which the
+  index does not hold, and `2024-05` may face `<int:year>-<int:month>`, a
+  segment of two converters read as one `int` parameter. Both keep the result
+  they had.
+- **A placeholder is not a literal.** Generated API clients (openapi-fetch,
+  openapi-typescript-codegen, hey-api, zodios) send the path template, `{id}`
+  or `:id`, and fill it in at run time. A segment holding `{` or `<`, or
+  starting with `:`, is never judged.
+- **Only a bare `int` is interpreted.** `uuid`, `slug`, `path`, `str`, and an
+  `int` with arguments (`<int(signed=True):x>`) are preserved, not
+  interpreted. Flask's `\d+` also accepts digits outside ASCII, which a client
+  URL in source code does not use.
+
 Segment counts must agree unless the route ends in a wildcard. A wildcard
 anywhere but the tail is refused rather than given an invented rule. A client
 can never declare a parameter, so that shape is refused too.
@@ -93,7 +123,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable | no |
+| `Unsupported` | Client not comparable, or the one route it would be joined to is not known to be served where it is placed | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -118,6 +148,19 @@ Clients are refused outright when:
 | `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare |
 | `ClientPrefixUnresolved` | `` `${BASE}/orders` `` — the path's own length is unknown, so no alignment is safe. **M05's constant propagation unlocks these** |
 | `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service |
+
+A call is also refused **after ranking**, with `RoutePrefixUnknown`, when its
+best candidate carries `MountPrefixUnknown` and the result would otherwise be
+`Exact` or `Strong`: a Django URL-conf entry not known to be served where it is
+placed ([urlconf.md](urlconf.md)). Such a route still counts as a rival. When
+it ranks first, the less specific route behind it is not promoted into an edge;
+when it ties, the result stays `Ambiguous`; when a known route outranks it, that
+route is joined as before. Refusing after classification can only ever remove
+an edge. The candidates are kept, as the evidence for the refusal.
+
+This applies to Django URL-conf entries only. A `FastAPI` route under a router
+whose prefix is unresolved or ambiguous is still matched at its written path
+([routers.md](routers.md)).
 
 ## Confidence
 

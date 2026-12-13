@@ -1084,3 +1084,56 @@ def build():
         "only the module-level `urlpatterns` is what Django serves"
     );
 }
+
+/// Issue #122 review: Django serves a list spliced into `urlpatterns` by
+/// concatenation, `+=` or `.extend` exactly as it serves a spread, so each is
+/// a mount with no prefix. A call and `urlpatterns` itself name no list.
+#[test]
+fn splicing_a_list_into_urlpatterns_mounts_it_with_no_prefix() {
+    let analysis = analyze_source(
+        r#"
+urlpatterns = [path("a/", v)] + api_urls + [*extra, path("b/", v)]
+urlpatterns += more_urls
+urlpatterns += shop_api.api_urlpatterns
+urlpatterns.extend(ext_urls)
+urlpatterns = [*single.dotted]
+urlpatterns += [*single_name]
+urlpatterns = urlpatterns + [path("c/", v)] + static(settings.MEDIA_URL)
+urlpatterns = (paren_urls)
+other = [path("x/", v)] + not_spliced
+other.extend(not_spliced_either)
+urlpatterns.append(not_a_list)
+if settings.DEBUG:
+    urlpatterns += debug_urls
+
+def build():
+    urlpatterns.extend(inside_a_function)
+    urlpatterns += inside_too
+"#,
+    );
+    let names: Vec<_> = analysis
+        .url_inclusions
+        .iter()
+        .map(|m| {
+            assert_eq!(m.prefix.as_deref(), Some(""));
+            match &m.target {
+                IncludedUrlConf::Name { name } => name.as_str(),
+                other => panic!("unexpected target {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "api_urls",
+            "extra",
+            "more_urls",
+            "shop_api.api_urlpatterns",
+            "ext_urls",
+            "single.dotted",
+            "single_name",
+            "paren_urls",
+            "debug_urls",
+        ],
+    );
+}
