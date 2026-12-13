@@ -250,6 +250,12 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
         summary.push_str("; local Axios baseURL composed with request path");
     }
 
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::EnumUrlBuilder)
+    {
+        summary.push_str("; string enum resolved through guarded URL helper");
+    }
     // Evidence rejects an empty summary, and the format above cannot be empty.
     Evidence::new(summary)
         .unwrap_or_else(|_| Evidence::new("route matched").expect("non-empty literal"))

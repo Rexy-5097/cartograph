@@ -33,7 +33,7 @@ use crate::error::ParserError;
 use crate::model::{
     CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint,
     Import, ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, UrlObservation,
+    TemplatePart, UrlFact, UrlObservation,
 };
 use crate::syntax::{has_keyword_child, span_of};
 
@@ -112,6 +112,7 @@ impl TypeScriptExtractor {
             routers: Vec::new(),
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
+            url_facts: Vec::new(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -531,6 +532,7 @@ impl Walker<'_> {
             }
             "enum_declaration" => {
                 self.extract_named_only(node, SymbolKind::Enum, export);
+                self.enum_strings(node);
             }
             "lexical_declaration" | "variable_declaration" => {
                 self.extract_variables(node, export);
@@ -949,6 +951,11 @@ impl Walker<'_> {
             return;
         }
 
+        if kind == SymbolKind::Function && self.scope.is_empty() {
+            if let Some(fact) = self.url_function(node, &name) {
+                self.analysis.url_facts.push(fact);
+            }
+        }
         self.push_symbol(kind, &name, has_keyword_child(node, "async"), export, node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
@@ -1272,6 +1279,9 @@ impl Walker<'_> {
             return;
         }
 
+        if let Some(fact) = self.enum_argument(first, call_node) {
+            self.analysis.url_facts.push(fact);
+        }
         let url = match first.kind() {
             "string" => UrlObservation::Literal {
                 value: string_content(first, self.source),
@@ -1695,5 +1705,176 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
             message: format!("more than {DIAGNOSTIC_CAP} diagnostics; remainder dropped"),
             span: None,
         });
+    }
+}
+
+// This subset has no loops or code execution. The only branches skipped
+// must require an optional argument the call site demonstrably omitted.
+fn syntax_children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+impl Walker<'_> {
+    fn enum_strings(&mut self, node: Node<'_>) {
+        if !self.scope.is_empty() || node.has_error() {
+            return;
+        }
+        let (Some(name), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        ) else {
+            return;
+        };
+        let name = self.text(name);
+        for entry in syntax_children(body) {
+            let (Some(key), Some(value)) = (
+                entry.child_by_field_name("name"),
+                entry.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if value.kind() == "string" && key.kind() == "property_identifier" {
+                self.analysis.url_facts.push(UrlFact::EnumString {
+                    name: name.clone(),
+                    key: self.text(key),
+                    value: string_content(value, self.source),
+                });
+            }
+        }
+    }
+
+    fn enum_argument(&self, first: Node<'_>, call: Node<'_>) -> Option<UrlFact> {
+        if first.kind() != "call_expression" || first.has_error() {
+            return None;
+        }
+        let function = first.child_by_field_name("function")?;
+        let args = syntax_children(first.child_by_field_name("arguments")?);
+        let [argument] = args.as_slice() else {
+            return None;
+        };
+        let Callee::Member { object, property } = self.callee_shape(*argument)? else {
+            return None;
+        };
+        let [enumeration] = object.as_slice() else {
+            return None;
+        };
+        let helper = self.text(function);
+        if function.kind() != "identifier"
+            || is_shadowed(&helper, call, self.source)
+            || is_shadowed(enumeration, call, self.source)
+        {
+            return None;
+        }
+        Some(UrlFact::EnumArgument {
+            span: span_of(call),
+            helper,
+            enumeration: enumeration.clone(),
+            key: property,
+        })
+    }
+
+    fn url_function(&self, node: Node<'_>, name: &str) -> Option<UrlFact> {
+        if node.kind() != "function_declaration"
+            || node.has_error()
+            || has_keyword_child(node, "async")
+        {
+            return None;
+        }
+        let body = syntax_children(node.child_by_field_name("body")?);
+        let params = syntax_children(node.child_by_field_name("parameters")?);
+        let last = *body.last()?;
+        if last.kind() != "return_statement" {
+            return None;
+        }
+        let value = last.named_child(0)?;
+        if params.is_empty() && body.len() == 1 && value.kind() == "string" {
+            let path = string_content(value, self.source);
+            return (path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains(['\\', '?', '#']))
+            .then(|| UrlFact::LiteralReturn {
+                name: name.to_owned(),
+                path,
+            });
+        }
+        let [init, branch, rest @ .., _] = body.as_slice() else {
+            return None;
+        };
+        if init.kind() != "lexical_declaration" || value.kind() != "identifier" || params.is_empty()
+        {
+            return None;
+        }
+        let local = self.text(value);
+        let mut names = Vec::new();
+        for p in params {
+            let pattern = p.child_by_field_name("pattern")?;
+            if pattern.kind() != "identifier" || p.child_by_field_name("value").is_some() {
+                return None;
+            }
+            names.push(self.text(pattern));
+        }
+        let decls = syntax_children(*init);
+        let [decl] = decls.as_slice() else {
+            return None;
+        };
+        if self.text(decl.child_by_field_name("name")?) != local
+            || self.text(decl.child_by_field_name("value")?) != names[0]
+        {
+            return None;
+        }
+        // Compare complete syntax fragments. Never strip whitespace inside
+        // string literals, or a prefix other than "/" could be accepted.
+        let condition = branch.child_by_field_name("condition")?;
+        let guard = self.text(condition);
+        if branch.kind() != "if_statement"
+            || branch.child_by_field_name("alternative").is_some()
+            || (guard != format!("(!{local}.startsWith('/'))")
+                && guard != format!("(!{local}.startsWith(\"/\"))"))
+        {
+            return None;
+        }
+        let statements = syntax_children(branch.child_by_field_name("consequence")?);
+        let [assignment] = statements.as_slice() else {
+            return None;
+        };
+        let expr = assignment.named_child(0)?;
+        if expr.kind() != "assignment_expression"
+            || self.text(expr.child_by_field_name("left")?) != local
+        {
+            return None;
+        }
+        let add = expr.child_by_field_name("right")?;
+        let prefix = add.child_by_field_name("left")?;
+        let function = prefix.child_by_field_name("function")?;
+        if add.kind() != "binary_expression"
+            || add.child_by_field_name("operator")?.kind() != "+"
+            || self.text(add.child_by_field_name("right")?) != local
+            || prefix.kind() != "call_expression"
+            || function.kind() != "identifier"
+            || !syntax_children(prefix.child_by_field_name("arguments")?).is_empty()
+            || is_shadowed(&self.text(function), prefix, self.source)
+        {
+            return None;
+        }
+        for extra in rest {
+            if extra.kind() != "if_statement" || extra.child_by_field_name("alternative").is_some()
+            {
+                return None;
+            }
+            let test = self.text(extra.child_by_field_name("condition")?);
+            if !names[1..]
+                .iter()
+                .any(|arg| arg != &local && test == format!("({local} && {arg})"))
+            {
+                return None;
+            }
+        }
+        Some(UrlFact::PrefixIfRelative {
+            name: name.to_owned(),
+            prefix_function: self.text(function),
+        })
     }
 }

@@ -406,6 +406,37 @@ pub fn run_with_cache(
     })
 }
 
+fn collect_clients(
+    analysis: &FileAnalysis,
+    modules: &ModuleIndex<'_>,
+    scope: &cartograph_resolver::Scope,
+    clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
+    totals: &mut Totals,
+) {
+    for call in &analysis.http_calls {
+        let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
+        let enum_path = from_enum.is_some();
+        let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
+        if let Some(r) = &resolved {
+            if r.is_fully_known() {
+                totals.dynamic_resolved += 1;
+            } else {
+                totals.dynamic_partial += 1;
+            }
+        }
+        let effective = resolved
+            .as_ref()
+            .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
+        let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
+        if enum_path {
+            normalized
+                .notes
+                .push(cartograph_resolver::NormalizationNote::EnumUrlBuilder);
+        }
+        clients.push(normalized);
+    }
+}
+
 /// Resolution and graph construction — the part that decides nothing itself.
 fn resolve(
     analyses: &[FileAnalysis],
@@ -453,24 +484,7 @@ fn resolve(
             ));
         }
 
-        for call in &analysis.http_calls {
-            let resolved = resolve_url(call, analysis, &scope);
-            if let Some(r) = &resolved {
-                if r.is_fully_known() {
-                    totals.dynamic_resolved += 1;
-                } else {
-                    totals.dynamic_partial += 1;
-                }
-            }
-            let effective = resolved
-                .as_ref()
-                .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
-            clients.push(normalize_client_call(
-                &effective,
-                &analysis.path,
-                analysis.language,
-            ));
-        }
+        collect_clients(analysis, &modules, &scope, &mut clients, &mut totals);
     }
 
     let index = RouteIndex::build(backend);

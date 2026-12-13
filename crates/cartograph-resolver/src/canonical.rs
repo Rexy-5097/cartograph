@@ -207,6 +207,8 @@ pub enum NormalizationNote {
     FetchWithoutMethod,
     /// Local instance base URL combined with a client path.
     AxiosBaseComposed,
+    /// A literal string enum passed through a conditional prefix helper.
+    EnumUrlBuilder,
     /// Configured base path or call-specific override is not safely known.
     AxiosBaseUnresolved,
     /// A query string was separated from the path and kept as metadata.

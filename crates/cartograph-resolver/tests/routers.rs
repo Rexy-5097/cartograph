@@ -382,7 +382,7 @@ router.include_router(customer_router)
     assert_eq!(served.as_deref(), Some("/v1/customers/{id}"));
 }
 
-/// The application must be imported from FastAPI and own the mount.
+/// The application must be imported from the framework and own the mount.
 #[test]
 fn literal_application_prefix_is_composed_for_an_imported_router() {
     let served = served(

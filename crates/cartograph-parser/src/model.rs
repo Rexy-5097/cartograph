@@ -142,11 +142,54 @@ pub struct FileAnalysis {
     /// Module aliases this file declares, when it is a build configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub module_aliases: Vec<ModuleAlias>,
+    /// String enum and URL wrapper syntax that can be resolved across modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_facts: Vec<UrlFact>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// An `import` statement.
+/// Restricted URL expressions. No JS is executed to collect these.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UrlFact {
+    /// A literal enum member.
+    EnumString {
+        /// Declaration name.
+        name: String,
+        /// Enum member name.
+        key: String,
+        /// Literal member value.
+        value: String,
+    },
+    /// A function whose only statement returns a literal path.
+    LiteralReturn {
+        /// Declaration name.
+        name: String,
+        /// Literal prefix.
+        path: String,
+    },
+    /// A function applying a prefix to a relative first argument.
+    PrefixIfRelative {
+        /// Declaration name.
+        name: String,
+        /// Function called for the prefix.
+        prefix_function: String,
+    },
+    /// A request whose URL is a helper applied to a single enum member.
+    EnumArgument {
+        /// Location of the HTTP call.
+        span: Span,
+        /// Local name of the URL helper.
+        helper: String,
+        /// Local name of the enum.
+        enumeration: String,
+        /// Enum member name.
+        key: String,
+    },
+}
+
+/// An import statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Import {
     /// The module specifier as written: `"./api"`, `"react"`.
