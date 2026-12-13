@@ -1824,7 +1824,9 @@ mod access_cache {
 /// persisted, and the tree is removed on drop.
 ///
 /// Opt-in and ignored by default — these need checkouts this repository does
-/// not vendor.
+/// not vendor. One test is the exception:
+/// `the_copy_holds_what_discovery_reads_in_the_original` builds its own small
+/// tree and always runs.
 #[cfg(test)]
 mod real_repository {
     use super::*;
@@ -1909,19 +1911,6 @@ mod real_repository {
         dest_root: &std::path::Path,
         count: &mut usize,
     ) {
-        const SKIP: [&str; 11] = [
-            "node_modules",
-            ".git",
-            "dist",
-            "build",
-            "coverage",
-            "target",
-            "__pycache__",
-            "site-packages",
-            "venv",
-            ".venv",
-            "migrations",
-        ];
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -1937,16 +1926,15 @@ mod real_repository {
                 continue;
             }
             if kind.is_dir() {
-                if name.starts_with('.') || SKIP.contains(&name) {
+                // Discovery's own rule, read from the original tree, so the
+                // copy leaves out the same directories discovery would skip.
+                if crate::discovery::skip(&path, name).is_some() {
                     continue;
                 }
                 copy_sources(root, &path, dest_root, count);
-            } else if matches!(
-                std::path::Path::new(name)
-                    .extension()
-                    .and_then(|e| e.to_str()),
-                Some("py" | "pyi" | "ts" | "tsx" | "mts" | "cts")
-            ) {
+            } else if cartograph_parser::model::SourceLanguage::from_path(name).is_some() {
+                // The same test discovery applies, case-insensitive: a
+                // `Models.PY` it reads must be copied.
                 if let Ok(rel) = path.strip_prefix(root) {
                     let target = dest_root.join(rel);
                     if let Some(parent) = target.parent() {
@@ -2004,6 +1992,59 @@ mod real_repository {
             out.misses,
             out.graph.nodes.len(),
             out.graph.edges.len()
+        );
+    }
+
+    /// The copy holds exactly the files discovery reads in the original, so a
+    /// mutation run analyses the repository the summary describes: the same
+    /// build-named directories are read and skipped, whatever decides it.
+    #[test]
+    fn the_copy_holds_what_discovery_reads_in_the_original() {
+        let src = std::env::temp_dir().join(format!(
+            "cartograph-copy-sources-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&src);
+        for (file, contents) in [
+            ("app/models.py", "x = 1\n"),
+            ("app/Views.PY", "x = 1\n"),
+            ("app/README.md", "not source\n"),
+            ("shop/build/__init__.py", ""),
+            ("shop/build/views.py", "x = 1\n"),
+            ("tools/build/setup.py", "x = 1\n"),
+            ("web/dist/index.ts", "export {};\n"),
+            ("web/dist/index.js", "export {};\n"),
+            ("web/lib/dist/main.ts", "export {};\n"),
+            ("lambda/build/__init__.py", ""),
+            ("lambda/build/app.py", "x = 1\n"),
+            (
+                "lambda/build/requests-2.32.3.dist-info/METADATA",
+                "Name: requests\n",
+            ),
+            ("node_modules/pkg/index.ts", "export {};\n"),
+        ] {
+            let path = src.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("directory");
+            std::fs::write(path, contents).expect("file");
+        }
+
+        let copy = Mutable::materialise(&src, "copy-sources");
+        let original = crate::discovery::discover(&src).expect("discoverable");
+        let copied = crate::discovery::discover(&copy.root).expect("discoverable");
+        let _ = std::fs::remove_dir_all(&src);
+
+        assert_eq!(copied.files, original.files);
+        assert_eq!(copy.files, original.files.len());
+        assert_eq!(
+            original.files,
+            [
+                "app/Views.PY",
+                "app/models.py",
+                "shop/build/__init__.py",
+                "shop/build/views.py",
+                "web/lib/dist/main.ts",
+            ]
         );
     }
 
@@ -3011,7 +3052,8 @@ mod profile {
 
         // 1. Discovery.
         let t = Instant::now();
-        let (root, files) = crate::discovery::discover(&root).expect("discoverable");
+        let crate::discovery::Sources { root, files, .. } =
+            crate::discovery::discover(&root).expect("discoverable");
         let discovery_ms = ms(t);
 
         // 2. Cold parse (cache empty).

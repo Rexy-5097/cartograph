@@ -60,6 +60,21 @@ pub struct Repository {
     /// recognises. A rooted path — absolute, or Windows drive-less such as
     /// `\rooted\secret` — is replaced by `<absolute>` rather than reproduced.
     pub requested: String,
+    /// Directories named `build`, `dist`, `coverage` or `target` that were
+    /// not analysed, repository-relative and sorted. Such a directory is read
+    /// only when `__init__.py`, or a TypeScript file that is not a declaration
+    /// and has no compiled JavaScript of the same name beside it, sits directly
+    /// inside it, and no pip `*.dist-info` directory does
+    /// ([`discovery::SKIP_RULE`]). Always present, and empty when nothing was
+    /// skipped, so a consumer reads one field unconditionally.
+    pub skipped_directories: Vec<String>,
+    /// Directories named `build`, `dist`, `coverage` or `target` that were
+    /// analysed because they hold source under the same rule,
+    /// repository-relative and sorted. Reported as well, because the rule
+    /// reads what a directory holds, not how it was made: a stale copy of the
+    /// project's source in `build/` is read, and its routes and models give
+    /// edges into the copy. Always present, and empty when none was read.
+    pub read_build_named_directories: Vec<String>,
 }
 
 /// The analysed repository's own name.
@@ -81,15 +96,16 @@ pub fn repository_name(requested: &Path, root: &Path) -> String {
 }
 
 impl Repository {
-    /// Derives the repository identity from the requested path.
+    /// Derives the repository identity from the requested path and what
+    /// discovery found under it.
     ///
     /// Public so every command names a repository the same way. The schema
     /// conformance tests caught `parse` emitting a bare string here while the
     /// summary emitted an object — two shapes for one field is how a contract
     /// quietly breaks.
     #[must_use]
-    pub fn describe(requested: &Path, root: &Path) -> Self {
-        let name = repository_name(requested, root);
+    pub fn describe(requested: &Path, sources: &discovery::Sources) -> Self {
+        let name = repository_name(requested, &sources.root);
 
         let requested = if discovery::is_rooted(requested) {
             // Never reproduced: a rooted path names this machine. Rooted
@@ -100,7 +116,12 @@ impl Repository {
             requested.to_string_lossy().replace('\\', "/")
         };
 
-        Self { name, requested }
+        Self {
+            name,
+            requested,
+            skipped_directories: sources.skipped.clone(),
+            read_build_named_directories: sources.read_build_named.clone(),
+        }
     }
 }
 
@@ -242,6 +263,10 @@ pub struct Analysis {
     pub graph: ArchitectureGraph,
     /// Parse problems, in file order.
     pub diagnostics: Vec<FileDiagnostic>,
+    /// Every file discovery found and the analysis read: repository-relative,
+    /// sorted, with forward slashes. `diff` asks it whether a directory one
+    /// tree skipped was read in the other.
+    pub files: Vec<String>,
     /// Wall-clock time for extraction, resolution and graph construction.
     pub elapsed: std::time::Duration,
 }
@@ -295,8 +320,9 @@ pub fn run_with_cache(
     options: Options,
     state: &mut IncrementalState,
 ) -> Result<Analysis, CliError> {
-    let (root, files) = discovery::discover(path)?;
-    let repository = Repository::describe(path, &root);
+    let sources = discovery::discover(path)?;
+    let repository = Repository::describe(path, &sources);
+    let discovery::Sources { root, files, .. } = sources;
 
     if files.is_empty() {
         return Err(CliError::new(
@@ -306,11 +332,7 @@ pub fn run_with_cache(
                 repository.requested
             ),
         )
-        .with_hint(
-            "Cartograph analyses .ts, .tsx, .mts, .cts, .py and .pyi files. \
-             Vendored and generated trees (node_modules, dist, build, target, \
-             __pycache__, .venv, migrations) are skipped by design.",
-        ));
+        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
     }
 
     let mut analyzer = Analyzer::new().map_err(|error| {
@@ -375,6 +397,7 @@ pub fn run_with_cache(
         orm,
         graph,
         diagnostics,
+        files,
         elapsed: started.elapsed(),
     })
 }

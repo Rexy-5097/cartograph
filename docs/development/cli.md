@@ -147,6 +147,14 @@ and an addition: matching renames would mean guessing from similarity.
 It exits `0` whether or not anything changed. The counts, not the exit code,
 say what changed.
 
+Each tree's skipped build-output directories (see [What is analysed](#what-is-analysed))
+are reported in every form. The text and Markdown forms also warn about a
+directory one tree skipped and the other read: everything below it appears as
+added or removed although no code changed. "Read" is checked against the files
+the other tree analysed, so a directory present in one tree only, such as an
+untracked `dist/` beside a fresh worktree, was read in neither and gets no
+warning. The warning names five directories and counts the rest.
+
 ### `cartograph parse <path>`
 
 Extracted syntactic facts and parse diagnostics. Observations only.
@@ -167,6 +175,117 @@ and the M08 calibration dataset, so its payload shape is frozen.
 Release identity: version, specification version, milestone, the commit the
 binary was built from, and its target triple. One `key value` pair per line, so
 `grep` and `cut` work without a parser.
+
+---
+
+## What is analysed
+
+Every command reads the same files, found the same way
+(`crates/cartograph-pipeline/src/discovery.rs`):
+
+- `.ts`, `.tsx`, `.mts`, `.cts`, `.py` and `.pyi` files, never through a
+  symbolic link;
+- never inside a hidden directory, `node_modules`, `__pycache__`,
+  `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
+  assembly, which holds a copy of each Lambda function), whatever it holds.
+
+A directory named `build`, `dist`, `coverage` or `target` is read only when
+`__init__.py`, or a TypeScript file that is not a declaration and has no
+compiled JavaScript of the same name beside it, sits directly inside it, and
+no pip `*.dist-info` directory does. In detail:
+
+- `__init__.py` makes the directory a regular Python package, as InvenTree's
+  manufacturing app `build` and Sentry's `sentry.build` are. A loose `.py`
+  file is not enough: mypyc's `build/setup.py` and protoc's `*_pb2.py` are
+  loose files in output.
+- A `.ts`, `.tsx`, `.mts` or `.cts` file counts when it is not a declaration
+  (`.d.ts`, `.d.mts`, `.d.cts`, `styles.d.css.ts`) and no compiled JavaScript
+  of the same name (`.js`, `.mjs`, `.cjs` or `.jsx`) sits beside it: `tsc`
+  writes JavaScript and declarations into `dist/`.
+- A `*.dist-info` directory is the record `pip install -t` leaves beside each
+  package it installs. A function staged for deployment, its package copied
+  into `build/` with its `__init__.py` and its dependencies installed there
+  with `pip install -t build/`, is output although it holds `__init__.py`.
+  Read, it would duplicate every module and model and erase the edges into
+  the real ones. A project's own package never holds a `.dist-info`. An
+  `.egg-info` does not count: setuptools writes one beside a project's own
+  `setup.py`.
+
+Only the directory itself is examined. setuptools copies a package a level
+down, into `build/lib/`, so `build/` itself holds no `__init__.py`. A
+directory whose source sits only in subdirectories, such as a namespace
+package, a Next.js `app/build/[id]/` route or a monorepo's
+`packages/build/src/`, is skipped too. A name alone is not proof: InvenTree's
+`build` app was dropped whole until this rule replaced the name check
+(issue #123).
+
+So every skipped directory is reported:
+
+- on a `skipped` line in the summary;
+- at the end of `trace` and `blast` text, and in their hint when a symbol is
+  not found;
+- in `repository.skipped_directories` in every `--json` document that
+  describes a repository;
+- in both trees' lists in `diff`;
+- in the error when nothing was left to analyse.
+
+Every build-named directory the rule read is named too, because what a
+directory holds is not proof either: a copy of the project's source in
+`build/` meets the rule (see the known limits below). Each is named:
+
+- on a `read as source` line in the summary;
+- in `repository.read_build_named_directories` in every `--json` document
+  that describes a repository.
+
+### Known limits
+
+The rule reads what a directory holds, not how it was made, so it can be
+wrong both ways.
+
+Read although it is output:
+
+- A plain copy of a package into `build/` (`cp -r`, no `pip install -t`) is
+  read. Its duplicates can make the real routes and models ambiguous and
+  erase correct edges. A stale copy does worse: its routes and models give
+  confident edges into the copy, so a call to a route deleted from the source
+  matches the copy's route instead of being reported as having no match. The
+  summary's `read as source` line names every build-named directory read, so
+  such a copy can be seen there and in the `--json` list.
+- Output that holds `__init__.py`, or TypeScript with no JavaScript beside
+  it, is read.
+- One stray file is enough: a `.ts` file that is not TypeScript, such as an
+  MPEG transport stream or a Qt translation, makes the whole build-named
+  directory read.
+- Ignore rules are not consulted. A gitignored `dist/` that meets the rule is
+  read like any other directory.
+
+Skipped although it is source:
+
+- TypeScript compiled in place (`tsc` with no `outDir`, the layout `cdk init`
+  creates) puts `index.js` beside `index.ts`. A build-named source directory
+  compiled that way is skipped, and reported.
+- A directory whose source sits only in subdirectories, as above.
+- A build-named directory that cannot be listed is skipped and reported with
+  the rule, although nothing in it was checked.
+
+Not reported:
+
+- A JSON error document carries no `repository` object, so it has neither
+  list. The `symbol-not-found` and no-sources errors name the skipped
+  directories in their hint; other errors do not.
+- The text forms of `parse`, `normalize` and `match` do not name the
+  skipped directories; their `--json` documents do. `normalize` with nothing
+  left to read reports 0 files rather than an error.
+- The directories read because they hold source are named only on the
+  summary's `read as source` line and in the `--json` documents. The text of
+  `trace`, `blast`, `parse`, `normalize` and `match`, and every form of
+  `diff`, does not name them, and `diff` does not carry the before tree's
+  list.
+- The other clients name neither list: the MCP server's `map`, `trace`,
+  `blast` and `diff` answers and its symbol-not-found errors, the terminal
+  interface's trace, blast, gaps and map screens (its summary screen names the
+  skipped directories, and its not-found message shows the CLI's hint), the
+  desktop window and the browser explorer.
 
 ---
 

@@ -7,6 +7,111 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — directories named `build`, `dist`, `coverage` or `target` are analysed when they hold the project's own source directly (#123)
+
+Discovery skipped every directory with one of those names, at any depth, as
+build output. On InvenTree that dropped the manufacturing app, a Django package
+called `build` holding the `Build`, `BuildLine` and `BuildItem` models, and nine
+frontend files under `pages/build/` and `tables/build/`. Nothing said so: the
+summary still read `every file parsed cleanly`. Corrected, each with a
+regression test (the terminal interface's are scripts run by hand):
+
+- **A directory with one of those names is read only when `__init__.py`, or a
+  TypeScript file that is not a declaration and has no compiled JavaScript of
+  the same name beside it, sits directly inside it, and no pip `*.dist-info`
+  directory does.** `__init__.py` makes it a regular Python package. A loose
+  `.py` file is not enough, since mypyc and protoc write loose files into
+  `build/`. `tsc` writes JavaScript and declarations into `dist/`, and
+  setuptools copies a package a level down, into `build/lib/`. A `*.dist-info`
+  directory is the record `pip install -t` leaves beside each package it
+  installs. A function staged for deployment holds its package's
+  `__init__.py` as well as its vendored dependencies, and reading it would
+  duplicate every module and model and erase the edges into the real ones. An
+  `.egg-info` does not count: setuptools writes one beside a project's own
+  `setup.py`. Hidden directories, `node_modules`, `__pycache__`,
+  `site-packages`, `venv`, `.venv`, `migrations` and `cdk.out` are skipped
+  whatever they hold.
+- **Every directory skipped by that rule is reported**, with the rule rather
+  than a conclusion about its contents. It appears on a `skipped` line in the
+  summary and at the end of `trace` and `blast` text, and in those two
+  commands' hint when a symbol is not found. It is in a new
+  `repository.skipped_directories` list in every `--json` document that
+  describes a repository, and in the error when nothing was left to analyse.
+  The summary's diagnostics line now reads `every analysed file parsed
+  cleanly`.
+- **Every build-named directory the rule read is named too**, on a `read as
+  source` line in the summary and in a new
+  `repository.read_build_named_directories` list. The rule reads what a
+  directory holds, not how it was made, so a stale copy of the project's
+  source in `build/` is read; this line is where it shows.
+- **`diff` reports both trees' skipped lists**, in a new `result.skipped`,
+  since its envelope describes only the after tree. Its text and Markdown
+  forms name them, and warn about a directory one tree skipped and the other
+  read: everything below it appears as added or removed although no code
+  changed. "Read" is checked against the other tree's files, so a directory
+  present in one tree only, such as an untracked `dist/` beside a fresh
+  worktree, gets no warning. The warning names five directories and counts
+  the rest. Markdown puts each path, and the rule's `__init__.py` and
+  `*.dist-info`, in a code span, whose fence is longer than any run of
+  backticks in the path; a control character in a path (a line break) is
+  shown as its Unicode control picture, so it cannot end the note.
+- **`cdk.out` is skipped whatever it holds.** `cdk synth` copies each Lambda
+  function's code into `cdk.out/asset.<hash>/`, and reading the copy made
+  every route and model it duplicates ambiguous. This predates the rule above.
+- The JSON contract moves to 1.3. It adds fields and changes no 1.2 field.
+  Every 1.3 document that describes a repository carries both lists, and
+  every `diff` result carries `skipped`. An error document carries neither.
+- **The pipeline and its incremental tests share the rule.** The incremental
+  engine's test walker calls discovery's `skip` instead of keeping its own
+  list, and copies files by the same case-insensitive extension test. The
+  terminal interface's folder scan mirrors the rule, ASCII case folding
+  included, its check compares its name lists with discovery's both ways, and
+  its summary screen names the skipped folders, paths first.
+
+Measured with the summary and `match --json` before and after: InvenTree reads
+25 more files (the 16 of the `build` app that are not migrations, and the 9
+frontend ones) and gains 304 graph edges, every one to or from those files. It
+loses none, and its HTTP edges are unchanged. Sentry reads the 7 files of its
+`sentry.build` package, which change no edge. Plane, Label Studio,
+Paperless-ngx and Redash are unchanged edge for edge and in every total. The
+read list names InvenTree's three build-named source directories and Sentry's
+`src/sentry/build`, and is empty for the other four
+([BUG-0011](agentos/artifacts/bugs/ART-BUG-0011-build-named-source-skipped.md)).
+
+Known limits. The rule reads what a directory holds, not how it was made, so
+it can be wrong both ways:
+
+- **Read although it is output.** A plain copy of a package into `build/`
+  (`cp -r`, no `pip install -t`) is read. Its duplicates can erase correct
+  edges, and a stale copy's routes and models give confident edges into the
+  copy: a call to a route deleted from the source matches the copy's route
+  instead of being reported as having no match. The `read as source` line
+  names every build-named directory read, so such a copy can be seen there.
+  Output that holds `__init__.py`, or TypeScript with no JavaScript beside
+  it, is read. One `.ts` file that is not TypeScript, such as an MPEG
+  transport stream or a Qt translation, makes the whole build-named directory
+  read. Ignore rules are not consulted.
+- **Skipped although it is source, and reported.** TypeScript compiled in place
+  (`tsc` with no `outDir`, the layout `cdk init` creates) puts `index.js`
+  beside `index.ts`, so a build-named source directory compiled that way is
+  skipped. Only the directory itself is examined, so one whose source sits
+  only in subdirectories is skipped too: a namespace package, a Next.js
+  `app/build/[id]/` or SvelteKit `routes/build/[id]/` segment, a monorepo's
+  `packages/build/src/`. A build-named directory that cannot be listed is
+  skipped and reported with the rule, although nothing in it was checked.
+- **Not shown everywhere.** A JSON error document carries no `repository`
+  object. The symbol-not-found and no-sources errors name the skipped
+  directories in their hint; other errors do not. The text forms of `parse`,
+  `normalize` and `match` do not name the skipped directories; their `--json`
+  documents do. `normalize` with nothing left to read reports 0 files rather
+  than an error. The directories read because they hold source are named only
+  on the summary's line and in `--json`: not in the text of `trace`, `blast`,
+  `parse`, `normalize` or `match`, not in any form of `diff`, and not for
+  `diff`'s before tree. The MCP server's `map`, `trace`, `blast` and `diff`
+  answers and its symbol-not-found errors, the terminal interface's trace,
+  blast, gaps and map screens, the desktop window and the browser explorer
+  show neither list.
+
 ### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
 
 `cartograph-pipeline`'s `evidence_bundle_real.rs` analyses the cross-language

@@ -312,7 +312,7 @@ fn the_other_forms_still_work() {
     let document: serde_json::Value =
         serde_json::from_slice(&json.stdout).expect("json is still json");
     assert_eq!(document["command"], "diff");
-    assert_eq!(document["schema_version"], "1.2");
+    assert_eq!(document["schema_version"], "1.3");
 }
 
 /// An unreadable path is still an input error, and the review must not be

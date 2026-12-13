@@ -27,6 +27,7 @@ use std::fmt::Write as _;
 
 use cartograph_core::{EdgeKind, Provenance};
 
+use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, Summary};
 use crate::pipeline::{self, Analysis};
@@ -133,6 +134,17 @@ fn render_text(analysis: &Analysis) -> String {
     let _ = writeln!(out, "  path            {}", analysis.repository.requested);
     let _ = writeln!(out, "  languages       {languages}");
     let _ = writeln!(out, "  files analysed  {}", totals.files);
+    // Named so the summary never implies the whole tree was read (#123).
+    if let Some(skipped) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
+        let _ = writeln!(out, "  skipped         {skipped}");
+    }
+    // Named too, because the rule reads what a directory holds, not how it
+    // was made: a stale copy of the source in `build/` is read, and this
+    // line is where it shows.
+    if let Some(read) = discovery::describe_read(&analysis.repository.read_build_named_directories)
+    {
+        let _ = writeln!(out, "  read as source  {read}");
+    }
     let _ = writeln!(out, "  symbols         {}", totals.symbols);
     let _ = writeln!(out, "  duration        {:.2?}", analysis.elapsed);
     let _ = writeln!(out);
@@ -233,7 +245,7 @@ fn render_text(analysis: &Analysis) -> String {
     // ── Diagnostics ─────────────────────────────────────────────────
     let _ = writeln!(out, "DIAGNOSTICS");
     if totals.diagnostics == 0 {
-        let _ = writeln!(out, "  none — every file parsed cleanly");
+        let _ = writeln!(out, "  none — every analysed file parsed cleanly");
     } else {
         let _ = writeln!(
             out,

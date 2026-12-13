@@ -67,13 +67,15 @@ struct JsonReport {
 /// path cannot be analysed, [`ErrorCode::AnalysisFailed`] when extraction
 /// itself breaks.
 pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
-    let (root, files) = discovery::discover(path)?;
+    let sources = discovery::discover(path)?;
+    let repository = crate::pipeline::Repository::describe(path, &sources);
+    let discovery::Sources { root, files, .. } = sources;
     if files.is_empty() {
         return Err(CliError::new(
             ErrorCode::NoSupportedSources,
             "no TypeScript, TSX or Python source files were found under that path",
         )
-        .with_hint("supported extensions are .ts, .tsx, .mts, .cts, .py, .pyi"));
+        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
     }
 
     let mut analyzer = Analyzer::new().map_err(|error| {
@@ -107,7 +109,7 @@ pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
         let report = JsonReport {
             schema_version: SCHEMA_VERSION,
             command: "parse",
-            repository: crate::pipeline::Repository::describe(path, &root),
+            repository,
             totals,
             files: results,
         };

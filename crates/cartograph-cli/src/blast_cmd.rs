@@ -94,7 +94,7 @@ pub fn run(
     as_json: bool,
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
-    let target = trace_cmd::resolve_symbol(&analysis.graph, symbol)?;
+    let target = trace_cmd::resolve_symbol(&analysis, symbol)?;
 
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
@@ -102,7 +102,7 @@ pub fn run(
     let text = if as_json {
         render_json(&analysis, target, &radius)?
     } else {
-        render_text(&analysis, symbol, target, &radius)
+        trace_cmd::with_skipped(render_text(&analysis, symbol, target, &radius), &analysis)
     };
 
     // An empty radius is a successful query. See the module documentation.
