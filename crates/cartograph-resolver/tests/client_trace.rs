@@ -424,3 +424,53 @@ fn an_object_literal_method_is_still_a_caller() {
         vec![("success".to_owned(), "loadMessages".to_owned())]
     );
 }
+
+/// A call in a class body, such as a field initialiser, is made by no
+/// function. The parser names the class as its scope, and a callable that
+/// shares the class's name elsewhere in the file did not make it. Found in
+/// review of the parser-scope change: the old line lookup never named a class.
+#[test]
+fn a_call_in_a_class_body_is_not_made_by_a_callable_sharing_the_class_name() {
+    let edges = call_edges(&[
+        (
+            "web/api.ts",
+            "export function checkout() { return fetch('/api/checkout'); }\n",
+        ),
+        (
+            "web/cart.ts",
+            r#"
+import { checkout } from "./api";
+export class Cart {
+  pending = checkout();
+  handler = () => checkout();
+}
+export class Shop {
+  Cart() { return 1; }
+  buy() { return checkout(); }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(
+        edges,
+        vec![("buy".to_owned(), "checkout".to_owned())],
+        "only `buy` calls `checkout`; the method `Cart` calls nothing"
+    );
+}
+
+/// The same, written on one line: a method sharing the class's name holds the
+/// line of the call but not the call.
+#[test]
+fn a_call_in_a_class_body_on_one_line_with_a_same_named_method_is_not_its() {
+    let edges = call_edges(&[
+        (
+            "web/api.ts",
+            "export function checkout() { return fetch('/api/checkout'); }\n",
+        ),
+        (
+            "web/cart.ts",
+            "import { checkout } from './api'; export class Cart { pending = checkout(); } export class Shop { Cart() { return 1; } }\n",
+        ),
+    ]);
+    assert!(edges.is_empty(), "no function makes the call: {edges:?}");
+}

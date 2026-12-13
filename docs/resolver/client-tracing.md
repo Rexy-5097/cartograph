@@ -51,6 +51,9 @@ still produces a `File` node.
 
 - A call whose callee resolves to nothing, to a package, or ambiguously.
 - A call whose enclosing function is unknown — an edge needs both ends.
+- A call made in a class body, such as a field initialiser. The parser names
+  the class as its scope, but a class makes no call, and a method elsewhere
+  in the file that shares the class's name did not make this one.
 - A call that reaches no request. This is **not a general call graph**: without
   that rule Airflow alone would contribute hundreds of thousands of edges,
   burying the few that matter.

@@ -16,15 +16,17 @@
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
 //! or to a build-tool alias. A call whose enclosing function is unknown, since
-//! an edge needs both ends. Nothing here matches on names alone.
+//! an edge needs both ends, and a call made in a class body, which no function
+//! makes. Nothing here matches on names alone.
 
 use std::collections::HashMap;
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
 use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
-use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
+use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -113,6 +115,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
         if file.language == SourceLanguage::Python {
             continue;
         }
+        let callables = callable_spans(file);
         for call in &file.calls {
             // The parser's scope, the one a request written here would get.
             // Which recorded symbol spans the line is not the same question:
@@ -121,6 +124,16 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             let Some(origin) = &call.enclosing else {
                 continue; // an edge needs both ends
             };
+            // A class is the scope of a call in its body, a field initialiser
+            // say, and no function makes that call. Only a callable that holds
+            // the call is its caller: a method elsewhere in the file sharing
+            // the class's name is not.
+            let made_by_origin = callables
+                .get(origin.as_str())
+                .is_some_and(|spans| spans.iter().any(|&span| contains(span, call.span)));
+            if !made_by_origin {
+                continue;
+            }
             let (root, invoked) = match &call.callee {
                 Callee::Identifier { name } => (name.clone(), name.clone()),
                 Callee::Member { object, property } => {
@@ -159,6 +172,24 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
         }
     }
     resolved
+}
+
+/// Where each callable in a file is declared, by name.
+///
+/// Variables count for the reason given at [`enclosing_declaration`].
+fn callable_spans(file: &FileAnalysis) -> HashMap<&str, Vec<Span>> {
+    let mut out: HashMap<&str, Vec<Span>> = HashMap::new();
+    for symbol in &file.symbols {
+        if matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
+        ) {
+            out.entry(symbol.name.as_str())
+                .or_default()
+                .push(symbol.span);
+        }
+    }
+    out
 }
 
 /// Which callables reach a request, following calls backwards.

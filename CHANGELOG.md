@@ -35,6 +35,12 @@ other kind changes):
 The six true calls lost are callers the parser has never named for a request
 either.
 
+The scope of a call in a class body, a field initialiser say, is the class,
+and a class makes no call. The trace now takes a scope as the caller only
+where a callable of that name holds the call; otherwise a method elsewhere in
+the file sharing the class's name was drawn as the caller (found in review).
+The corpus has no such call: the counts above are unchanged by it.
+
 ### Fixed — a name in the architecture-review comment can no longer inject Markdown
 
 `cartograph diff --markdown` wrote artefact names into its tables as plain

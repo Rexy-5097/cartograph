@@ -1418,3 +1418,34 @@ export class S { static e() { return fetch('/e'); } }
         );
     }
 }
+
+/// A call in a class body, a field initialiser say, is scoped to the class, as
+/// a request written there always was. The class is not its caller: the
+/// resolver takes a scope as the caller only where a callable of that name
+/// holds the call.
+#[test]
+fn a_call_in_a_class_body_is_scoped_to_the_class() {
+    let scopes = call_scopes(
+        "src/cart.ts",
+        r"export class Cart {
+  pending = get();
+  handler = () => get();
+  add() { get(); }
+}
+",
+    );
+    let scope = |line: u32| {
+        scopes
+            .iter()
+            .find(|(l, name, _)| *l == line && name == "get")
+            .map(|(_, _, scope)| scope.clone())
+            .expect("a call to get on that line")
+    };
+    assert_eq!(scope(2), Some("Cart".to_owned()), "a field initialiser");
+    assert_eq!(
+        scope(3),
+        Some("Cart".to_owned()),
+        "an arrow function in a field is anonymous"
+    );
+    assert_eq!(scope(4), Some("add".to_owned()));
+}
