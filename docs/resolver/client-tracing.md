@@ -40,8 +40,23 @@ a verb; `.get({url})` is a GET because that is what it says.
 
 **The function containing the request is the edge's source.** A generated
 client wraps every request in a function that components import and call, and
-that function is a `Function` node in its own right. A request at module scope
-still produces a `File` node.
+that function is a `Function` node in its own right. So is a function kept in
+an object literal outside any named function, such as a Zustand store's
+`fetchIcons: async () => …`: it is named by its key, as the method shorthand
+`fetchIcons() { … }` is, and recorded as a method. Two kinds of key name
+nothing, and the request stays on the `File` node:
+
+- a key that states no identifier: computed (`[key]`), numeric, or a string
+  such as `'/api/items'`;
+- a key another declaration in the file also bears: a function, class,
+  method, class field, variable, import binding, or another object's property
+  function. A function node is named by kind, name and file (ADR-0011), so
+  naming the property would credit its request to that declaration, or merge
+  two objects' `fetchIcons` into one node that cannot say which made a
+  request.
+
+A request at module scope, or in a function nothing names, also produces a
+`File` node.
 
 **Calls that reach such a function become `Call` edges**, with provenance
 `static-import-resolution`. Callees are resolved through

@@ -33,6 +33,47 @@ class-body `abstract` or `proxy` bound in those other forms as a variable with
 no value. Both are additive, and `SCHEMA_VERSION` is unchanged, because the
 `match`, `blast`, `diff` and `normalize` documents are unaffected.
 
+### Fixed — a request in an object-literal method started at the file node
+
+A request made in a function kept in an object literal, such as a Zustand
+store's `fetchIcons: async () => { await api.get(...) }`, was attributed to the
+file, so its HTTP edge read as "the module makes this request" (#166). Such a
+property is now named by its key and recorded as a method, as the shorthand
+`fetchIcons() { … }` already was. The key names the function itself, never a
+qualified `store.fetchIcons`, as a class method is `create`, not
+`OrderApi.create`. Only where no named function encloses the object: inside
+one, the request keeps that function as its caller, as a local
+`const f = () => …` does. These name nothing and keep the file: a computed
+key, a numeric key, a string key that is not an identifier, a function passed
+through a wrapper call (`load: debounce(() => …)`), and a key that any other
+declaration in the file also bears (a function, class, method, class field,
+variable, import binding, or another object's property function). A function
+node is identified by kind, name and file (ADR-0011), so naming such a key
+would credit the request to a function that does not make it, which review
+found for `{ save: () => … }` beside a module `save`, or merge two objects'
+methods into one node. On InvenTree (`d96174c`) the HTTP edges starting at a
+file node fell from 6 of 75 to 2, every edge kept its target, and four true
+`Call` edges appeared (`setLanguage`, `setTheme`, `setWidgets` and
+`setLayouts` in `LocalState.tsx`'s store call `patchUser`); nothing else
+changed. The two left are `SettingsStates.tsx`'s two stores, which both
+declare `fetchSettings`.
+
+### Added — the website can be found by search engines
+
+cartograph.co.in now serves a `sitemap.xml` and a `robots.txt` that points to
+it; both returned 404 before. Every page except the 404 page names its
+canonical URL on the published domain, with matching Open Graph tags, and the
+home page carries `WebSite` structured data and a title and description that
+say what Cartograph is: architecture maps of TypeScript and Python codebases.
+
+### Fixed — a long pull request keeps one architecture review comment
+
+The review script read only the first 100 comments of a pull request, so on a
+longer one it never found its own comment and posted a new review on every
+push (#169). It now reads the comments a page at a time, oldest first, until it
+finds its own or they run out, up to 3,000; past that it posts a new comment
+and the run says why. A comment written by anyone else is still never adopted.
+
 ### Fixed — the architecture review runs on pull requests again
 
 Every run of the review workflow had failed at startup since 2026-12-03, so no
