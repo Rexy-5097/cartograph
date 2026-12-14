@@ -42,6 +42,7 @@
 pub mod authorization;
 pub mod discovery;
 pub mod error;
+pub mod exclude_tests;
 pub mod incremental;
 pub mod map;
 pub mod overview;

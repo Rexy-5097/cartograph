@@ -85,8 +85,8 @@ pub struct ArchitectureGraph {
     inner: StableDiGraph<Node, Edge>,
     indices: HashMap<NodeId, NodeIndex>,
     /// Edge handle → storage index, so [`Self::edge`] does not scan. Written
-    /// only by [`Self::add_edge`]; nothing removes an edge, so it cannot go
-    /// stale.
+    /// by [`Self::add_edge`] and kept in step by [`Self::remove_edges`], the
+    /// one place an edge leaves the graph, so it cannot go stale.
     edge_indices: HashMap<EdgeId, EdgeIndex>,
     /// Domain identity → node, so two analyses describing one artefact agree.
     identities: HashMap<(NodeKind, String, Option<String>), NodeId>,
@@ -284,6 +284,67 @@ impl ArchitectureGraph {
     /// the primitive blast radius (M12) is built on.
     pub fn edges_to(&self, id: NodeId) -> impl Iterator<Item = &Edge> {
         self.directed_edges(id, Direction::Incoming)
+    }
+
+    /// Removes the given edges, then every node that lost its last edge to
+    /// that removal, and returns how many nodes went.
+    ///
+    /// # Why orphaned nodes go too
+    ///
+    /// The graph holds the artefacts that take part in a relationship: every
+    /// node is created for an edge. A node whose only edges were removed would
+    /// be a symbol connected to nothing, which a graph built without those
+    /// edges never contains. A node that had no edge before the call is not
+    /// touched: removal decides only what it caused.
+    ///
+    /// # What does not change
+    ///
+    /// The ids of everything that remains. Storage is a `StableDiGraph`
+    /// precisely so indices survive removal, and ids are never reused, so an
+    /// edge id in a filtered graph names the same edge as in the full one.
+    ///
+    /// An id that is not in this graph is ignored: there is nothing to
+    /// remove.
+    pub fn remove_edges(&mut self, ids: &[EdgeId]) -> usize {
+        let mut touched = Vec::new();
+        for id in ids {
+            let Some(index) = self.edge_indices.remove(id) else {
+                continue;
+            };
+            if let Some(edge) = self.inner.remove_edge(index) {
+                touched.push(edge.source());
+                touched.push(edge.target());
+            }
+        }
+
+        touched.sort_unstable();
+        touched.dedup();
+        let mut removed = std::collections::HashSet::new();
+        for node in touched {
+            let Some(&index) = self.indices.get(&node) else {
+                continue;
+            };
+            let connected = self
+                .inner
+                .edges_directed(index, Direction::Outgoing)
+                .next()
+                .is_some()
+                || self
+                    .inner
+                    .edges_directed(index, Direction::Incoming)
+                    .next()
+                    .is_some();
+            if connected {
+                continue;
+            }
+            self.inner.remove_node(index);
+            self.indices.remove(&node);
+            removed.insert(node);
+        }
+        if !removed.is_empty() {
+            self.identities.retain(|_, id| !removed.contains(id));
+        }
+        removed.len()
     }
 
     /// How many nodes the graph holds.

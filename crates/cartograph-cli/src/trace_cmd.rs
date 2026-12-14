@@ -66,6 +66,24 @@ fn describe_stop(stop: Stop) -> &'static str {
     }
 }
 
+/// The sentence for a stop at `node`.
+///
+/// Under `--exclude-tests` a node in a test path has had every relationship it
+/// is the source of left out, so "no outgoing edge" would state as a fact
+/// about the code what is a choice of the reader's.
+fn describe_stop_at(stop: Stop, node: &JsonNode, excluded: bool) -> &'static str {
+    let in_test_path = node
+        .file
+        .as_deref()
+        .is_some_and(cartograph_pipeline::exclude_tests::is_test);
+    if stop == Stop::ChainEnd && excluded && in_test_path {
+        "chain ends here — this node is in a test path, and --exclude-tests left out \
+         every relationship it is the source of"
+    } else {
+        describe_stop(stop)
+    }
+}
+
 /// One hop, and everything reachable through it.
 #[derive(Debug, Serialize)]
 struct Step {
@@ -137,8 +155,11 @@ pub fn run(
     max_depth: usize,
     as_json: bool,
     strict: bool,
+    tests: crate::Tests,
 ) -> Result<(String, ExitCode), CliError> {
-    let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
+    // `--exclude-tests` filters the graph before the walk, so no step leaves
+    // from a test file.
+    let analysis = tests.analyse(path, pipeline::Options { quiet: as_json })?;
     let start = resolve_symbol(&analysis, symbol)?;
 
     let walk = trace::trace(&analysis.graph, start, max_depth);
@@ -164,7 +185,10 @@ pub fn run(
     let text = if as_json {
         render_json(&analysis, &result, complaint.as_ref())?
     } else {
-        with_skipped(render_text(&analysis, &result), &analysis)
+        with_skipped(
+            with_exclusion(render_text(&analysis, &result), &analysis),
+            &analysis,
+        )
     };
 
     Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
@@ -185,6 +209,7 @@ pub(crate) fn resolve_symbol(analysis: &Analysis, query: &str) -> Result<NodeId,
             query,
             &near,
             &analysis.repository.skipped_directories,
+            analysis.test_exclusion.is_some(),
         ),
         SymbolError::Ambiguous { matches } => CliError::new(
             ErrorCode::AmbiguousSymbol,
@@ -214,6 +239,7 @@ fn not_found(
     query: &str,
     near: &[NodeId],
     skipped: &[String],
+    tests_excluded: bool,
 ) -> CliError {
     // Sorted, de-duplicated and capped on the *rendered* description: two
     // nodes can describe identically, and the list a person reads is what must
@@ -245,7 +271,29 @@ fn not_found(
     if let Some(line) = discovery::describe_skipped(skipped) {
         let _ = write!(hint, ". Skipped: {line}");
     }
+    // Said as a possibility, not a finding: whether the symbol was one of the
+    // artefacts left out would take the unfiltered analysis to know.
+    if tests_excluded {
+        let _ = write!(
+            hint,
+            ". --exclude-tests left out every relationship whose source is in a test path, \
+             and every artefact left with none; run without it to include them"
+        );
+    }
     error.with_hint(hint)
+}
+
+/// Text output with what `--exclude-tests` left out stated at the end, when
+/// it was given, so no answer reads as covering the test code it omits.
+pub(crate) fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
+    if let Some(exclusion) = &analysis.test_exclusion {
+        let _ = writeln!(
+            text,
+            "\nTests excluded: {}.",
+            json::describe_exclusion(exclusion)
+        );
+    }
+    text
 }
 
 /// Text output with the directories discovery skipped named at the end, when
@@ -408,11 +456,11 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let envelope = Envelope {
-        schema_version: json::SCHEMA_VERSION,
+        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
         command: "trace",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::from_totals(&analysis.totals, analysis.elapsed),
+        summary: Summary::of(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
@@ -434,11 +482,16 @@ fn render_json(
 fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
     let mut out = String::with_capacity(1024);
 
+    let excluded = analysis.test_exclusion.is_some();
     let _ = writeln!(out, "{}", render_node(&result.from));
-    render_steps(&mut out, &result.steps, "");
+    render_steps(&mut out, &result.steps, "", excluded);
 
     if let Some(stop) = result.stop {
-        let _ = writeln!(out, "  ⊘ {}", describe_stop(stop));
+        let _ = writeln!(
+            out,
+            "  ⊘ {}",
+            describe_stop_at(stop, &result.from, excluded)
+        );
         render_refusals(&mut out, &result.refusals, "  ");
     }
 
@@ -470,10 +523,19 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             out,
             "This path does not reach a database table. Every hop shown is an"
         );
-        let _ = writeln!(
-            out,
-            "edge the resolver produced; a missing hop was refused, not hidden."
-        );
+        if excluded {
+            // The filter hides hops on purpose, so "not hidden" would be false.
+            let _ = writeln!(
+                out,
+                "edge the resolver produced; a missing hop was refused, or left out by"
+            );
+            let _ = writeln!(out, "--exclude-tests because its source is in a test path.");
+        } else {
+            let _ = writeln!(
+                out,
+                "edge the resolver produced; a missing hop was refused, not hidden."
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -502,7 +564,7 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 /// `pad` is the column the *node* on this level starts at; the edge that leads
 /// to it is drawn two columns further in, so the arrow always sits under the
 /// node it leaves.
-fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
+fn render_steps(out: &mut String, steps: &[Step], pad: &str, excluded: bool) {
     let branching = steps.len() > 1;
 
     for (index, step) in steps.iter().enumerate() {
@@ -534,12 +596,16 @@ fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
         if let Some(stop) = step.stop {
             // A chain that ends at a table has arrived, not stalled.
             if !(stop == Stop::ChainEnd && matches!(step.to.kind, NodeKind::Table)) {
-                let _ = writeln!(out, "{inner}  ⊘ {}", describe_stop(stop));
+                let _ = writeln!(
+                    out,
+                    "{inner}  ⊘ {}",
+                    describe_stop_at(stop, &step.to, excluded)
+                );
             }
             render_refusals(out, &step.refusals, &format!("{inner}  "));
         }
 
-        render_steps(out, &step.next, &inner);
+        render_steps(out, &step.next, &inner, excluded);
     }
 }
 

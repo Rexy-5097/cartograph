@@ -72,12 +72,14 @@ cartograph trace --path ../repo CheckoutButton
 cartograph trace 'app/api/orders.py:create_order'    # qualified
 cartograph trace CheckoutButton --max-depth 3
 cartograph trace CheckoutButton --json
+cartograph trace CheckoutButton --exclude-tests
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--path <PATH>` | `.` | Repository to analyse. |
 | `--max-depth <N>` | `10` | Hops to follow before stopping. |
+| `--exclude-tests` | off | Take no step from a test path. See [Leaving test code out](#leaving-test-code-out). |
 
 **Only symbols in the graph can be traced.** The graph holds the symbols that
 take part in a resolved relationship. A function the parser saw but the
@@ -110,11 +112,13 @@ best-supported route and one representative route per artefact.
 cartograph blast orders
 cartograph blast --path ../repo Order
 cartograph blast 'app/models.py:Order' --json
+cartograph blast 'app/models.py:Order' --exclude-tests
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--path <PATH>` | `.` | Repository to analyse. |
+| `--exclude-tests` | off | No test file as a dependent or a step on a dependent's route. See [Leaving test code out](#leaving-test-code-out). |
 
 A route's confidence is its **weakest step**, not the product of its steps
 ([ADR-0018](../adr/ADR-0018-blast-radius-confidence.md)). Naming, qualification
@@ -137,6 +141,7 @@ cartograph diff ../before . --markdown
 |---|---|
 | `--json` | The comparison as a JSON document. |
 | `--markdown` | The architecture review as Markdown, for a pull-request comment. This is what the pull-request review workflow posts. |
+| `--exclude-tests` | Leave test code out of both trees before comparing them, so a test added or deleted is not reported. Each tree's count of what was left out is in every form. See [Leaving test code out](#leaving-test-code-out). |
 
 It takes **two directories, not two revisions**. Cartograph has no Git
 dependency, so the caller decides how the trees came to exist, and `git worktree
@@ -170,6 +175,57 @@ Client calls are not matched against routes here.
 Every match decision with its candidates, confidence and evidence, including
 the refusals. This command's `--json` document is the input to the M07 benchmark
 and the M08 calibration dataset, so its payload shape is frozen.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--exclude-tests` | off | Leave out client calls observed in a test path, with their decisions, and every relationship whose source is in one. See [Leaving test code out](#leaving-test-code-out). |
+
+### Leaving test code out
+
+`match`, `blast`, `trace` and `diff` take `--exclude-tests`. Without it, every
+command reports everything it read, exactly as before (#164).
+
+**Test paths are recognised by name alone,** by the rule `path-test/1`, the
+same rule the Explorer's test filter uses. A path is a test path when a folder
+on it is named `test`, `tests`, `__tests__`, `e2e` or `testing`, or its file
+name is `test_*.py`, `*_test.py`, `*_tests.py`, `conftest.py`, or
+`*.test.*`/`*.spec.*` for `ts`, `tsx`, `js` and `jsx`. This is a naming
+convention, not a detector: **a test named otherwise is still counted.**
+Django's `tests.py` and a plain `test.py` do not match, nor do `fixtures/` or
+`cypress/` folders. In the other direction, everything under a production
+folder named `testing` or `e2e` is treated as test code.
+
+**What is left out:**
+
+- every relationship whose **source** is in a test path: an HTTP call made by
+  a test, an ORM access from a test, a call from a test into a client wrapper,
+  a model declared in a test file and its table;
+- every artefact left with no relationship by that, as the graph never holds a
+  symbol connected to nothing. Tracing or blasting such a symbol exits `5`,
+  and the hint says the flag may be why;
+- in `match`, the decision for each client call observed in a test path, and
+  each ORM access listed from one.
+
+Only the source decides. A route declared in a test path (rare) still receives
+the production calls that match it; only the relationships leaving it go, so a
+`trace` through it stops there and says the stop is the flag's. Declarations
+are counted as read: files, symbols, routes and ORM models are not filtered.
+Every other count describes what is shown.
+
+**What the output says.** The text forms add one line, `Tests excluded`,
+with the number of relationships and artefacts left out and the rule's name.
+`match --json` adds `totals.excluded_tests`; `trace`, `blast` and `diff` add
+`summary.excluded_tests`, and `diff` adds `result.excluded_tests` with both
+trees' counts. Each holds `rule`, `edges`, `http_call_edges`,
+`client_call_edges`, `orm_edges`, `nodes` and `client_calls`. A document
+carrying them declares schema `1.4`; one produced without the flag is
+unchanged and still declares `1.3`. See the
+[JSON contract](../architecture/json-schema.md#versioning).
+
+`diff --exclude-tests` filters both trees with the same rule, so the
+comparison is between like and like, and the review notes the filter before
+its counts. `--strict` is independent of the flag: it still keys on files
+that could not be read, and the exclusion is reported in the same document.
 
 ### `cartograph version`
 
@@ -341,7 +397,13 @@ alone do not count.
 
 Strict mode applies to summary, parse, normalize, match, trace, blast and
 both diff inputs. An otherwise successful partial result is still emitted,
-with a partial-analysis error and exit code 7.
+with a partial-analysis error and exit code 7. It composes with
+`--exclude-tests`, which changes what is reported, never the exit code.
+
+client_test_path and totals.test_path_http_edges come from an older audit
+heuristic, not from `path-test/1`: it also matches `tests.py` and not
+`e2e/` or `testing/`. With `--exclude-tests`, an edge from a path only the
+heuristic names is kept and still counted in test_path_http_edges.
 
 ### What strict mode actually keys on
 

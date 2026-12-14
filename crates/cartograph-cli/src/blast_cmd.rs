@@ -94,8 +94,11 @@ pub fn run(
     symbol: &str,
     as_json: bool,
     strict: bool,
+    tests: crate::Tests,
 ) -> Result<(String, ExitCode), CliError> {
-    let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
+    // `--exclude-tests` filters the graph before the query, so a test file is
+    // neither a dependent nor a step on a dependent's route.
+    let analysis = tests.analyse(path, pipeline::Options { quiet: as_json })?;
     let target = trace_cmd::resolve_symbol(&analysis, symbol)?;
 
     // The one call that matters. Everything below is presentation.
@@ -105,7 +108,10 @@ pub fn run(
     let text = if as_json {
         render_json(&analysis, target, &radius, complaint.as_ref())?
     } else {
-        trace_cmd::with_skipped(render_text(&analysis, symbol, target, &radius), &analysis)
+        trace_cmd::with_skipped(
+            trace_cmd::with_exclusion(render_text(&analysis, symbol, target, &radius), &analysis),
+            &analysis,
+        )
     };
 
     // An empty radius is a successful query. See the module documentation.
@@ -140,11 +146,11 @@ fn render_json(
 ) -> Result<String, CliError> {
     let result = payload(analysis, target, radius);
     let envelope = Envelope {
-        schema_version: json::SCHEMA_VERSION,
+        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
         command: "blast",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::from_totals(&analysis.totals, analysis.elapsed),
+        summary: Summary::of(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
