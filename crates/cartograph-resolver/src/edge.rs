@@ -43,11 +43,14 @@ use crate::matching::{Candidate, MatchReason, MatchResult, MethodCompatibility};
 ///
 /// # Node choices
 ///
-/// - **Source**: a [`NodeKind::File`] for the client file. Cartograph does not
-///   yet resolve the enclosing function of a call site, so naming one would be
-///   a guess. The precise call site is not lost: it is the edge's own
-///   `location`, which is exactly how the specification writes a client
-///   endpoint (`CheckoutButton.tsx:34`).
+/// - **Source**: the function the call sits inside, as a
+///   [`NodeKind::Function`] located in the client file, when the extractor
+///   recorded the call's enclosing scope. A generated client wraps each
+///   request in a function that components call, and naming it keeps that
+///   wrapper on the path. A call at module scope has no enclosing function;
+///   its source is a [`NodeKind::File`] for the client file. Either way the
+///   precise call site is the edge's own `location`, which is exactly how the
+///   specification writes a client endpoint (`CheckoutButton.tsx:34`).
 /// - **Target**: a [`NodeKind::Function`] named after the route's handler when
 ///   M02 extracted one — the handler is the decorated function, read
 ///   syntactically, not inferred. When no handler is available the target is a
