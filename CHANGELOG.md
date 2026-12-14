@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the architecture review runs on pull requests again
+
+Every run of the review workflow had failed at startup since 2026-12-03, so no
+pull request got a review comment: GitHub now blocks `pull_request_target` on
+public repositories unless the owner adds an Actions policy (#160). The review
+now runs on `workflow_run`, after a new `architecture review request` workflow
+(`pull_request`, no permissions) completes. That keeps the trust the review had:
+the workflow comes from the default branch, the engine is built from the pull
+request's base commit, and the head is fetched as an archive and only read. The
+pull request is looked up by its head and accepted only when exactly one open
+pull request has exactly the requested commit, so a request cannot aim the
+review at another pull request. The change takes effect once it is on `main`.
+
 ### Fixed — a URL helper given a primary key now reaches the detail route
 
 A request built as `apiUrl(ApiEndpoints.part_list, pk)` was refused, because
