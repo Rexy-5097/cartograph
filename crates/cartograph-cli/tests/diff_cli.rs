@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cartograph_pipeline::discovery::SKIP_RULE;
 use serde_json::Value;
 
 fn cartograph() -> Command {
@@ -129,7 +130,7 @@ fn an_empty_diff_reports_empty_arrays_rather_than_omitting_them() {
     let result = &document["result"];
 
     assert_eq!(document["command"], "diff");
-    assert_eq!(document["schema_version"], "1.2");
+    assert_eq!(document["schema_version"], "1.3");
     assert_eq!(result["added"].as_array().expect("added").len(), 0);
     assert_eq!(result["removed"].as_array().expect("removed").len(), 0);
     assert_eq!(result["changed"].as_array().expect("changed").len(), 0);
@@ -182,6 +183,235 @@ def list_orders():
         let confidence = facts["confidence"].as_f64().expect("confidence");
         assert!((0.0..=1.0).contains(&confidence));
     }
+}
+
+/// Issue #123. Discovery decides by what a build-named directory holds, so
+/// the same directory can be skipped in one tree and read in the other: here
+/// the later tree turns `shop/build/` into a package. Every relationship
+/// below it then appears as added although its code did not change, and the
+/// document must say why. The before tree's list is not in the envelope's
+/// `repository` (that is the after tree's), so it travels in the result.
+#[test]
+fn a_directory_read_in_one_tree_only_is_reported_and_warned_about() {
+    let pair = Pair::new("skipped");
+    let build = "from flask import Flask
+from django.db import models
+
+class Build(models.Model):
+    class Meta:
+        db_table = 'builds'
+
+app = Flask(__name__)
+
+@app.route('/api/builds')
+def list_builds():
+    return Build.objects.all()
+";
+    for side in ["before", "after"] {
+        pair.write(side, "api/models.py", MODELS);
+        pair.write(side, "api/routes.py", &routes("", "list_orders"));
+        pair.write(side, "shop/build/views.py", build);
+    }
+    pair.write("after", "shop/build/__init__.py", "");
+
+    let document = pair.json();
+    let result = &document["result"];
+    assert_eq!(
+        result["skipped"]["before"],
+        serde_json::json!(["shop/build"])
+    );
+    assert_eq!(result["skipped"]["after"], serde_json::json!([]));
+    assert_eq!(
+        document["repository"]["skipped_directories"],
+        serde_json::json!([])
+    );
+    let added = result["added"].as_array().expect("added");
+    assert!(
+        added
+            .iter()
+            .any(|e| e["facts"]["file"] == "shop/build/views.py"),
+        "the directory read only after must add its relationships: {}",
+        serde_json::to_string_pretty(result).expect("json")
+    );
+
+    let (text, _, code) = pair.run(&[]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains(&format!(
+            "Before: 1 directory named build, dist, coverage or target not analysed: \
+             shop/build; {SKIP_RULE}."
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Warning: discovery read a directory in one tree only, so relationships below \
+             it may be reported as added or removed although the code did not change: \
+             shop/build (read only in the after tree)."
+        ),
+        "{text}"
+    );
+
+    // Markdown puts every path in a code span: a directory name is not prose.
+    let (markdown, _, _) = pair.run(&["--markdown"]);
+    assert!(
+        markdown.contains(
+            "> **Warning:** discovery read a directory in one tree only, so relationships \
+             below it may be reported as added or removed although the code did not \
+             change: `shop/build` (read only in the after tree)."
+        ),
+        "{markdown}"
+    );
+    // The rule's file names too: a bare `__init__.py` renders as bold "init.py".
+    assert!(
+        markdown.contains(
+            "> Before: 1 directory named build, dist, coverage or target not analysed: \
+             `shop/build`; such a directory is read only when `__init__.py`, or a \
+             TypeScript file that is not a declaration and has no compiled JavaScript of the \
+             same name beside it, sits directly inside it, and no pip `*.dist-info` \
+             directory does.\n"
+        ),
+        "{markdown}"
+    );
+}
+
+/// The mirror case: the earlier tree read the directory and the later one
+/// skips it, so its relationships look removed.
+#[test]
+fn a_directory_read_only_before_is_labelled_so() {
+    let pair = identical("skipped-before");
+    for side in ["before", "after"] {
+        pair.write(side, "shop/build/views.py", &routes("", "list_builds"));
+    }
+    pair.write("before", "shop/build/__init__.py", "");
+
+    let document = pair.json();
+    assert_eq!(
+        document["result"]["skipped"],
+        serde_json::json!({ "before": [], "after": ["shop/build"] })
+    );
+    let (text, _, _) = pair.run(&[]);
+    assert!(
+        text.contains(
+            "Warning: discovery read a directory in one tree only, so relationships below \
+             it may be reported as added or removed although the code did not change: \
+             shop/build (read only in the before tree)."
+        ),
+        "{text}"
+    );
+}
+
+/// The common case the warning must stay quiet for: a fresh worktree compared
+/// with a checkout that also holds untracked build output, on either side. The
+/// other tree has no such directory at all, so nothing below it was read in
+/// either tree, and nothing can look added or removed because of it.
+#[test]
+fn build_output_present_in_one_tree_only_is_noted_without_a_warning() {
+    for (side, label, fresh) in [("after", "After", "before"), ("before", "Before", "after")] {
+        let pair = identical(&format!("output-only-{side}"));
+        pair.write(side, "dist/index.js", "export {};\n");
+        pair.write(side, "coverage/lcov.info", "TN:\n");
+        pair.write(side, "target/release/app.d", "app: src/main.rs\n");
+
+        let document = pair.json();
+        assert_eq!(
+            document["result"]["skipped"][side],
+            serde_json::json!(["coverage", "dist", "target"]),
+            "{side}"
+        );
+        assert_eq!(
+            document["result"]["skipped"][fresh],
+            serde_json::json!([]),
+            "{side}"
+        );
+        let (text, _, _) = pair.run(&[]);
+        assert!(
+            text.contains(&format!(
+                "{label}: 3 directories named build, dist, coverage or target not analysed: \
+                 coverage, dist, target; "
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("Warning:"), "{side}: {text}");
+        let (markdown, _, _) = pair.run(&["--markdown"]);
+        assert!(!markdown.contains("**Warning:**"), "{side}: {markdown}");
+    }
+}
+
+/// A directory one tree skipped that sits under a directory the other tree
+/// skipped was read in neither: each tree's line names what it skipped, and
+/// only the outer one is labelled in the warning.
+#[test]
+fn a_directory_under_one_the_other_tree_skipped_gets_no_label() {
+    let pair = identical("nested-skip");
+    for side in ["before", "after"] {
+        pair.write(side, "pkg/build/views.py", &routes("", "list_builds"));
+        pair.write(side, "pkg/build/lib/dist/index.js", "export {};\n");
+    }
+    pair.write("after", "pkg/build/__init__.py", "");
+
+    let document = pair.json();
+    assert_eq!(
+        document["result"]["skipped"],
+        serde_json::json!({ "before": ["pkg/build"], "after": ["pkg/build/lib/dist"] })
+    );
+    let (text, _, _) = pair.run(&[]);
+    assert!(
+        text.contains(
+            "in one tree only, so relationships below it may be reported as added or \
+             removed although the code did not change: pkg/build (read only in the after \
+             tree)."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("(read only in the before tree)"), "{text}");
+}
+
+/// Six directories read in one tree only: the warning names five, counts the
+/// sixth, and its wording is plural.
+#[test]
+fn the_warning_names_five_directories_and_counts_the_rest() {
+    let pair = identical("six-skipped");
+    for i in 1..=6 {
+        for side in ["before", "after"] {
+            pair.write(side, &format!("a{i}/build/views.py"), "x = 1\n");
+        }
+        pair.write("before", &format!("a{i}/build/__init__.py"), "");
+    }
+    let (text, _, _) = pair.run(&[]);
+    assert!(
+        text.contains(
+            "Warning: discovery read directories in one tree only, so relationships below \
+             them may be reported as added or removed although the code did not change: \
+             a1/build (read only in the before tree), a2/build (read only in the before \
+             tree), a3/build (read only in the before tree), a4/build (read only in the \
+             before tree), a5/build (read only in the before tree), and 1 more."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("After: 6 directories named build, dist, coverage or target"),
+        "{text}"
+    );
+}
+
+/// Two trees that skip the same directory are told so, without a warning:
+/// nothing below it was read on either side, so it changed nothing.
+#[test]
+fn a_directory_skipped_in_both_trees_is_noted_without_a_warning() {
+    let pair = identical("skipped-both");
+    for side in ["before", "after"] {
+        pair.write(side, "web/dist/index.js", "export {};\n");
+    }
+    let document = pair.json();
+    assert_eq!(
+        document["result"]["skipped"],
+        serde_json::json!({ "before": ["web/dist"], "after": ["web/dist"] })
+    );
+    let (text, _, _) = pair.run(&[]);
+    assert!(text.contains("Before: 1 directory named build"), "{text}");
+    assert!(text.contains("After: 1 directory named build"), "{text}");
+    assert!(!text.contains("Warning:"), "{text}");
 }
 
 /// The identity property, through the binary: a handler that merely moved
@@ -340,9 +570,7 @@ fn a_json_mode_error_is_still_valid_json() {
 #[test]
 #[ignore = "needs CARTOGRAPH_DIFF_REPO; the pinned corpora are not vendored"]
 fn a_real_repository_diffs_against_an_edited_copy_of_itself() {
-    let Ok(source) = std::env::var("CARTOGRAPH_DIFF_REPO") else {
-        return;
-    };
+    let source = cartograph_testkit::required_env("CARTOGRAPH_DIFF_REPO");
     let source = PathBuf::from(source);
 
     let pair = Pair::new("real");
@@ -390,4 +618,92 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn audit_http_contract_changes_even_if_both_functions_keep_their_names() {
+    let pair = Pair::new("rename-contract");
+    for (method, path, changed) in [
+        ("get", "orders", false),
+        ("get", "purchases", true),
+        ("post", "orders", true),
+    ] {
+        for (side, verb, url, pad) in [
+            ("before", "get", "orders", ""),
+            ("after", method, path, "\n\n"),
+        ] {
+            pair.write(side,"app.py",&format!("{pad}from fastapi import FastAPI\napp = FastAPI()\n@app.{verb}('/{url}')\ndef orders(): return []\n"));
+            pair.write(side,"client.ts",&format!("{pad}import axios from 'axios';\nfunction load() {{ return axios.{verb}('/{url}'); }}\n"));
+        }
+        let result = &pair.json()["result"];
+        if changed {
+            assert_eq!(
+                result["changed"][0]["fields"],
+                serde_json::json!(["http-contract"])
+            );
+            assert_eq!(result["unchanged"], 0);
+        } else {
+            assert_eq!(result["unchanged"], 1);
+        }
+    }
+}
+
+#[test]
+fn audit_trace_python_helper_requires_a_unique_unshadowed_local_return() {
+    let pair = Pair::new("python-return-trace");
+    pair.write("before", "models.py", MODELS);
+    pair.write(
+        "before",
+        "web.ts",
+        "function load(){return fetch('/orders');}",
+    );
+    for (param, extra, expected) in [
+        ("", "", true),
+        ("helper", "", false),
+        ("", "def helper(): return 1", false),
+        ("", "helper = other", false),
+        ("", "from other import helper", false),
+    ] {
+        pair.write("before","api.py",&format!("from fastapi import FastAPI\nfrom models import Order\napp=FastAPI()\ndef helper(): return Order()\n@app.get('/orders')\ndef orders({param}): return helper()\n{extra}\n"));
+        let out = cartograph()
+            .args(["trace", "load", "--path"])
+            .arg(pair.before())
+            .arg("--json")
+            .output()
+            .expect("run");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(report["result"]["reaches_table"], expected, "{report}");
+    }
+}
+
+#[test]
+fn audit_fastapi_settings_defaults_remain_candidates_never_edges() {
+    let pair = Pair::new("settings-default");
+    pair.write(
+        "before",
+        "config.py",
+        "class Settings(BaseSettings):\n    ROOT: str = '/api/v1'\nsettings = Settings()\n",
+    );
+    pair.write("before","api.py","from fastapi import FastAPI\nfrom config import settings\napp=FastAPI()\nrouter=APIRouter(prefix='/items')\n@router.get('/')\ndef items(): pass\napp.include_router(router,prefix=settings.ROOT)\n");
+    pair.write("before", "web.ts", "client.get('/api/v1/items/');");
+    let out = cartograph()
+        .arg("match")
+        .arg(pair.before())
+        .arg("--json")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["totals"]["edges"], 0);
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["mount_prefix_unresolved"],
+        true
+    );
+    assert_eq!(
+        report["matches"][0]["unsupported_reason"], "RoutePrefixUnknown",
+        "{report}"
+    );
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["route"],
+        "GET /api/v1/items/"
+    );
 }

@@ -302,10 +302,167 @@ pub fn with_resolved_url(
     resolved: &ResolvedUrl,
 ) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: call.request_context.clone(),
         callee: call.callee.clone(),
         method_hint: call.method_hint,
         url: resolved.observation.clone(),
         enclosing: call.enclosing.clone(),
         span: call.span,
     }
+}
+
+/// Resolve a guarded URL builder only when the string enum, the wrapper
+/// and its constant prefix function are all uniquely declared.
+///
+/// A call that supplies a second argument resolves only through a helper
+/// with the detail branch (`UrlFact::PrefixIfRelative::detail`), and the
+/// argument is taken as present: JavaScript takes that branch only when it is
+/// truthy, which no static reading can know (#125). The result is the detail
+/// path with the argument as an unknown position, so it is never an exact
+/// match, and the derivation says what was assumed.
+#[must_use]
+pub fn resolve_enum_url(
+    call: &HttpCallObservation,
+    file: &FileAnalysis,
+    modules: &crate::ModuleIndex<'_>,
+) -> Option<ResolvedUrl> {
+    use cartograph_parser::model::{SymbolKind, UrlFact};
+    let (helper, enumeration, key, second) = file.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::EnumArgument {
+            span,
+            helper,
+            enumeration,
+            key,
+            second,
+        } if *span == call.span => Some((helper, enumeration, key, second)),
+        _ => None,
+    })?;
+    let (helpers, builder) = unique_declaration(file, modules, helper, SymbolKind::Function)?;
+    let (enums, enum_name) = unique_declaration(file, modules, enumeration, SymbolKind::Enum)?;
+    let mut values = enums.url_facts.iter().filter_map(|fact| match fact {
+        UrlFact::EnumString {
+            name,
+            key: k,
+            value,
+        } if name == &enum_name && key == k => Some(value),
+        _ => None,
+    });
+    let suffix = values.next()?;
+    if values.next().is_some()
+        || suffix.contains(['\\', '?', '#'])
+        || suffix.starts_with("//")
+        || suffix.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let (prefix_fn, detail) = helpers.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::PrefixIfRelative {
+            name,
+            prefix_function,
+            detail,
+        } if name == &builder => Some((prefix_function, *detail)),
+        _ => None,
+    })?;
+    if second.is_some() && !detail {
+        return None;
+    }
+    let (prefixes, prefix_name) =
+        unique_declaration(helpers, modules, prefix_fn, SymbolKind::Function)?;
+    let prefix = prefixes.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::LiteralReturn { name, path } if name == &prefix_name => Some(path),
+        _ => None,
+    })?;
+    let path = if suffix.starts_with('/') {
+        suffix.clone()
+    } else {
+        format!("{prefix}{suffix}")
+    };
+    let mut derivation = vec![format!(
+        "{builder} in {} applied to {enum_name}.{key} in {}",
+        helpers.path, enums.path
+    )];
+    let value = match second {
+        None if !suffix.contains(':') => SymbolicValue::Literal { value: path },
+        None => return None,
+        Some(argument) => {
+            derivation.push(format!(
+                "`{argument}` taken as supplied, so the detail branch applies"
+            ));
+            SymbolicValue::Concat {
+                parts: detail_parts(&path, argument)?,
+            }
+        }
+    };
+    Some(ResolvedUrl {
+        observation: to_observation(&value, call.span),
+        value,
+        derivation,
+    })
+}
+
+/// The path the detail branch builds: the argument replaces an `:id`
+/// segment, or is appended as a final segment.
+///
+/// Refused when the result is not one whole segment for the argument: an
+/// `:id` inside a longer segment (`replace` would splice into it), any other
+/// placeholder (the call does not fill it), or a path with no trailing slash
+/// (the argument would be glued onto the last segment).
+fn detail_parts(path: &str, argument: &str) -> Option<Vec<SymbolicValue>> {
+    let unknown = SymbolicValue::Unknown {
+        name: argument.to_owned(),
+    };
+    let literal = |value: &str| SymbolicValue::Literal {
+        value: value.to_owned(),
+    };
+    if path.contains(':') {
+        let segments: Vec<&str> = path.split('/').collect();
+        let at = segments.iter().position(|s| *s == ":id")?;
+        if path.matches(':').count() != 1 {
+            return None;
+        }
+        let before = segments[..at].join("/") + "/";
+        let after = if at + 1 == segments.len() {
+            String::new()
+        } else {
+            "/".to_owned() + &segments[at + 1..].join("/")
+        };
+        let mut parts = vec![literal(&before), unknown];
+        if !after.is_empty() {
+            parts.push(literal(&after));
+        }
+        return Some(parts);
+    }
+    path.ends_with('/')
+        .then(|| vec![literal(path), unknown, literal("/")])
+}
+
+fn unique_declaration<'a>(
+    file: &'a FileAnalysis,
+    modules: &crate::ModuleIndex<'a>,
+    binding: &str,
+    kind: cartograph_parser::model::SymbolKind,
+) -> Option<(&'a FileAnalysis, String)> {
+    use crate::Resolution;
+    use cartograph_parser::model::{ExportStatus, ParseStatus};
+    if file.status != ParseStatus::Complete {
+        return None;
+    }
+    let (owner, name) = match modules.resolve_typescript(file, binding) {
+        Resolution::Declared {
+            file: path, name, ..
+        } => (modules.file(&path)?, name),
+        Resolution::Local { .. } => (file, binding.to_owned()),
+        _ => return None,
+    };
+    let mut declarations = owner.symbols.iter().filter(|s| s.name == name);
+    let decl = declarations.next()?;
+    if owner.status != ParseStatus::Complete
+        || decl.kind != kind
+        || decl.enclosing.is_some()
+        || declarations.next().is_some()
+        || (owner.path != file.path && decl.export != ExportStatus::Exported)
+    {
+        return None;
+    }
+    Some((owner, name))
 }

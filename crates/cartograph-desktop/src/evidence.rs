@@ -32,6 +32,8 @@
 
 use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind};
 use cartograph_graph::ArchitectureGraph;
+use cartograph_graph::layout::overview::OverviewLayout;
+use cartograph_pipeline::overview::OverviewIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesktopError, DesktopErrorKind};
@@ -116,7 +118,8 @@ pub struct EvidenceRecord {
     /// with the data instead of relying on whoever writes the next client.
     pub confidence: f32,
     /// Always `false` today. Carried so the frontend states the caveat from
-    /// the data rather than hard-coding an assumption that may change.
+    /// the data rather than hard-coding an assumption that may change. Read
+    /// from [`cartograph_core::confidence::CALIBRATED`], the one source (D8).
     pub calibrated: bool,
     /// Which analysis produced the edge.
     pub provenance: cartograph_core::Provenance,
@@ -135,18 +138,62 @@ pub struct EvidenceRecord {
 /// An analysed repository, retained so its evidence can be queried.
 ///
 /// Holds the graph because the evidence lives on it. This is the only state
-/// the desktop keeps between commands.
+/// the desktop keeps between commands, plus, when the analysis was asked for
+/// it, the Architecture Overview's index.
 #[derive(Debug)]
 pub struct AnalysisSession {
     id: AnalysisId,
     graph: ArchitectureGraph,
+    /// The overview's group tree and memberships (**experimental**,
+    /// ADR-0025 proposed, R-3). Built while the full analysis was alive and
+    /// kept instead of it; `None` unless the analysis opted in.
+    overview: Option<OverviewIndex>,
+    /// The overview's geometry (**experimental**, R-5): computed from the
+    /// graph and the index on first use, then kept, so it is computed once
+    /// per analysis and no cut can move it (I6).
+    pub(crate) overview_layout: std::sync::OnceLock<OverviewLayout>,
+    /// The start set's relationship decision (**experimental**, R-6): its
+    /// entry count depends only on the analysis, never on the test filter,
+    /// so it is recorded after the first start-set aggregation and later
+    /// start-set requests are answered from it. A dense start set is
+    /// therefore aggregated at most once per analysis.
+    pub(crate) start_set: std::sync::OnceLock<crate::overview::StartSetRecord>,
+    /// How many overview aggregations this session has run. Observability
+    /// only: it lets a test prove that a refusal ran no aggregation.
+    pub(crate) aggregations: std::sync::atomic::AtomicUsize,
 }
 
 impl AnalysisSession {
-    /// Retains a graph under an id.
+    /// Retains a graph under an id, with no overview.
     #[must_use]
     pub const fn new(id: AnalysisId, graph: ArchitectureGraph) -> Self {
-        Self { id, graph }
+        Self {
+            id,
+            graph,
+            overview: None,
+            overview_layout: std::sync::OnceLock::new(),
+            start_set: std::sync::OnceLock::new(),
+            aggregations: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Retains the overview index beside the graph (**experimental**,
+    /// ADR-0025 proposed, R-3). It must come from the same analysis as the
+    /// graph: its node memberships are keyed by this graph's `NodeId`s.
+    #[must_use]
+    pub fn with_overview(mut self, overview: OverviewIndex) -> Self {
+        self.overview = Some(overview);
+        // Geometry and the start-set decision belong to one tree: never keep
+        // either past a new one.
+        self.overview_layout = std::sync::OnceLock::new();
+        self.start_set = std::sync::OnceLock::new();
+        self
+    }
+
+    /// The overview index, when the analysis built one.
+    #[must_use]
+    pub const fn overview(&self) -> Option<&OverviewIndex> {
+        self.overview.as_ref()
     }
 
     /// Which analysis this is.
@@ -197,7 +244,11 @@ impl AnalysisSession {
 }
 
 /// Reads an edge into a record, resolving its endpoints.
-fn record(
+///
+/// The one construction of an [`EvidenceRecord`]: the single-edge lookup and
+/// the overview's member pages both call it, so a member row and
+/// [`AnalysisSession::evidence`] cannot disagree.
+pub(crate) fn record(
     analysis: AnalysisId,
     graph: &ArchitectureGraph,
     edge: &Edge,
@@ -213,9 +264,10 @@ fn record(
         source,
         target,
         confidence: edge.confidence().get(),
-        // Nothing in Cartograph is calibrated yet; M08 measured that and it has
-        // not changed. Stated as data so the interface cannot forget it.
-        calibrated: false,
+        // The one calibration status (D8): `false` until a published
+        // calibration changes it. Stated as data so the interface cannot
+        // forget it.
+        calibrated: cartograph_core::confidence::CALIBRATED,
         provenance: edge.provenance(),
         deterministic: edge.is_deterministic(),
         evidence: edge.evidence().as_str().to_owned(),

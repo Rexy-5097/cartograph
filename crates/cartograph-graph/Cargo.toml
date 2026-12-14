@@ -28,5 +28,13 @@ harness = false
 name = "layout"
 harness = false
 
+[[bench]]
+name = "overview_layout"
+harness = false
+
+[[bench]]
+name = "edge_lookup"
+harness = false
+
 [lints]
 workspace = true

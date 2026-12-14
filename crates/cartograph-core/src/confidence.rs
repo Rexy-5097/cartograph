@@ -4,18 +4,38 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+/// Whether Cartograph's confidence values are calibrated probabilities.
+///
+/// **`false`.** Every [`Confidence`] is an uncalibrated prior selected by
+/// evidence class (see the type's documentation). M08 measured the priors
+/// against a labelled benchmark (ECE 0.18) and they have not been refitted
+/// since, so no surface may present a confidence as a likelihood.
+///
+/// This is the **one authoritative calibration status** (ADR-0025 decision
+/// D8). Every surface that reports calibration reads this value: the desktop
+/// evidence record, the desktop and CLI blast radius, and the Architecture
+/// Overview's evidence rows. No downstream crate defines its own flag, so the
+/// day calibration lands, one change here updates every surface at once and
+/// none is left claiming otherwise.
+///
+/// Changing it is a product decision, not a refactor: it must follow a
+/// published calibration, and every serialised `calibrated` field changes
+/// with it.
+pub const CALIBRATED: bool = false;
+
 /// A probability, in `[0.0, 1.0]`, that an edge is correct.
 ///
 /// # Calibration status
 ///
 /// The associated constants below are the **starting priors** from the frozen
-/// specification. They are not calibrated. An edge marked `0.8` is not yet
-/// known to be correct 80% of the time — establishing that is the entire point
-/// of milestone M08, which fits these values against a labelled benchmark and
-/// publishes a reliability diagram and expected calibration error.
+/// specification. They are not calibrated. An edge marked `0.8` is not known
+/// to be correct 80% of the time. M08 measured these values against a labelled
+/// benchmark (expected calibration error 0.18, under-confident wherever it
+/// could be measured) and changed none of them, so they remain priors selected
+/// by evidence class.
 ///
-/// Until M08 lands, no accuracy claim may be made on the basis of these
-/// numbers. See `docs/benchmarks/README.md`.
+/// No accuracy claim may be made on the basis of these numbers. See
+/// `docs/benchmarks/README.md`.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct Confidence(f32);
@@ -33,10 +53,12 @@ impl Confidence {
     pub const CONSTANT_PROPAGATION: Self = Self(0.80);
     /// A template literal only partially evaluated; some segments unknown. `0.65`.
     pub const PARTIAL_TEMPLATE_MATCH: Self = Self(0.65);
-    /// Proposed by the calibrated statistical model. `0.45`.
+    /// The prior for [`crate::Provenance::ModelInference`], which no analysis
+    /// produces. `0.45`.
     ///
-    /// "Model" here means the logistic-regression edge classifier fitted at
-    /// M08 — never a language model. See [`crate::edge::Edge`] and RULE 007.
+    /// "Model" here means a statistical edge classifier, never a language
+    /// model, and none was fitted at M08. See [`crate::edge::Edge`] and
+    /// RULE 007.
     pub const MODEL_INFERENCE: Self = Self(0.45);
 
     /// Constructs a confidence, rejecting values outside `[0.0, 1.0]` and
@@ -154,6 +176,13 @@ mod tests {
         // A hand-edited or corrupted graph file must not load an impossible
         // probability into memory.
         assert!(serde_json::from_str::<Confidence>("1.5").is_err());
+    }
+
+    #[test]
+    fn confidence_is_not_calibrated() {
+        // D8: the one calibration status. It stays `false` until a published
+        // calibration says otherwise; flipping it changes every surface.
+        const { assert!(!CALIBRATED) };
     }
 
     #[test]

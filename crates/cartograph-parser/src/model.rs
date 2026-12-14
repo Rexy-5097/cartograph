@@ -142,11 +142,67 @@ pub struct FileAnalysis {
     /// Module aliases this file declares, when it is a build configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub module_aliases: Vec<ModuleAlias>,
+    /// String enum and URL wrapper syntax that can be resolved across modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_facts: Vec<UrlFact>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// An `import` statement.
+/// Restricted URL expressions. No JS is executed to collect these.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UrlFact {
+    /// A literal enum member.
+    EnumString {
+        /// Declaration name.
+        name: String,
+        /// Enum member name.
+        key: String,
+        /// Literal member value.
+        value: String,
+    },
+    /// A function whose only statement returns a literal path.
+    LiteralReturn {
+        /// Declaration name.
+        name: String,
+        /// Literal prefix.
+        path: String,
+    },
+    /// A function applying a prefix to a relative first argument.
+    PrefixIfRelative {
+        /// Declaration name.
+        name: String,
+        /// Function called for the prefix.
+        prefix_function: String,
+        /// Whether the second parameter has the detail branch: when it is
+        /// truthy, an `:id` segment of the path is replaced by it, and
+        /// otherwise it is appended as a final segment (`{pk}/`). Without
+        /// this branch, a call that supplies a second argument is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        detail: bool,
+    },
+    /// A request whose URL is a helper applied to an enum member, and at
+    /// most a second argument.
+    EnumArgument {
+        /// Location of the HTTP call.
+        span: Span,
+        /// Local name of the URL helper.
+        helper: String,
+        /// Local name of the enum.
+        enumeration: String,
+        /// Enum member name.
+        key: String,
+        /// The second argument's source text, when one is supplied. A literal
+        /// that is falsy in JavaScript (`undefined`, `null`, `false`, `0`, an
+        /// empty string) is recorded as no argument, since a helper branch
+        /// that tests it is not taken.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second: Option<String>,
+    },
+}
+
+/// An import statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Import {
     /// The module specifier as written: `"./api"`, `"react"`.
@@ -311,6 +367,9 @@ impl std::fmt::Display for Callee {
 /// worse than an absent one (RULE 009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallSite {
+    /// Top-level Python function returning this unshadowed local call directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_return_from: Option<String>,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.
@@ -319,6 +378,16 @@ pub struct CallSite {
     pub argument_count: u32,
     /// Where the call is.
     pub span: Span,
+    /// The named scope the call sits in, by the rule
+    /// [`HttpCallObservation::enclosing`] uses: a function, a method, or a
+    /// module-level `const` bound to a function, and the class for a call in a
+    /// class body, such as a field initialiser. `None` at module scope and
+    /// inside an anonymous function, including where a variable holds the
+    /// call's result: `const user = await createUser()` is not a function
+    /// that calls `createUser`. A class is a scope but makes no call, so this
+    /// is not by itself the call's caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing: Option<String>,
 }
 
 /// One piece of a template literal, in source order.
@@ -463,6 +532,18 @@ pub enum UrlObservation {
     },
 }
 
+/// Request options evidenced separately from an explicit method or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestContext {
+    /// A string fetch with no method option and no local fetch binding.
+    FetchWithoutMethod,
+    /// A module-level axios.create binding with a literal local base path.
+    AxiosBase(String),
+    /// A configured client whose base cannot be determined safely.
+    AxiosBaseUnresolved,
+}
+
 /// A syntactically HTTP-looking call site.
 ///
 /// **This is an observation, not a claim.** It asserts only that the file
@@ -476,6 +557,9 @@ pub enum UrlObservation {
 /// later against real routes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpCallObservation {
+    /// Optional constraints from the syntax surrounding this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<RequestContext>,
     /// The callee as written, e.g. `fetch` or `axios.get`.
     pub callee: String,
     /// Method suggested by the callee name or a literal `method:` property.
@@ -640,6 +724,9 @@ pub enum IncludedUrlConf {
 /// One router being mounted inside another: `parent.include_router(child)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
+    /// The binding and field in a simple prefix reference like settings.BASE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_attribute: Option<(String, String)>,
     /// The router being mounted into.
     pub parent: String,
     /// The router being mounted.

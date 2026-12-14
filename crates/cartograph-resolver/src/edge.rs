@@ -43,11 +43,14 @@ use crate::matching::{Candidate, MatchReason, MatchResult, MethodCompatibility};
 ///
 /// # Node choices
 ///
-/// - **Source**: a [`NodeKind::File`] for the client file. Cartograph does not
-///   yet resolve the enclosing function of a call site, so naming one would be
-///   a guess. The precise call site is not lost: it is the edge's own
-///   `location`, which is exactly how the specification writes a client
-///   endpoint (`CheckoutButton.tsx:34`).
+/// - **Source**: the function the call sits inside, as a
+///   [`NodeKind::Function`] located in the client file, when the extractor
+///   recorded the call's enclosing scope. A generated client wraps each
+///   request in a function that components call, and naming it keeps that
+///   wrapper on the path. A call at module scope has no enclosing function;
+///   its source is a [`NodeKind::File`] for the client file. Either way the
+///   precise call site is the edge's own `location`, which is exactly how the
+///   specification writes a client endpoint (`CheckoutButton.tsx:34`).
 /// - **Target**: a [`NodeKind::Function`] named after the route's handler when
 ///   M02 extracted one — the handler is the decorated function, read
 ///   syntactically, not inferred. When no handler is available the target is a
@@ -108,21 +111,25 @@ pub fn add_edge_for_match_with(
     let source = client_node(graph, result)?;
     let target = backend_node(graph, candidate, declaration, refused)?;
 
-    let id = graph.add_edge(EdgeSpec {
-        source,
-        target,
-        kind: EdgeKind::HttpCall,
-        confidence: candidate.confidence,
-        // Deterministic static matching produced this, so the provenance is
-        // the route matcher. Not LSP: no language server was consulted. Not
-        // model inference: no model was consulted, and none ever will be
-        // (RULE 007).
-        provenance: Provenance::RouteMatcher,
-        evidence: evidence_with_declaration(result, candidate, declaration),
-        // The claim was observed at the client call site.
-        location: client_location(result)?,
-        commit,
-    })?;
+    let id = graph.add_http_edge(
+        EdgeSpec {
+            source,
+            target,
+            kind: EdgeKind::HttpCall,
+            confidence: candidate.confidence,
+            // Deterministic static matching produced this, so the provenance is
+            // the route matcher. Not LSP: no language server was consulted. Not
+            // model inference: no model was consulted, and none ever will be
+            // (RULE 007).
+            provenance: Provenance::RouteMatcher,
+            evidence: evidence_with_declaration(result, candidate, declaration),
+            // The claim was observed at the client call site.
+            location: client_location(result)?,
+            commit,
+        },
+        result.client.to_string(),
+        candidate.route.to_string(),
+    )?;
     Ok(Some(id))
 }
 
@@ -239,7 +246,19 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
     }
     summary.push_str("; ");
     summary.push_str(&describe(&candidate.reasons, candidate.method));
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::AxiosBaseComposed)
+    {
+        summary.push_str("; local Axios baseURL composed with request path");
+    }
 
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::EnumUrlBuilder)
+    {
+        summary.push_str("; string enum resolved through guarded URL helper");
+    }
     // Evidence rejects an empty summary, and the format above cannot be empty.
     Evidence::new(summary)
         .unwrap_or_else(|_| Evidence::new("route matched").expect("non-empty literal"))

@@ -519,9 +519,7 @@ fn the_lifecycle_runs_over_a_real_repository() {
 #[test]
 #[ignore = "needs CARTOGRAPH_LAYOUT_REPO; the pinned corpora are not vendored here"]
 fn the_lifecycle_runs_over_a_pinned_corpus() {
-    let Ok(path) = std::env::var("CARTOGRAPH_LAYOUT_REPO") else {
-        return;
-    };
+    let path = cartograph_testkit::required_env("CARTOGRAPH_LAYOUT_REPO");
     let repository = validate(Path::new(&path)).expect("the corpus validates");
     let payload = analyze(&repository).expect("the corpus analyses");
 

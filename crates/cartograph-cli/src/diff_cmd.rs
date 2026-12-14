@@ -22,6 +22,14 @@
 //! makes every reported edge explain itself rather than only those that
 //! survived.
 //!
+//! The envelope's languages, summary and diagnostics are the after tree's
+//! too; the before tree's are not reported. One of its facts is, in
+//! `result.skipped`: which directories its discovery skipped, beside the after
+//! tree's. Discovery decides by what a directory holds (issue #123), so a
+//! build-named directory can be read in one tree and skipped in the other,
+//! and every relationship below it then looks added or removed although no
+//! code changed. The text and Markdown forms warn whenever that happens.
+//!
 //! # Exit codes
 //!
 //! `0` when the comparison succeeds, whether or not anything differs — an
@@ -35,6 +43,7 @@ use cartograph_core::Provenance;
 use serde::Serialize;
 
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
+use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
 
@@ -88,6 +97,15 @@ pub struct ChangeJson {
     pub after: FactsJson,
 }
 
+/// The directories each tree's discovery skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedJson {
+    /// The earlier tree's `repository.skipped_directories`.
+    pub before: Vec<String>,
+    /// The later tree's, the same list the envelope's `repository` carries.
+    pub after: Vec<String>,
+}
+
 /// The `diff` section of the document.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +125,8 @@ pub struct DiffJson {
     /// Correspondence is by stable `(kind, name, file)` identity, never by
     /// `NodeId`. Stated on the wire so a consumer need not infer it.
     pub correspondence: &'static str,
+    /// The directories each tree's discovery skipped. Added in 1.3.
+    pub skipped: SkippedJson,
 }
 
 fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
@@ -119,10 +139,10 @@ fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
     }
 }
 
-fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson {
+fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
     DiffJson {
-        before: before_name.to_owned(),
-        after: after_name.to_owned(),
+        before: left.repository.name.clone(),
+        after: right.repository.name.clone(),
         added: result
             .added
             .iter()
@@ -157,7 +177,108 @@ fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson 
             .collect(),
         unchanged: result.unchanged,
         correspondence: "stable-identity",
+        skipped: SkippedJson {
+            before: left.repository.skipped_directories.clone(),
+            after: right.repository.skipped_directories.clone(),
+        },
     }
+}
+
+/// What each tree's discovery skipped, for the text and Markdown forms: a
+/// line per tree that skipped anything, then a warning naming the
+/// directories skipped in one tree and read in the other. Each path, and
+/// each file name the rule states, is written by `path`, so Markdown can put
+/// it in a code span.
+///
+/// "Read in the other" is checked against that tree's files, not inferred
+/// from the two lists. A directory missing from the other tree, or sitting
+/// under one it skipped, was read in neither, and changed nothing: a fresh
+/// worktree compared with a checkout holding untracked `target/` or `dist/`
+/// is the usual case, and it gets no warning.
+fn skipped_notes(
+    left: &Analysis,
+    right: &Analysis,
+    path: impl Fn(&str) -> String,
+) -> (Vec<String>, Option<String>) {
+    use std::fmt::Write as _;
+
+    const SHOWN: usize = 5;
+    let before = &left.repository.skipped_directories;
+    let after = &right.repository.skipped_directories;
+    let notes = [("Before", before), ("After", after)]
+        .into_iter()
+        .filter_map(|(side, skipped)| {
+            describe_skipped_with(skipped, &path).map(|line| format!("{side}: {line}."))
+        })
+        .collect();
+    let one_side: Vec<String> = before
+        .iter()
+        .filter(|d| !after.contains(d) && read_under(&right.files, d))
+        .map(|d| format!("{} (read only in the after tree)", path(d)))
+        .chain(
+            after
+                .iter()
+                .filter(|d| !before.contains(d) && read_under(&left.files, d))
+                .map(|d| format!("{} (read only in the before tree)", path(d))),
+        )
+        .collect();
+    let warning = (!one_side.is_empty()).then(|| {
+        let mut named = one_side
+            .iter()
+            .take(SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if one_side.len() > SHOWN {
+            let _ = write!(named, ", and {} more", one_side.len() - SHOWN);
+        }
+        format!(
+            "discovery read {} in one tree only, so relationships below {} may be \
+             reported as added or removed although the code did not change: {named}.",
+            if one_side.len() == 1 {
+                "a directory"
+            } else {
+                "directories"
+            },
+            if one_side.len() == 1 { "it" } else { "them" },
+        )
+    });
+    (notes, warning)
+}
+
+/// Whether the analysis read a file below `dir`.
+fn read_under(files: &[String], dir: &str) -> bool {
+    let prefix = format!("{dir}/");
+    files.iter().any(|file| file.starts_with(&prefix))
+}
+
+/// A path as one Markdown code span, whatever backticks it holds.
+///
+/// `CommonMark` ends a code span at the first run of backticks as long as the
+/// one that opened it, so the fence is one backtick longer than the longest
+/// run in the path. A path that starts or ends with a backtick is padded
+/// with a space on each side, which `CommonMark` strips, so its backtick is not
+/// read as part of the fence. C0 control characters and DEL appear as their
+/// Unicode control pictures (`␊` for a line feed): a directory name may hold a
+/// line break, and a raw one would end the blockquote the note sits in and
+/// let the name write Markdown of its own.
+fn code(path: &str) -> String {
+    let path: String = path
+        .chars()
+        .map(|ch| match ch {
+            '\u{0}'..='\u{1F}' => char::from_u32(0x2400 + u32::from(ch)).unwrap_or('\u{FFFD}'),
+            '\u{7F}' => '\u{2421}',
+            other => other,
+        })
+        .collect();
+    let longest = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if path.starts_with('`') || path.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{path}{pad}{fence}")
 }
 
 /// Which rendering of the comparison the caller asked for.
@@ -165,7 +286,7 @@ fn payload(before_name: &str, after_name: &str, result: &GraphDiff) -> DiffJson 
 pub enum Form {
     /// The human form, for a terminal.
     Text,
-    /// The machine form, against schema 1.2.
+    /// The machine form, against schema 1.3.
     Json,
     /// The architecture review, as Markdown for a pull request comment.
     Markdown,
@@ -177,7 +298,12 @@ pub enum Form {
 ///
 /// Propagates the analyser's error for either path — an unreadable tree is an
 /// input problem and exits `3`, the same as for every other command.
-pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode), CliError> {
+pub fn run(
+    before: &Path,
+    after: &Path,
+    form: Form,
+    strict: bool,
+) -> Result<(String, ExitCode), CliError> {
     // Progress chatter belongs on a terminal. Both machine forms are consumed
     // by something that parses or posts them, so the analyser stays quiet.
     let quiet = form != Form::Text;
@@ -186,19 +312,29 @@ pub fn run(before: &Path, after: &Path, form: Form) -> Result<(String, ExitCode)
 
     let result = diff(&left.graph, &right.graph);
 
+    let complaint =
+        crate::partial_error(strict, left.totals.files_failed + right.totals.files_failed);
     let text = match form {
-        Form::Json => render_json(&left, &right, &result)?,
+        Form::Json => render_json(&left, &right, &result, complaint.as_ref())?,
         Form::Text => render_text(&left, &right, &result),
-        Form::Markdown => render_markdown(&result),
+        Form::Markdown => render_markdown(&left, &right, &result),
     };
     // An empty diff is a true answer about two identical trees, so the exit
-    // code says success either way. A script asking "did anything change?"
+    // code depends only on strict parsing. A script asking "did anything change?"
     // reads the counts, not the status.
-    Ok((text, ExitCode::Success))
+    Ok((
+        text,
+        crate::analysis_exit(complaint.as_ref(), form == Form::Json),
+    ))
 }
 
-fn render_json(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Result<String, CliError> {
-    let section = payload(&left.repository.name, &right.repository.name, result);
+fn render_json(
+    left: &Analysis,
+    right: &Analysis,
+    result: &GraphDiff,
+    complaint: Option<&CliError>,
+) -> Result<String, CliError> {
+    let section = payload(left, right, result);
     let envelope = Envelope {
         schema_version: json::SCHEMA_VERSION,
         command: "diff",
@@ -208,7 +344,7 @@ fn render_json(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Result<
         nodes: json::nodes(&right.graph),
         edges: json::edges(&right.graph),
         diagnostics: &right.diagnostics,
-        errors: Vec::new(),
+        errors: complaint.into_iter().collect(),
         result: Some(&section),
     };
 
@@ -232,6 +368,13 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
 
     let mut out = String::new();
     let _ = writeln!(out, "{} -> {}", left.repository.name, right.repository.name);
+    let (notes, warning) = skipped_notes(left, right, str::to_owned);
+    for note in notes {
+        let _ = writeln!(out, "{note}");
+    }
+    if let Some(warning) = warning {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
 
     if result.is_empty() {
         let _ = writeln!(
@@ -316,6 +459,9 @@ fn changes(out: &mut String, entries: &[ChangedEdge]) {
                 facts.file,
                 facts.line
             );
+            if let Some((request, served)) = &facts.http_contract {
+                let _ = writeln!(out, "             {request} → {served}");
+            }
         }
     }
 }
@@ -379,12 +525,24 @@ fn provenance_token(provenance: Provenance) -> &'static str {
 /// the same pair of trees always produces byte-identical Markdown. That
 /// matters more than usual here: a comment that reshuffled between runs would
 /// make every re-run look like a change.
-fn render_markdown(result: &GraphDiff) -> String {
+fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
     let _ = writeln!(out, "## Cartograph — architecture review");
     let _ = writeln!(out);
+
+    // Before any count, because a directory read in one tree only changes
+    // what the counts mean.
+    let (notes, warning) = skipped_notes(left, right, code);
+    let notes: Vec<String> = notes
+        .into_iter()
+        .chain(warning.map(|w| format!("**Warning:** {w}")))
+        .collect();
+    if !notes.is_empty() {
+        let _ = writeln!(out, "> {}", notes.join("\n>\n> "));
+        let _ = writeln!(out);
+    }
 
     if result.is_empty() {
         let _ = writeln!(
@@ -449,13 +607,12 @@ fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]
     for entry in entries {
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {:.2} | `{}:{}` |",
-            escape(&short(&entry.identity.source)),
-            escape(&short(&entry.identity.target)),
+            "| {} | {} | `{}` | {:.2} | {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             entry.facts.confidence,
-            escape(&entry.facts.file),
-            entry.facts.line
+            code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
         );
     }
 }
@@ -482,29 +639,233 @@ fn changed_table(out: &mut String, entries: &[ChangedEdge]) {
         let fields: Vec<&str> = entry.fields.iter().map(|f| f.token()).collect();
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {} | {:.2} {} `{}:{}` | {:.2} {} `{}:{}` |",
-            escape(&short(&entry.identity.source)),
-            escape(&short(&entry.identity.target)),
+            "| {} | {} | `{}` | {} | {:.2} {} {} | {:.2} {} {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             fields.join(", "),
             entry.before.confidence,
             provenance_token(entry.before.provenance),
-            escape(&entry.before.file),
-            entry.before.line,
+            code_span(&format!("{}:{}", entry.before.file, entry.before.line)),
             entry.after.confidence,
             provenance_token(entry.after.provenance),
-            escape(&entry.after.file),
-            entry.after.line
+            code_span(&format!("{}:{}", entry.after.file, entry.after.line)),
         );
     }
 }
 
-/// Makes a value safe inside a Markdown table cell.
+/// Renders a name or path as one inert inline code span for a table cell.
 ///
-/// A `|` in an artefact name would otherwise split the row and silently
-/// misalign every column after it, and a backslash could escape the pipe that
-/// follows. Source is never quoted here — only names and repository-relative
-/// paths, which the analyser already guarantees are relative (RULE 015).
-fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('|', "\\|")
+/// Names and paths come from the analysed code, which in a review means from
+/// the pull request's author. As plain table text, a table name such as
+/// `[docs](https://…)`, `![x](https://…)`, `<img src=…>` or `@someone` rendered
+/// as a link, an image or a live mention in the comment the bot posts. Inside a
+/// code span GitHub interprets none of it. Three things keep the span intact,
+/// each checked against GitHub's renderer:
+///
+/// - The fence is one backtick longer than the longest run of backticks in the
+///   value, so a backtick in a name cannot close it. The value is padded with a
+///   space when it begins or ends with a backtick, or with spaces, because
+///   Markdown strips one space from each end of such a span.
+/// - `|` is written `\|`. GFM splits a table row into cells before it parses
+///   code spans, and unescapes `\|` inside the cell, so the span shows `|`.
+///   Backslashes are literal in a code span and are left alone.
+/// - C0 control characters and DEL appear as their Unicode control pictures
+///   (`␊` for a line feed). A raw line break would end the table row, and a
+///   file name may contain one.
+///
+/// Source is never quoted here, only names and repository-relative paths
+/// (RULE 015).
+fn code_span(value: &str) -> String {
+    let mut body = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '|' => body.push_str("\\|"),
+            '\u{0}'..='\u{1F}' => {
+                body.push(char::from_u32(0x2400 + u32::from(ch)).unwrap_or('\u{FFFD}'));
+            }
+            '\u{7F}' => body.push('\u{2421}'),
+            other => body.push(other),
+        }
+    }
+    if body.is_empty() {
+        return "` `".to_owned();
+    }
+
+    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run + 1);
+    let pad = body.starts_with('`')
+        || body.ends_with('`')
+        || (body.starts_with(' ') && body.ends_with(' ') && body.chars().any(|c| c != ' '));
+    if pad {
+        format!("{fence} {body} {fence}")
+    } else {
+        format!("{fence}{body}{fence}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_span;
+
+    /// What GitHub displays for a cell holding exactly one code span, by the
+    /// rules `code_span` relies on. `None` means the cell is not one span.
+    fn displayed(cell: &str) -> Option<String> {
+        let fence = cell.chars().take_while(|&c| c == '`').count();
+        if fence == 0 || cell.len() < 2 * fence + 1 || !cell.ends_with(&"`".repeat(fence)) {
+            return None;
+        }
+        let inner = &cell[fence..cell.len() - fence];
+        if inner.ends_with('`') {
+            return None;
+        }
+        let mut run = 0;
+        for ch in inner.chars().chain(std::iter::once(' ')) {
+            if ch == '`' {
+                run += 1;
+            } else {
+                if run == fence {
+                    return None;
+                }
+                run = 0;
+            }
+        }
+        // GFM's cell splitter: an unescaped `|` would have ended the cell.
+        let mut previous = '\0';
+        for ch in inner.chars() {
+            if ch == '|' && previous != '\\' {
+                return None;
+            }
+            previous = ch;
+        }
+        let shown = if inner.len() > 1
+            && inner.starts_with(' ')
+            && inner.ends_with(' ')
+            && inner.chars().any(|c| c != ' ')
+        {
+            &inner[1..inner.len() - 1]
+        } else {
+            inner
+        };
+        Some(shown.replace("\\|", "|"))
+    }
+
+    #[test]
+    fn a_plain_name_is_one_span() {
+        assert_eq!(
+            code_span("Order (class in api/models.py)"),
+            "`Order (class in api/models.py)`"
+        );
+    }
+
+    /// The exact forms probed against GitHub's renderer.
+    #[test]
+    fn the_forms_github_was_checked_against() {
+        assert_eq!(code_span("a|b"), "`a\\|b`");
+        assert_eq!(code_span("back\\|slash"), "`back\\\\|slash`");
+        assert_eq!(code_span("c:\\dir"), "`c:\\dir`");
+        assert_eq!(code_span("a`b"), "``a`b``");
+        assert_eq!(code_span("`x`"), "`` `x` ``");
+        assert_eq!(code_span("  pad  "), "`   pad   `");
+        assert_eq!(
+            code_span("[docs](https://example.com/x)"),
+            "`[docs](https://example.com/x)`"
+        );
+    }
+
+    #[test]
+    fn the_fence_outgrows_the_longest_backtick_run() {
+        assert_eq!(code_span("a```b`c"), "````a```b`c````");
+        assert_eq!(code_span("``"), "``` `` ```");
+    }
+
+    /// A line break would end the table row and smuggle in a row of its own.
+    #[test]
+    fn control_characters_are_shown_never_emitted() {
+        let span = code_span("x\n| forged | row |\r\t\u{0}\u{1B}\u{7F}");
+        assert!(!span.chars().any(char::is_control), "{span:?}");
+        assert_eq!(span, "`x␊\\| forged \\| row \\|␍␉␀␛␡`");
+    }
+
+    #[test]
+    fn an_empty_value_is_still_one_span() {
+        assert_eq!(displayed(&code_span("")).as_deref(), Some(" "));
+    }
+
+    /// Every value comes back exactly as written: the span hides nothing,
+    /// adds nothing, and is never anything but one span.
+    #[test]
+    fn what_github_shows_is_what_the_code_says() {
+        for value in [
+            "Order",
+            "or|ders",
+            "a\\|b",
+            "\\",
+            "|",
+            "`",
+            "a`b",
+            "``x",
+            "x``",
+            "` `",
+            " lead",
+            "trail ",
+            "  both  ",
+            "   ",
+            "[docs](https://example.com/x)",
+            "![pixel](https://example.com/p.png)",
+            "<img src=https://example.com/i.png>",
+            "x<!-- hidden -->y",
+            "@octocat #1 **b** _e_ ~~s~~",
+            "梅Ω→ (table)",
+        ] {
+            let span = code_span(value);
+            assert_eq!(
+                displayed(&span).as_deref(),
+                Some(value),
+                "{value:?} rendered as {span:?}"
+            );
+        }
+    }
+}
+
+// Named apart from `tests` so it can sit beside the escaping tests of PR #118.
+#[cfg(test)]
+mod code_tests {
+    use super::code;
+
+    /// Review finding (issue #123, fourth review): a line break in a directory
+    /// name would end the note's blockquote; it is shown as a control picture.
+    #[test]
+    fn control_characters_in_a_path_are_shown_not_obeyed() {
+        let rendered = code("a\n\n[x](https://example.invalid)\r\tb\u{7f}/build");
+        assert_eq!(rendered, "`a␊␊[x](https://example.invalid)␍␉b␡/build`");
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_path_without_backticks_gets_one_backtick() {
+        assert_eq!(code("shop/build"), "`shop/build`");
+    }
+
+    /// The fence is one longer than the longest run of backticks in the path,
+    /// so no run inside it can close the span.
+    #[test]
+    fn a_path_holding_backticks_stays_in_one_code_span() {
+        assert_eq!(code("a`b/dist"), "``a`b/dist``");
+        assert_eq!(code("a``b/dist"), "```a``b/dist```");
+        assert_eq!(
+            code("x``[pwned](evil)``y/dist"),
+            "```x``[pwned](evil)``y/dist```"
+        );
+        assert_eq!(code("a`b```c/dist"), "````a`b```c/dist````");
+    }
+
+    /// A backtick at either end is padded with a space, which `CommonMark`
+    /// strips: without it the backtick would join the fence.
+    #[test]
+    fn a_backtick_at_either_end_is_padded() {
+        assert_eq!(code("`a/dist"), "`` `a/dist ``");
+        assert_eq!(code("a/dist`"), "`` a/dist` ``");
+        assert_eq!(code("``"), "``` `` ```");
+    }
 }

@@ -8,33 +8,41 @@
 # backend, and no analysis logic in YAML — the workflow obtains two trees, runs
 # `cartograph diff --markdown`, and hands the result to a comment upsert.
 #
-# ## Why `pull_request_target`, and why that is safe here
+# ## Why `workflow_run`, and why that is safe here
 #
-# A contributor pull request comes from a fork. On `pull_request`, GitHub gives
-# a fork's workflow a read-only token, so `pull-requests: write` cannot be
-# granted and the comment would fail with 403. `pull_request_target` runs in the
-# base repository's context with a writable token, which is what makes the
-# milestone's own acceptance — "Action runs on Cartograph's own PRs" — possible
-# for a fork contribution at all.
+# A contributor pull request comes from a fork, and posting a comment needs a
+# writable token, which a fork's `pull_request` run never gets. This workflow
+# therefore runs on `workflow_run`: when `architecture review request`
+# (`architecture-review-request.yml`, on `pull_request`) completes, GitHub runs
+# **this** file from the default branch, with the base repository's token.
 #
-# `pull_request_target` is dangerous when a workflow *executes* code from the
-# pull request. This one does not, and the separation is deliberate:
+# Until December 2026 it ran on `pull_request_target`, which gave the same
+# context directly. GitHub now blocks that trigger on public repositories
+# unless the owner adds an Actions policy, and every run failed at startup
+# from 2026-12-03 (#160). `workflow_run` gives the same trust without
+# weakening the policy.
 #
-#   * The binary is built from the **base** commit. `cargo build` runs
-#     `crates/cartograph-cli/build.rs`, and that is the only build script in the
-#     workspace — building from the head would execute a contributor's code.
-#     The base checkout is the one this workflow builds, always.
+# A privileged workflow is dangerous when it *executes* code from the pull
+# request. This one does not, and the separation is deliberate:
+#
+#   * The only values taken from the triggering run are the ones GitHub
+#     supplies: the head commit, its repository and its branch. The pull
+#     request is then looked up through the API and kept only if its head is
+#     exactly that commit, so a run cannot point the review at another pull
+#     request. Nothing the triggering run produced is read.
+#   * The binary is built from the pull request's **base** commit, which is in
+#     this repository. `cargo build` runs `crates/cartograph-cli/build.rs`, and
+#     that is the only build script in the workspace; building from the head
+#     would execute a contributor's code.
 #   * The head arrives **as an archive, not a checkout**, unpacked into a
-#     directory outside the cargo workspace. `actions/checkout` refuses a
-#     fork's head under `pull_request_target` unless `allow-unsafe-pr-checkout:
-#     true` is set, because a checkout in this context is how "pwn request"
-#     bugs happen. Opting in would work here -- this workflow never runs what
-#     it fetches -- but an archive is better than an opt-out: it arrives with
-#     no `.git`, no remote and no stored credential, so "the head is data" is
-#     true of the filesystem and not only of our intentions.
+#     directory outside the cargo workspace. It arrives with no `.git`, no
+#     remote and no stored credential, so "the head is data" is true of the
+#     filesystem and not only of our intentions.
 #   * Cartograph reads files; it does not execute them. There is no
 #     `Command::new` anywhere in the parser, resolver, pipeline, graph or core
-#     crates — the analyser opens files and parses them.
+#     crates; the analyser opens files and parses them.
+#   * Every value a contributor controls (a fork's name, a branch name) goes
+#     through `env`, never into a script's text.
 #
 # The token therefore never reaches contributor-controlled code.
 #
@@ -47,50 +55,105 @@
 #
 # ## When this first runs
 #
-# GitHub reads a `pull_request_target` workflow from the **base** branch, not
-# from the pull request. So this file does not run on the pull request that
-# introduces it -- observed on PR #34, where `ci` ran and this did not -- and
-# begins reviewing pull requests once it is on `main`. That is the same property
-# that makes the trigger safe, so it is a consequence to record rather than a
-# bug to work around: a fork cannot alter the workflow that reviews it.
+# GitHub runs a `workflow_run` workflow only from the default branch. So this
+# file does not run on the pull request that changes it, and a change to it
+# takes effect once it is on `main`. That is the same property that makes the
+# trigger safe: a fork cannot alter the workflow that reviews it.
 name: architecture review
 
 on:
-  pull_request_target:
-    # `synchronize` is what makes the update path real: a second push to the
-    # same pull request must update the existing comment, not add another.
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["architecture review request"]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
 
-# One review per pull request at a time. Two runs racing would both try to
-# upsert the same comment, and the slower one would overwrite the newer review.
+# One review per pull request branch at a time. Two runs racing would both try
+# to upsert the same comment, and the slower one would overwrite the newer
+# review. The branch name is only a key here, never executed.
 concurrency:
-  group: architecture-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: architecture-review-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  # Only a pull request's request may cancel: any other `workflow_run` event the
+  # job's `if:` skips would otherwise still take the group and cancel a review.
+  cancel-in-progress: ${{ github.event.workflow_run.event == 'pull_request' }}
 
 jobs:
   review:
     name: architecture review
+    # Only a pull request's request run, and only one that finished: a
+    # cancelled or failed request is not a request.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    # A pathological head tree must not hold a runner for the six-hour default.
+    timeout-minutes: 30
     steps:
+      # 0. Which pull request. The triggering run's own `pull_requests` list is
+      #    empty for a fork, so the pull request is looked up by its head and
+      #    accepted only when it is open, its head is exactly the commit that
+      #    was requested, and there is exactly one.
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          # The commit goes into the jq filter below, so its shape is checked
+          # first; GitHub supplies it, and this keeps it from ever being more.
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "unexpected head commit" >&2; exit 1; }
+          found=$(gh api -X GET "repos/$REPOSITORY/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" -f per_page=100 \
+            --jq "[.[] | select(.head.sha == \"$HEAD_SHA\")] | map(\"\(.number) \(.base.sha)\") | .[]")
+          count=$(printf '%s' "$found" | grep -c . || true)
+          # None: the pull request moved on (a newer push, or it was closed)
+          # before this run started. That is ordinary, so the run skips.
+          # More than one: ambiguous, so it fails rather than guess.
+          if [ "$count" = "0" ]; then
+            echo "no open pull request has head $HEAD_SHA any more; nothing to review"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$count" != "1" ]; then
+            echo "expected one open pull request with head $HEAD_SHA, found $count" >&2
+            exit 1
+          fi
+          read -r number base <<<"$found"
+          # Both values come back from the API; check their shape before they
+          # are written anywhere a later step reads.
+          [[ "$number" =~ ^[0-9]+$ ]] || { echo "unexpected pull request number" >&2; exit 1; }
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "unexpected base commit" >&2; exit 1; }
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "pull request #$number, base $base"
+
       # 1. The base commit, into the workspace. This is the trusted tree, and
       #    the only one this workflow builds.
       - name: Check out the base commit (trusted; this is what gets built)
+        if: steps.pr.outputs.found == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.pr.outputs.base }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
+        if: steps.pr.outputs.found == 'true'
         with:
           node-version: "20"
 
       - name: Install pinned Rust toolchain
+        if: steps.pr.outputs.found == 'true'
         run: rustup show
 
       - uses: actions/cache@v4
+        if: steps.pr.outputs.found == 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -99,14 +162,17 @@ jobs:
           key: review-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build the engine
+        if: steps.pr.outputs.found == 'true'
         run: cargo build --release -p cartograph-cli
 
       # 2. The two trees to compare, both outside the cargo workspace so that
       #    nothing here can be drawn into a build.
       - name: Check out the base tree to analyse
+        if: steps.pr.outputs.found == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.pr.outputs.base }}
+          persist-credentials: false
           path: trees/base
           persist-credentials: false
 
@@ -116,10 +182,11 @@ jobs:
       # into the script: a fork's name is contributor-controlled text, and text
       # a contributor controls must never become part of a command.
       - name: Fetch the head tree to analyse (data only — never built)
+        if: steps.pr.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           mkdir -p trees/head
@@ -137,16 +204,21 @@ jobs:
 
       # 3. The binary produces the review. Nothing downstream reformats it.
       - name: Render the architecture review
+        if: steps.pr.outputs.found == 'true'
         run: |
           ./target/release/cartograph diff trees/base trees/head --markdown > review.md
           echo "review is $(wc -c < review.md) bytes"
 
-      # 4. Deliver it. The helper finds Cartograph's own comment by a hidden
-      #    marker and updates it, or creates one when absent.
+      # 4. Deliver it. The helper finds Cartograph's own comment -- the hidden
+      #    marker, written by the account this token posts as -- and updates
+      #    it, or creates one when absent. A marker in anyone else's comment is
+      #    ignored (#120).
       - name: Post the review
+        if: steps.pr.outputs.found == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEW_AUTHOR: "github-actions[bot]"
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
           REVIEW_FILE: review.md
         run: node .github/scripts/review-comment.js

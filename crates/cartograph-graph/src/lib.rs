@@ -16,6 +16,7 @@
 //!
 //! See `docs/adr/ADR-0003-cartograph-owns-the-graph.md`.
 
+pub mod aggregate;
 pub mod blast;
 pub mod bundle;
 pub mod diff;
@@ -28,7 +29,11 @@ use cartograph_core::{
     Confidence, Edge, EdgeId, EdgeKind, Evidence, Node, NodeId, NodeKind, Provenance,
     SourceLocation, id::CommitId,
 };
-use petgraph::{Direction, graph::NodeIndex, stable_graph::StableDiGraph};
+use petgraph::{
+    Direction,
+    graph::{EdgeIndex, NodeIndex},
+    stable_graph::StableDiGraph,
+};
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -79,6 +84,10 @@ pub struct EdgeSpec {
 pub struct ArchitectureGraph {
     inner: StableDiGraph<Node, Edge>,
     indices: HashMap<NodeId, NodeIndex>,
+    /// Edge handle → storage index, so [`Self::edge`] does not scan. Written
+    /// only by [`Self::add_edge`]; nothing removes an edge, so it cannot go
+    /// stale.
+    edge_indices: HashMap<EdgeId, EdgeIndex>,
     /// Domain identity → node, so two analyses describing one artefact agree.
     identities: HashMap<(NodeKind, String, Option<String>), NodeId>,
     next_node_id: u64,
@@ -93,6 +102,7 @@ impl ArchitectureGraph {
         Self {
             inner: StableDiGraph::new(),
             indices: HashMap::new(),
+            edge_indices: HashMap::new(),
             identities: HashMap::new(),
             next_node_id: 0,
             next_edge_id: 0,
@@ -184,6 +194,27 @@ impl ArchitectureGraph {
     /// Returns [`GraphError::UnknownNode`] if either endpoint is not in this
     /// graph.
     pub fn add_edge(&mut self, spec: EdgeSpec) -> Result<EdgeId, GraphError> {
+        self.insert_edge(spec, None)
+    }
+
+    /// Insert an HTTP match with its location-independent route evidence.
+    ///
+    /// # Errors
+    /// Returns the same endpoint errors as [`Self::add_edge`].
+    pub fn add_http_edge(
+        &mut self,
+        spec: EdgeSpec,
+        request: String,
+        route: String,
+    ) -> Result<EdgeId, GraphError> {
+        self.insert_edge(spec, Some((request, route)))
+    }
+
+    fn insert_edge(
+        &mut self,
+        spec: EdgeSpec,
+        contract: Option<(String, String)>,
+    ) -> Result<EdgeId, GraphError> {
         let source_index = self.index_of(spec.source)?;
         let target_index = self.index_of(spec.target)?;
 
@@ -200,7 +231,12 @@ impl ArchitectureGraph {
             spec.commit,
             (self.clock)(),
         );
-        self.inner.add_edge(source_index, target_index, edge);
+        let edge = match contract {
+            Some((request, route)) => edge.with_http_contract(request, route),
+            None => edge,
+        };
+        let index = self.inner.add_edge(source_index, target_index, edge);
+        self.edge_indices.insert(id, index);
         self.next_edge_id += 1;
         Ok(id)
     }
@@ -215,12 +251,14 @@ impl ArchitectureGraph {
 
     /// Looks up an edge.
     ///
-    /// Linear in the number of edges. An index is not worth building until
-    /// there is a caller that needs one; the incremental engine (M10) is the
-    /// first plausible candidate.
+    /// Constant time, through an index kept as edges are added, the way nodes
+    /// are kept. A linear scan made its loop callers quadratic: `blast` looks
+    /// up one edge per reached artefact, and an evidence bundle one per edge.
     #[must_use]
     pub fn edge(&self, id: EdgeId) -> Option<&Edge> {
-        self.edges().find(|edge| edge.id() == id)
+        self.edge_indices
+            .get(&id)
+            .and_then(|i| self.inner.edge_weight(*i))
     }
 
     /// Every node, in unspecified order.

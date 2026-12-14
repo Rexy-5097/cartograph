@@ -7,6 +7,499 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the architecture review runs on pull requests again
+
+Every run of the review workflow had failed at startup since 2026-12-03, so no
+pull request got a review comment: GitHub now blocks `pull_request_target` on
+public repositories unless the owner adds an Actions policy (#160). The review
+now runs on `workflow_run`, after a new `architecture review request` workflow
+(`pull_request`, no permissions) completes. That keeps the trust the review had:
+the workflow comes from the default branch, the engine is built from the pull
+request's base commit, and the head is fetched as an archive and only read. The
+pull request is looked up by its head and accepted only when exactly one open
+pull request has exactly the requested commit, so a request cannot aim the
+review at another pull request. The change takes effect once it is on `main`.
+
+### Fixed — a URL helper given a primary key now reaches the detail route
+
+A request built as `apiUrl(ApiEndpoints.part_list, pk)` was refused, because
+the enum-helper support only read a helper given one argument (#125). A helper
+whose branch on its second parameter is exactly the detail branch (replace an
+`:id` segment, or append `{pk}/`) now resolves such a call to the detail path,
+`/api/part/{pk}/`, with the key as an unknown position, so the match is strong
+at most. The key is taken as present, since JavaScript takes the branch only
+when it is truthy; the derivation says so, and a second argument written as
+a false value (`undefined`, `null`, `false`, `NaN`, any zero, an empty string,
+`void` of anything) resolves the list path instead. A
+path with no trailing slash, any other placeholder, a third argument or a
+spread is still refused. On InvenTree `d96174c`, 21 of the frontend's refused
+calls now resolve: 6 become strong edges, all to the right detail or action
+views and in agreement with the evaluation's ground truth where it covers them,
+9 are ambiguous between a detail and a static route and get no edge, and 6
+find no route. No existing match changed.
+
+### Fixed — the architecture review no longer adopts a comment someone else planted
+
+The review workflow found its own pull-request comment by a hidden marker
+alone. The marker renders as nothing, so anyone who could comment could plant
+it before the bot ran, and every later run then edited their comment: the
+review appeared under their name, or the edit failed and the pull request
+never got an accurate review (#120). A comment is now adopted only when it
+carries the marker and was written by the account the workflow posts as,
+which the workflow states in `REVIEW_AUTHOR` (`github-actions[bot]`, a login
+no person can register). A planted comment is left alone and the review is
+posted as a comment of its own. Four tests pin it, including a lower-id
+planted comment beside the bot's own.
+
+### Fixed — an ignored real-repository test no longer passes without running
+
+The 28 tests that analyse a real checkout are ignored, because their corpora
+are not vendored, and each reads its corpus path from an environment
+variable. When the variable was unset they returned early, so
+`cargo test -- --ignored` reported all 28 `ok` in 0.00 s having checked
+nothing, which a reader could not tell from a real pass. They now fail, naming
+the variable to set, through one shared `cartograph_testkit::required_env`.
+Four of them also passed when the variable named a wrong or an empty
+directory, because they measure rather than assert and their walkers skip what
+they cannot read; each now checks its corpus as a precondition. The documented
+command for the warm-cache baseline named the CLI binary, which has not held
+that test since it moved to `cartograph-pipeline`, so it ran no test at all; it
+now names the crate that does. Default runs are unchanged: these tests stay
+ignored, and CI runs none of them.
+### Fixed — the hint for an abandoned incremental update reads as one sentence
+
+When an incremental Stage C update failed, the error's hint read "the previous
+analysis was left", then 26 spaces, then "untouched": the literal had lost its
+line continuation. It now reads as one sentence. A new test checks the message
+and the hint, including that neither holds a run of spaces. No production path
+raises this error today, only an injected failure does, so no user has seen
+it; the test keeps the wording right for when one does. A sweep of every
+string literal in the workspace found one more of the kind, in a lint `reason`
+that appears only in the source. It is fixed too.
+### Fixed — doc comments that described behaviour the code does not have
+
+Three doc comments disagreed with the code below them. `ModelInference` and
+`Confidence::MODEL_INFERENCE` described "the calibrated statistical edge
+classifier fitted at M08", but M08 shipped no product change, no classifier
+exists, and no analysis produces that provenance; both now say it is reserved,
+and the rule that no language model may build graph structure is kept. The
+`Confidence` type said no claim could be made "until M08 lands"; it now records
+what M08 found. `add_edge_for_match` said a call's source is always its file,
+because enclosing functions were not resolved; they have been since M07, and
+the doc now describes both cases, as the existing tests pin them. Comments
+only: no code changed.
+### Changed — looking up an edge by its id no longer scans every edge
+
+`ArchitectureGraph::edge` scanned all edges, which made its loop callers
+quadratic: `blast`'s text table looks up one edge per reached artefact, and an
+evidence bundle one per edge. Edges are now indexed by id as they are added,
+the way nodes already were. The new `edge_lookup` benchmark measured 1,000
+lookups at 311 µs on a 1,000-edge graph and 26.9 ms on a 50,000-edge graph;
+they now take about 10 µs at every size. The end-to-end gain is smaller,
+because analysis dominates. On a synthetic repository whose table reaches
+20,001 artefacts, `blast` took 5.24 s and now takes 5.04 s, of which analysis
+alone is 4.79 s. Output is byte-identical.
+### Fixed — a call edge drawn to the wrong one of two same-named methods
+
+The client-call trace looked a callee up by name in its file and took the
+first declaration. fastapi/full-stack-fastapi-template (`162344d`) declares
+`createUser` in both `UsersService` and `PrivateService` of its generated
+client. So a call to `PrivateService.createUser` (POST
+`/api/v1/private/users/`) was drawn, as deterministic, to
+`UsersService.createUser` (POST `/api/v1/users/`). Airflow (`9b43d6a`) does
+the same with `waitDagRunUntilFinished` and `getExtraLinks`.
+
+The graph names a function by `(kind, name, file)` (ADR-0011), so two such
+declarations are one node, and no edge can say which was meant. A call to a
+name declared more than once in its file now produces no edge, the same way
+the ORM resolver refuses a model name declared twice. The call is also dropped
+before reachability is worked out, so it no longer makes its caller look as if
+it reaches a request. That was the known limitation "a call to the function
+can appear to reach the method's requests", listed below.
+
+A caller may still share its name. The call site, which the edge cites, says
+which declaration made the call, and such a name is never a callee, so it
+cannot pass reachability on.
+
+A function declared inside another does not make its name ambiguous to a call
+from elsewhere: nothing outside that function can import or reach it. It still
+counts for a call made inside the function that holds it, which may mean it,
+and for every call if it makes calls of its own, since those are credited to
+the name it shares. Review found the first version refusing
+`import { save } from './api'; save()` because `api.ts` also had a `save`
+nested in another function, an edge `main` drew correctly. The edge now cites
+the declaration the call reaches, not the first in the file. No edge on the
+pinned corpus changed with this refinement: every one compared identical.
+### Fixed — a variable holding a call's result was taken for its caller
+
+The client-call trace named the caller of a call by whichever recorded symbol
+spanned its line. In fastapi/full-stack-fastapi-template (`162344d`),
+`const user = await createUser(...)` sits in an anonymous Playwright test
+callback, and the trace drew "`user` calls `createUser`". `user` is what the
+call returns. Airflow's `export const test = base.extend({...})` was named the
+same way.
+
+Requests already take their enclosing function from the parser's scope rule:
+a function, a method, or a top-level `const` bound to a function (T-004), not
+a binding inside a callback (R-07) and not a `let` (S-11). Every call site now
+records that scope too (`CallSite::enclosing`), and the trace uses it. A
+request and the call that makes it can no longer disagree about which
+function they are in.
+
+Measured on the pinned corpus, old binary against new, `Call` edges only (no
+other kind changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| full-stack-fastapi `162344d` | 2 | 0 | 2, both false |
+| Airflow `9b43d6a` | 945 | 928 | 17: 8 cited the other class's declaration; 8 cited the right one in a merged node; 1 true call whose only path to a request ran through one of those |
+| Zulip `0ce8f62` | 120 | 120 | none; the whole output is byte-identical |
+
+The template's other edge, `user calls createUser`, existed only because of
+the first. It also has a defect of its own, which is not fixed here: `user` is
+a variable holding the call's result, and it was taken for the function making
+the call.
+| full-stack-fastapi `162344d` | 2 | 1 | `user calls createUser`, false |
+| Airflow `9b43d6a` | 945 | 943 | `test calls setAllTaskInstanceStates`, false; `DagRunSelect calls useGridRuns`, whose binding holds `forwardRef(...)`'s result |
+| Zulip `0ce8f62` | 120 | 115 | two callers bound with `export let`, which S-11 does not let name a function, and the three calls that reached a request only through them |
+
+The six true calls lost are callers the parser has never named for a request
+either.
+
+The scope of a call in a class body, a field initialiser say, is the class,
+and a class makes no call. The trace now takes a scope as the caller only
+where a callable of that name holds the call; otherwise a method elsewhere in
+the file sharing the class's name was drawn as the caller (found in review).
+The corpus has no such call: the counts above are unchanged by it.
+### Fixed — three gates passed outside a git checkout having checked nothing
+
+QG-001, QG-005 and QG-006 take their file list from `git ls-files` and
+ignored its exit status. Outside a checkout git exits 128 with nothing on
+stdout, so the list was empty and all three passed. Reproduced on a
+`git archive` export of this repository with a Groq-shaped key and a
+prohibited `redis` dependency planted in it: three passes. Made into a
+checkout, the same tree fails QG-005 and QG-006.
+
+A failed listing now fails the gate that asked for it, with git's own
+message and "run the gates from a git checkout". A checkout with nothing
+tracked still passes. Four tests in `test_run_gates.py` cover it.
+
+### Fixed — the secrets gate skipped every TypeScript file and had no Groq pattern
+
+QG-005's definition says it scans every tracked file. It read only files
+whose extension was on a list written before the desktop, the docs site and
+the npm wrapper existed: 128 of 858 tracked files went unread, including all
+77 TypeScript and 27 JavaScript files. It also had no pattern for a Groq key,
+the one credential Cartograph handles (`cartograph-ask`, M16), although the
+Groq tests assemble their fake key at runtime precisely because "QG-005 scans
+tracked files for exactly this shape".
+
+The gate now reads every tracked file and recognises Groq `gsk_` keys and
+GitHub fine-grained `github_pat_` tokens. On this tree it still passes: the
+newly read files hold nothing it looks for. Eleven tests, run by `make gates`
+and CI, prove it finds what it looks for in each file type, including binary
+ones, and stays quiet on a clean tree, a bare prefix and the fixtures' runtime
+form.
+### Fixed — CI never ran the confidence-calibration tests
+
+`ci.yml` says it runs exactly what `make check` and `make gates` run. Since
+M08 (`37288f8`), `make gates` has also run `benchmarks/m08/test_calibration.py`
+and CI has not: the last green run on `main` (`cf354d5`) never mentions it. A
+calibration that swaps the Wilson interval for the normal approximation (the
+mistake `wilson`'s docstring warns against) passed every check CI ran; only
+this suite fails it. It now runs in CI on Linux and Windows, beside the other
+benchmark tests.
+### Fixed — a class declared inside a function was taken for the model of that name
+
+M08's one false positive (FW-12, left unfixed then on purpose): a PostHog
+test declares `class Element: pass` inside a function and constructs it, and
+the ORM resolver drew the access to PostHog's `Element` model. Name resolution
+only sees module-scope declarations, so the nested class left the name looking
+unbound, and an unbound name is allowed through.
+
+Python makes a name bound anywhere in a function local to all of it and to
+the functions nested in it. A `class` or `def` of the model's name declared
+directly in a function containing the access now shadows the model there,
+including over an import. Elsewhere in the file the model still resolves, and
+a class nested in a class body does not count.
+
+Measured on the pinned corpus, old binary against new (`orm-access` edges
+only; nothing else changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| PostHog `2dd790a` (Python files) | 21,363 | 21,361 | `Element` (FW-12), and `setUp` → `Node`, where `setUp` declares `class Node(AssistantNode)`; both false |
+| Zulip `0ce8f62` | 3,044 | 3,044 | none; output byte-identical |
+| full-stack-fastapi `162344d` | 0 | 0 | none; output byte-identical |
+
+Still not seen: an assignment or a parameter of the model's name inside a
+function, which the parser does not record (`docs/resolver/orm.md`).
+### Fixed — a class-based view's `queryset` links the view to its model (#126)
+
+A Django REST Framework view names its model on the class, often through a
+mixin: `queryset = Company.objects.all()`. Cartograph recorded only calls made
+inside a function, so none of these produced an edge, and a request reaching a
+class-based view stopped at the view instead of continuing to its table.
+InvenTree's API has 149 of these assignments. Corrected, each with a
+regression test:
+
+- **A class whose body assigns `queryset = Model.objects.<method>(…)` accesses
+  that model.** The edge starts at the class, the node a URL conf's
+  `View.as_view()` already resolves to, so the trace runs request → view →
+  model → table. The value must start with the manager call: a chain such as
+  `.select_related(…).all()` counts, and a wrapper such as
+  `only_active(Model.objects.all())` does not. `models.Company.objects` and
+  `common.models.Company.objects` are followed through the module's import.
+- **A class that inherits its `queryset` accesses that model too.** The
+  attribute is found the way Python finds it, in C3 method resolution order.
+  Mixins and bases are followed across files, including dotted bases such as
+  `mixins.CompanyMixin`. The search stops, and nothing is claimed, when a base
+  the analysis cannot read comes first: DRF's `GenericAPIView` assigns
+  `queryset = None`, so `class V(ListAPIView, CompanyMixin)` does not inherit
+  the mixin's queryset. The evidence names the class the queryset is read from.
+- **What cannot be read is refused rather than guessed.** A `queryset`
+  override under an `if` or `try`, or as a method or property, stops the
+  search: the base's queryset is not claimed for it. A value naming two models
+  names neither; one that is an argument of another call, such as a `Prefetch`, does not count. Only module-level classes declared once in their file are
+  read, and the order of each class is computed once.
+- **Python module lookup no longer scans every path in the repository.**
+  Resolving every class base made that scan dominate: Sentry first ran 1.8
+  times slower (436 s against 243 s). Paths are now indexed by their
+  `/`-anchored suffixes once, with the same answers. Sentry runs in 26–44 s
+  against `main`'s 222 s, and Plane in 2.7 s against 8.8 s, warm.
+
+Measured against `main` at `8d0e126`. On InvenTree there are 232 new class
+edges, and 31 of 69 HTTP edges now end at a view that reaches a model (none
+did). On the evaluation's ground-truth sample of 30 views, 25 of 38
+view-to-model links are found (none were) with no wrong link. The 13 not found are
+11 accesses inside methods and 2 querysets of third-party models. Label Studio
+gains 64 edges and Paperless-ngx 18; Plane, Redash and Sentry are unchanged. No
+existing edge changed in any of the six repositories. `serializer_class` and
+`get_queryset()` are not read (see [the ORM notes](docs/resolver/orm.md)).
+
+### Fixed — M17 analysis and reporting audit
+
+- Track branch commits in CLI builds, report match diagnostics and honour strict
+  parsing across analysis commands, including both trees in a diff.
+- Distinguish HTTP calls made from test paths. Mark unconfirmed router mounts
+  and uncalibrated match scores in JSON.
+- Refuse incompatible bare fetch requests, compose literal Axios client bases
+  and compare canonical HTTP contracts even when both functions keep their names.
+- Trace direct same-file Python returns to ORM helpers. Resolve a guarded
+  TypeScript URL helper with a single string enum argument.
+- Compose literal FastAPI application prefixes. A settings default yields
+  review candidates only. See the [verification record](docs/development/m17-audit.md).
+
+### Fixed — directories named `build`, `dist`, `coverage` or `target` are analysed when they hold the project's own source directly (#123)
+
+Discovery skipped every directory with one of those names, at any depth, as
+build output. On InvenTree that dropped the manufacturing app, a Django package
+called `build` holding the `Build`, `BuildLine` and `BuildItem` models, and nine
+frontend files under `pages/build/` and `tables/build/`. Nothing said so: the
+summary still read `every file parsed cleanly`. Corrected, each with a
+regression test (the terminal interface's are scripts run by hand):
+
+- **A directory with one of those names is read only when `__init__.py`, or a
+  TypeScript file that is not a declaration and has no compiled JavaScript of
+  the same name beside it, sits directly inside it, and no pip `*.dist-info`
+  directory does.** `__init__.py` makes it a regular Python package. A loose
+  `.py` file is not enough, since mypyc and protoc write loose files into
+  `build/`. `tsc` writes JavaScript and declarations into `dist/`, and
+  setuptools copies a package a level down, into `build/lib/`. A `*.dist-info`
+  directory is the record `pip install -t` leaves beside each package it
+  installs. A function staged for deployment holds its package's
+  `__init__.py` as well as its vendored dependencies, and reading it would
+  duplicate every module and model and erase the edges into the real ones. An
+  `.egg-info` does not count: setuptools writes one beside a project's own
+  `setup.py`. Hidden directories, `node_modules`, `__pycache__`,
+  `site-packages`, `venv`, `.venv`, `migrations` and `cdk.out` are skipped
+  whatever they hold.
+- **Every directory skipped by that rule is reported**, with the rule rather
+  than a conclusion about its contents. It appears on a `skipped` line in the
+  summary and at the end of `trace` and `blast` text, and in those two
+  commands' hint when a symbol is not found. It is in a new
+  `repository.skipped_directories` list in every `--json` document that
+  describes a repository, and in the error when nothing was left to analyse.
+  The summary's diagnostics line now reads `every analysed file parsed
+  cleanly`.
+- **Every build-named directory the rule read is named too**, on a `read as
+  source` line in the summary and in a new
+  `repository.read_build_named_directories` list. The rule reads what a
+  directory holds, not how it was made, so a stale copy of the project's
+  source in `build/` is read; this line is where it shows.
+- **`diff` reports both trees' skipped lists**, in a new `result.skipped`,
+  since its envelope describes only the after tree. Its text and Markdown
+  forms name them, and warn about a directory one tree skipped and the other
+  read: everything below it appears as added or removed although no code
+  changed. "Read" is checked against the other tree's files, so a directory
+  present in one tree only, such as an untracked `dist/` beside a fresh
+  worktree, gets no warning. The warning names five directories and counts
+  the rest. Markdown puts each path, and the rule's `__init__.py` and
+  `*.dist-info`, in a code span, whose fence is longer than any run of
+  backticks in the path; a control character in a path (a line break) is
+  shown as its Unicode control picture, so it cannot end the note.
+- **`cdk.out` is skipped whatever it holds.** `cdk synth` copies each Lambda
+  function's code into `cdk.out/asset.<hash>/`, and reading the copy made
+  every route and model it duplicates ambiguous. This predates the rule above.
+- The JSON contract moves to 1.3. It adds fields and changes no 1.2 field.
+  Every 1.3 document that describes a repository carries both lists, and
+  every `diff` result carries `skipped`. An error document carries neither.
+- **The pipeline and its incremental tests share the rule.** The incremental
+  engine's test walker calls discovery's `skip` instead of keeping its own
+  list, and copies files by the same case-insensitive extension test. The
+  terminal interface's folder scan mirrors the rule, ASCII case folding
+  included, its check compares its name lists with discovery's both ways, and
+  its summary screen names the skipped folders, paths first.
+
+Measured with the summary and `match --json` before and after: InvenTree reads
+25 more files (the 16 of the `build` app that are not migrations, and the 9
+frontend ones) and gains 304 graph edges, every one to or from those files. It
+loses none, and its HTTP edges are unchanged. Sentry reads the 7 files of its
+`sentry.build` package, which change no edge. Plane, Label Studio,
+Paperless-ngx and Redash are unchanged edge for edge and in every total. The
+read list names InvenTree's three build-named source directories and Sentry's
+`src/sentry/build`, and is empty for the other four
+([BUG-0011](agentos/artifacts/bugs/ART-BUG-0011-build-named-source-skipped.md)).
+
+Known limits. The rule reads what a directory holds, not how it was made, so
+it can be wrong both ways:
+
+- **Read although it is output.** A plain copy of a package into `build/`
+  (`cp -r`, no `pip install -t`) is read. Its duplicates can erase correct
+  edges, and a stale copy's routes and models give confident edges into the
+  copy: a call to a route deleted from the source matches the copy's route
+  instead of being reported as having no match. The `read as source` line
+  names every build-named directory read, so such a copy can be seen there.
+  Output that holds `__init__.py`, or TypeScript with no JavaScript beside
+  it, is read. One `.ts` file that is not TypeScript, such as an MPEG
+  transport stream or a Qt translation, makes the whole build-named directory
+  read. Ignore rules are not consulted.
+- **Skipped although it is source, and reported.** TypeScript compiled in place
+  (`tsc` with no `outDir`, the layout `cdk init` creates) puts `index.js`
+  beside `index.ts`, so a build-named source directory compiled that way is
+  skipped. Only the directory itself is examined, so one whose source sits
+  only in subdirectories is skipped too: a namespace package, a Next.js
+  `app/build/[id]/` or SvelteKit `routes/build/[id]/` segment, a monorepo's
+  `packages/build/src/`. A build-named directory that cannot be listed is
+  skipped and reported with the rule, although nothing in it was checked.
+- **Not shown everywhere.** A JSON error document carries no `repository`
+  object. The symbol-not-found and no-sources errors name the skipped
+  directories in their hint; other errors do not. The text forms of `parse`,
+  `normalize` and `match` do not name the skipped directories; their `--json`
+  documents do. `normalize` with nothing left to read reports 0 files rather
+  than an error. The directories read because they hold source are named only
+  on the summary's line and in `--json`: not in the text of `trace`, `blast`,
+  `parse`, `normalize` or `match`, not in any form of `diff`, and not for
+  `diff`'s before tree. The MCP server's `map`, `trace`, `blast` and `diff`
+  answers and its symbol-not-found errors, the terminal interface's trace,
+  blast, gaps and map screens, the desktop window and the browser explorer
+  show neither list.
+
+### Fixed — Django URL lists mounted through a dotted name are composed, and an entry not known to be served where it is placed is never joined (#122)
+
+Evaluating InvenTree found three false HTTP edges: `GET /part/` joined to
+`SupplierPartList`, which is served at `/api/company/part/`, and two calls to
+`/user/` joined to `UserSettingsList`. InvenTree mounts its API lists with
+`include(part.api.part_api_urls)` after `import part.api`, a form the URL-conf
+composition did not resolve, so each list looked mounted by nothing and was
+served at the root. Corrected, each with a regression test:
+
+- **A name in `include(...)` is read through the bindings in force at the
+  mount.** The module-level imports before it bind a dotted name's first
+  part: `import a.b`, `import a.b as c`, `from p import c` and relative imports
+  bind a module, so `include(part.api.part_api_urls)` mounts that list, and
+  `include(shop.urls.urlpatterns)` the whole module. A bare name is also the
+  list the file assigns to it before the mount (every one, as alternatives),
+  so
+  `urlpatterns = [path("api/", include(urlpatterns))]` mounts the earlier
+  binding, never itself. A name with several bindings — an import and an
+  assignment, or two imports in `try`/`except ImportError` or `if`/`else` —
+  mounts every one, since this analysis does not tell branches apart. An
+  import inside a function binds nothing; a mount inside a function reads
+  every module-level binding. A name that is an object — declared
+  in the file, imported as one, or an attribute a package declares or rebinds
+  by import — still mounts nothing.
+- **A list spliced into `urlpatterns` is a mount.** `urlpatterns = [...] +
+  api_urls`, `urlpatterns += api_urls`, `urlpatterns.extend(api_urls)` and
+  `urlpatterns = api_urls` mount the list with no prefix, as a `*spread` does,
+  and a lone `[*a.b]` is read as a spread.
+- **Mounts that agree compose, and test modules never move production code.**
+  A module or list every mount places under the same prefix is placed there,
+  where before it was placed as written. A mount written in a test module
+  (`tests/`, `test*.py`, `*_test.py`, …) never places a production module or
+  list production also mounts: InvenTree's `test_serializers.py` has
+  `urlpatterns += backendpatterns`. Production code only test modules mount
+  under a prefix (a root conf wrapped at `testing/`, a reusable app its test
+  conf mounts) is marked, never joined at the test prefix or the root.
+- **An entry not known to be served where it is placed is never joined to a
+  request.** Each entry's placement is checked against every path it can be
+  served on. A module nothing visibly mounts is served from the root only if it
+  binds `urlpatterns` at module level (assigned, imported, or star-imported
+  from a module that binds it) and so could be `ROOT_URLCONF`. An entry placed
+  elsewhere than those paths — under a module mounted by something unresolved,
+  a regex or variable mount, a cycle, or mounted twice under other prefixes —
+  carries `MountPrefixUnknown`. It still rivals where it is placed. When the
+  call would be `Exact` or `Strong` with it ranked first, the call is refused
+  with the new `RoutePrefixUnknown` reason instead of being handed to the route
+  behind it, and the text `match` output names that route. The summary now
+  describes `unsupported` as "could not be linked safely".
+- **A call is never joined to an `int` parameter that faces a literal with no
+  digit.** Django, Starlette and Flask match `int` against digits only.
+  Composing InvenTree's part API correctly would otherwise have joined its
+  tests' calls to `/api/part/sale-price/` (served by InvenTree's own
+  `moved_path` helper) to `<int:pk>/`. When every candidate is refused the call
+  is no match; when the best is, it is ambiguous. No rival is promoted. A
+  literal with a digit (`5.json`, `2024-05`) and a placeholder (`{id}`, `:id`)
+  keep the result they had.
+
+Measured with `match --json` before and after, on six repositories: InvenTree
+goes from 14 HTTP edges to 20. It loses the three false edges and two
+(`/barcode/`, `/plugins/{}/activate/`) that reached the right view only because
+client and route both lacked the same `/api/`. It gains eleven, all correct:
+its own API tests' calls to `/api/part/{pk}/`, `/api/bom/{pk}/`, `/api/action/`
+and `/api/webhook/{endpoint}/`, which now meet the routes at the paths Django
+serves. Routes composed rise from 208 to 249. Plane, Label Studio,
+Paperless-ngx, Sentry and Redash are unchanged edge for edge and in every
+total. The new refusal fired on none of them; it guards the case where an
+entry not known to be served where it is placed outranks a known route
+([BUG-0010](agentos/artifacts/bugs/ART-BUG-0010-unmounted-urlconf-served-at-root.md)).
+
+Known limits: a module that binds `urlpatterns` and is mounted only by
+something this analysis cannot follow (the legacy `url()`, an `include(...)` of
+a call, a dotted path that matches several files) is still a possible root;
+a dead binding of a mounted name is mounted too; test modules are recognised
+by name; entries appended to a mounted list with `+=` or `.append()` are
+placed with the module; `i18n_patterns` entries are placed without the
+language prefix ([urlconf.md](docs/resolver/urlconf.md)).
+
+### Fixed — a name in the architecture-review comment can no longer inject Markdown
+
+`cartograph diff --markdown` wrote artefact names into its tables as plain
+text, escaping only `\` and `|`. Names come from the analysed code, which in
+the architecture-review Action means from the pull request's author. A Django
+table named `[docs](https://…)`, `![x](https://…)` or `<img src=…>`, or named
+after a GitHub user, rendered as a link, an image or a live @-mention in the
+comment the bot posts, and GitHub's own renderer confirmed each one. A
+backtick in a file name also closed the code span around the "Observed at"
+path. Every name and path is now one inert code span. Its fence is longer
+than any run of backticks inside it, `|` is escaped the way GFM tables
+require, and a control character, which could end a table row, is shown as
+its Unicode control picture. The comment shows exactly what the code says.
+
+### Fixed — the evidence-bundle tests pass on a fresh checkout, whatever runs first
+
+`cartograph-pipeline`'s `evidence_bundle_real.rs` analyses the cross-language
+fixture in `crates/cartograph-cli/tests/fixtures/blast`, which its header calls
+vendored. It was not: `blast_cli.rs` wrote it at run time, and `.gitignore`
+kept it out of the repository. `cargo test --workspace` passed only because
+cartograph-cli's test binaries run before cartograph-pipeline's; on a fresh
+checkout, `cargo test -p cartograph-pipeline` failed all five of those tests
+with "`blast` does not exist". The three files are now committed, byte for
+byte as the test wrote them, and `blast_cli.rs` reads them rather than writing
+them, so no test writes into the source tree. A regression test reads them
+with `include_str!`: a missing fixture is a compile error, which no test order
+can avoid.
+
 ### Fixed — a false edge and refusals found by a tenth independent review
 
 A tenth review found one false edge introduced by the ninth round's
@@ -367,7 +860,8 @@ Known limits that remain, each reproduced by the review:
   `/api`. *(Fixed by the third review's corrections, above.)*
 - A method and a module function of the same name in one file share a node
   (ADR-0011), so a call to the function can appear to reach the method's
-  requests.
+  requests. *(The second half is fixed above: no call edge is drawn to such a
+  name. The two still share a node.)*
 - Rebinding a name through a `for` target or `global` is not seen. *(For a
   TypeScript `for` target in scope at the call, fixed above. Still a limit for
   a Python URL conf or module constant, and for a TypeScript `for (var …)`

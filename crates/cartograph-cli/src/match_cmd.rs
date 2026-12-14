@@ -6,7 +6,8 @@
 //!
 //! Accepted matches, and equally importantly the ones that were refused: an
 //! ambiguous result lists its rival candidates, and an unsupported one says
-//! why it could not be compared. A resolver is only as trustworthy as its
+//! why no edge was drawn — the client could not be compared, or the route it
+//! fits is not known to be served at that path. A resolver is only as trustworthy as its
 //! refusals, so the refusals are on screen rather than filtered out.
 //!
 //! # Why the payload shape is frozen
@@ -21,7 +22,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use cartograph_resolver::{MatchResult, MatchStatus};
+use cartograph_resolver::{MatchResult, MatchStatus, UnsupportedReason};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -35,6 +36,7 @@ use crate::pipeline::{self, Analysis};
 /// them. Renaming one silently invalidates a measurement.
 #[derive(Debug, Default, Serialize)]
 struct Totals {
+    files_failed: usize,
     files: usize,
     backend_routes: usize,
     client_calls: usize,
@@ -44,6 +46,7 @@ struct Totals {
     no_match: usize,
     unsupported: usize,
     edges: usize,
+    test_path_http_edges: usize,
     /// ORM models discovered, and how many resolved a table (M06).
     orm_models: usize,
     orm_tables: usize,
@@ -51,6 +54,7 @@ struct Totals {
     orm_ambiguous: usize,
     /// Routes whose served path was composed from enclosing router prefixes.
     routes_composed: usize,
+    unresolved_mounts: usize,
     /// Calls from a caller into a client wrapper that issues a request.
     client_call_edges: usize,
     /// Dynamic URLs the evaluator fully determined (M05).
@@ -63,6 +67,7 @@ impl Totals {
     /// Projects the pipeline's counts onto this command's frozen field names.
     fn from_pipeline(totals: &pipeline::Totals) -> Self {
         Self {
+            files_failed: totals.files_failed,
             files: totals.files,
             backend_routes: totals.routes,
             client_calls: totals.http_observations,
@@ -72,11 +77,13 @@ impl Totals {
             no_match: totals.no_match,
             unsupported: totals.unsupported,
             edges: totals.http_call_edges,
+            test_path_http_edges: totals.test_path_http_edges,
             orm_models: totals.orm_models,
             orm_tables: totals.orm_tables,
             orm_edges: totals.orm_edges,
             orm_ambiguous: totals.orm_ambiguous,
             routes_composed: totals.routes_composed,
+            unresolved_mounts: totals.unresolved_mounts,
             client_call_edges: totals.client_call_edges,
             dynamic_resolved: totals.dynamic_resolved,
             dynamic_partial: totals.dynamic_partial,
@@ -88,6 +95,7 @@ impl Totals {
 #[derive(Debug, Serialize)]
 struct JsonMatch {
     client_file: String,
+    client_test_path: bool,
     client_line: u32,
     client_route: String,
     status: String,
@@ -98,6 +106,7 @@ struct JsonMatch {
 
 #[derive(Debug, Serialize)]
 struct JsonCandidate {
+    mount_prefix_unresolved: bool,
     route: String,
     file: String,
     line: u32,
@@ -147,6 +156,9 @@ struct JsonReport<'a> {
     repository: &'a crate::pipeline::Repository,
     /// Wall-clock time for extraction, resolution and graph construction.
     elapsed_ms: u128,
+    errors: Vec<&'a CliError>,
+    diagnostics: &'a [pipeline::FileDiagnostic],
+    confidence_calibrated: bool,
     totals: Totals,
     /// The graph itself, so traversal can be checked rather than assumed.
     graph: JsonGraph,
@@ -161,19 +173,20 @@ struct JsonReport<'a> {
 /// # Errors
 ///
 /// Whatever the pipeline could not do; see [`pipeline::run`].
-pub fn run(path: &Path, json: bool) -> Result<(String, ExitCode), CliError> {
+pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: json })?;
 
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if json {
-        render_json(&analysis)?
+        render_json(&analysis, complaint.as_ref())?
     } else {
         render_text(&analysis)
     };
 
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), json)))
 }
 
-fn render_json(analysis: &Analysis) -> Result<String, CliError> {
+fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<String, CliError> {
     let orm = &analysis.orm;
 
     let mut orm_rows: Vec<JsonOrm> = orm
@@ -209,6 +222,9 @@ fn render_json(analysis: &Analysis) -> Result<String, CliError> {
         command: "match",
         repository: &analysis.repository,
         elapsed_ms: analysis.elapsed.as_millis(),
+        errors: complaint.into_iter().collect(),
+        diagnostics: &analysis.diagnostics,
+        confidence_calibrated: cartograph_core::confidence::CALIBRATED,
         totals: Totals::from_pipeline(&analysis.totals),
         graph: JsonGraph {
             node_count: analysis.graph.node_count(),
@@ -246,6 +262,7 @@ fn status_name(status: MatchStatus) -> &'static str {
 fn json_match(result: &MatchResult) -> JsonMatch {
     JsonMatch {
         client_file: result.client.provenance.file.clone(),
+        client_test_path: pipeline::is_test_path(&result.client.provenance.file),
         client_line: result.client.provenance.span.start_line,
         client_route: result.client.to_string(),
         status: status_name(result.status).to_owned(),
@@ -254,6 +271,10 @@ fn json_match(result: &MatchResult) -> JsonMatch {
             .candidates
             .iter()
             .map(|c| JsonCandidate {
+                mount_prefix_unresolved: c
+                    .route
+                    .notes
+                    .contains(&cartograph_resolver::NormalizationNote::MountPrefixUnknown),
                 route: c.route.to_string(),
                 file: c.route.provenance.file.clone(),
                 line: c.route.provenance.span.start_line,
@@ -271,6 +292,9 @@ fn render_text(analysis: &Analysis) -> String {
     let totals = Totals::from_pipeline(&analysis.totals);
     let mut out = String::with_capacity(4096);
     render_decisions(&mut out, analysis);
+    if !analysis.diagnostics.is_empty() {
+        crate::summary_cmd::render_diagnostics(&mut out, analysis);
+    }
     render_totals(&mut out, &totals, analysis.elapsed);
     out
 }
@@ -337,6 +361,25 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         .unsupported_reason
                         .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
                 );
+                // The client was compared; the route it fits is what is in
+                // doubt, so name it.
+                if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
+                    if let Some(best) = result.candidates.first() {
+                        let _ = writeln!(
+                            out,
+                            "      route {}:{}  {}{}  (not known to be served at this path)",
+                            best.route.provenance.file,
+                            best.route.provenance.span.start_line,
+                            best.route,
+                            best.route
+                                .provenance
+                                .handler
+                                .as_ref()
+                                .map(|h| format!("  → {h}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
             }
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");
@@ -371,7 +414,21 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
         "Client wrappers    {} call edge(s) into a function that issues a request",
         totals.client_call_edges
     );
+    if totals.unresolved_mounts > 0 {
+        let _ = writeln!(
+            out,
+            "Unresolved mounts  {} routes ineligible for edges (dynamic or ambiguous prefix)",
+            totals.unresolved_mounts
+        );
+    }
     let _ = writeln!(out, "HttpCall edges     {}", totals.edges);
+    if totals.test_path_http_edges > 0 {
+        let _ = writeln!(
+            out,
+            "  from test paths  {} (by filename or directory)",
+            totals.test_path_http_edges
+        );
+    }
     let _ = writeln!(
         out,
         "ORM                {} models ({} with a resolved table), {} edges",

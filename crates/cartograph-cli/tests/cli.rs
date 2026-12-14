@@ -5,6 +5,8 @@
 
 use std::process::Command;
 
+use cartograph_pipeline::discovery::SKIP_RULE;
+
 fn cartograph() -> Command {
     Command::new(env!("CARGO_BIN_EXE_cartograph"))
 }
@@ -30,6 +32,30 @@ fn version_prints_the_binary_and_specification_versions() {
     assert!(stdout.contains("cartograph 0.1.0"), "not v0.1.0: {stdout}");
     assert!(stdout.contains("commit "), "missing commit line: {stdout}");
     assert!(stdout.contains("target "), "missing target line: {stdout}");
+}
+
+#[test]
+fn audit_version_tracks_commits_on_the_same_branch() {
+    if std::env::var("CARTOGRAPH_BUILD_COMMIT").is_ok() {
+        return;
+    }
+    let Ok(head) = std::process::Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if head.status.success() {
+        let output = cartograph()
+            .args(["version", "--json"])
+            .output()
+            .expect("version");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(
+            value["commit"],
+            String::from_utf8_lossy(&head.stdout).trim()
+        );
+    }
 }
 
 #[test]
@@ -651,7 +677,7 @@ fn trace_json_reports_a_missing_symbol_as_json_on_stdout() {
     assert_eq!(output.status.code(), Some(exit::NOT_FOUND));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .expect("a failing --json run must still emit JSON on stdout");
-    assert_eq!(value["schema_version"], "1.2");
+    assert_eq!(value["schema_version"], "1.3");
     assert_eq!(value["command"], "trace");
     assert_eq!(value["errors"][0]["code"], "symbol-not-found");
 }
@@ -770,7 +796,7 @@ fn every_json_document_declares_the_schema_version_and_command() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|e| panic!("{command} did not emit pure JSON: {e}"));
 
-        assert_eq!(value["schema_version"], "1.2", "{command}");
+        assert_eq!(value["schema_version"], "1.3", "{command}");
         assert_eq!(value["command"], command, "{command}");
     }
 }
@@ -871,7 +897,7 @@ fn a_rooted_drive_less_path_never_reaches_serialised_output() {
         );
         // Still a well-formed document reporting the failure, not a panic.
         let value: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is pure JSON");
-        assert_eq!(value["schema_version"], "1.2");
+        assert_eq!(value["schema_version"], "1.3");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -1124,4 +1150,622 @@ fn serialised_paths_are_repository_relative_with_forward_slashes() {
         assert!(!file.starts_with('/'), "absolute edge path: {file}");
         assert!(!file.contains('\\'), "backslash in edge path: {file}");
     }
+}
+
+// ── discovery: build output (issue #123) ────────────────────────────
+
+/// A tree under the system temporary directory, removed when dropped, so a
+/// failing assertion does not leave it behind.
+struct Fixture(std::path::PathBuf);
+
+impl Fixture {
+    fn new(label: &str, files: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir()
+            .join("cartograph-cli-skipped")
+            .join(format!("{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (file, source) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("fixture directory");
+            std::fs::write(path, source).expect("fixture file");
+        }
+        Self(root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A directory named like build output is analysed when it is a package or
+/// holds TypeScript source, and skipped otherwise. Both are reported in the
+/// summary and in every `--json` document that describes the repository: a
+/// skipped one so none implies the whole tree was read, and a read one so a
+/// copy read by mistake can be seen.
+#[test]
+fn build_output_is_skipped_only_when_it_holds_no_source_and_is_reported() {
+    let tree = Fixture::new(
+        "reported",
+        &[
+            ("app/build/__init__.py", ""),
+            ("app/build/models.py", "class Build:\n    pass\n"),
+            ("web/dist/index.js", "export {};\n"),
+            ("web/dist/index.d.ts", "export {};\n"),
+            ("web/src/main.ts", "export const answer = 42;\n"),
+        ],
+    );
+
+    let output = cartograph()
+        .arg("--json")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["repository"]["skipped_directories"],
+        serde_json::json!(["web/dist"])
+    );
+    assert_eq!(
+        value["repository"]["read_build_named_directories"],
+        serde_json::json!(["app/build"])
+    );
+    assert_eq!(
+        value["summary"]["files"], 3,
+        "the `build` package is analysed"
+    );
+
+    // Every other command that describes the repository reports the same
+    // list: discovery is shared, so they cannot disagree.
+    for command in ["parse", "normalize", "match"] {
+        let output = cartograph()
+            .arg(command)
+            .arg("--json")
+            .arg(&tree.0)
+            .output()
+            .expect("binary runs");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{command} did not emit JSON: {e}"));
+        assert_eq!(
+            value["repository"]["skipped_directories"],
+            serde_json::json!(["web/dist"]),
+            "{command}"
+        );
+        assert_eq!(
+            value["repository"]["read_build_named_directories"],
+            serde_json::json!(["app/build"]),
+            "{command}"
+        );
+    }
+
+    let output = cartograph().arg(&tree.0).output().expect("binary runs");
+    let text = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(
+        text.contains(&format!(
+            "skipped         1 directory named build, dist, coverage or target not analysed: \
+             web/dist; {SKIP_RULE}\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "read as source  1 directory named build, dist, coverage or target analysed: \
+             app/build; {SKIP_RULE}\n"
+        )),
+        "{text}"
+    );
+    // The diagnostics line speaks for what was analysed, not the whole tree.
+    assert!(
+        text.contains("  none — every analysed file parsed cleanly\n"),
+        "{text}"
+    );
+}
+
+/// When every source file sits under skipped directories, the error is the
+/// one place they could go unnamed, and it names them.
+#[test]
+fn an_analysis_with_nothing_left_to_read_names_what_was_skipped() {
+    let tree = Fixture::new(
+        "nothing-left",
+        &[
+            ("tools/build/setup.py", "print('built')\n"),
+            ("web/dist/index.ts", "export {};\n"),
+            ("web/dist/index.js", "export {};\n"),
+        ],
+    );
+    let named = format!(
+        "Also skipped: 2 directories named build, dist, coverage or target not analysed: \
+         tools/build, web/dist; {SKIP_RULE}."
+    );
+
+    for args in [&[][..], &["parse"][..], &["match"][..]] {
+        let output = cartograph()
+            .args(args)
+            .arg(&tree.0)
+            .output()
+            .expect("binary runs");
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&named), "{args:?}: {stderr}");
+    }
+}
+
+/// A function staged for deployment, as the AWS Lambda and Google Cloud
+/// Functions guides describe it: the package is copied into `build/`
+/// (`__init__.py` with it) and `pip install -t build/` vendors its
+/// dependencies beside it, each with a `*.dist-info` record. Read, the copy
+/// would make the route and the model ambiguous and erase both edges into
+/// the real ones; the record marks `build/` as output, so it is skipped,
+/// reported, and both edges stay.
+#[test]
+fn a_function_staged_with_pip_install_target_is_skipped_and_its_edges_stay() {
+    let app = "from fastapi import FastAPI
+from .models import Order
+
+app = FastAPI()
+
+
+@app.get(\"/api/orders\")
+def list_orders(session):
+    return session.query(Order).all()
+";
+    let models = "from sqlalchemy.orm import declarative_base
+from sqlalchemy import Column, Integer
+
+Base = declarative_base()
+
+
+class Order(Base):
+    __tablename__ = \"orders\"
+    id = Column(Integer, primary_key=True)
+";
+    let tree = Fixture::new(
+        "pip-target",
+        &[
+            ("src/__init__.py", ""),
+            ("src/app.py", app),
+            ("src/models.py", models),
+            (
+                "web/src/orders.ts",
+                "export async function loadOrders() {\n  const res = await fetch(\"/api/orders\");\n  return res.json();\n}\n",
+            ),
+            ("build/__init__.py", ""),
+            ("build/app.py", app),
+            ("build/models.py", models),
+            (
+                "build/fastapi/__init__.py",
+                "from .applications import FastAPI\n",
+            ),
+            (
+                "build/fastapi/applications.py",
+                "class FastAPI:\n    pass\n",
+            ),
+            ("build/starlette/routing.py", "class Router:\n    pass\n"),
+            ("build/sqlalchemy/__init__.py", "class Column:\n    pass\n"),
+            ("build/six.py", "PY3 = True\n"),
+            (
+                "build/fastapi-0.110.0.dist-info/METADATA",
+                "Name: fastapi\n",
+            ),
+        ],
+    );
+
+    let output = cartograph()
+        .arg("--json")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["repository"]["skipped_directories"],
+        serde_json::json!(["build"])
+    );
+    assert_eq!(value["summary"]["files"], 4);
+    assert_eq!(value["summary"]["http_call_edges"], 1, "{value:#}");
+    assert_eq!(value["summary"]["orm_edges"], 1, "{value:#}");
+    assert_eq!(value["summary"]["ambiguous"], 0, "{value:#}");
+}
+
+/// `trace` and `blast` answer about one symbol, and a symbol can be missing
+/// because its file was skipped. Their text output names the skipped
+/// directories, and so does the not-found hint, in text and in JSON; the
+/// JSON error document keeps its shape.
+#[test]
+fn trace_and_blast_name_the_skipped_directories() {
+    let tree = Fixture::new(
+        "trace-skipped",
+        &[
+            (
+                "api/routes.py",
+                "from flask import Flask\n\napp = Flask(__name__)\n\n@app.route('/api/orders')\ndef list_orders():\n    return []\n",
+            ),
+            (
+                "web/src/orders.ts",
+                "export async function loadOrders() {\n  return fetch(\"/api/orders\");\n}\n",
+            ),
+            ("web/dist/orders.js", "export {};\n"),
+        ],
+    );
+    let line = format!(
+        "Skipped: 1 directory named build, dist, coverage or target not analysed: web/dist; \
+         {SKIP_RULE}"
+    );
+
+    for command in ["trace", "blast"] {
+        let output = cartograph()
+            .current_dir(&tree.0)
+            .args([command, "loadOrders"])
+            .output()
+            .expect("binary runs");
+        assert!(output.status.success(), "{command}");
+        let text = String::from_utf8(output.stdout).expect("UTF-8");
+        assert!(text.ends_with(&format!("\n{line}.\n")), "{command}: {text}");
+
+        let output = cartograph()
+            .current_dir(&tree.0)
+            .args([command, "nothing_by_this_name"])
+            .output()
+            .expect("binary runs");
+        assert!(!output.status.success(), "{command}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("produces no node. {line}")),
+            "{command}: {stderr}"
+        );
+
+        let output = cartograph()
+            .current_dir(&tree.0)
+            .args([command, "--json", "nothing_by_this_name"])
+            .output()
+            .expect("binary runs");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{command} did not emit JSON: {e}"));
+        let keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        // serde_json's map is sorted: the order here is not the document's.
+        assert_eq!(keys, ["command", "errors", "schema_version"], "{command}");
+        assert_eq!(value["errors"][0]["code"], "symbol-not-found");
+        assert!(
+            value["errors"][0]["hint"]
+                .as_str()
+                .expect("a hint")
+                .ends_with(&line),
+            "{command}: {value:#}"
+        );
+    }
+
+    // Nothing skipped, nothing said.
+    let plain = Fixture::new(
+        "trace-not-skipped",
+        &[(
+            "web/src/orders.ts",
+            "export async function loadOrders() {\n  return fetch(\"/api/orders\");\n}\n",
+        )],
+    );
+    let output = cartograph()
+        .current_dir(&plain.0)
+        .args(["trace", "nothing_by_this_name"])
+        .output()
+        .expect("binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Skipped:"), "{stderr}");
+}
+
+/// A function staged by copying its package into `build/`, with no
+/// `pip install -t` and so no `*.dist-info`, meets the rule and is read. A
+/// stale copy then gives confident edges into the copy: here the copy still
+/// serves a route deleted from the source, and the call to it matches
+/// `build/app.py` where it would otherwise be a no-match result. That is a
+/// known limit; what this pins is that the summary names the directory it
+/// read, so the copy can be seen.
+#[test]
+fn a_staged_copy_without_an_install_record_is_read_and_named() {
+    let current = "from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get(\"/api/invoices\")
+def list_invoices():
+    return []
+";
+    let stale = "from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get(\"/api/invoices\")
+def list_invoices():
+    return []
+
+
+@app.get(\"/api/reports/legacy\")
+def legacy_report():
+    return []
+";
+    let tree = Fixture::new(
+        "staged-copy",
+        &[
+            ("src/__init__.py", ""),
+            ("src/app.py", current),
+            ("build/__init__.py", ""),
+            ("build/app.py", stale),
+            (
+                "web/src/api.ts",
+                "export async function legacyReport() {\n  return fetch(\"/api/reports/legacy\");\n}\n",
+            ),
+        ],
+    );
+
+    let output = cartograph()
+        .arg("--json")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["repository"]["read_build_named_directories"],
+        serde_json::json!(["build"])
+    );
+    assert_eq!(
+        value["repository"]["skipped_directories"],
+        serde_json::json!([])
+    );
+    // The known limit itself: the deleted route matches the stale copy.
+    assert_eq!(value["summary"]["http_call_edges"], 1, "{value:#}");
+    assert_eq!(value["summary"]["no_match"], 0, "{value:#}");
+
+    let output = cartograph().arg(&tree.0).output().expect("binary runs");
+    let text = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(
+        text.contains(&format!(
+            "read as source  1 directory named build, dist, coverage or target analysed: \
+             build; {SKIP_RULE}\n"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("  skipped  "), "{text}");
+}
+
+#[test]
+fn audit_match_shows_the_same_parse_diagnostics_as_summary() {
+    let read = |args: &[&str]| -> serde_json::Value {
+        let output = cartograph()
+            .args(args)
+            .arg(parser_fixtures())
+            .arg("--json")
+            .output()
+            .expect("run");
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).expect("json")
+    };
+    let report = read(&["match"]);
+    assert_eq!(report["diagnostics"], read(&[])["diagnostics"]);
+    assert_eq!(report["confidence_calibrated"], false);
+    assert_eq!(report["totals"]["test_path_http_edges"], 0);
+    assert_eq!(report["totals"]["files_failed"], 2);
+    let output = cartograph()
+        .arg("match")
+        .arg(parser_fixtures())
+        .output()
+        .expect("run");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("invalid_utf8.py"));
+}
+
+#[test]
+fn audit_strict_rejects_failed_files_in_every_analysis_command() {
+    let fixtures = parser_fixtures();
+    let path = fixtures.to_str().expect("path");
+    let clean = fixtures.join("http.ts");
+    let one = clean.to_str().expect("file");
+    for args in [
+        vec!["match", path],
+        vec!["normalize", path],
+        vec!["parse", path],
+        vec!["trace", "http.ts", "--path", path],
+        vec!["blast", "http.ts", "--path", path],
+        vec!["diff", one, path],
+        vec!["diff", path, one],
+    ] {
+        let out = cartograph()
+            .args(&args)
+            .args(["--strict", "--json"])
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(exit::PARTIAL), "{args:?} {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(report["errors"][0]["code"], "partial-analysis");
+        assert!(report.get("totals").is_some() || report.get("result").is_some());
+    }
+    let clean_run = cartograph()
+        .args(["match", one, "--strict"])
+        .output()
+        .expect("run");
+    assert!(clean_run.status.success());
+}
+
+/// Issue #122: when a call is refused because its best route is not known to
+/// be served where it is placed, the text output names that route — the
+/// client was compared, and the route is what is in doubt.
+#[test]
+fn a_route_prefix_unknown_refusal_names_the_route() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-prefix-unknown-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "proj/urls.py",
+            "from django.urls import include, path\nfrom shop import api\n\
+             urlpatterns = [\n    path(\"items/<str:slug>/\", BySlug.as_view()),\n    \
+             path(\"shop/\", include(api.get_urls())),\n]\n",
+        ),
+        (
+            "shop/api.py",
+            "from django.urls import include, path\n\
+             item_urls = [path(\"all/\", AllItems.as_view())]\n\
+             shop_urls = [path(\"items/\", include(item_urls))]\n",
+        ),
+        (
+            "web/client.ts",
+            "import axios from \"axios\";\nexport const all = () => axios.get(\"/items/all/\");\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("UNSUPPORTED — RoutePrefixUnknown"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("route shop/api.py:2")
+            && stdout.contains("→ AllItems.as_view")
+            && stdout.contains("(not known to be served at this path)"),
+        "{stdout}"
+    );
+}
+
+/// Issue #126: a DRF view that names its model through a mixin's class-level
+/// `queryset` is traced from the client call to the table.
+#[test]
+fn trace_reaches_the_table_through_a_view_class_queryset() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-class-queryset-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "company/models.py",
+            "from django.db import models\n\nclass Company(models.Model):\n    \
+             class Meta:\n        db_table = \"companies\"\n",
+        ),
+        (
+            "company/mixins.py",
+            "from company.models import Company\n\nclass CompanyMixin:\n    \
+             queryset = Company.objects.all()\n",
+        ),
+        (
+            "company/api.py",
+            "from rest_framework import generics\nfrom company.mixins import CompanyMixin\n\n\
+             class CompanyList(CompanyMixin, generics.ListAPIView):\n    pass\n",
+        ),
+        (
+            "proj/urls.py",
+            "from django.urls import path\nfrom company import api\n\n\
+             urlpatterns = [path(\"companies/\", api.CompanyList.as_view())]\n",
+        ),
+        (
+            "web/client.ts",
+            "import axios from \"axios\";\nexport const companies = () => axios.get(\"/companies/\");\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .args(["trace", "web/client.ts:companies", "--path"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("CompanyList  (class)  company/api.py:4")
+            && stdout.contains("in CompanyMixin at company/mixins.py:4, inherited by CompanyList")
+            && stdout.contains("reaches a database table"),
+        "{stdout}"
+    );
+}
+
+/// #125: a URL helper given a primary key reaches the detail route, as a
+/// strong match (the key is an unknown position), never an exact one.
+#[test]
+fn match_resolves_a_url_helper_detail_call_as_strong() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-helper-detail-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "api.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/api/part/\")\ndef part_list():\n    return []\n\n\
+             @app.patch(\"/api/part/{pk}/\")\ndef part_detail(pk: int):\n    return {}\n",
+        ),
+        (
+            "web/enums.ts",
+            "export enum ApiEndpoints { part_list = 'part/' }\n",
+        ),
+        (
+            "web/api.ts",
+            "export function apiPrefix(): string {\n  return '/api/';\n}\n\n\
+             export function apiUrl(endpoint: string, pk?: any): string {\n  \
+             let _url = endpoint;\n  if (!_url.startsWith('/')) {\n    _url = apiPrefix() + _url;\n  }\n  \
+             if (_url && pk) {\n    if (_url.indexOf(':id') >= 0) {\n      \
+             _url = _url.replace(':id', `${pk}`);\n    } else {\n      _url += `${pk}/`;\n    }\n  }\n  \
+             return _url;\n}\n",
+        ),
+        (
+            "web/part.ts",
+            "import { ApiEndpoints } from './enums';\nimport { apiUrl } from './api';\n\
+             export const rename = (pk: number) => api.patch(apiUrl(ApiEndpoints.part_list, pk), {});\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("PATCH /api/part/{*}/")
+            && stdout.contains("MATCH (strong)")
+            && stdout.contains("part_detail")
+            && !stdout.contains("MATCH (exact)"),
+        "{stdout}"
+    );
 }

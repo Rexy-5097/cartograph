@@ -145,6 +145,24 @@ describe("findings", () => {
     expect(screens?.body).toContain("1 use an address that cannot be read");
   });
 
+  it("counts a request refused because its route's served address is unknown apart from an unreadable one", () => {
+    const placed = { ...decision("web/a.ts", "unsupported"), unsupportedReason: "RoutePrefixUnknown" };
+    const unreadable = { ...decision("web/b.ts", "unsupported"), unsupportedReason: "ClientPrefixUnresolved" };
+    const out = findings(report([placed, unreadable], { unsupported: 2 }), scene, isTest);
+    const screens = out.find((f) => f.title.startsWith("The screens"));
+    expect(screens?.body).toContain("1 fit an endpoint whose served address is unknown");
+    expect(screens?.body).toContain("1 use an address that cannot be read");
+  });
+
+  it("counts a request to another host apart from an unreadable one", () => {
+    const elsewhere = { ...decision("web/a.ts", "unsupported"), unsupportedReason: "ClientTargetsAbsoluteHost" };
+    const unreadable = { ...decision("web/b.ts", "unsupported"), unsupportedReason: "ClientPathNotCanonical" };
+    const out = findings(report([elsewhere, unreadable], { unsupported: 2 }), scene, isTest);
+    const screens = out.find((f) => f.title.startsWith("The screens"));
+    expect(screens?.body).toContain("1 call another host");
+    expect(screens?.body).toContain("1 use an address that cannot be read");
+  });
+
   it("says the screens are linked when a frontend request was accepted, and omits absent findings", () => {
     const out = findings(report([decision("web/a.ts", "strong")]), { ...scene, edges: [] }, isTest);
     expect(out.map((f) => f.title)).toEqual(["The screens are linked to the server."]);

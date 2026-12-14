@@ -39,7 +39,9 @@
 //! dispatches to (`get`, `post`, …) are separate nodes, and two classes in
 //! one file that both define `get` share one node (ADR-0011), so joining a
 //! class to "its" `get` would also join it to the other class's model
-//! accesses. That edge is therefore not drawn.
+//! accesses. That edge is therefore not drawn. The class's own `queryset`
+//! attribute, assigned on it or inherited, is an access by the class itself
+//! (`crate::orm`, issue #126), and starts at this node.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,6 +50,7 @@ use cartograph_parser::model::{
     FileAnalysis, RouteDeclarationStyle, SourceLanguage, Symbol, SymbolKind,
 };
 
+use crate::dependencies::ResolutionContext;
 use crate::imports::{ModuleIndex, Resolution};
 
 /// The declaration a URL-conf entry's handler reference names.
@@ -218,13 +221,24 @@ pub(crate) fn resolve_reference(
     from: &FileAnalysis,
     target: &str,
 ) -> Option<(String, String, u32, String)> {
+    resolve_reference_tracked(modules, from, target, &mut ResolutionContext::new())
+}
+
+/// [`resolve_reference`], recording every repository read it performed, for
+/// callers whose result a cache keys on (the ORM access cache, issue #126).
+pub(crate) fn resolve_reference_tracked(
+    modules: &ModuleIndex<'_>,
+    from: &FileAnalysis,
+    target: &str,
+    deps: &mut ResolutionContext,
+) -> Option<(String, String, u32, String)> {
     if !is_dotted_name(target) {
         return None;
     }
 
     Some(match target.rsplit_once('.') {
         // A bare name: bound in the URL conf itself, or imported into it.
-        None => match modules.resolve_python(from, target) {
+        None => match modules.resolve_python_tracked(from, target, deps) {
             Resolution::Local { line } => (
                 from.path.clone(),
                 target.to_owned(),
@@ -241,9 +255,14 @@ pub(crate) fn resolve_reference(
         },
         // `module.name`: find the module, then the name inside it.
         Some((module_reference, attribute)) => {
+            // `module_file` reads `from`'s symbols and imports, and maps a
+            // specifier to a file through the repository's Python paths.
+            deps.record_file(&from.path);
+            deps.record_path_set();
             let (module_path, how) = module_file(modules, from, module_reference)?;
+            deps.record_file(&module_path);
             let module = modules.file(&module_path)?;
-            match modules.resolve_python(module, attribute) {
+            match modules.resolve_python_tracked(module, attribute, deps) {
                 Resolution::Local { line } => (module_path, attribute.to_owned(), line, how),
                 Resolution::Declared {
                     file,

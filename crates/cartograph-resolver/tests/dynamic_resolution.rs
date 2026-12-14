@@ -599,3 +599,342 @@ fn a_function_local_import_hides_the_constant_from_requests_in_its_body() {
     );
     assert_eq!(derived[1], "/api/orders/");
 }
+
+#[test]
+fn inventree_audit_resolves_only_one_argument_enum_wrappers_with_a_proven_prefix() {
+    let mut parser = Analyzer::new().unwrap();
+    let mut files = Vec::new();
+    for (path, source) in [
+        (
+            "paths.ts",
+            "export enum Paths { List='orders/', Raw='/auth/', Dynamic='items/:id' }",
+        ),
+        (
+            "helper.ts",
+            r"
+            function prefix(){return '/v1/';}
+            export function url(p: string, id?: number) {
+                let path=p;
+                if (!path.startsWith('/')) { path = prefix() + path; }
+                if (path && id) { path += id; }
+                return path;
+            }
+            export function other(p:string) {return '/somewhere/';}
+        ",
+        ),
+        (
+            "index.ts",
+            "export {Paths} from './paths'; export {url,other} from './helper';",
+        ),
+        (
+            "caller.ts",
+            r"
+            import {Paths,url,other} from './index';
+            api.get(url(Paths.List));
+            api.get(url(Paths.Raw));
+            api.get(url(Paths.Dynamic));
+            api.get(url(Paths.List,1));
+            api.get(other(Paths.List));
+            function shadow(Paths:any){api.get(url(Paths.List));}
+        ",
+        ),
+    ] {
+        files.push(parser.analyze_source(path, source).unwrap());
+    }
+    let modules = cartograph_resolver::ModuleIndex::build(&files);
+    let urls: Vec<_> = files[3]
+        .http_calls
+        .iter()
+        .map(|c| {
+            cartograph_resolver::dynamic::resolve_enum_url(c, &files[3], &modules)
+                .and_then(|r| r.value.as_literal())
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            Some("/v1/orders/".to_owned()),
+            Some("/auth/".to_owned()),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}
+
+// ── #125: a second argument through the detail branch ─────────────────
+
+/// `InvenTree`'s `apiUrl` (`src/frontend/lib/functions/Api.tsx` at
+/// `d96174c`), down to its formatting: the second argument replaces `:id`
+/// or is appended as a final segment, and only when it is truthy.
+const DETAIL_HELPER: &str = r"
+export function apiPrefix(): string {
+  return '/api/';
+}
+
+export function apiUrl(
+  endpoint: ApiEndpoints | string,
+  pk?: any,
+  pathParams?: PathParams
+): string {
+  let _url = endpoint;
+
+  // If the URL does not start with a '/', add the API prefix
+  if (!_url.startsWith('/')) {
+    _url = apiPrefix() + _url;
+  }
+
+  if (_url && pk) {
+    if (_url.indexOf(':id') >= 0) {
+      _url = _url.replace(':id', `${pk}`);
+    } else {
+      _url += `${pk}/`;
+    }
+  }
+
+  if (_url && pathParams) {
+    for (const key in pathParams) {
+      _url = _url.replace(`:${key}`, `${pathParams[key]}`);
+    }
+  }
+
+  return _url;
+}
+";
+
+const DETAIL_ENUM: &str = "export enum ApiEndpoints { part_list = 'part/', \
+     entry_list = 'selection/:id/entry/', last = 'part/:id', bare = 'part', \
+     word = 'part/:identity/', two = 'a/:id/b/:pk/' }";
+
+/// Each call's resolved path, with an unknown position shown as `{name}`,
+/// or `None` where the call is refused.
+fn helper_paths(helper: &str, calls: &str) -> Vec<Option<String>> {
+    let mut parser = Analyzer::new().unwrap();
+    let files = vec![
+        parser.analyze_source("enums.ts", DETAIL_ENUM).unwrap(),
+        parser.analyze_source("api.ts", helper).unwrap(),
+        parser.analyze_source("caller.ts", calls).unwrap(),
+    ];
+    let modules = cartograph_resolver::ModuleIndex::build(&files);
+    files[2]
+        .http_calls
+        .iter()
+        .map(|call| {
+            cartograph_resolver::dynamic::resolve_enum_url(call, &files[2], &modules).map(|r| {
+                r.value
+                    .parts()
+                    .iter()
+                    .map(|part| match part {
+                        cartograph_resolver::SymbolicValue::Literal { value } => value.clone(),
+                        cartograph_resolver::SymbolicValue::Unknown { name } => {
+                            format!("{{{name}}}")
+                        }
+                        other => panic!("unexpected part {other:?}"),
+                    })
+                    .collect::<String>()
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_supplied_second_argument_takes_the_detail_branch() {
+    let paths = helper_paths(
+        DETAIL_HELPER,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.part_list));
+        api.patch(apiUrl(ApiEndpoints.part_list, pk), {});
+        api.get(apiUrl(ApiEndpoints.part_list, row.pk));
+        api.get(apiUrl(ApiEndpoints.entry_list, id));
+        api.get(apiUrl(ApiEndpoints.last, id));
+        ",
+    );
+    assert_eq!(
+        paths,
+        vec![
+            Some("/api/part/".to_owned()),
+            Some("/api/part/{pk}/".to_owned()),
+            Some("/api/part/{row.pk}/".to_owned()),
+            Some("/api/selection/{id}/entry/".to_owned()),
+            Some("/api/part/{id}".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_falsy_literal_second_argument_is_no_argument() {
+    let paths = helper_paths(
+        DETAIL_HELPER,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.part_list, undefined));
+        api.get(apiUrl(ApiEndpoints.part_list, null));
+        api.get(apiUrl(ApiEndpoints.part_list, 0));
+        api.get(apiUrl(ApiEndpoints.part_list, ''));
+        api.get(apiUrl(ApiEndpoints.part_list, false));
+        api.get(apiUrl(ApiEndpoints.part_list, void 0));
+        api.get(apiUrl(ApiEndpoints.part_list, (undefined)));
+        api.get(apiUrl(ApiEndpoints.part_list, -0));
+        api.get(apiUrl(ApiEndpoints.part_list, 0n));
+        api.get(apiUrl(ApiEndpoints.part_list, 0x0));
+        api.get(apiUrl(ApiEndpoints.part_list, NaN));
+        api.get(apiUrl(ApiEndpoints.part_list, ``));
+        api.get(apiUrl(ApiEndpoints.part_list, 1));
+        api.get(apiUrl(ApiEndpoints.part_list, 0x10));
+        ",
+    );
+    let list = Some("/api/part/".to_owned());
+    let mut expected = vec![list; 12];
+    expected.push(Some("/api/part/{1}/".to_owned()));
+    expected.push(Some("/api/part/{0x10}/".to_owned()));
+    assert_eq!(paths, expected);
+}
+
+#[test]
+fn a_falsy_second_argument_resolves_through_a_helper_with_no_detail_branch() {
+    // The branch on the second parameter is skipped, so its shape is irrelevant.
+    let helper = DETAIL_HELPER.replace("_url += `${pk}/`;", "_url += pk;");
+    let paths = helper_paths(
+        &helper,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.part_list, undefined));
+        ",
+    );
+    assert_eq!(paths, vec![Some("/api/part/".to_owned())]);
+}
+
+#[test]
+fn the_detail_branch_may_quote_its_placeholder_either_way() {
+    let helper = DETAIL_HELPER
+        .replace("indexOf(':id')", "indexOf(\":id\")")
+        .replace("replace(':id',", "replace(\":id\",");
+    let paths = helper_paths(
+        &helper,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.entry_list, id));
+        ",
+    );
+    assert_eq!(paths, vec![Some("/api/selection/{id}/entry/".to_owned())]);
+}
+
+#[test]
+fn a_detail_branch_on_the_third_parameter_does_not_admit_a_second_argument() {
+    // The detail-shaped branch tests `pathParams`, so a supplied `pk` reaches
+    // no branch this subset has read.
+    let helper = DETAIL_HELPER
+        .replace("if (_url && pk) {", "if (_url && pathParams) {")
+        .replace("`${pk}`", "`${pathParams}`")
+        .replace("`${pk}/`", "`${pathParams}/`")
+        .replace(
+            "  if (_url && pathParams) {\n    for",
+            "  if (_url && pk) {\n    for",
+        );
+    assert!(
+        helper.contains("if (_url && pk) {\n    for"),
+        "fixture drifted"
+    );
+    let paths = helper_paths(
+        &helper,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.part_list, pk));
+        ",
+    );
+    assert_eq!(paths, vec![None]);
+}
+
+#[test]
+fn a_detail_path_that_is_not_one_whole_segment_is_refused() {
+    let paths = helper_paths(
+        DETAIL_HELPER,
+        r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.bare, pk));
+        api.get(apiUrl(ApiEndpoints.word, pk));
+        api.get(apiUrl(ApiEndpoints.two, pk));
+        api.get(apiUrl(ApiEndpoints.part_list, pk, { a: 1 }));
+        api.get(apiUrl(ApiEndpoints.part_list, ...rest));
+        api.get(apiUrl(ApiEndpoints.entry_list));
+        ",
+    );
+    // No trailing slash, `:id` inside a longer segment, a second placeholder,
+    // a third argument, a spread, and a placeholder the call leaves unfilled.
+    assert_eq!(paths, vec![None; 6]);
+}
+
+#[test]
+fn only_the_exact_detail_branch_admits_a_second_argument() {
+    let call = r"
+        import { ApiEndpoints } from './enums';
+        import { apiUrl } from './api';
+        api.get(apiUrl(ApiEndpoints.part_list, pk));
+        api.get(apiUrl(ApiEndpoints.part_list));
+    ";
+    for (variant, from, to) in [
+        // The argument glued on with no separator.
+        ("glued", "_url += `${pk}/`;", "_url += pk;"),
+        // A different placeholder.
+        ("placeholder", "_url.indexOf(':id')", "_url.indexOf(':pk')"),
+        // A conversion the subset does not read.
+        ("converted", "`${pk}`);", "String(pk));"),
+        // A second branch on the same argument after the detail branch.
+        (
+            "second branch",
+            "  if (_url && pathParams) {",
+            "  if (_url && pk) {\n    _url += 'x/';\n  }\n\n  if (_url && pathParams) {",
+        ),
+    ] {
+        assert!(DETAIL_HELPER.contains(from), "{variant}: fixture drifted");
+        let helper = DETAIL_HELPER.replace(from, to);
+        assert_eq!(
+            helper_paths(&helper, call),
+            vec![None, Some("/api/part/".to_owned())],
+            "{variant}: a supplied argument must be refused; an omitted one still resolves"
+        );
+    }
+}
+
+#[test]
+fn the_detail_path_says_the_argument_was_taken_as_supplied() {
+    let mut parser = Analyzer::new().unwrap();
+    let files = vec![
+        parser.analyze_source("enums.ts", DETAIL_ENUM).unwrap(),
+        parser.analyze_source("api.ts", DETAIL_HELPER).unwrap(),
+        parser
+            .analyze_source(
+                "caller.ts",
+                "import { ApiEndpoints } from './enums';\nimport { apiUrl } from './api';\n\
+                 api.patch(apiUrl(ApiEndpoints.part_list, pk), {});\n",
+            )
+            .unwrap(),
+    ];
+    let modules = cartograph_resolver::ModuleIndex::build(&files);
+    let resolved = cartograph_resolver::dynamic::resolve_enum_url(
+        &files[2].http_calls[0],
+        &files[2],
+        &modules,
+    )
+    .expect("resolves");
+    assert!(
+        !resolved.is_fully_known(),
+        "the argument is an unknown position"
+    );
+    assert!(
+        resolved
+            .derivation
+            .iter()
+            .any(|d| d.contains("`pk` taken as supplied")),
+        "{:?}",
+        resolved.derivation
+    );
+}

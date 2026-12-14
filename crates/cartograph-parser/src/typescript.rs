@@ -33,7 +33,7 @@ use crate::error::ParserError;
 use crate::model::{
     CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint,
     Import, ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, UrlObservation,
+    TemplatePart, UrlFact, UrlObservation,
 };
 use crate::syntax::{has_keyword_child, span_of};
 
@@ -112,6 +112,7 @@ impl TypeScriptExtractor {
             routers: Vec::new(),
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
+            url_facts: Vec::new(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -137,7 +138,23 @@ impl TypeScriptExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
+            axios_bases: std::collections::HashMap::new(),
+            local_fetch: declares(root, "fetch", source) || {
+                let mut cursor = root.walk();
+                root.named_children(&mut cursor).any(|n| {
+                    matches!(
+                        n.kind(),
+                        "import_statement" | "export_statement" | "ambient_declaration"
+                    ) && (n.kind() == "import_statement"
+                        && n.utf8_text(source.as_bytes())
+                            .unwrap_or_default()
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|part| part == "fetch")
+                        || declares(n, "fetch", source))
+                })
+            },
         };
+        walker.index_clients(root);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -173,6 +190,8 @@ impl ExportContext {
 }
 
 struct Walker<'a> {
+    local_fetch: bool,
+    axios_bases: std::collections::HashMap<String, Option<String>>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -483,7 +502,7 @@ impl Walker<'_> {
     fn visit<'t>(&mut self, node: Node<'t>, export: ExportContext, next: &mut Vec<Step<'t>>) {
         match node.kind() {
             "import_statement" => {
-                self.extract_import(node);
+                // Top-level imports were collected before client bindings.
                 // Do not descend: the specifier string is recorded on the
                 // Import, not duplicated as a string fact.
                 return;
@@ -513,6 +532,7 @@ impl Walker<'_> {
             }
             "enum_declaration" => {
                 self.extract_named_only(node, SymbolKind::Enum, export);
+                self.enum_strings(node);
             }
             "lexical_declaration" | "variable_declaration" => {
                 self.extract_variables(node, export);
@@ -579,6 +599,150 @@ impl Walker<'_> {
     }
 
     // ── Imports ──────────────────────────────────────────────────────
+
+    // Imports are hoisted. A wrapper can precede its client declaration.
+    fn index_clients(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        for node in root
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "import_statement")
+        {
+            self.extract_import(node);
+        }
+        for node in root.named_children(&mut cursor) {
+            let declaration = node.child_by_field_name("declaration").unwrap_or(node);
+            if !matches!(
+                declaration.kind(),
+                "lexical_declaration" | "variable_declaration"
+            ) {
+                continue;
+            }
+            let mut inner = declaration.walk();
+            for binding in declaration.named_children(&mut inner) {
+                if let Some((name, base)) = self.axios_binding(binding) {
+                    self.axios_bases
+                        .entry(name)
+                        .and_modify(|b| *b = None)
+                        .or_insert(base);
+                }
+            }
+        }
+    }
+
+    fn axios_binding(&self, binding: Node<'_>) -> Option<(String, Option<String>)> {
+        let name = binding.child_by_field_name("name")?;
+        let value = binding.child_by_field_name("value")?;
+        if name.kind() != "identifier" || value.kind() != "call_expression" {
+            return None;
+        }
+        let Callee::Member { object, property } =
+            self.callee_shape(value.child_by_field_name("function")?)?
+        else {
+            return None;
+        };
+        if property != "create" || object.len() != 1 || !self.bound_to_http_client(&object[0]) {
+            return None;
+        }
+        let name = self.text(name);
+        let args = value.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let args: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let base = match args.as_slice() {
+            _ if !is_top_level_declarator(binding) || value.has_error() => None,
+            [] => Some(String::new()),
+            [config] => self.config_base(*config),
+            _ => None,
+        };
+        Some((name, base))
+    }
+
+    // A spread, computed key or duplicate can change which base is effective.
+    fn config_base(&self, config: Node<'_>) -> Option<String> {
+        if config.kind() != "object" {
+            return None;
+        }
+        let mut cursor = config.walk();
+        let mut base = None;
+        for pair in config.named_children(&mut cursor) {
+            if pair.kind() == "comment" {
+                continue;
+            }
+            if pair.kind() != "pair" {
+                return None;
+            }
+            let key = pair.child_by_field_name("key")?;
+            let name = match key.kind() {
+                "property_identifier" => self.text(key),
+                "string" => string_content(key, self.source),
+                _ => return None,
+            };
+            if name.contains('\\') || name == "__proto__" {
+                return None;
+            }
+            if name != "baseURL" {
+                continue;
+            }
+            let val = pair.child_by_field_name("value")?;
+            if val.kind() != "string" || base.is_some() {
+                return None;
+            }
+            let path = string_content(val, self.source);
+            if !path.is_empty()
+                && (!path.starts_with('/')
+                    || path.starts_with("//")
+                    || path.contains(['?', '#', '\\'])
+                    || path.split('/').any(|s| matches!(s, "." | "..")))
+            {
+                return None;
+            }
+            base = Some(path);
+        }
+        Some(base.unwrap_or_default())
+    }
+
+    fn axios_context(
+        &self,
+        callee: &Callee,
+        args: &[Node<'_>],
+        call: Node<'_>,
+    ) -> Option<crate::model::RequestContext> {
+        use crate::model::RequestContext::{AxiosBase, AxiosBaseUnresolved};
+        let Callee::Member { object, property } = callee else {
+            return None;
+        };
+        if object.len() != 1 {
+            return None;
+        }
+        let name = &object[0];
+        let base = self.axios_bases.get(name)?;
+        let config_index = if matches!(property.as_str(), "put" | "post" | "patch") {
+            2
+        } else {
+            1
+        };
+        let config = if args.first()?.kind() == "object" {
+            args.first()
+        } else {
+            args.get(config_index)
+        };
+        if is_shadowed(name, call, self.source)
+            || call.has_error()
+            || config.is_some_and(|c| {
+                self.config_base(*c).as_deref() != Some("")
+                    || self.literal_property(*c, &["baseURL"]).is_some()
+            })
+        {
+            return Some(AxiosBaseUnresolved);
+        }
+        match base {
+            Some(path) if path.is_empty() => None,
+            Some(path) => Some(AxiosBase(path.clone())),
+            None => Some(AxiosBaseUnresolved),
+        }
+    }
 
     fn extract_import(&mut self, node: Node<'_>) {
         let Some(source_node) = node.child_by_field_name("source") else {
@@ -787,6 +951,11 @@ impl Walker<'_> {
             return;
         }
 
+        if kind == SymbolKind::Function && self.scope.is_empty() {
+            if let Some(fact) = self.url_function(node, &name) {
+                self.analysis.url_facts.push(fact);
+            }
+        }
         self.push_symbol(kind, &name, has_keyword_child(node, "async"), export, node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
@@ -958,10 +1127,12 @@ impl Walker<'_> {
         });
 
         let call = CallSite {
+            direct_return_from: None,
             callee: callee.clone(),
             is_new,
             argument_count,
             span: span_of(node),
+            enclosing: self.scope.last().cloned(),
         };
         self.analysis.calls.push(call);
 
@@ -1006,7 +1177,10 @@ impl Walker<'_> {
     fn observe_http(&mut self, callee: &Callee, arguments: Option<Node<'_>>, call_node: Node<'_>) {
         let Some(args) = arguments else { return };
         let mut cursor = args.walk();
-        let arg_nodes: Vec<_> = args.named_children(&mut cursor).collect();
+        let arg_nodes: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
         let Some(first) = arg_nodes.first().copied() else {
             return;
         };
@@ -1024,6 +1198,7 @@ impl Walker<'_> {
         //
         // The evidence is the literal URL itself, so this does not depend on
         // recognising a generator, a client library or a callee name.
+        let axios_context = self.axios_context(callee, &arg_nodes, call_node);
         if let Some((url, method)) = self.request_config(&arg_nodes) {
             // A literal `method` property wins. Failing that, a callee named
             // for a verb states the method just as plainly: `client.get({url})`
@@ -1033,6 +1208,7 @@ impl Walker<'_> {
                 Callee::Identifier { .. } => None,
             });
             self.analysis.http_calls.push(HttpCallObservation {
+                request_context: axios_context,
                 callee: callee.to_string(),
                 method_hint: method,
                 url,
@@ -1066,7 +1242,8 @@ impl Walker<'_> {
                     return;
                 };
                 let known_client = object.len() == 1
-                    && (HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
+                    && (self.axios_bases.contains_key(&object[0])
+                        || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
                         || (self.bound_to_http_client(&object[0])
                             && !is_shadowed(&object[0], call_node, self.source)));
                 // Express and Hono register a route by passing handlers,
@@ -1103,6 +1280,9 @@ impl Walker<'_> {
             return;
         }
 
+        if let Some(fact) = self.enum_argument(first, call_node) {
+            self.analysis.url_facts.push(fact);
+        }
         let url = match first.kind() {
             "string" => UrlObservation::Literal {
                 value: string_content(first, self.source),
@@ -1115,7 +1295,16 @@ impl Walker<'_> {
             },
         };
 
+        let request_context = (matches!(callee, Callee::Identifier { name } if name == "fetch")
+            && matches!(first.kind(), "string" | "template_string")
+            && !call_node.has_error()
+            && (arg_nodes.len() == 1
+                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1])))
+            && !is_shadowed("fetch", call_node, self.source)
+            && !self.local_fetch)
+            .then_some(crate::model::RequestContext::FetchWithoutMethod);
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context: request_context.or(axios_context),
             callee: callee.to_string(),
             method_hint,
             url,
@@ -1200,6 +1389,7 @@ impl Walker<'_> {
             .map_or_else(|| "(unnamed)".to_owned(), |p| self.text(p));
         let method = method.or_else(|| HttpMethodHint::from_name(&callee));
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context: None,
             callee,
             method_hint: method,
             url,
@@ -1301,7 +1491,24 @@ impl Walker<'_> {
         head.starts_with('/') || head.starts_with("http://") || head.starts_with("https://")
     }
 
-    /// `{ method: "POST", … }` → the hinted method, if literally present.
+    /// Only a plain object whose keys rule out a method override.
+    fn plain_options_without_method(&self, node: Node<'_>) -> bool {
+        if node.kind() != "object" {
+            return false;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).all(|pair| {
+            if pair.kind() == "comment" {
+                return true;
+            }
+            pair.kind() == "pair"
+                && pair.child_by_field_name("key").is_some_and(|k| {
+                    k.kind() == "property_identifier"
+                        && !matches!(self.text(k).as_str(), "method" | "__proto__")
+                })
+        })
+    }
+
     fn literal_method_property(&self, node: Node<'_>) -> Option<HttpMethodHint> {
         if node.kind() != "object" {
             return None;
@@ -1499,5 +1706,303 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
             message: format!("more than {DIAGNOSTIC_CAP} diagnostics; remainder dropped"),
             span: None,
         });
+    }
+}
+
+/// The one statement of a block, or the statement itself.
+fn single_statement(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "statement_block" {
+        return Some(node);
+    }
+    match syntax_children(node).as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// A literal JavaScript treats as false, so a branch testing it is not taken.
+///
+/// Recognised spellings: `undefined`, `null`, `false`, `NaN`, any zero
+/// (`0`, `-0`, `0.0`, `0x0`, `0n`, `0_0`), an empty string or template, and
+/// `void` of anything, each optionally parenthesised. Anything else is taken
+/// as supplied.
+fn is_falsy_literal(node: Node<'_>, source: &str) -> bool {
+    let text = node.utf8_text(source.as_bytes()).unwrap_or_default();
+    match node.kind() {
+        "undefined" | "null" | "false" => true,
+        "identifier" => matches!(text, "undefined" | "NaN"),
+        "number" => is_zero(text),
+        "string" => string_content(node, source).is_empty(),
+        "template_string" => text == "``",
+        "parenthesized_expression" => {
+            matches!(syntax_children(node).as_slice(), [inner] if is_falsy_literal(*inner, source))
+        }
+        "unary_expression" => {
+            let operator = node.child_by_field_name("operator").map(|o| o.kind());
+            let argument = node.child_by_field_name("argument");
+            match (operator, argument) {
+                (Some("void"), Some(_)) => true,
+                (Some("-" | "+"), Some(argument)) => {
+                    argument.kind() == "number" && is_zero(&source[argument.byte_range()])
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a numeric literal is zero, in any base or as a `BigInt`.
+fn is_zero(text: &str) -> bool {
+    let digits = text.trim_end_matches('n').replace('_', "");
+    let lower = digits.to_ascii_lowercase();
+    for prefix in ["0x", "0b", "0o"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.chars().all(|c| c == '0');
+        }
+    }
+    lower.parse::<f64>().is_ok_and(|n| n == 0.0)
+}
+
+// This subset has no loops or code execution. The only branches skipped
+// must require an optional argument the call site demonstrably omitted.
+fn syntax_children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+impl Walker<'_> {
+    fn enum_strings(&mut self, node: Node<'_>) {
+        if !self.scope.is_empty() || node.has_error() {
+            return;
+        }
+        let (Some(name), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        ) else {
+            return;
+        };
+        let name = self.text(name);
+        for entry in syntax_children(body) {
+            let (Some(key), Some(value)) = (
+                entry.child_by_field_name("name"),
+                entry.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if value.kind() == "string" && key.kind() == "property_identifier" {
+                self.analysis.url_facts.push(UrlFact::EnumString {
+                    name: name.clone(),
+                    key: self.text(key),
+                    value: string_content(value, self.source),
+                });
+            }
+        }
+    }
+
+    fn enum_argument(&self, first: Node<'_>, call: Node<'_>) -> Option<UrlFact> {
+        if first.kind() != "call_expression" || first.has_error() {
+            return None;
+        }
+        let function = first.child_by_field_name("function")?;
+        let args = syntax_children(first.child_by_field_name("arguments")?);
+        // A third argument (InvenTree's `pathParams`) fills placeholders this
+        // subset does not read, so it is refused rather than ignored.
+        let (argument, second) = match args.as_slice() {
+            [argument] => (*argument, None),
+            [argument, second] if second.kind() != "spread_element" && !second.has_error() => {
+                (*argument, Some(*second))
+            }
+            _ => return None,
+        };
+        let Callee::Member { object, property } = self.callee_shape(argument)? else {
+            return None;
+        };
+        let [enumeration] = object.as_slice() else {
+            return None;
+        };
+        let helper = self.text(function);
+        if function.kind() != "identifier"
+            || is_shadowed(&helper, call, self.source)
+            || is_shadowed(enumeration, call, self.source)
+        {
+            return None;
+        }
+        Some(UrlFact::EnumArgument {
+            span: span_of(call),
+            helper,
+            enumeration: enumeration.clone(),
+            key: property,
+            second: second
+                .filter(|node| !is_falsy_literal(*node, self.source))
+                .map(|node| self.text(node)),
+        })
+    }
+
+    fn url_function(&self, node: Node<'_>, name: &str) -> Option<UrlFact> {
+        if node.kind() != "function_declaration"
+            || node.has_error()
+            || has_keyword_child(node, "async")
+        {
+            return None;
+        }
+        let body = syntax_children(node.child_by_field_name("body")?);
+        let params = syntax_children(node.child_by_field_name("parameters")?);
+        let last = *body.last()?;
+        if last.kind() != "return_statement" {
+            return None;
+        }
+        let value = last.named_child(0)?;
+        if params.is_empty() && body.len() == 1 && value.kind() == "string" {
+            let path = string_content(value, self.source);
+            return (path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains(['\\', '?', '#']))
+            .then(|| UrlFact::LiteralReturn {
+                name: name.to_owned(),
+                path,
+            });
+        }
+        let [init, branch, rest @ .., _] = body.as_slice() else {
+            return None;
+        };
+        if init.kind() != "lexical_declaration" || value.kind() != "identifier" || params.is_empty()
+        {
+            return None;
+        }
+        let local = self.text(value);
+        let mut names = Vec::new();
+        for p in params {
+            let pattern = p.child_by_field_name("pattern")?;
+            if pattern.kind() != "identifier" || p.child_by_field_name("value").is_some() {
+                return None;
+            }
+            names.push(self.text(pattern));
+        }
+        let decls = syntax_children(*init);
+        let [decl] = decls.as_slice() else {
+            return None;
+        };
+        if self.text(decl.child_by_field_name("name")?) != local
+            || self.text(decl.child_by_field_name("value")?) != names[0]
+        {
+            return None;
+        }
+        // Compare complete syntax fragments. Never strip whitespace inside
+        // string literals, or a prefix other than "/" could be accepted.
+        let condition = branch.child_by_field_name("condition")?;
+        let guard = self.text(condition);
+        if branch.kind() != "if_statement"
+            || branch.child_by_field_name("alternative").is_some()
+            || (guard != format!("(!{local}.startsWith('/'))")
+                && guard != format!("(!{local}.startsWith(\"/\"))"))
+        {
+            return None;
+        }
+        let statements = syntax_children(branch.child_by_field_name("consequence")?);
+        let [assignment] = statements.as_slice() else {
+            return None;
+        };
+        let expr = assignment.named_child(0)?;
+        if expr.kind() != "assignment_expression"
+            || self.text(expr.child_by_field_name("left")?) != local
+        {
+            return None;
+        }
+        let add = expr.child_by_field_name("right")?;
+        let prefix = add.child_by_field_name("left")?;
+        let function = prefix.child_by_field_name("function")?;
+        if add.kind() != "binary_expression"
+            || add.child_by_field_name("operator")?.kind() != "+"
+            || self.text(add.child_by_field_name("right")?) != local
+            || prefix.kind() != "call_expression"
+            || function.kind() != "identifier"
+            || !syntax_children(prefix.child_by_field_name("arguments")?).is_empty()
+            || is_shadowed(&self.text(function), prefix, self.source)
+        {
+            return None;
+        }
+        let detail = self.optional_branches(rest, &local, &names)?;
+        Some(UrlFact::PrefixIfRelative {
+            name: name.to_owned(),
+            prefix_function: self.text(function),
+            detail,
+        })
+    }
+
+    /// Checks the helper's branches after the prefix branch, and reports
+    /// whether the second parameter has the detail branch.
+    ///
+    /// Every such branch tests one optional parameter, so a call that omits it
+    /// demonstrably skips the branch; any other statement refuses the helper.
+    /// One branch on the second parameter may be the detail branch, which a
+    /// call supplying it takes. A second branch on the same parameter would
+    /// change what the first built, so only a lone detail branch counts.
+    fn optional_branches(&self, rest: &[Node<'_>], local: &str, names: &[String]) -> Option<bool> {
+        let mut detail = None;
+        for extra in rest {
+            if extra.kind() != "if_statement" || extra.child_by_field_name("alternative").is_some()
+            {
+                return None;
+            }
+            let test = self.text(extra.child_by_field_name("condition")?);
+            let tested = names[1..]
+                .iter()
+                .position(|arg| arg != local && test == format!("({local} && {arg})"))?;
+            if tested == 0 {
+                let consequence = extra.child_by_field_name("consequence")?;
+                detail = match detail {
+                    None => Some(self.detail_branch(consequence, local, &names[1])),
+                    Some(_) => Some(false),
+                };
+            }
+        }
+        Some(detail.unwrap_or(false))
+    }
+
+    /// Whether `consequence` is exactly the detail branch:
+    ///
+    /// ```ts
+    /// if (url.indexOf(':id') >= 0) { url = url.replace(':id', `${pk}`); }
+    /// else { url += `${pk}/`; }
+    /// ```
+    ///
+    /// Complete syntax fragments are compared, so any other placeholder,
+    /// separator or conversion is not this branch.
+    fn detail_branch(&self, consequence: Node<'_>, local: &str, arg: &str) -> bool {
+        let Some(branch) = single_statement(consequence) else {
+            return false;
+        };
+        if branch.kind() != "if_statement" || branch.has_error() {
+            return false;
+        }
+        let (Some(condition), Some(then), Some(otherwise)) = (
+            branch.child_by_field_name("condition"),
+            branch.child_by_field_name("consequence"),
+            branch.child_by_field_name("alternative"),
+        ) else {
+            return false;
+        };
+        let expression = |node: Option<Node<'_>>| {
+            node.and_then(single_statement)
+                .filter(|n| n.kind() == "expression_statement")
+                .and_then(|n| n.named_child(0))
+                .map(|n| self.text(n))
+        };
+        let quoted = |q: char| {
+            (
+                format!("({local}.indexOf({q}:id{q}) >= 0)"),
+                format!("{local} = {local}.replace({q}:id{q}, `${{{arg}}}`)"),
+            )
+        };
+        let guard = self.text(condition);
+        let replaced = expression(Some(then));
+        let appended = expression(otherwise.named_child(0));
+        ['\'', '"'].into_iter().any(|q| {
+            let (test, replace) = quoted(q);
+            guard == test && replaced.as_deref() == Some(replace.as_str())
+        }) && appended.as_deref() == Some(format!("{local} += `${{{arg}}}/`").as_str())
     }
 }

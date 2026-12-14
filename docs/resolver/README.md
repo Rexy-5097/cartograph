@@ -63,9 +63,10 @@ On the server side, in Python:
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`
   mountings, which compose the path a route is actually served on;
-- Django mounts, `include(...)` and `*spread` into `urlpatterns`, which compose
-  the path a URL-conf entry is served on ([urlconf.md](urlconf.md)). A mount
-  is never a route.
+- Django mounts — `include(...)` of a module path, a list or a dotted name
+  bound by an import, and a list spliced into `urlpatterns` (`*spread`, `+`,
+  `+=`, `.extend()`) — which compose the path a URL-conf entry is served on
+  ([urlconf.md](urlconf.md)). A mount is never a route.
 
 ### URLs are constructed, not written
 
@@ -129,7 +130,8 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
 - **ORM: SQLAlchemy and Django only**, and only direct accesses inside a handler —
-  `Model(...)` and `Model.objects.…`. An access made through a service or
+  `Model(...)` and `Model.objects.…` — or a class-based view's `queryset`,
+  its own or inherited. An access made through a service or
   repository layer is not followed; `session.query(Model)` and `select(Model)`
   are not recognised; raw SQL is not linked to models; SQLModel and other ORMs
   are not recognised ([orm.md](orm.md)).

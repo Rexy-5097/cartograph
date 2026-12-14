@@ -1175,7 +1175,7 @@ mod differential {
     ///
     /// ```text
     /// CARTOGRAPH_BENCH_REPO=/path/to/repo \
-    ///   cargo test --bin cartograph -- --ignored --nocapture warm_cache
+    ///   cargo test -p cartograph-pipeline --lib -- --ignored --nocapture warm_cache
     /// ```
     ///
     /// It measures rather than asserts. The counts are the correctness signal;
@@ -1183,9 +1183,7 @@ mod differential {
     #[test]
     #[ignore = "needs CARTOGRAPH_BENCH_REPO; measures rather than asserts"]
     fn warm_cache_baseline_on_a_real_repository() {
-        let Ok(path) = std::env::var("CARTOGRAPH_BENCH_REPO") else {
-            return;
-        };
+        let path = cartograph_testkit::required_env("CARTOGRAPH_BENCH_REPO");
         let root = std::path::PathBuf::from(path);
         let mut cache = IncrementalState::new();
 
@@ -1824,7 +1822,9 @@ mod access_cache {
 /// persisted, and the tree is removed on drop.
 ///
 /// Opt-in and ignored by default — these need checkouts this repository does
-/// not vendor.
+/// not vendor. One test is the exception:
+/// `the_copy_holds_what_discovery_reads_in_the_original` builds its own small
+/// tree and always runs.
 #[cfg(test)]
 mod real_repository {
     use super::*;
@@ -1909,19 +1909,6 @@ mod real_repository {
         dest_root: &std::path::Path,
         count: &mut usize,
     ) {
-        const SKIP: [&str; 11] = [
-            "node_modules",
-            ".git",
-            "dist",
-            "build",
-            "coverage",
-            "target",
-            "__pycache__",
-            "site-packages",
-            "venv",
-            ".venv",
-            "migrations",
-        ];
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -1937,16 +1924,15 @@ mod real_repository {
                 continue;
             }
             if kind.is_dir() {
-                if name.starts_with('.') || SKIP.contains(&name) {
+                // Discovery's own rule, read from the original tree, so the
+                // copy leaves out the same directories discovery would skip.
+                if crate::discovery::skip(&path, name).is_some() {
                     continue;
                 }
                 copy_sources(root, &path, dest_root, count);
-            } else if matches!(
-                std::path::Path::new(name)
-                    .extension()
-                    .and_then(|e| e.to_str()),
-                Some("py" | "pyi" | "ts" | "tsx" | "mts" | "cts")
-            ) {
+            } else if cartograph_parser::model::SourceLanguage::from_path(name).is_some() {
+                // The same test discovery applies, case-insensitive: a
+                // `Models.PY` it reads must be copied.
                 if let Ok(rel) = path.strip_prefix(root) {
                     let target = dest_root.join(rel);
                     if let Some(parent) = target.parent() {
@@ -2007,13 +1993,64 @@ mod real_repository {
         );
     }
 
+    /// The copy holds exactly the files discovery reads in the original, so a
+    /// mutation run analyses the repository the summary describes: the same
+    /// build-named directories are read and skipped, whatever decides it.
+    #[test]
+    fn the_copy_holds_what_discovery_reads_in_the_original() {
+        let src = std::env::temp_dir().join(format!(
+            "cartograph-copy-sources-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&src);
+        for (file, contents) in [
+            ("app/models.py", "x = 1\n"),
+            ("app/Views.PY", "x = 1\n"),
+            ("app/README.md", "not source\n"),
+            ("shop/build/__init__.py", ""),
+            ("shop/build/views.py", "x = 1\n"),
+            ("tools/build/setup.py", "x = 1\n"),
+            ("web/dist/index.ts", "export {};\n"),
+            ("web/dist/index.js", "export {};\n"),
+            ("web/lib/dist/main.ts", "export {};\n"),
+            ("lambda/build/__init__.py", ""),
+            ("lambda/build/app.py", "x = 1\n"),
+            (
+                "lambda/build/requests-2.32.3.dist-info/METADATA",
+                "Name: requests\n",
+            ),
+            ("node_modules/pkg/index.ts", "export {};\n"),
+        ] {
+            let path = src.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("directory");
+            std::fs::write(path, contents).expect("file");
+        }
+
+        let copy = Mutable::materialise(&src, "copy-sources");
+        let original = crate::discovery::discover(&src).expect("discoverable");
+        let copied = crate::discovery::discover(&copy.root).expect("discoverable");
+        let _ = std::fs::remove_dir_all(&src);
+
+        assert_eq!(copied.files, original.files);
+        assert_eq!(copy.files, original.files.len());
+        assert_eq!(
+            original.files,
+            [
+                "app/Views.PY",
+                "app/models.py",
+                "shop/build/__init__.py",
+                "shop/build/views.py",
+                "web/lib/dist/main.ts",
+            ]
+        );
+    }
+
     /// PART 5 — the Zulip mutation catalogue.
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_ZULIP; real-repository differential suite"]
     fn zulip_mutations_keep_incremental_equal_to_clean() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_ZULIP") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_ZULIP");
         let repo = Mutable::materialise(std::path::Path::new(&src), "zulip");
         assert!(
             repo.files > 1000,
@@ -2195,9 +2232,7 @@ mod real_repository {
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_ZULIP; real-repository failure atomicity"]
     fn zulip_failure_atomicity() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_ZULIP") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_ZULIP");
         let repo = Mutable::materialise(std::path::Path::new(&src), "zulip-fail");
         let mut state = IncrementalState::new();
         let baseline = repo.incremental(&mut state);
@@ -2277,9 +2312,7 @@ class Message(models.Model):
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_AIRFLOW; real-repository differential suite"]
     fn airflow_alias_mutations_keep_incremental_equal_to_clean() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_AIRFLOW") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_AIRFLOW");
         let repo = Mutable::materialise(std::path::Path::new(&src), "airflow");
         assert!(
             repo.files > 500,
@@ -2503,6 +2536,57 @@ mod atomicity {
         );
         assert!(state.accesses.stats().published);
         canonical(&analysis.graph)
+    }
+
+    /// The refusal a person reads when an update is abandoned says what
+    /// happened, in plain text.
+    ///
+    /// The atomicity tests prove the state is right; this one proves the
+    /// words are. The hint once carried a 26-space gap from a line
+    /// continuation lost when the literal was joined.
+    #[test]
+    fn an_abandoned_update_is_explained_in_readable_text() {
+        let repo = Repo::new("abandoned-wording");
+        four_entries(&repo);
+        let mut state = IncrementalState::new();
+        baseline(&repo, &mut state);
+        repo.write(
+            "app/models.py",
+            &format!("{BASE}class Order(Base):\n    __tablename__ = 'mutated'\n"),
+        );
+        state.accesses.inject_failure(fail_after(0));
+
+        let Err(error) = repo.run(&mut state) else {
+            panic!("the run must fail, not answer");
+        };
+        let hint = error.hint.clone().expect("an abandoned update has a hint");
+
+        assert_eq!(error.code, ErrorCode::AnalysisFailed);
+        assert_eq!(
+            error.message,
+            "the incremental update failed and was abandoned"
+        );
+        assert!(
+            hint.starts_with("underlying cause: stage C recomputation failed for `"),
+            "the hint must lead with the cause: {hint:?}"
+        );
+        assert!(
+            hint.contains("injected failure"),
+            "the cause's reason must survive: {hint:?}"
+        );
+        assert!(
+            hint.ends_with(
+                "; the previous analysis was left untouched and no result is reported \
+                 for the current state"
+            ),
+            "the hint must say what was kept and what was withheld: {hint:?}"
+        );
+        for text in [&error.message, &hint] {
+            assert!(
+                !text.contains("  "),
+                "a run of spaces in user-facing text: {text:?}"
+            );
+        }
     }
 
     /// PART 6 — failure before any entry is recomputed.
@@ -2870,10 +2954,14 @@ mod profile {
                 if composed.is_some() {
                     composed_count += 1;
                 }
-                backend.push(normalize_route_declaration(
-                    composed.as_ref().unwrap_or(route),
+                backend.push(urlconfs.mark_unknown_prefix(
                     &analysis.path,
-                    analysis.language,
+                    route,
+                    normalize_route_declaration(
+                        composed.as_ref().unwrap_or(route),
+                        &analysis.path,
+                        analysis.language,
+                    ),
                 ));
             }
             for call in &analysis.http_calls {
@@ -3004,15 +3092,18 @@ mod profile {
     #[test]
     #[ignore = "needs CARTOGRAPH_PROFILE_REPO; measures rather than asserts"]
     fn post_cache_pipeline_profile() {
-        let Ok(repo) = std::env::var("CARTOGRAPH_PROFILE_REPO") else {
-            return;
-        };
+        let repo = cartograph_testkit::required_env("CARTOGRAPH_PROFILE_REPO");
         let root = std::path::PathBuf::from(repo);
 
         // 1. Discovery.
         let t = Instant::now();
-        let (root, files) = crate::discovery::discover(&root).expect("discoverable");
+        let crate::discovery::Sources { root, files, .. } =
+            crate::discovery::discover(&root).expect("discoverable");
         let discovery_ms = ms(t);
+        assert!(
+            !files.is_empty(),
+            "precondition: CARTOGRAPH_PROFILE_REPO holds source files; with none there is nothing to measure"
+        );
 
         // 2. Cold parse (cache empty).
         let mut state = IncrementalState::new();

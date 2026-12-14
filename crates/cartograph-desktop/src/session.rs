@@ -33,6 +33,7 @@ use cartograph_graph::layout::{self, LayoutParams};
 use crate::evidence::{AnalysisId, AnalysisSession};
 use crate::report::{self, AnalysisReport};
 use crate::scene::{self, Scene};
+use cartograph_pipeline::overview::OverviewIndex;
 use cartograph_pipeline::pipeline::{self, Options};
 
 use crate::error::DesktopError;
@@ -115,7 +116,7 @@ pub fn analyze_as(
     repository: &ValidatedRepository,
     id: AnalysisId,
 ) -> Result<(AnalysisPayload, AnalysisSession), DesktopError> {
-    run(repository, id, false).map(|(payload, _, session)| (payload, session))
+    run(repository, id, AnalysisOptions::default()).map(|(payload, _, session)| (payload, session))
 }
 
 /// As [`analyze_as`], also returning the pipeline's counts, match decisions
@@ -133,21 +134,59 @@ pub fn analyze_report_as(
     repository: &ValidatedRepository,
     id: AnalysisId,
 ) -> Result<(AnalysisPayload, AnalysisReport, AnalysisSession), DesktopError> {
-    let (payload, report, session) = run(repository, id, true)?;
+    let options = AnalysisOptions {
+        report: true,
+        ..AnalysisOptions::default()
+    };
+    let (payload, report, session) = run(repository, id, options)?;
     let report = report.ok_or_else(|| DesktopError::internal("the report was not composed"))?;
     Ok((payload, report, session))
 }
 
-/// The one analysis path behind [`analyze_as`] and [`analyze_report_as`].
-/// The report is composed only when asked for, so the desktop's path does no
-/// extra work for the browser experiment.
+/// What an analysis builds beyond the payload and the graph. Everything is
+/// off by default, so a caller pays only for what it asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnalysisOptions {
+    /// Compose the [`AnalysisReport`] (**experimental**, M18 browser
+    /// explorer; proposed ADR-0024).
+    pub report: bool,
+    /// Build the Architecture Overview's index and keep it in the session
+    /// (**experimental**, ADR-0025 proposed, R-3). Read it with
+    /// [`AnalysisSession::overview`].
+    pub overview: bool,
+}
+
+/// Analyses under a caller-supplied id, building only what `options` asks
+/// for (**experimental**).
+///
+/// The same path as [`analyze_as`] and [`analyze_report_as`]: the payload is
+/// identical whatever the options, and the report is returned only when
+/// `options.report` is set.
+///
+/// # Errors
+///
+/// As [`analyze`].
+pub fn analyze_with(
+    repository: &ValidatedRepository,
+    id: AnalysisId,
+    options: AnalysisOptions,
+) -> Result<(AnalysisPayload, Option<AnalysisReport>, AnalysisSession), DesktopError> {
+    run(repository, id, options)
+}
+
+/// The one analysis path behind [`analyze_as`], [`analyze_report_as`] and
+/// [`analyze_with`]. The report and the overview are built only when asked
+/// for, so the desktop's path does no extra work for the browser experiment.
+/// Both need the whole [`pipeline::Analysis`], so both are built here, before
+/// the graph moves into the session and the rest is dropped.
 fn run(
     repository: &ValidatedRepository,
     id: AnalysisId,
-    with_report: bool,
+    options: AnalysisOptions,
 ) -> Result<(AnalysisPayload, Option<AnalysisReport>, AnalysisSession), DesktopError> {
     let analysis = pipeline::run(repository.path(), Options { quiet: true })?;
-    let report = with_report.then(|| report::compose(id, &analysis));
+    let report = options.report.then(|| report::compose(id, &analysis));
+    let overview = options.overview.then(|| OverviewIndex::build(&analysis));
 
     let layout = layout::layout(&analysis.graph, &LayoutParams::default());
     let scene = scene::compose(&analysis.graph, &layout);
@@ -164,5 +203,10 @@ fn run(
         },
         scene,
     };
-    Ok((payload, report, AnalysisSession::new(id, analysis.graph)))
+    let session = AnalysisSession::new(id, analysis.graph);
+    let session = match overview {
+        Some(overview) => session.with_overview(overview),
+        None => session,
+    };
+    Ok((payload, report, session))
 }
