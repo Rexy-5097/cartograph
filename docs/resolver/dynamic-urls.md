@@ -109,6 +109,58 @@ would assert what the importing module cannot see. Import resolution is a
 restricted relative-path join: no `node_modules` walk, no `tsconfig` aliases.
 An unresolved specifier contributes no bindings, so its constants stay unknown.
 
+## URL helpers over string enums
+
+A request whose URL is a project-local helper applied to a string enum member,
+`api.get(apiUrl(ApiEndpoints.part_list))`, is resolved when every piece is
+uniquely declared and of a shape that can be read without running it
+(`resolve_enum_url` in `crates/cartograph-resolver/src/dynamic.rs`):
+
+- the enum member is a string literal (`part_list = 'part/'`);
+- the helper copies its first parameter into a local, prefixes it when it does
+  not start with `/` (`if (!url.startsWith('/')) { url = apiPrefix() + url; }`),
+  and returns it;
+- the prefix function only returns a literal path (`return '/api/';`);
+- every other statement in the helper is a branch on one optional parameter
+  (`if (url && pk) { … }`), so a call that omits that parameter skips it.
+
+The result is `/api/part/`, the evidence names the helper and the enum, and
+the normalisation note `EnumUrlBuilder` marks the call.
+
+**A primary key as a second argument (#125).** One branch on the second
+parameter may be the detail branch, written exactly as:
+
+```ts
+if (url && pk) {
+  if (url.indexOf(':id') >= 0) { url = url.replace(':id', `${pk}`); }
+  else { url += `${pk}/`; }
+}
+```
+
+A call that supplies a second argument, `apiUrl(ApiEndpoints.part_list, pk)`,
+then resolves to the detail path: `/api/part/{pk}/`, or, for an enum value
+with an `:id` segment such as `'selection/:id/entry/'`,
+`/api/selection/{pk}/entry/`. The argument is an unknown position, so the match
+is at most strong, never exact.
+
+This rests on one stated assumption: **a supplied argument is taken as
+present.** JavaScript takes the branch only when the argument is truthy, which
+no static reading can know. On InvenTree `d96174c`, every call of this form
+that reached a route went to a detail or action view, and the derivation
+records that the assumption was made. A second argument written as a value
+JavaScript treats as false counts as no argument, and the list path is
+resolved instead. The recognised spellings are `undefined`, `null`, `false`,
+`NaN`, any zero (`0`, `-0`, `0x0`, `0n`), an empty string or template, and
+`void` of anything, each optionally in parentheses.
+
+The call is refused, as before, when:
+
+- the helper has no detail branch, or another branch on the same parameter;
+- the path has no trailing slash (the key would be glued onto the last
+  segment), `:id` inside a longer segment, or any other `:` placeholder;
+- the call passes a third argument (placeholders such as `pathParams` are not
+  read) or a spread.
+
 ## Environment variables
 
 `process.env.API_URL` becomes `{env:API_URL}`. **The variable is never read.**
@@ -157,3 +209,7 @@ reason for each gap — never a value that was not determined.
 - Local variables and function parameters are never bound.
 - Conditional expressions (`a ?? b`, `a ? b : c`) are `Unsupported` rather than
   explored as alternatives.
+- A URL helper's second argument is assumed truthy when supplied (see
+  [URL helpers over string enums](#url-helpers-over-string-enums)). A key that
+  is falsy at runtime, such as an id of `0` or an unset variable, requests the
+  list route, and that is not what is resolved.

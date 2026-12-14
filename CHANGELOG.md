@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a URL helper given a primary key now reaches the detail route
+
+A request built as `apiUrl(ApiEndpoints.part_list, pk)` was refused, because
+the enum-helper support only read a helper given one argument (#125). A helper
+whose branch on its second parameter is exactly the detail branch (replace an
+`:id` segment, or append `{pk}/`) now resolves such a call to the detail path,
+`/api/part/{pk}/`, with the key as an unknown position, so the match is strong
+at most. The key is taken as present, since JavaScript takes the branch only
+when it is truthy; the derivation says so, and a second argument written as
+a false value (`undefined`, `null`, `false`, `NaN`, any zero, an empty string,
+`void` of anything) resolves the list path instead. A
+path with no trailing slash, any other placeholder, a third argument or a
+spread is still refused. On InvenTree `d96174c`, 21 of the frontend's refused
+calls now resolve: 6 become strong edges, all to the right detail or action
+views and in agreement with the evaluation's ground truth where it covers them,
+9 are ambiguous between a detail and a static route and get no edge, and 6
+find no route. No existing match changed.
+
 ### Fixed — an ignored real-repository test no longer passes without running
 
 The 28 tests that analyse a real checkout are ignored, because their corpora

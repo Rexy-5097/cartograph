@@ -1709,6 +1709,61 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
     }
 }
 
+/// The one statement of a block, or the statement itself.
+fn single_statement(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "statement_block" {
+        return Some(node);
+    }
+    match syntax_children(node).as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// A literal JavaScript treats as false, so a branch testing it is not taken.
+///
+/// Recognised spellings: `undefined`, `null`, `false`, `NaN`, any zero
+/// (`0`, `-0`, `0.0`, `0x0`, `0n`, `0_0`), an empty string or template, and
+/// `void` of anything, each optionally parenthesised. Anything else is taken
+/// as supplied.
+fn is_falsy_literal(node: Node<'_>, source: &str) -> bool {
+    let text = node.utf8_text(source.as_bytes()).unwrap_or_default();
+    match node.kind() {
+        "undefined" | "null" | "false" => true,
+        "identifier" => matches!(text, "undefined" | "NaN"),
+        "number" => is_zero(text),
+        "string" => string_content(node, source).is_empty(),
+        "template_string" => text == "``",
+        "parenthesized_expression" => {
+            matches!(syntax_children(node).as_slice(), [inner] if is_falsy_literal(*inner, source))
+        }
+        "unary_expression" => {
+            let operator = node.child_by_field_name("operator").map(|o| o.kind());
+            let argument = node.child_by_field_name("argument");
+            match (operator, argument) {
+                (Some("void"), Some(_)) => true,
+                (Some("-" | "+"), Some(argument)) => {
+                    argument.kind() == "number" && is_zero(&source[argument.byte_range()])
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a numeric literal is zero, in any base or as a `BigInt`.
+fn is_zero(text: &str) -> bool {
+    let digits = text.trim_end_matches('n').replace('_', "");
+    let lower = digits.to_ascii_lowercase();
+    for prefix in ["0x", "0b", "0o"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.chars().all(|c| c == '0');
+        }
+    }
+    lower.parse::<f64>().is_ok_and(|n| n == 0.0)
+}
+
 // This subset has no loops or code execution. The only branches skipped
 // must require an optional argument the call site demonstrably omitted.
 fn syntax_children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -1753,10 +1808,16 @@ impl Walker<'_> {
         }
         let function = first.child_by_field_name("function")?;
         let args = syntax_children(first.child_by_field_name("arguments")?);
-        let [argument] = args.as_slice() else {
-            return None;
+        // A third argument (InvenTree's `pathParams`) fills placeholders this
+        // subset does not read, so it is refused rather than ignored.
+        let (argument, second) = match args.as_slice() {
+            [argument] => (*argument, None),
+            [argument, second] if second.kind() != "spread_element" && !second.has_error() => {
+                (*argument, Some(*second))
+            }
+            _ => return None,
         };
-        let Callee::Member { object, property } = self.callee_shape(*argument)? else {
+        let Callee::Member { object, property } = self.callee_shape(argument)? else {
             return None;
         };
         let [enumeration] = object.as_slice() else {
@@ -1774,6 +1835,9 @@ impl Walker<'_> {
             helper,
             enumeration: enumeration.clone(),
             key: property,
+            second: second
+                .filter(|node| !is_falsy_literal(*node, self.source))
+                .map(|node| self.text(node)),
         })
     }
 
@@ -1860,22 +1924,85 @@ impl Walker<'_> {
         {
             return None;
         }
+        let detail = self.optional_branches(rest, &local, &names)?;
+        Some(UrlFact::PrefixIfRelative {
+            name: name.to_owned(),
+            prefix_function: self.text(function),
+            detail,
+        })
+    }
+
+    /// Checks the helper's branches after the prefix branch, and reports
+    /// whether the second parameter has the detail branch.
+    ///
+    /// Every such branch tests one optional parameter, so a call that omits it
+    /// demonstrably skips the branch; any other statement refuses the helper.
+    /// One branch on the second parameter may be the detail branch, which a
+    /// call supplying it takes. A second branch on the same parameter would
+    /// change what the first built, so only a lone detail branch counts.
+    fn optional_branches(&self, rest: &[Node<'_>], local: &str, names: &[String]) -> Option<bool> {
+        let mut detail = None;
         for extra in rest {
             if extra.kind() != "if_statement" || extra.child_by_field_name("alternative").is_some()
             {
                 return None;
             }
             let test = self.text(extra.child_by_field_name("condition")?);
-            if !names[1..]
+            let tested = names[1..]
                 .iter()
-                .any(|arg| arg != &local && test == format!("({local} && {arg})"))
-            {
-                return None;
+                .position(|arg| arg != local && test == format!("({local} && {arg})"))?;
+            if tested == 0 {
+                let consequence = extra.child_by_field_name("consequence")?;
+                detail = match detail {
+                    None => Some(self.detail_branch(consequence, local, &names[1])),
+                    Some(_) => Some(false),
+                };
             }
         }
-        Some(UrlFact::PrefixIfRelative {
-            name: name.to_owned(),
-            prefix_function: self.text(function),
-        })
+        Some(detail.unwrap_or(false))
+    }
+
+    /// Whether `consequence` is exactly the detail branch:
+    ///
+    /// ```ts
+    /// if (url.indexOf(':id') >= 0) { url = url.replace(':id', `${pk}`); }
+    /// else { url += `${pk}/`; }
+    /// ```
+    ///
+    /// Complete syntax fragments are compared, so any other placeholder,
+    /// separator or conversion is not this branch.
+    fn detail_branch(&self, consequence: Node<'_>, local: &str, arg: &str) -> bool {
+        let Some(branch) = single_statement(consequence) else {
+            return false;
+        };
+        if branch.kind() != "if_statement" || branch.has_error() {
+            return false;
+        }
+        let (Some(condition), Some(then), Some(otherwise)) = (
+            branch.child_by_field_name("condition"),
+            branch.child_by_field_name("consequence"),
+            branch.child_by_field_name("alternative"),
+        ) else {
+            return false;
+        };
+        let expression = |node: Option<Node<'_>>| {
+            node.and_then(single_statement)
+                .filter(|n| n.kind() == "expression_statement")
+                .and_then(|n| n.named_child(0))
+                .map(|n| self.text(n))
+        };
+        let quoted = |q: char| {
+            (
+                format!("({local}.indexOf({q}:id{q}) >= 0)"),
+                format!("{local} = {local}.replace({q}:id{q}, `${{{arg}}}`)"),
+            )
+        };
+        let guard = self.text(condition);
+        let replaced = expression(Some(then));
+        let appended = expression(otherwise.named_child(0));
+        ['\'', '"'].into_iter().any(|q| {
+            let (test, replace) = quoted(q);
+            guard == test && replaced.as_deref() == Some(replace.as_str())
+        }) && appended.as_deref() == Some(format!("{local} += `${{{arg}}}/`").as_str())
     }
 }
