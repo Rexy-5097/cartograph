@@ -566,7 +566,8 @@ fn resolve(
                         "the incremental update failed and was abandoned",
                     )
                     .with_hint(format!(
-                        "underlying cause: {error}; the previous analysis was left                          untouched and no result is reported for the current state"
+                        "underlying cause: {error}; the previous analysis was left \
+                         untouched and no result is reported for the current state"
                     ))
                 },
             )?
@@ -823,9 +824,7 @@ mod layout_real_repository {
     #[test]
     #[ignore = "needs CARTOGRAPH_LAYOUT_REPO; the pinned corpora are not vendored here"]
     fn a_pinned_corpus_lays_out() {
-        let Ok(path) = std::env::var("CARTOGRAPH_LAYOUT_REPO") else {
-            return;
-        };
+        let path = cartograph_testkit::required_env("CARTOGRAPH_LAYOUT_REPO");
         check(Path::new(&path), "corpus");
     }
 }

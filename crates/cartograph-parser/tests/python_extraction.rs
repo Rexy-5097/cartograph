@@ -1085,6 +1085,45 @@ def build():
     );
 }
 
+#[test]
+fn a_call_records_the_function_it_sits_in() {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "app/views.py",
+            "helper()\n\ndef handler():\n    helper()\n\nclass View:\n    def get(self):\n        helper()\n",
+        )
+        .expect("analyses");
+    let scopes: Vec<(u32, Option<&str>)> = analysis
+        .calls
+        .iter()
+        .map(|call| (call.span.start_line, call.enclosing.as_deref()))
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![(1, None), (4, Some("handler")), (8, Some("get"))]
+    );
+}
+
+/// A statement in a class body is scoped to the class; only a method's body is
+/// scoped to the method.
+#[test]
+fn a_call_in_a_class_body_is_scoped_to_the_class() {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "app/views.py",
+            "class View:\n    handler = make()\n\n    def get(self):\n        helper()\n",
+        )
+        .expect("analyses");
+    let scopes: Vec<(u32, Option<&str>)> = analysis
+        .calls
+        .iter()
+        .map(|call| (call.span.start_line, call.enclosing.as_deref()))
+        .collect();
+    assert_eq!(scopes, vec![(2, Some("View")), (5, Some("get"))]);
+}
+
 /// Issue #122 review: Django serves a list spliced into `urlpatterns` by
 /// concatenation, `+=` or `.extend` exactly as it serves a spread, so each is
 /// a mount with no prefix. A call and `urlpatterns` itself name no list.
