@@ -459,12 +459,13 @@ fn derive_django_default_table(
     }
     // `Meta` options are inherited: a model with no `Meta` of its own takes
     // its abstract base's, and `class Meta(Base.Meta)` extends it. A base
-    // that sets `app_label` or `db_table` therefore decides this model's
-    // table too, and neither this file's `Meta` nor the package's apps.py
+    // that sets `app_label`, `db_table` or `proxy` therefore decides this
+    // model's table too, and neither this file's `Meta` nor the package's apps.py
     // says what it is (review R-12). Refused rather than derived wrongly.
     if inherits_table_options(model, python, index) {
         model.table = TableName::Unresolved {
-            reason: "Meta options that name the table are inherited from a base class".into(),
+            reason: "Meta options that name or decide the table are inherited from a base class"
+                .into(),
         };
         return;
     }
@@ -534,6 +535,13 @@ fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> 
     if meta_assignments(file, model, flag) > 1 {
         return Some(format!("Meta.{flag} is assigned more than once"));
     }
+    // The parser records a binding it does not read as a plain assignment
+    // (under `if`/`try`, a tuple target, `:=`, `|=`) with no value at all.
+    if declaration.value_span.is_none() {
+        return Some(format!(
+            "Meta.{flag} is bound conditionally or in a form not read: whether the model has a table of its own is unknown"
+        ));
+    }
     match declaration.value_bool {
         Some(true) => Some(format!(
             "Meta declares `{flag} = True`: no table of its own is derived"
@@ -574,7 +582,9 @@ fn assigned_literal(file: &FileAnalysis, declaration: &Symbol) -> Option<String>
 /// the model inherits from. This walks them and answers `true` — refuse the
 /// default table — when any of these holds:
 ///
-/// - a base's `Meta` sets `app_label` or `db_table`;
+/// - a base's `Meta` sets `app_label` or `db_table`, or `proxy` to anything
+///   but a literal `False` (Django does not reset `proxy` as it does
+///   `abstract`, so the subclass inherits it);
 /// - a `Meta` in the chain (the model's own included) extends anything other
 ///   than its owner's own base's `Meta`, which the walk reads anyway
 ///   (`class Meta(CommonMeta)` brings in options from a class not walked;
@@ -881,12 +891,19 @@ fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
         })
 }
 
-/// Whether a class's own `Meta` assigns `app_label` or `db_table`.
+/// Whether a class's own `Meta` assigns `app_label` or `db_table`, or binds
+/// `proxy` to anything but a literal `False`.
+///
+/// `proxy` is here and `abstract` is not: Django resets `abstract` on an
+/// abstract base's `Meta`, but not `proxy`, so a subclass with no `Meta`, or
+/// with `class Meta(Base.Meta)`, inherits it and has no table of its own.
 fn meta_sets_table_option(file: &FileAnalysis, class: &Symbol) -> bool {
     metas_of(file, class).any(|meta| {
         file.symbols.iter().any(|s| {
             s.kind == SymbolKind::Variable
-                && (s.name == "app_label" || s.name == "db_table")
+                && (s.name == "app_label"
+                    || s.name == "db_table"
+                    || (s.name == "proxy" && s.value_bool != Some(false)))
                 && s.enclosing.as_deref() == Some("Meta")
                 && s.span.start_line >= meta.span.start_line
                 && s.span.end_line <= meta.span.end_line

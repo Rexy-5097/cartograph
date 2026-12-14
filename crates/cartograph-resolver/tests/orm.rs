@@ -2701,3 +2701,95 @@ class Child(Labelled):
         assert!(reason.contains("inherited"), "{name}: {reason}");
     }
 }
+
+#[test]
+fn an_abstract_or_proxy_option_bound_in_a_form_not_read_is_refused_as_unknown() {
+    // Review of #161: these bindings left no declaration, so the option read
+    // as unset and a table was derived for what may be an abstract model.
+    for (label, meta_body) in [
+        ("if", "if ABSTRACT:\n            abstract = True"),
+        (
+            "try",
+            "try:\n            abstract = compute()\n        except Exception:\n            abstract = True",
+        ),
+        ("tuple target", "abstract, ordering = True, [\"id\"]"),
+        ("list target", "[proxy, ordering] = [True, [\"id\"]]"),
+        ("walrus", "(abstract := True)"),
+        ("augmented", "abstract |= ABSTRACT"),
+        ("if with proxy", "if PROXY:\n            proxy = True"),
+    ] {
+        let source = format!(
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {meta_body}\n"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(
+            reason.contains("is bound conditionally or in a form not read")
+                || reason.contains("is assigned more than once"),
+            "{label}: {reason}"
+        );
+    }
+    // A field or a method's local of that name is still not the option.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    if FLAG:\n        abstract = models.BooleanField()\n\n    def save(self):\n        abstract, proxy = True, True\n        (abstract := True)\n\n    class Meta:\n        ordering = [\"id\"]\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+#[test]
+fn proxy_inherited_from_an_abstract_base_meta_refuses_the_table() {
+    // Django resets `abstract` on an abstract base's `Meta` but not `proxy`,
+    // so a subclass with no `Meta`, or with `class Meta(Base.Meta)`, inherits
+    // it.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models
+
+
+class Proxied(models.Model):
+    class Meta:
+        abstract = True
+        proxy = True
+
+
+class NoMeta(Proxied):
+    pass
+
+
+class Extends(Proxied):
+    class Meta(Proxied.Meta):
+        ordering = [\"id\"]
+
+
+class NotProxied(models.Model):
+    class Meta:
+        abstract = True
+        proxy = False
+
+
+class Plain(NotProxied):
+    pass
+
+
+class PlainExtends(NotProxied):
+    class Meta(NotProxied.Meta):
+        ordering = [\"id\"]
+",
+        ),
+    ]);
+    for name in ["NoMeta", "Extends"] {
+        let reason = unresolved_reason(&a, name);
+        assert!(reason.contains("inherited"), "{name}: {reason}");
+    }
+    assert_eq!(a.models["Plain"].table.name(), Some("shop_plain"));
+    assert_eq!(
+        a.models["PlainExtends"].table.name(),
+        Some("shop_plainextends")
+    );
+}

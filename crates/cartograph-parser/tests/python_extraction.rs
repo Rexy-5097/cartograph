@@ -1203,3 +1203,46 @@ fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
     let json = serde_json::to_value(find(&analysis, "b")).unwrap();
     assert_eq!(json["value_bool"], serde_json::json!(false));
 }
+
+#[test]
+fn a_value_decided_option_bound_in_a_form_not_read_is_recorded_without_a_value() {
+    let analysis = analyze_source(
+        "class Meta:\n    if A:\n        abstract = True\n    try:\n        proxy = True\n    except E:\n        pass\n    x, abstract = 1, True\n    (proxy := True)\n    abstract |= B\n    if A:\n        ordering = [\"id\"]\n        x, y = 1, 2\n",
+    );
+    let bound: Vec<(&str, bool)> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.value_span.is_some() || s.value_bool.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bound,
+        vec![
+            ("abstract", false),
+            ("proxy", false),
+            ("abstract", false),
+            ("proxy", false),
+            ("abstract", false),
+        ],
+        "only `abstract` and `proxy`, each with no value; `ordering` and `x` under `if` stay unrecorded"
+    );
+
+    // `queryset`'s conditional exception (issue #126) is unchanged, and a
+    // function's locals are still not class attributes.
+    let analysis = analyze_source(
+        "class View:\n    if A:\n        queryset = Order.objects.all()\n    def get(self):\n        abstract = True\n        x, proxy = 1, True\n        (abstract := True)\n",
+    );
+    let names: Vec<&str> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["queryset"]);
+    assert!(find(&analysis, "queryset").value_span.is_none());
+}

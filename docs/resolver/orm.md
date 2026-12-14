@@ -33,13 +33,13 @@ a `__tablename__` is not a model.
 | SQLAlchemy without `__tablename__` | **Unresolved** |
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
-| Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
+| Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`, or `proxy` to anything but a literal `False`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
 | `db_table`, `app_label`, or an `apps.py` `label`/`name` assigned twice, or not a whole string literal, or holding an escape | **Unresolved** |
 | Django without `db_table` or `Meta.app_label`, app package's `apps.py` states its label or name | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, no `apps.py`, or one that is contradictory, non-literal or names another app | **Unresolved** |
 | Django model whose own `Meta` says `abstract = True` or `proxy = True` | **Unresolved** — no table of its own |
 | Django model whose own `Meta` says `abstract = False` or `proxy = False` | as if the option were absent |
-| `abstract` or `proxy` assigned twice, or anything but a literal `True` or `False` | **Unresolved** — not known whether the model has a table |
+| `abstract` or `proxy` assigned twice, or anything but a literal `True` or `False`, or bound other than by a plain assignment (under `if`/`try`, a tuple target, `:=`, `|=`) | **Unresolved** — not known whether the model has a table |
 | `db_table = settings.TABLE` | **Unresolved** — not a string literal |
 
 An explicit declaration always wins. **No name is ever derived from a class
@@ -53,10 +53,14 @@ Anything less certain refuses. `abstract` and `proxy` are read by value
 ([#161](https://github.com/Rexy-5097/cartograph/issues/161)): only a literal
 `True` turns one on, a literal `False` is the same as not assigning it, and
 any other value (a name, a call, `not x`, `1`) refuses the table as unknown
-rather than reading it as either. Only the model's own `Meta` is read, as
-Django does: it resets `abstract` on an abstract base's `Meta`, so a subclass
-with no `Meta`, or with `class Meta(Base.Meta)`, is concrete unless it says
-`abstract = True` itself.
+rather than reading it as either. So does an option bound other than by a
+plain assignment: under `if` or `try`, in a tuple target, by `:=` or by `|=`.
+Only the model's own `Meta` decides `abstract`, as in Django, which resets it
+on an abstract base's `Meta`: a subclass with no `Meta`, or with
+`class Meta(Base.Meta)`, is concrete unless it says `abstract = True` itself.
+`proxy` is not reset, so a subclass inherits it the same two ways; a base
+whose `Meta` sets `proxy` to anything but a literal `False` refuses the
+subclass's table, like an inherited `app_label` or `db_table`.
 
 A model is recognised by a `models.Model` or SQLAlchemy base, by
 `AbstractUser`/`AbstractBaseUser` imported from `django.contrib.auth.models`,
