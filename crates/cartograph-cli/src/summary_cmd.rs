@@ -15,7 +15,8 @@
 //! - **resolved** — the resolver determined this from the observations. A
 //!   model that resolved to a table; a call that matched a route.
 //! - **refused** — the resolver declined to claim a relationship, because the
-//!   candidates were ambiguous, absent, or outside the supported subset.
+//!   candidates were ambiguous or absent, or the call could not be linked
+//!   safely (not comparable, or its route not known to be served there).
 //!
 //! Those three are reported side by side, at the same weight. A tool that
 //! prints its successes prominently and its refusals in small type is telling
@@ -27,6 +28,7 @@ use std::fmt::Write as _;
 
 use cartograph_core::{EdgeKind, Provenance};
 
+use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, Summary};
 use crate::pipeline::{self, Analysis};
@@ -51,34 +53,14 @@ pub fn run(
     // trees contain files no parser handles. It becomes an error only when the
     // caller asked for that with `--strict` — and even then the analysis is
     // still reported in full, because the results found are still results.
-    let partial = strict && analysis.is_partial();
-    let complaint = partial.then(|| {
-        CliError::new(
-            ErrorCode::PartialAnalysis,
-            format!(
-                "{} file(s) could not be parsed, and --strict treats that as a failure",
-                analysis.totals.files_failed
-            ),
-        )
-        .with_hint("run `cartograph parse` on the repository to see which files, or drop --strict")
-    });
-
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if as_json {
         render_json(&analysis, complaint.as_ref())?
     } else {
         render_text(&analysis)
     };
 
-    if let Some(complaint) = &complaint {
-        if !as_json {
-            // stdout keeps the result; the reason for the exit status goes to
-            // stderr so a pipe still receives a clean summary.
-            crate::output::emit_error(&complaint.to_string());
-        }
-        return Ok((text, ExitCode::Partial));
-    }
-
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
 }
 
 fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<String, CliError> {
@@ -133,6 +115,17 @@ fn render_text(analysis: &Analysis) -> String {
     let _ = writeln!(out, "  path            {}", analysis.repository.requested);
     let _ = writeln!(out, "  languages       {languages}");
     let _ = writeln!(out, "  files analysed  {}", totals.files);
+    // Named so the summary never implies the whole tree was read (#123).
+    if let Some(skipped) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
+        let _ = writeln!(out, "  skipped         {skipped}");
+    }
+    // Named too, because the rule reads what a directory holds, not how it
+    // was made: a stale copy of the source in `build/` is read, and this
+    // line is where it shows.
+    if let Some(read) = discovery::describe_read(&analysis.repository.read_build_named_directories)
+    {
+        let _ = writeln!(out, "  read as source  {read}");
+    }
     let _ = writeln!(out, "  symbols         {}", totals.symbols);
     let _ = writeln!(out, "  duration        {:.2?}", analysis.elapsed);
     let _ = writeln!(out);
@@ -225,44 +218,13 @@ fn render_text(analysis: &Analysis) -> String {
     );
     let _ = writeln!(
         out,
-        "  unsupported           {:>7}   outside the supported subset",
+        "  unsupported           {:>7}   could not be linked safely",
         totals.unsupported
     );
     let _ = writeln!(out);
 
     // ── Diagnostics ─────────────────────────────────────────────────
-    let _ = writeln!(out, "DIAGNOSTICS");
-    if totals.diagnostics == 0 {
-        let _ = writeln!(out, "  none — every file parsed cleanly");
-    } else {
-        let _ = writeln!(
-            out,
-            "  {} diagnostic(s) across {} file(s); {} file(s) could not be parsed",
-            totals.diagnostics, totals.files_with_diagnostics, totals.files_failed
-        );
-        for diagnostic in analysis.diagnostics.iter().take(DIAGNOSTIC_PREVIEW) {
-            match diagnostic.line {
-                Some(line) => {
-                    let _ = writeln!(
-                        out,
-                        "    {}:{}  {}",
-                        diagnostic.file, line, diagnostic.message
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "    {}  {}", diagnostic.file, diagnostic.message);
-                }
-            }
-        }
-        if analysis.diagnostics.len() > DIAGNOSTIC_PREVIEW {
-            let _ = writeln!(
-                out,
-                "    … and {} more (see `cartograph parse` for the full list)",
-                analysis.diagnostics.len() - DIAGNOSTIC_PREVIEW
-            );
-        }
-    }
-    let _ = writeln!(out);
+    render_diagnostics(&mut out, analysis);
 
     // ── The caveat, stated rather than implied ──────────────────────
     let _ = writeln!(
@@ -369,6 +331,42 @@ fn label_provenance(provenance: Provenance) -> &'static str {
         Provenance::ModelInference => "model-inference",
         _ => "other",
     }
+}
+
+pub(crate) fn render_diagnostics(out: &mut String, analysis: &Analysis) {
+    let totals = &analysis.totals;
+    let _ = writeln!(out, "DIAGNOSTICS");
+    if totals.diagnostics == 0 {
+        let _ = writeln!(out, "  none — every analysed file parsed cleanly");
+    } else {
+        let _ = writeln!(
+            out,
+            "  {} diagnostic(s) across {} file(s); {} file(s) could not be parsed",
+            totals.diagnostics, totals.files_with_diagnostics, totals.files_failed
+        );
+        for diagnostic in analysis.diagnostics.iter().take(DIAGNOSTIC_PREVIEW) {
+            match diagnostic.line {
+                Some(line) => {
+                    let _ = writeln!(
+                        out,
+                        "    {}:{}  {}",
+                        diagnostic.file, line, diagnostic.message
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "    {}  {}", diagnostic.file, diagnostic.message);
+                }
+            }
+        }
+        if analysis.diagnostics.len() > DIAGNOSTIC_PREVIEW {
+            let _ = writeln!(
+                out,
+                "    … and {} more (see `cartograph parse` for the full list)",
+                analysis.diagnostics.len() - DIAGNOSTIC_PREVIEW
+            );
+        }
+    }
+    let _ = writeln!(out);
 }
 
 #[cfg(test)]

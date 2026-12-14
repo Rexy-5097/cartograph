@@ -41,7 +41,8 @@ pub struct RequestDecision {
     pub client_route: String,
     /// `exact`, `strong`, `ambiguous`, `no-match` or `unsupported`.
     pub status: &'static str,
-    /// Why an unsupported request could not be evaluated.
+    /// Why no edge was drawn for an unsupported request: it could not be
+    /// compared, or the route it fits is not known to be served there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
     /// The routes considered.

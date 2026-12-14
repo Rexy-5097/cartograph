@@ -184,6 +184,27 @@ impl ArchitectureGraph {
     /// Returns [`GraphError::UnknownNode`] if either endpoint is not in this
     /// graph.
     pub fn add_edge(&mut self, spec: EdgeSpec) -> Result<EdgeId, GraphError> {
+        self.insert_edge(spec, None)
+    }
+
+    /// Insert an HTTP match with its location-independent route evidence.
+    ///
+    /// # Errors
+    /// Returns the same endpoint errors as [`Self::add_edge`].
+    pub fn add_http_edge(
+        &mut self,
+        spec: EdgeSpec,
+        request: String,
+        route: String,
+    ) -> Result<EdgeId, GraphError> {
+        self.insert_edge(spec, Some((request, route)))
+    }
+
+    fn insert_edge(
+        &mut self,
+        spec: EdgeSpec,
+        contract: Option<(String, String)>,
+    ) -> Result<EdgeId, GraphError> {
         let source_index = self.index_of(spec.source)?;
         let target_index = self.index_of(spec.target)?;
 
@@ -200,6 +221,10 @@ impl ArchitectureGraph {
             spec.commit,
             (self.clock)(),
         );
+        let edge = match contract {
+            Some((request, route)) => edge.with_http_contract(request, route),
+            None => edge,
+        };
         self.inner.add_edge(source_index, target_index, edge);
         self.next_edge_id += 1;
         Ok(id)

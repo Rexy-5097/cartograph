@@ -135,7 +135,9 @@ would silently drop valid candidates.
 
 **Compatibility** is checked per position, client against server. Two static
 segments must be equal. A static client segment bound into a declared parameter
-is *parameter-bound*; an unknown client segment aligned with a parameter or a
+is *parameter-bound*, except that a call is never joined to an `int`
+parameter facing a literal with no digit in it (a placeholder such as `{id}`
+is not one); an unknown client segment aligned with a parameter or a
 static server segment is *variable-aligned*; a trailing server wildcard consumes
 the rest. An undeclared method — on either side — is never read as `GET`.
 
@@ -154,10 +156,13 @@ unanswered question, and an edge is an answer:
 | `Strong` | one candidate; compatible; something undetermined | yes |
 | `Ambiguous` | several equally plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | no compatible route | no |
-| `Unsupported` | the client is not comparable | no |
+| `Unsupported` | the client is not comparable, or the one route it would be joined to is not known to be served where it is placed | no |
 
 A client whose path cannot be canonicalised, whose prefix length is unknown, or
-which addresses an absolute host is refused before matching.
+which addresses an absolute host is refused before matching. A call that would
+be `Exact` or `Strong`, but whose best candidate is a Django URL-conf entry not
+known to be served where it is placed, is refused after ranking
+(`RoutePrefixUnknown`), so the route behind it is not promoted into an edge.
 
 ### Confidence: a prior chosen by evidence class
 

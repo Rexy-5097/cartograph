@@ -21,15 +21,52 @@
 //! A prefix that is not a string literal, a router included in more than one
 //! parent, an inclusion cycle, and a receiver that names no router this
 //! project declares. Each produces [`PrefixResolution::Unresolved`] or
-//! [`PrefixResolution::Ambiguous`], and a route whose prefix did not resolve
-//! keeps the path it states rather than being given a composed one — an
-//! unknown prefix must not silently become an empty one.
+//! [`PrefixResolution::Ambiguous`]. A settings default can supply a
+//! candidate for review, but an unresolved mount can never create an edge.
 
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{FileAnalysis, RouteObservation, UrlObservation};
 
 use crate::imports::{ModuleIndex, Resolution};
+
+/// A naming convention only. Keep every edge and never infer that an
+/// unmarked file is production code.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default();
+    parts.any(|p| matches!(p, "test" | "tests" | "__tests__"))
+        || file.rsplit_once('.').is_some_and(|(stem, ext)| match ext {
+            "py" => stem == "tests" || stem.starts_with("test_") || stem.ends_with("_test"),
+            "ts" | "tsx" | "cts" | "mts" => {
+                matches!(stem.rsplit_once('.'), Some((_, "spec" | "test")))
+            }
+            _ => false,
+        })
+}
+
+#[test]
+fn inventree_audit_test_names_do_not_classify_similar_application_paths() {
+    for path in [
+        "app/tests.py",
+        "part/test_api.py",
+        "feature/tests/a.ts",
+        "a.spec.tsx",
+        r"src\__tests__\a.ts",
+    ] {
+        assert!(is_test_path(path));
+    }
+    for path in [
+        "contest/client.ts",
+        "testsuite/api.py",
+        "latest.py",
+        "testimonials.ts",
+        "api/test_results.ts",
+    ] {
+        assert!(!is_test_path(path));
+    }
+}
 
 /// A router's composed prefix, or why there is not one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +137,7 @@ const MAX_INCLUSION_DEPTH: usize = 12;
 /// Every router the project declares, and the prefix each composes to.
 pub struct RouterIndex {
     prefixes: HashMap<RouterId, PrefixResolution>,
+    defaults: HashMap<RouterId, PrefixResolution>,
 }
 
 impl RouterIndex {
@@ -117,6 +155,7 @@ impl RouterIndex {
             }
         }
 
+        let mut defaults = HashMap::new();
         // Who includes whom. A name at an inclusion site is resolved through
         // that file's imports, so `authenticated_router.include_router(
         // assets_router)` finds the assets_router declared in another module.
@@ -129,6 +168,18 @@ impl RouterIndex {
                 ) else {
                     continue; // a router this project does not declare
                 };
+                // A test app mounting a production router is not evidence
+                // about its deployed path. Do not mix these two contexts.
+                if is_test_path(&file.path) && !is_test_path(&child.0) {
+                    continue;
+                }
+                if let Some(default) = inclusion
+                    .prefix_attribute
+                    .as_ref()
+                    .and_then(|(name, field)| setting_default(modules, file, name, field))
+                {
+                    defaults.insert(child.clone(), default);
+                }
                 parents.entry(child).or_default().push((
                     parent,
                     inclusion.prefix.clone(),
@@ -143,13 +194,42 @@ impl RouterIndex {
             let resolution = compose(id, &declared, &parents, &mut seen, 0);
             prefixes.insert(id.clone(), resolution);
         }
-        Self { prefixes }
+        // Recompose in a separate pass. Defaults can only provide review
+        // candidates, never an eligible route or an accepted graph edge.
+        let mut conditional = HashMap::new();
+        if !defaults.is_empty() {
+            for (id, default) in defaults {
+                if let Some([(_, prefix, unresolved)]) = parents.get_mut(&id).map(Vec::as_mut_slice)
+                {
+                    *prefix = Some(default);
+                    *unresolved = false;
+                }
+            }
+            for (id, known) in &prefixes {
+                if known.known().is_none() {
+                    let candidate = compose(id, &declared, &parents, &mut HashSet::new(), 0);
+                    if candidate.known().is_some() {
+                        conditional.insert(id.clone(), candidate);
+                    }
+                }
+            }
+        }
+        Self {
+            prefixes,
+            defaults: conditional,
+        }
     }
 
     /// The composed prefix for a route's receiver, declared in `file`.
     #[must_use]
     pub fn prefix_for(&self, file: &str, receiver: &str) -> Option<&PrefixResolution> {
         self.prefixes.get(&(file.to_owned(), receiver.to_owned()))
+    }
+
+    /// Prefix using a declared settings default, for refused candidates only.
+    #[must_use]
+    pub fn conditional_prefix(&self, file: &str, receiver: &str) -> Option<&PrefixResolution> {
+        self.defaults.get(&(file.to_owned(), receiver.to_owned()))
     }
 
     /// How many routers were indexed.
@@ -165,6 +245,69 @@ impl RouterIndex {
     }
 }
 
+// Read only a literal path on the exact settings class constructed without
+// overrides. No environment lookup and no execution of project code.
+fn setting_default(
+    modules: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    binding: &str,
+    field: &str,
+) -> Option<String> {
+    use cartograph_parser::model::{Callee, StringFact, SymbolKind};
+    let (owner, name) = match modules.resolve_python(file, binding) {
+        Resolution::Declared { file, name, .. } => (modules.file(&file)?, name),
+        Resolution::Local { .. } => (file, binding.to_owned()),
+        _ => return None,
+    };
+    let mut bindings = owner
+        .symbols
+        .iter()
+        .filter(|s| s.name == name && s.enclosing.is_none());
+    let init = bindings.next()?.value_span?;
+    if bindings.next().is_some() {
+        return None;
+    }
+    let call = owner
+        .calls
+        .iter()
+        .find(|c| c.span == init && c.argument_count == 0)?;
+    let Callee::Identifier { name: class } = &call.callee else {
+        return None;
+    };
+    let mut classes = owner
+        .symbols
+        .iter()
+        .filter(|s| s.name == *class && s.enclosing.is_none());
+    let settings = classes.next()?;
+    if classes.next().is_some()
+        || settings.kind != SymbolKind::Class
+        || !settings.bases.iter().any(|base| base == "BaseSettings")
+    {
+        return None;
+    }
+    let mut fields = owner
+        .symbols
+        .iter()
+        .filter(|s| s.name == field && s.enclosing.as_ref() == Some(class));
+    let span = fields.next()?.value_span?;
+    if fields.next().is_some() {
+        return None;
+    }
+    owner.strings.iter().find_map(|fact| match fact {
+        StringFact::Literal { value, span: at }
+            if *at == span
+                && value.starts_with('/')
+                && !value.starts_with("//")
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/_-".contains(c)) =>
+        {
+            Some(value.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Resolves a router name used in `file` to the router it refers to.
 ///
 /// An imported router is looked up in its own module by the name that module
@@ -178,6 +321,31 @@ fn resolve_router(
     name: &str,
     declared: &HashMap<RouterId, OwnPrefix>,
 ) -> Option<RouterId> {
+    // from app.api.routes import users as accounts
+    // api_router.include_router(accounts.router)
+    if let Some((binding, attribute)) = name.split_once('.') {
+        if attribute.contains('.') || file.symbols.iter().any(|s| s.name == binding) {
+            return None;
+        }
+        let mut imports = file
+            .imports
+            .iter()
+            .flat_map(|i| i.named.iter().map(move |n| (i, n)))
+            .filter(|(_, n)| n.local.as_deref().unwrap_or(&n.imported) == binding);
+        let (import, named) = imports.next()?;
+        if imports.next().is_some() {
+            return None;
+        }
+        let join = if import.specifier.ends_with('.') {
+            ""
+        } else {
+            "."
+        };
+        let module = format!("{}{join}{}", import.specifier, named.imported);
+        let path = modules.resolve_python_module(&module, &file.path)?;
+        let id = (path, attribute.to_owned());
+        return declared.contains_key(&id).then_some(id);
+    }
     let here = (file.path.clone(), name.to_owned());
     if declared.contains_key(&here) {
         return Some(here);
