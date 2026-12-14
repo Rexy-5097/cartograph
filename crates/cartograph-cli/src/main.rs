@@ -113,6 +113,13 @@ enum Command {
         /// How many hops to follow before stopping.
         #[arg(long, default_value_t = trace_cmd::DEFAULT_MAX_DEPTH, value_name = "N")]
         max_depth: usize,
+        /// Leave out every relationship whose source is in a test path.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The output says how
+        /// many relationships were left out.
+        #[arg(long)]
+        exclude_tests: bool,
     },
     /// Report what depends on a symbol, across language boundaries.
     ///
@@ -127,6 +134,13 @@ enum Command {
         /// Repository to analyse.
         #[arg(long, default_value = ".", value_name = "PATH")]
         path: PathBuf,
+        /// Leave out every relationship whose source is in a test path.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The output says how
+        /// many relationships were left out.
+        #[arg(long)]
+        exclude_tests: bool,
     },
     /// Compare two checked-out trees and report what changed architecturally.
     ///
@@ -147,6 +161,14 @@ enum Command {
         /// so the review is produced here rather than assembled in YAML.
         #[arg(long, conflicts_with = "json")]
         markdown: bool,
+        /// Leave out every relationship whose source is in a test path, in
+        /// both trees, so the comparison is between like and like.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The output says how
+        /// many relationships each tree left out.
+        #[arg(long)]
+        exclude_tests: bool,
     },
     /// Extract syntactic facts from TypeScript, TSX and Python source.
     ///
@@ -172,6 +194,14 @@ enum Command {
     Match {
         /// A file, or a directory to walk.
         path: PathBuf,
+        /// Leave out every client call observed in a test path, with its
+        /// decision, and every relationship whose source is in one.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The totals say how
+        /// many were left out.
+        #[arg(long)]
+        exclude_tests: bool,
     },
     /// Print version and build information.
     Version,
@@ -218,6 +248,38 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(code.code() as u8)
 }
 
+/// Whether test code stays in the analysis: `--exclude-tests` (#164).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tests {
+    /// Everything that was read, as every command reports by default.
+    Included,
+    /// Without what test paths assert; see `cartograph_pipeline::exclude_tests`.
+    Excluded,
+}
+
+impl Tests {
+    const fn from_flag(exclude: bool) -> Self {
+        if exclude {
+            Self::Excluded
+        } else {
+            Self::Included
+        }
+    }
+
+    /// Runs the pipeline this choice asks for. The one place a command
+    /// chooses, so no command can filter differently from another.
+    pub(crate) fn analyse(
+        self,
+        path: &std::path::Path,
+        options: pipeline::Options,
+    ) -> Result<pipeline::Analysis, CliError> {
+        match self {
+            Self::Included => pipeline::run(path, options),
+            Self::Excluded => pipeline::run_excluding_tests(path, options),
+        }
+    }
+}
+
 /// Keep successful partial results available even when CI asks for exit 7.
 fn partial_error(strict: bool, failed: usize) -> Option<CliError> {
     (strict && failed > 0).then(|| {
@@ -247,12 +309,31 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             symbol,
             path,
             max_depth,
-        }) => trace_cmd::run(path, symbol, *max_depth, cli.json, cli.strict),
-        Some(Command::Blast { symbol, path }) => blast_cmd::run(path, symbol, cli.json, cli.strict),
+            exclude_tests,
+        }) => trace_cmd::run(
+            path,
+            symbol,
+            *max_depth,
+            cli.json,
+            cli.strict,
+            Tests::from_flag(*exclude_tests),
+        ),
+        Some(Command::Blast {
+            symbol,
+            path,
+            exclude_tests,
+        }) => blast_cmd::run(
+            path,
+            symbol,
+            cli.json,
+            cli.strict,
+            Tests::from_flag(*exclude_tests),
+        ),
         Some(Command::Diff {
             before,
             after,
             markdown,
+            exclude_tests,
         }) => {
             // `--json` and `--markdown` are mutually exclusive at the parser,
             // so the order of these arms cannot hide one behind the other.
@@ -263,11 +344,20 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             } else {
                 diff_cmd::Form::Text
             };
-            diff_cmd::run(before, after, form, cli.strict)
+            diff_cmd::run(
+                before,
+                after,
+                form,
+                cli.strict,
+                Tests::from_flag(*exclude_tests),
+            )
         }
         Some(Command::Parse { path }) => parse_cmd::run(path, cli.json, cli.strict),
         Some(Command::Normalize { path }) => normalize_cmd::run(path, cli.json, cli.strict),
-        Some(Command::Match { path }) => match_cmd::run(path, cli.json, cli.strict),
+        Some(Command::Match {
+            path,
+            exclude_tests,
+        }) => match_cmd::run(path, cli.json, cli.strict, Tests::from_flag(*exclude_tests)),
         Some(Command::Version) => version::run(cli.json).map(|text| (text, ExitCode::Success)),
         // Nothing to do and nothing named: show how to use the tool. That is
         // a usage error, not a silent success, so it exits 2.
@@ -424,10 +514,12 @@ mod tests {
                 symbol,
                 path,
                 max_depth,
+                exclude_tests,
             }) => {
                 assert_eq!(symbol, "CheckoutButton");
                 assert_eq!(path, PathBuf::from("."));
                 assert_eq!(max_depth, trace_cmd::DEFAULT_MAX_DEPTH);
+                assert!(!exclude_tests, "test code is included unless asked");
             }
             other => panic!("expected trace, got {other:?}"),
         }

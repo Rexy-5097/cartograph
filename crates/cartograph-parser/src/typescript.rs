@@ -113,6 +113,7 @@ impl TypeScriptExtractor {
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
+            name_bindings: Vec::new(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -1291,6 +1292,8 @@ impl Walker<'_> {
             bases: Vec::new(),
             span: span_of(node),
             value_span: None,
+            // Read only from Python `Meta` options so far (issue #161).
+            value_bool: None,
         });
     }
 

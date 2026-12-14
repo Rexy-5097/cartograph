@@ -1769,6 +1769,134 @@ fn match_resolves_a_url_helper_detail_call_as_strong() {
         "{stdout}"
     );
 }
+/// #165's project: an enum-argument helper call that resolves, beside a
+/// helper call with a parameter, one with a property, and a URL variable.
+const UNFOLLOWED_HELPER_PROJECT: [(&str, &str); 4] = [
+    (
+        "api.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/api/part/\")\ndef part_list():\n    return []\n",
+    ),
+    (
+        "web/enums.ts",
+        "export enum ApiEndpoints { part_list = 'part/' }\n",
+    ),
+    (
+        "web/api.ts",
+        "export function apiPrefix(): string {\n  return '/api/';\n}\n\n\
+             export function apiUrl(endpoint: string): string {\n  \
+             let _url = endpoint;\n  if (!_url.startsWith('/')) {\n    _url = apiPrefix() + _url;\n  }\n  \
+             return _url;\n}\n",
+    ),
+    (
+        "web/part.ts",
+        "import { ApiEndpoints } from './enums';\nimport { apiUrl } from './api';\n\
+             export const list = () => api.get(apiUrl(ApiEndpoints.part_list));\n\
+             export const tree = (endpoint: string) => api.get(apiUrl(endpoint), {});\n\
+             export const save = (modelInfo: any, orderId: number) =>\n  \
+             api.patch(apiUrl(modelInfo.api_endpoint, orderId), {});\n\
+             export const fetchUrl = (url: string) => api.get(url);\n",
+    ),
+];
+
+/// #165: a URL that a helper call or an undetermined variable supplies is
+/// refused, and `match` and `normalize` give the same reason for it. The
+/// enum-argument call beside them still resolves.
+#[test]
+fn match_and_normalize_agree_on_a_url_from_an_unfollowed_helper_call() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-unfollowed-helper-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in UNFOLLOWED_HELPER_PROJECT {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = cartograph()
+            .args(args)
+            .arg(&tree.0)
+            .output()
+            .expect("binary runs");
+        serde_json::from_slice(&output.stdout).expect("stdout is pure JSON")
+    };
+    let matched = run(&["match", "--json"]);
+    let normalized = run(&["normalize", "--json"]);
+
+    let reason_at = |line: u64| -> (String, Option<String>) {
+        let m = matched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["client_file"] == "web/part.ts" && m["client_line"] == line)
+            .unwrap_or_else(|| panic!("no decision at line {line}: {matched}"));
+        (
+            m["status"].as_str().unwrap().to_owned(),
+            m["unsupported_reason"].as_str().map(ToOwned::to_owned),
+        )
+    };
+    let notes_at = |line: u64| -> Vec<String> {
+        normalized["canonical_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["provenance"]["file"] == "web/part.ts"
+                    && r["provenance"]["span"]["start_line"] == line
+            })
+            .unwrap_or_else(|| panic!("no observation at line {line}: {normalized}"))["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        reason_at(3),
+        ("exact".to_owned(), None),
+        "the enum call resolves"
+    );
+    for line in [4, 6, 7] {
+        assert_eq!(
+            reason_at(line),
+            (
+                "unsupported".to_owned(),
+                Some("ClientPathNotCanonical".to_owned())
+            ),
+            "line {line}: the whole URL is undetermined, not its prefix"
+        );
+        assert_eq!(
+            notes_at(line),
+            vec!["dynamic-path-not-interpreted"],
+            "line {line}"
+        );
+    }
+
+    // The text output names the expression that was not interpreted.
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("UNSUPPORTED — ClientPathNotCanonical")
+            && stdout
+                .contains("url `apiUrl(endpoint)` is an expression Cartograph does not interpret")
+            && stdout.contains("url `url` is an expression Cartograph does not interpret"),
+        "{stdout}"
+    );
+}
 
 /// #168: a request written as a formatted chain is reported at the line of
 /// the call, in `match --json` and on the graph edge alike. Before the fix

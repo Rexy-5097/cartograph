@@ -448,24 +448,24 @@ fn derive_django_default_table(
         return; // declared but not a literal: unresolved stays unresolved
     }
     // R7-C4 iteration 2: an abstract model has no table, a proxy model shares
-    // its parent's. The parser records that `abstract`/`proxy` is assigned, not
-    // its boolean value, so its presence refuses the derivation.
+    // its parent's. Only the model's own `Meta` is read: Django resets
+    // `abstract` on an abstract base's `Meta`, so a subclass — with no `Meta`
+    // or one extending the base's — is concrete unless it says otherwise.
     for flag in ["abstract", "proxy"] {
-        if model_declares_attribute(python, model, flag) {
-            model.table = TableName::Unresolved {
-                reason: format!("Meta declares `{flag}`: no table of its own is derived"),
-            };
+        if let Some(refusal) = meta_flag_refusal(python, model, flag) {
+            model.table = TableName::Unresolved { reason: refusal };
             return;
         }
     }
     // `Meta` options are inherited: a model with no `Meta` of its own takes
     // its abstract base's, and `class Meta(Base.Meta)` extends it. A base
-    // that sets `app_label` or `db_table` therefore decides this model's
-    // table too, and neither this file's `Meta` nor the package's apps.py
+    // that sets `app_label`, `db_table` or `proxy` therefore decides this
+    // model's table too, and neither this file's `Meta` nor the package's apps.py
     // says what it is (review R-12). Refused rather than derived wrongly.
     if inherits_table_options(model, python, index) {
         model.table = TableName::Unresolved {
-            reason: "Meta options that name the table are inherited from a base class".into(),
+            reason: "Meta options that name or decide the table are inherited from a base class"
+                .into(),
         };
         return;
     }
@@ -520,6 +520,39 @@ fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<S
     })
 }
 
+/// Why a boolean `Meta` option (`abstract`, `proxy`) leaves the model without
+/// a table of its own, or `None` when the model's own `Meta` leaves it off.
+///
+/// Decided by the value, not by the assignment (issue #161): only a literal
+/// `True` turns the option on, and a literal `False` — like no assignment —
+/// leaves it off. Anything else (a name, a call, `not x`, `1`) is refused as
+/// unknown, since reading it either way would claim a table, or deny one,
+/// that the source does not settle. So is an option assigned twice: which
+/// assignment Django sees depends on control flow.
+fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> Option<String> {
+    let file = python.iter().find(|f| f.path == model.file)?;
+    let declaration = meta_declaration(file, model, flag)?;
+    if meta_assignments(file, model, flag) > 1 {
+        return Some(format!("Meta.{flag} is assigned more than once"));
+    }
+    // The parser records a binding it does not read as a plain assignment
+    // (under `if`/`try`, a tuple target, `:=`, `|=`) with no value at all.
+    if declaration.value_span.is_none() {
+        return Some(format!(
+            "Meta.{flag} is bound conditionally or in a form not read: whether the model has a table of its own is unknown"
+        ));
+    }
+    match declaration.value_bool {
+        Some(true) => Some(format!(
+            "Meta declares `{flag} = True`: no table of its own is derived"
+        )),
+        Some(false) => None,
+        None => Some(format!(
+            "Meta.{flag} is not a literal `True` or `False`: whether the model has a table of its own is unknown"
+        )),
+    }
+}
+
 /// The string literal an assignment assigns, when the literal is the whole
 /// value.
 ///
@@ -549,7 +582,9 @@ fn assigned_literal(file: &FileAnalysis, declaration: &Symbol) -> Option<String>
 /// the model inherits from. This walks them and answers `true` — refuse the
 /// default table — when any of these holds:
 ///
-/// - a base's `Meta` sets `app_label` or `db_table`;
+/// - a base's `Meta` sets `app_label` or `db_table`, or `proxy` to anything
+///   but a literal `False` (Django does not reset `proxy` as it does
+///   `abstract`, so the subclass inherits it);
 /// - a `Meta` in the chain (the model's own included) extends anything other
 ///   than its owner's own base's `Meta`, which the walk reads anyway
 ///   (`class Meta(CommonMeta)` brings in options from a class not walked;
@@ -856,12 +891,19 @@ fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
         })
 }
 
-/// Whether a class's own `Meta` assigns `app_label` or `db_table`.
+/// Whether a class's own `Meta` assigns `app_label` or `db_table`, or binds
+/// `proxy` to anything but a literal `False`.
+///
+/// `proxy` is here and `abstract` is not: Django resets `abstract` on an
+/// abstract base's `Meta`, but not `proxy`, so a subclass with no `Meta`, or
+/// with `class Meta(Base.Meta)`, inherits it and has no table of its own.
 fn meta_sets_table_option(file: &FileAnalysis, class: &Symbol) -> bool {
     metas_of(file, class).any(|meta| {
         file.symbols.iter().any(|s| {
             s.kind == SymbolKind::Variable
-                && (s.name == "app_label" || s.name == "db_table")
+                && (s.name == "app_label"
+                    || s.name == "db_table"
+                    || (s.name == "proxy" && s.value_bool != Some(false)))
                 && s.enclosing.as_deref() == Some("Meta")
                 && s.span.start_line >= meta.span.start_line
                 && s.span.end_line <= meta.span.end_line
@@ -1799,30 +1841,86 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
 ///
 /// Two ways:
 ///
-/// - Conservative: any module-scope or class-scope variable sharing the
-///   model's name disqualifies accesses in the file, because the analysis
-///   cannot tell which binding a call site sees.
-/// - Exact: a class or function of that name declared directly in a function
-///   containing the access. Python makes a name bound anywhere in a function
-///   local to all of it and to the functions nested in it, so the access
-///   reaches that declaration, never the model. Module-scope resolution cannot
-///   see it, and attributed `def test(): class Element: ...; Element()` to
-///   `PostHog`'s `Element` model (M08's one false positive, FW-12).
+/// - Conservative: any module-scope binding of the model's name — a variable,
+///   a tuple or loop target, or a `global` declaration in a function — or a
+///   class-scope variable disqualifies accesses in the file, because the
+///   analysis cannot tell which binding a call site sees.
+/// - Exact: the name bound directly in a function containing the access, by a
+///   `class` or `def` (#155) or by an assignment, loop or `with` target,
+///   parameter or the like (#167). Python makes a name bound anywhere in a
+///   function local to all of it, before the binding as well as after, and to
+///   the functions nested in it, so the access reaches that binding, never
+///   the model. A tuple or loop target in a class body hides the model only
+///   from that body's own statements. Module-scope resolution cannot see it. It attributed
+///   `def test(): class Element: ...; Element()` to `PostHog`'s `Element`
+///   model (M08's one false positive, FW-12), and `InvenTree`'s migration
+///   tests' `Part = self.old_state.apps.get_model("part", "part")` to the
+///   current `Part` model.
+///
+/// Either way the access is dropped, not refused with a reason: the call is
+/// not an access to any model this analysis knows.
 fn shadows_model(file: &FileAnalysis, model: &str, at: Span) -> bool {
     file.symbols
         .iter()
         .any(|s| s.kind == SymbolKind::Variable && s.name == model)
-        || declared_in_an_enclosing_function(file, model, at)
+        || file
+            .name_bindings
+            .iter()
+            .any(|b| b.name == model && b.function.is_none() && b.class.is_none())
+        || bound_in_an_enclosing_function(file, model, at)
+        || bound_in_the_class_body(file, model, at)
 }
 
-/// Is `name` declared as a class or function directly in a function or
-/// method whose body contains `at`?
+/// Is `name` bound in the body of a class, by a tuple, loop or similar target,
+/// and is `at` written directly in that body rather than in a method or class
+/// nested in it?
 ///
-/// "Directly": the declaration's own scope is that function. A class nested
-/// in a class body inside it binds an attribute of that class, not a local.
+/// A class body's names are attributes of the class: Python resolves a name
+/// in a method, or in the function around the class, without looking at
+/// them. So `class K: Part, z = …` hides the model only from the body's own
+/// statements, such as a `queryset = Part.objects.all()` after it. A plain
+/// `Part = …` in a class body is a variable and stays file-wide, the older
+/// and wider rule above.
+fn bound_in_the_class_body(file: &FileAnalysis, name: &str, at: Span) -> bool {
+    let contains = |outer: Span, inner: Span| {
+        outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
+    };
+    file.symbols
+        .iter()
+        .filter(|c| c.kind == SymbolKind::Class && contains(c.span, at))
+        .filter(|c| {
+            file.name_bindings.iter().any(|b| {
+                b.name == name
+                    && b.class.as_deref() == Some(c.name.as_str())
+                    && contains(c.span, b.span)
+            })
+        })
+        .any(|c| {
+            // Directly in the body: no definition nested in the class holds
+            // the access.
+            !file.symbols.iter().any(|s| {
+                !std::ptr::eq(s, c)
+                    && matches!(
+                        s.kind,
+                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                    )
+                    && contains(c.span, s.span)
+                    && contains(s.span, at)
+            })
+        })
+}
+
+/// Is `name` bound directly in a function or method whose body contains
+/// `at`?
+///
+/// "Directly": the binding's own scope is that function. A class nested in a
+/// class body inside it binds an attribute of that class, not a local, and the
+/// parser records a binding in a class body against the class, not the
+/// function.
 /// Models are module-scope classes, so a model's own declaration never
-/// matches.
-fn declared_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
+/// matches. Scope names alone cannot tell two same-named methods apart, so
+/// the binding must also lie inside the function's span.
+fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
     let contains = |outer: Span, inner: Span| {
         outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
     };
@@ -1831,12 +1929,18 @@ fn declared_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) 
         .filter(|f| matches!(f.kind, SymbolKind::Function | SymbolKind::Method))
         .filter(|f| contains(f.span, at))
         .any(|f| {
-            file.symbols.iter().any(|s| {
+            let declared = file.symbols.iter().any(|s| {
                 s.name == name
                     && matches!(s.kind, SymbolKind::Class | SymbolKind::Function)
                     && s.enclosing.as_deref() == Some(f.name.as_str())
                     && contains(f.span, s.span)
-            })
+            });
+            declared
+                || file.name_bindings.iter().any(|b| {
+                    b.name == name
+                        && b.function.as_deref() == Some(f.name.as_str())
+                        && contains(f.span, b.span)
+                })
         })
 }
 

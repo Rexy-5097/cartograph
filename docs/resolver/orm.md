@@ -33,11 +33,13 @@ a `__tablename__` is not a model.
 | SQLAlchemy without `__tablename__` | **Unresolved** |
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
-| Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
+| Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`, or `proxy` to anything but a literal `False`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
 | `db_table`, `app_label`, or an `apps.py` `label`/`name` assigned twice, or not a whole string literal, or holding an escape | **Unresolved** |
 | Django without `db_table` or `Meta.app_label`, app package's `apps.py` states its label or name | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, no `apps.py`, or one that is contradictory, non-literal or names another app | **Unresolved** |
-| Django model whose `Meta` declares `abstract` or `proxy` | **Unresolved** — no table of its own |
+| Django model whose own `Meta` says `abstract = True` or `proxy = True` | **Unresolved** — no table of its own |
+| Django model whose own `Meta` says `abstract = False` or `proxy = False` | as if the option were absent |
+| `abstract` or `proxy` assigned twice, or anything but a literal `True` or `False`, or bound other than by a plain assignment (under `if`/`try`, a tuple target, `:=`, `|=`) | **Unresolved** — not known whether the model has a table |
 | `db_table = settings.TABLE` | **Unresolved** — not a string literal |
 
 An explicit declaration always wins. **No name is ever derived from a class
@@ -47,8 +49,18 @@ would be wrong for every app that sets a label. The label is therefore read
 from the app package's own `apps.py`: the `label` its `AppConfig` subclass
 states, else the last component of its `name`, which must be the package's own
 directory ([BUG-0009](../../agentos/artifacts/bugs/ART-BUG-0009-django-default-tables.md)).
-Anything less certain refuses. The parser records that `abstract` or `proxy`
-is assigned but not its value, so either one's presence refuses the default.
+Anything less certain refuses. `abstract` and `proxy` are read by value
+([#161](https://github.com/Rexy-5097/cartograph/issues/161)): only a literal
+`True` turns one on, a literal `False` is the same as not assigning it, and
+any other value (a name, a call, `not x`, `1`) refuses the table as unknown
+rather than reading it as either. So does an option bound other than by a
+plain assignment: under `if` or `try`, in a tuple target, by `:=` or by `|=`.
+Only the model's own `Meta` decides `abstract`, as in Django, which resets it
+on an abstract base's `Meta`: a subclass with no `Meta`, or with
+`class Meta(Base.Meta)`, is concrete unless it says `abstract = True` itself.
+`proxy` is not reset, so a subclass inherits it the same two ways; a base
+whose `Meta` sets `proxy` to anything but a literal `False` refuses the
+subclass's table, like an inherited `app_label` or `db_table`.
 
 A model is recognised by a `models.Model` or SQLAlchemy base, by
 `AbstractUser`/`AbstractBaseUser` imported from `django.contrib.auth.models`,
@@ -90,11 +102,29 @@ An unrecognised manager method produces nothing. An access on a non-model
 produces nothing. A module-scope access names no handler and produces no edge —
 attributing it to one would be a guess.
 
-**Shadowing disqualifies.** If any variable in the file binds the model's name,
-accesses in that file are dropped: the analysis cannot tell which binding a
-call site sees. A class or function of that name declared inside a function
-shadows the model in that function and in the functions nested in it, as
-Python's scoping does; accesses elsewhere in the file are unaffected.
+**Shadowing disqualifies.** If anything at module scope binds the model's name
+— a variable, a tuple, `for` or `with` target, or a `global` declaration in a
+function — or a class-scope variable does, accesses in that file are dropped:
+the analysis cannot tell which binding a call site sees. A tuple, `for` or
+`with` target in a class body is an attribute of the class, which neither its
+methods nor the code around the class see, so it hides the model only from the
+class body's own statements, such as `queryset = Part.objects.all()`. A name
+bound inside a
+function shadows the model in all of that function, before the binding as well
+as after, and in the functions nested in it, as Python's scoping does; accesses
+elsewhere in the file are unaffected. That covers a `class` or `def` of the
+name (#155) and an assignment (tuple, starred, annotated and augmented
+included), a `for` target, a `with … as x`, `except … as x` or `case … as x`
+target, a `:=` and a parameter
+(#167). So a Django migration test's
+`Part = self.old_state.apps.get_model("part", "part")`, or
+`apps.get_model("part", "Part")` in a migration's `RunPython` function, stops
+the `Part.objects.create(...)` after it from being credited to the current
+`Part` class. A shadowed access is dropped, not reported as a refusal: it is
+not an access to any model the analysis knows. The historical model it does
+reach is not resolved. An attribute (`self.Part = ...`) binds no name and
+shadows nothing; neither does an import inside a function, which is resolved as
+an import.
 
 **Ambiguous names resolve to nothing.** Two classes claiming one name are
 removed from the model set entirely and listed in `ambiguous` — 25 such names
@@ -192,8 +222,7 @@ Raw SQL mapping is a possible future milestone.
   yields zero models.
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
-  parent package is not used, and `abstract = False` still refuses the table,
-  because the option's value is not recorded.
+  parent package is not used.
 - A base from outside the project (a library mixin) cannot be read. It is
   assumed to set no `app_label` or `db_table`, and the derived table's rule
   names it.
@@ -210,7 +239,12 @@ Raw SQL mapping is a possible future milestone.
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is
   conservative — it can drop a valid access.
-- Inside a function, only a `class` or `def` of the model's name is seen as
-  shadowing it. The parser records neither assignments nor parameters there,
-  so `def f(Element): Element()` or `Element = Mock()` in a function is still
-  attributed to the model.
+- Inside a function, a `del` of the model's name, a capture pattern in a
+  `match` statement and a `nonlocal` declaration are not seen as shadowing it
+  (a `nonlocal` name is bound in the outer function, which is seen).
+  Comprehension and lambda bindings are credited to the function around them,
+  which can hide an access but never invent one.
+- A function's parameters shadow the model in the whole `def`, including its
+  default values and decorators, although Python evaluates those in the
+  enclosing scope. So `def f(Part, x=Part.objects.all())` drops the default's
+  access. It errs towards hiding an access, never towards inventing one.

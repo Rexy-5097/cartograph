@@ -437,3 +437,117 @@ fn a_refused_edge_leaves_nothing_to_find() {
     assert_eq!(id, cartograph_core::EdgeId::from_raw(0));
     assert_eq!(graph.edge(id).map(|e| e.location().line()), Some(2));
 }
+
+// ── remove_edges (#164, `--exclude-tests`) ─────────────────────────────
+
+fn call_edge(
+    graph: &mut ArchitectureGraph,
+    source: cartograph_core::NodeId,
+    target: cartograph_core::NodeId,
+    file: &str,
+) -> cartograph_core::EdgeId {
+    graph
+        .add_edge(EdgeSpec {
+            source,
+            target,
+            kind: EdgeKind::Call,
+            confidence: Confidence::new(0.8).expect("in the unit interval"),
+            provenance: Provenance::StaticImportResolution,
+            evidence: evidence("a calls b"),
+            location: location(file, 1),
+            commit: None,
+        })
+        .expect("both endpoints exist")
+}
+
+/// A test calls a helper that production code also calls. Removing the
+/// test's edge removes the test, which now takes part in nothing, and keeps
+/// the helper, which still does.
+#[test]
+fn removing_edges_removes_only_the_nodes_it_left_with_none() {
+    let mut graph = ArchitectureGraph::with_clock(fixed_clock);
+    let test = graph
+        .node_for(
+            NodeKind::Function,
+            "test_a",
+            Some(location("tests/t.py", 1)),
+        )
+        .expect("valid");
+    let app = graph
+        .node_for(NodeKind::Function, "view", Some(location("app/v.py", 1)))
+        .expect("valid");
+    let helper = graph
+        .node_for(NodeKind::Function, "helper", Some(location("app/h.py", 1)))
+        .expect("valid");
+    // Never had an edge: not the removal's to decide.
+    let lonely = graph
+        .node_for(NodeKind::Function, "lonely", Some(location("app/l.py", 1)))
+        .expect("valid");
+    let from_test = call_edge(&mut graph, test, helper, "tests/t.py");
+    let from_app = call_edge(&mut graph, app, helper, "app/v.py");
+
+    let removed = graph.remove_edges(&[from_test]);
+
+    assert_eq!(removed, 1);
+    assert!(graph.node(test).is_none());
+    assert!(graph.node(helper).is_some());
+    assert!(graph.node(app).is_some());
+    assert!(graph.node(lonely).is_some());
+    assert!(graph.edge(from_test).is_none());
+    assert_eq!(graph.edge_count(), 1);
+    assert_eq!(graph.node_count(), 3);
+    // What remains keeps its ids.
+    let kept = graph.edge(from_app).expect("kept");
+    assert_eq!((kept.source(), kept.target()), (app, helper));
+    assert_eq!(graph.edges_to(helper).count(), 1);
+    assert_eq!(graph.edges_from(test).count(), 0);
+}
+
+/// A removed node's identity goes with it, so a later `node_for` creates a
+/// fresh node rather than returning a handle to nothing.
+#[test]
+fn a_removed_node_is_not_returned_by_identity_again() {
+    let mut graph = ArchitectureGraph::with_clock(fixed_clock);
+    let test = graph
+        .node_for(
+            NodeKind::Function,
+            "test_a",
+            Some(location("tests/t.py", 1)),
+        )
+        .expect("valid");
+    let helper = graph
+        .node_for(NodeKind::Function, "helper", Some(location("app/h.py", 1)))
+        .expect("valid");
+    let edge = call_edge(&mut graph, test, helper, "tests/t.py");
+
+    assert_eq!(graph.remove_edges(&[edge, edge]), 2);
+    assert_eq!(graph.node_count(), 0);
+
+    let again = graph
+        .node_for(
+            NodeKind::Function,
+            "test_a",
+            Some(location("tests/t.py", 1)),
+        )
+        .expect("valid");
+    assert_ne!(again, test, "ids are never reused");
+    assert!(graph.node(again).is_some());
+}
+
+#[test]
+fn removing_an_unknown_edge_changes_nothing() {
+    let mut graph = ArchitectureGraph::with_clock(fixed_clock);
+    let a = graph
+        .node_for(NodeKind::Function, "a", Some(location("app/a.py", 1)))
+        .expect("valid");
+    let b = graph
+        .node_for(NodeKind::Function, "b", Some(location("app/b.py", 1)))
+        .expect("valid");
+    call_edge(&mut graph, a, b, "app/a.py");
+    let (nodes, edges) = (graph.node_count(), graph.edge_count());
+    assert_eq!(
+        graph.remove_edges(&[cartograph_core::EdgeId::from_raw(u64::MAX)]),
+        0
+    );
+    assert_eq!((graph.node_count(), graph.edge_count()), (nodes, edges));
+}
