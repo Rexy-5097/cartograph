@@ -436,6 +436,7 @@ dependencies = [
  "cartograph-core",
  "cartograph-graph",
  "cartograph-parser",
+ "cartograph-testkit",
  "criterion",
  "serde",
  "serde_json",
