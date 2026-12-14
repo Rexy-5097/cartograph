@@ -217,6 +217,17 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     analysis.name_bindings = bindings;
 }
 
+/// Where a name binding is visible from.
+enum Owner {
+    /// Module scope, a `global` declaration, or a scope that could not be
+    /// named: any code in the file may see the binding.
+    File,
+    /// A local of the named function or method.
+    Function(String),
+    /// An attribute of the named class, bound in its body.
+    Class(String),
+}
+
 struct Walker<'a> {
     local_functions: std::collections::HashSet<&'a str>,
     source: &'a str,
@@ -511,35 +522,46 @@ impl Walker<'_> {
 
     // ── Name bindings (issue #167) ───────────────────────────────────
 
-    /// The function a binding at `node` is local to, if any.
+    /// The scope a binding at `node` belongs to.
     ///
-    /// The nearest enclosing `def` or `class` decides: a name bound in a class
-    /// body is a class attribute, not a local of the function around it.
-    /// Comprehensions and lambdas are looked through, so a binding in one is
-    /// credited to the function around it — wider than Python's own scope,
-    /// which can only hide more accesses, never claim one.
-    fn binding_function(&self, node: Node<'_>) -> Option<String> {
+    /// The nearest enclosing `def` or `class` decides. A name bound in a class
+    /// body is a class attribute: it is not a local of the function around the
+    /// class, and the class's methods do not see it either. Comprehensions and
+    /// lambdas are looked through, so a binding in one is credited to the
+    /// function around it — wider than Python's own scope, which can only hide
+    /// more accesses, never claim one.
+    fn binding_owner(&self, node: Node<'_>) -> Owner {
         let mut current = node.parent();
         while let Some(owner) = current {
+            let opened = |owner: Node<'_>| {
+                // The walker opened this definition's scope, unless it had no
+                // name to open it with. Then the binding is treated as
+                // visible file-wide.
+                owner
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n))
+                    .filter(|n| self.scope.last() == Some(n))
+            };
             match owner.kind() {
-                "function_definition" => {
-                    // The walker opened this function's scope, unless the
-                    // definition had no name to open it with. Then the
-                    // binding is treated as visible file-wide.
-                    let name = owner.child_by_field_name("name").map(|n| self.text(n));
-                    return name.filter(|n| self.scope.last() == Some(n));
-                }
-                "class_definition" | "module" => return None,
+                "function_definition" => return opened(owner).map_or(Owner::File, Owner::Function),
+                "class_definition" => return opened(owner).map_or(Owner::File, Owner::Class),
+                "module" => return Owner::File,
                 _ => current = owner.parent(),
             }
         }
-        None
+        Owner::File
     }
 
-    fn push_binding(&mut self, name: String, function: Option<String>, node: Node<'_>) {
+    fn push_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
+        let (function, class) = match owner {
+            Owner::File => (None, None),
+            Owner::Function(f) => (Some(f.clone()), None),
+            Owner::Class(c) => (None, Some(c.clone())),
+        };
         self.analysis.name_bindings.push(NameBinding {
             name,
             function,
+            class,
             span: span_of(node),
         });
     }
@@ -550,31 +572,31 @@ impl Walker<'_> {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
-        let function = self.binding_function(node);
+        let owner = self.binding_owner(node);
         let already_a_variable = left.kind() == "identifier"
-            && function.is_none()
+            && !matches!(owner, Owner::Function(_))
             && (self.scope.is_empty() || Self::is_class_attribute(node));
         if !already_a_variable {
-            self.record_targets(left, function.as_deref());
+            self.record_targets(left, &owner);
         }
     }
 
     /// The names bound by the target in one field of `node`.
     fn record_target_field(&mut self, node: Node<'_>, field: &str) {
         if let Some(target) = node.child_by_field_name(field) {
-            let function = self.binding_function(node);
-            self.record_targets(target, function.as_deref());
+            let owner = self.binding_owner(node);
+            self.record_targets(target, &owner);
         }
     }
 
     /// The names a binding target binds: `a`, `a, b`, `(a, [*b])`. An
     /// attribute or subscript target (`self.Part = …`) binds no name.
-    fn record_targets(&mut self, target: Node<'_>, function: Option<&str>) {
+    fn record_targets(&mut self, target: Node<'_>, owner: &Owner) {
         let mut stack = vec![target];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "identifier" => {
-                    self.push_binding(self.text(node), function.map(str::to_owned), node);
+                    self.push_binding(self.text(node), owner, node);
                 }
                 "pattern_list"
                 | "tuple_pattern"
@@ -597,8 +619,8 @@ impl Walker<'_> {
     /// `global Part` in a function: what the function then assigns rebinds
     /// the module's name, which every function in the file sees.
     fn record_global(&mut self, node: Node<'_>) {
-        if self.binding_function(node).is_none() {
-            return; // at module scope `global` binds nothing
+        if !matches!(self.binding_owner(node), Owner::Function(_)) {
+            return; // outside a function `global` binds nothing new
         }
         let mut cursor = node.walk();
         let names: Vec<_> = node
@@ -606,7 +628,7 @@ impl Walker<'_> {
             .filter(|n| n.kind() == "identifier")
             .collect();
         for name in names {
-            self.push_binding(self.text(name), None, name);
+            self.push_binding(self.text(name), &Owner::File, name);
         }
     }
 
@@ -633,7 +655,11 @@ impl Walker<'_> {
                 target = splat.named_child(0);
             }
             if let Some(identifier) = target.filter(|t| t.kind() == "identifier") {
-                self.push_binding(self.text(identifier), Some(name.to_owned()), identifier);
+                self.push_binding(
+                    self.text(identifier),
+                    &Owner::Function(name.to_owned()),
+                    identifier,
+                );
             }
         }
     }

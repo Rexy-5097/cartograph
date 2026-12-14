@@ -225,11 +225,18 @@ pub enum UrlFact {
 pub struct NameBinding {
     /// The bound name.
     pub name: String,
-    /// The function or method the name is local to. `None` when it is bound
-    /// at module or class scope, or declared `global` in a function, so that
-    /// the binding may be what any code in the file sees.
+    /// The function or method the name is local to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// The class whose body binds the name. A class body's names are
+    /// attributes of the class: neither its methods nor the code around the
+    /// class see them.
+    ///
+    /// Both `None` when the name is bound at module scope or declared `global`
+    /// in a function, so that the binding may be what any code in the file
+    /// sees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
     /// Where the binding target, parameter or `global` statement is.
     pub span: Span,
 }

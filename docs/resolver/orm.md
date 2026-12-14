@@ -90,15 +90,20 @@ An unrecognised manager method produces nothing. An access on a non-model
 produces nothing. A module-scope access names no handler and produces no edge —
 attributing it to one would be a guess.
 
-**Shadowing disqualifies.** If anything outside a function binds the model's
-name — a module- or class-scope variable, a tuple, `for` or `with` target, or a
-`global` declaration in a function — accesses in that file are dropped: the
-analysis cannot tell which binding a call site sees. A name bound inside a
+**Shadowing disqualifies.** If anything at module scope binds the model's name
+— a variable, a tuple, `for` or `with` target, or a `global` declaration in a
+function — or a class-scope variable does, accesses in that file are dropped:
+the analysis cannot tell which binding a call site sees. A tuple, `for` or
+`with` target in a class body is an attribute of the class, which neither its
+methods nor the code around the class see, so it hides the model only from the
+class body's own statements, such as `queryset = Part.objects.all()`. A name
+bound inside a
 function shadows the model in all of that function, before the binding as well
 as after, and in the functions nested in it, as Python's scoping does; accesses
 elsewhere in the file are unaffected. That covers a `class` or `def` of the
 name (#155) and an assignment (tuple, starred, annotated and augmented
-included), a `for`, `with`, `except` or `case` target, a `:=` and a parameter
+included), a `for` target, a `with … as x`, `except … as x` or `case … as x`
+target, a `:=` and a parameter
 (#167). So a Django migration test's
 `Part = self.old_state.apps.get_model("part", "part")`, or
 `apps.get_model("part", "Part")` in a migration's `RunPython` function, stops
@@ -228,3 +233,7 @@ Raw SQL mapping is a possible future milestone.
   (a `nonlocal` name is bound in the outer function, which is seen).
   Comprehension and lambda bindings are credited to the function around them,
   which can hide an access but never invent one.
+- A function's parameters shadow the model in the whole `def`, including its
+  default values and decorators, although Python evaluates those in the
+  enclosing scope. So `def f(Part, x=Part.objects.all())` drops the default's
+  access. It errs towards hiding an access, never towards inventing one.

@@ -2695,3 +2695,63 @@ fn a_comprehension_variable_does_not_shadow_the_function() {
         vec![(Some("f".to_owned()), "Invoice.objects.all".to_owned())]
     );
 }
+
+#[test]
+fn a_class_body_binding_in_a_function_shadows_neither_the_function_nor_the_file() {
+    // A class body's names are attributes of the class: `h` and `q` both see
+    // the imported model.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\ndef h():\n    class K:\n        Invoice, z = 1, 2\n    return Invoice.objects.filter()\n\ndef q():\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![
+            (Some("h".to_owned()), "Invoice.objects.filter".to_owned()),
+            (Some("q".to_owned()), "Invoice.objects.all".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_class_body_loop_target_shadows_neither_its_methods_nor_the_file() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/admin.py",
+            "from api.models import Invoice\n\nclass Admin:\n    for Invoice in range(2):\n        pass\n    def get(self):\n        return Invoice.objects.all()\n\ndef q():\n    return Invoice.objects.count()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![
+            (Some("get".to_owned()), "Invoice.objects.all".to_owned()),
+            (Some("q".to_owned()), "Invoice.objects.count".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_class_body_binding_shadows_the_class_bodys_own_queryset() {
+    // The one place a class-body binding is seen: the body's own statements.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "from api.models import Invoice\n\nclass InvoiceList(ListAPIView):\n    Invoice, other = load()\n    queryset = Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+    // Positive control: without the binding the queryset is the model's.
+    let unbound = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "from api.models import Invoice\n\nclass InvoiceList(ListAPIView):\n    queryset = Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(accesses(&unbound).len(), 1, "{:?}", accesses(&unbound));
+}

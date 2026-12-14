@@ -13,15 +13,17 @@ In a Django migration test, `Part = self.old_state.apps.get_model("part",
 "part")` rebinds `Part` to the historical model, yet the `Part.objects.create()`
 after it was credited to the current `Part` class (#167). The parser now records
 the other ways Python binds a name — assignment (tuple, starred, annotated and
-augmented too), `for`, `with`, `except` and `case` targets, `:=`, parameters and
-`global` — for names a call in the file goes through, and the ORM resolver
-treats them as it treats a `class` declared in a function (#155): a binding in a
-function shadows the model in all of that function and the functions nested in
-it, and a binding outside a function, or a `global` one, disqualifies the file.
-Shadowed accesses are dropped, not refused. On InvenTree this removes 117 of the
-119 accesses from `test_migrations.py` files and nothing else; the two kept
-construct a model the test imports inside the function. `parse --json` lists the
-bindings as a new `name_bindings` array on a file, omitted when empty.
+augmented too), `for` targets, `with … as x`, `except … as x` and `case … as x`
+targets, `:=`, parameters and `global` — for names a call in the file goes
+through, and the ORM resolver treats them as it treats a `class` declared in a
+function (#155): a binding in a function shadows the model in all of that
+function and the functions nested in it, a tuple or loop target in a class body
+only in that body's own statements, and a module-scope or `global` binding
+disqualifies the file. Shadowed accesses are dropped, not refused. On InvenTree
+this removes 117 of the 119 accesses from `test_migrations.py` files and nothing
+else; the two kept construct a model the test imports inside the function.
+`parse --json` lists the bindings as a new `name_bindings` array on a file,
+omitted when empty.
 
 ### Fixed — the architecture review runs on pull requests again
 

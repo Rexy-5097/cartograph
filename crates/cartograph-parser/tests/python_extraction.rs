@@ -1179,19 +1179,32 @@ def build():
 
 // ── Name bindings (issue #167) ──────────────────────────────────────
 
-/// (name, function, line) of every recorded binding, sorted.
-fn bindings(analysis: &FileAnalysis) -> Vec<(String, Option<String>, u32)> {
+type Binding = (String, Option<String>, Option<String>, u32);
+
+/// (name, function, class, line) of every recorded binding, sorted.
+fn bindings(analysis: &FileAnalysis) -> Vec<Binding> {
     let mut found: Vec<_> = analysis
         .name_bindings
         .iter()
-        .map(|b| (b.name.clone(), b.function.clone(), b.span.start_line))
+        .map(|b| {
+            (
+                b.name.clone(),
+                b.function.clone(),
+                b.class.clone(),
+                b.span.start_line,
+            )
+        })
         .collect();
     found.sort();
     found
 }
 
-fn binding(name: &str, function: Option<&str>, line: u32) -> (String, Option<String>, u32) {
-    (name.to_owned(), function.map(str::to_owned), line)
+fn binding(name: &str, function: Option<&str>, line: u32) -> Binding {
+    (name.to_owned(), function.map(str::to_owned), None, line)
+}
+
+fn class_binding(name: &str, class: &str, line: u32) -> Binding {
+    (name.to_owned(), None, Some(class.to_owned()), line)
 }
 
 #[test]
@@ -1233,7 +1246,7 @@ fn every_python_binding_form_in_a_function_is_recorded() {
     );
     let names: Vec<_> = bindings(&analysis)
         .into_iter()
-        .map(|(name, function, _)| {
+        .map(|(name, function, _, _)| {
             assert_eq!(function.as_deref(), Some("f"), "{name} is local to f");
             name
         })
@@ -1248,7 +1261,7 @@ fn every_python_binding_form_in_a_function_is_recorded() {
 }
 
 #[test]
-fn bindings_outside_a_function_are_recorded_as_not_local() {
+fn bindings_outside_a_function_are_recorded_where_they_are_visible() {
     let analysis = analyze_source(
         "A, B = x()
 for C in x():
@@ -1264,18 +1277,34 @@ A(); B(); C(); D(); E(); F(); G(); H()
 ",
     );
     // `D` and `G` are already module- and class-scope variables, so they
-    // are not repeated; `global H` is visible file-wide, and the assignment
-    // after it is recorded where it sits.
+    // are not repeated; `E` and `F` are attributes of `Holder`; `global H` is
+    // visible file-wide, and the assignment after it is recorded where it
+    // sits.
     assert_eq!(
         bindings(&analysis),
         vec![
             binding("A", None, 1),
             binding("B", None, 1),
             binding("C", None, 2),
-            binding("E", None, 6),
-            binding("F", None, 6),
+            class_binding("E", "Holder", 6),
+            class_binding("F", "Holder", 6),
             binding("H", None, 9),
             binding("H", Some("m"), 10),
+        ]
+    );
+}
+
+#[test]
+fn a_class_body_in_a_function_binds_for_the_class_not_the_function() {
+    let analysis = analyze_source(
+        "def h():\n    class K:\n        Part, z = 1, 2\n        for Item in x():\n            pass\n    return Part.objects.filter(), Item(), z()\n",
+    );
+    assert_eq!(
+        bindings(&analysis),
+        vec![
+            class_binding("Item", "K", 4),
+            class_binding("Part", "K", 3),
+            class_binding("z", "K", 3),
         ]
     );
 }
