@@ -149,8 +149,8 @@ Clients are refused outright when:
 
 | Reason | Why |
 |---|---|
-| `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare |
-| `ClientPrefixUnresolved` | `` `${BASE}/orders` `` — the path's own length is unknown, so no alignment is safe. **M05's constant propagation unlocks these** |
+| `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare. This includes a URL of which no text is determined: a variable (`axios.get(url)`, `row.url`) or a call Cartograph does not follow (`apiUrl(endpoint)`, where `endpoint` is not a string-enum member). `normalize` notes these `dynamic-path-not-interpreted`, and the text output of `match` names the expression |
+| `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these** |
 | `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service |
 
 A call is also refused **after ranking**, with `RoutePrefixUnknown`, when its
@@ -200,10 +200,11 @@ It never contains source text (RULE 015).
 
 ## Edge construction
 
-- **Source**: a `File` node for the client file. Cartograph does not yet
-  resolve the enclosing function of a call site, so naming one would be a
-  guess; the precise position is the edge's own `location`, which is how the
-  specification writes a client endpoint (`CheckoutButton.tsx:34`).
+- **Source**: the `Function` node of the function the call sits inside, as
+  the parser names it ([client tracing](client-tracing.md)); a `File` node for
+  the client file when no function is named, such as a call at module scope.
+  Either way the precise position is the edge's own `location`, which is how
+  the specification writes a client endpoint (`CheckoutButton.tsx:34`).
 - **Target**: a `Function` node named after the route's handler when M02
   extracted one — the decorated function, read syntactically. Otherwise a
   `Route` node, so the limitation is visible in the graph rather than hidden.

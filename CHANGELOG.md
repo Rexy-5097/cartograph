@@ -27,6 +27,116 @@ Django's `tests.py` is one. On InvenTree `d96174c` the flag takes `match` from
 `part/models.py:Part` from 333 dependents to 93, 61 of them in `tests.py`
 files the rule does not name.
 
+### Fixed — a URL nothing determines is refused for what it is
+
+A request whose whole URL is a variable or a call Cartograph does not follow,
+such as `api.get(apiUrl(endpoint))` with `endpoint` a parameter, was refused by
+`match` as `ClientPrefixUnresolved` with route `GET /{*}`, as if only its prefix
+were unknown, while `normalize` called the same call a dynamic path (#165). Such
+a URL is now kept as the expression it is, so `match` refuses it as
+`ClientPathNotCanonical`, the reason `normalize`'s `dynamic-path-not-interpreted`
+maps to, and its text output names the expression. A template, or a `+` chain
+whose leading identifier or property is unknown, followed by known text
+(`` `${BASE}/orders` ``, `BASE + "/orders"`), is still `ClientPrefixUnresolved`.
+The difference between a bare `url` and a template written as `` `${url}` `` is
+deliberate: the bare variable is `ClientPathNotCanonical`, while the template
+is still `ClientPrefixUnresolved`, which `normalize` notes as
+`template-prefix-unknown`, so the two commands agree on both. No decision
+changes: on InvenTree all 331 decisions keep their status, and the 161 calls
+affected (18 helper calls and 39 URL variables in the frontend) change only
+their reason and their route's path, now `/` (was `/{*}`) like every other path
+that is not canonical. Comparing a `match --json` from before this change with
+one from after it using `benchmarks/compare_edges.py` therefore lists these
+calls as changed, because their `client_route` reads `/` instead of `/{*}`. No
+JSON field or enum value is added.
+
+### Fixed — a model name rebound in a function no longer means the imported model
+
+In a Django migration test, `Part = self.old_state.apps.get_model("part",
+"part")` rebinds `Part` to the historical model, yet the `Part.objects.create()`
+after it was credited to the current `Part` class (#167). The parser now records
+the other ways Python binds a name — assignment (tuple, starred, annotated and
+augmented too), `for` targets, `with … as x`, `except … as x` and `case … as x`
+targets, `:=`, parameters and `global` — for names a call in the file goes
+through, and the ORM resolver treats them as it treats a `class` declared in a
+function (#155): a binding in a function shadows the model in all of that
+function and the functions nested in it, a tuple or loop target in a class body
+only in that body's own statements, and a module-scope or `global` binding
+disqualifies the file. A parameter named like a model is now a local too, so
+`def render(Order): return Order()` no longer draws an access to the
+`SQLAlchemy` `Order` model (#178). Shadowed accesses are dropped, not refused.
+On InvenTree this removes 117 of the 119 accesses from `test_migrations.py`
+files and nothing else; the two kept construct a model the test imports inside
+the function. `parse --json` lists the bindings as a new `name_bindings` array
+on a file, omitted when empty.
+
+### Fixed — a Django model whose Meta says `abstract = False` gets its table
+
+A model whose own `Meta` said `abstract = False` was refused as abstract, so it
+got no table (#161): the check read that `abstract` was assigned, not its
+value. `abstract` and `proxy` are now read by value. Only a literal `True`
+makes a model abstract or a proxy; a literal `False` is the same as not
+assigning it; anything else (a name, a call, `not x`, `1`), the option
+assigned twice, or bound other than by a plain assignment (under `if` or
+`try`, in a tuple target, by `:=` or `|=`) refuses the table as unknown rather
+than reading it as either. As in Django, only the model's own `Meta` decides
+`abstract`: a subclass of an abstract model, with no `Meta` or with
+`class Meta(Base.Meta)`, is concrete unless it says `abstract = True` itself.
+`proxy` is not reset that way, so a base whose `Meta` sets it to anything but
+a literal `False` refuses the subclass's table, as an inherited `app_label` or
+`db_table` already did; that refusal now reads "Meta options that name or
+decide the table are inherited from a base class". The refusal for an abstract model now names the
+value (``Meta declares `abstract = True` ``). On InvenTree `d96174c`, `ApiToken`
+(`users/models.py:92`) now gets `users_apitoken` and its model-to-table edge;
+its 15 access edges were already drawn, and nothing else changes.
+
+Public interface: the parse output gains an optional `value_bool` on Python
+variable symbols whose value is a literal `True` or `False`, and records a
+class-body `abstract` or `proxy` bound in those other forms as a variable with
+no value. Both are additive, and `SCHEMA_VERSION` is unchanged, because the
+`match`, `blast`, `diff` and `normalize` documents are unaffected.
+
+### Fixed — a request in an object-literal method started at the file node
+
+A request made in a function kept in an object literal, such as a Zustand
+store's `fetchIcons: async () => { await api.get(...) }`, was attributed to the
+file, so its HTTP edge read as "the module makes this request" (#166). Such a
+property is now named by its key and recorded as a method, as the shorthand
+`fetchIcons() { … }` already was. The key names the function itself, never a
+qualified `store.fetchIcons`, as a class method is `create`, not
+`OrderApi.create`. Only where no named function encloses the object: inside
+one, the request keeps that function as its caller, as a local
+`const f = () => …` does. These name nothing and keep the file: a computed
+key, a numeric key, a string key that is not an identifier, a function passed
+through a wrapper call (`load: debounce(() => …)`), and a key that any other
+declaration in the file also bears (a function, class, method, class field,
+variable, import binding, or another object's property function). A function
+node is identified by kind, name and file (ADR-0011), so naming such a key
+would credit the request to a function that does not make it, which review
+found for `{ save: () => … }` beside a module `save`, or merge two objects'
+methods into one node. On InvenTree (`d96174c`) the HTTP edges starting at a
+file node fell from 6 of 75 to 2, every edge kept its target, and four true
+`Call` edges appeared (`setLanguage`, `setTheme`, `setWidgets` and
+`setLayouts` in `LocalState.tsx`'s store call `patchUser`); nothing else
+changed. The two left are `SettingsStates.tsx`'s two stores, which both
+declare `fetchSettings`.
+
+### Added — the website can be found by search engines
+
+cartograph.co.in now serves a `sitemap.xml` and a `robots.txt` that points to
+it; both returned 404 before. Every page except the 404 page names its
+canonical URL on the published domain, with matching Open Graph tags, and the
+home page carries `WebSite` structured data and a title and description that
+say what Cartograph is: architecture maps of TypeScript and Python codebases.
+
+### Fixed — a long pull request keeps one architecture review comment
+
+The review script read only the first 100 comments of a pull request, so on a
+longer one it never found its own comment and posted a new review on every
+push (#169). It now reads the comments a page at a time, oldest first, until it
+finds its own or they run out, up to 3,000; past that it posts a new comment
+and the run says why. A comment written by anyone else is still never adopted.
+
 ### Fixed — the architecture review runs on pull requests again
 
 Every run of the review workflow had failed at startup since 2026-12-03, so no

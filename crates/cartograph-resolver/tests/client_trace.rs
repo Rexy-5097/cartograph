@@ -697,3 +697,44 @@ fn a_call_in_a_class_body_on_one_line_with_a_same_named_method_is_not_its() {
     ]);
     assert!(edges.is_empty(), "no function makes the call: {edges:?}");
 }
+
+// ── #166: object-literal methods ────────────────────────────────────
+
+#[test]
+fn a_call_to_an_object_literal_method_reaches_its_request() {
+    // The property is named by its key, so a member call reaches it the way
+    // `PoolService.postPool` reaches a static method.
+    let edges = call_edges(&[
+        (
+            "web/store.ts",
+            "export const store = {\n  fetchIcons: async () => {\n    return fetch('/icons/');\n  },\n};\n",
+        ),
+        (
+            "web/page.ts",
+            "import { store } from './store';\n\nexport function load() {\n  return store.fetchIcons();\n}\n",
+        ),
+    ]);
+    assert_eq!(edges, vec![("load".to_owned(), "fetchIcons".to_owned())]);
+}
+
+#[test]
+fn a_property_sharing_a_module_functions_name_lends_it_no_request() {
+    // Named, the property would share the module function's node
+    // (ADR-0011), and a call to the function would seem to reach the
+    // property's request. The property is left unnamed, so its request is
+    // the file's and neither call reaches one.
+    let edges = call_edges(&[
+        (
+            "web/store.ts",
+            "export function fetchIcons() { return 1; }\nexport const store = { fetchIcons: () => fetch('/icons/') };\n",
+        ),
+        (
+            "web/page.ts",
+            "import { fetchIcons, store } from './store';\n\nexport function a() { return fetchIcons(); }\nexport function b() { return store.fetchIcons(); }\n",
+        ),
+    ]);
+    assert!(
+        edges.is_empty(),
+        "which `fetchIcons` is unanswered: {edges:?}"
+    );
+}
