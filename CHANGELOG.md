@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request in an object-literal method started at the file node
+
+A request made in a function kept in an object literal, such as a Zustand
+store's `fetchIcons: async () => { await api.get(...) }`, was attributed to the
+file, so its HTTP edge read as "the module makes this request" (#166). Such a
+property is now named by its key and recorded as a method, as the shorthand
+`fetchIcons() { … }` already was. The key names the function itself, never a
+qualified `store.fetchIcons`, as a class method is `create`, not
+`OrderApi.create`; two same-named properties in one file are one node
+(ADR-0011), and a call to that name is refused as for any name declared twice.
+Only where no named function encloses the object: inside one, the request
+keeps that function as its caller, as a local `const f = () => …` does. A
+computed key, a numeric key, a string key that is not an identifier, and a
+function passed through a wrapper call (`load: debounce(() => …)`) name
+nothing and keep the file. On InvenTree (`d96174c`) the HTTP edges starting at
+a file node fell from 6 of 75 to 0, every edge kept its target, and four true
+`Call` edges appeared (`setLanguage`, `setTheme`, `setWidgets` and
+`setLayouts` in `LocalState.tsx`'s store call `patchUser`); nothing else
+changed.
+
 ### Fixed — the architecture review runs on pull requests again
 
 Every run of the review workflow had failed at startup since 2026-12-03, so no

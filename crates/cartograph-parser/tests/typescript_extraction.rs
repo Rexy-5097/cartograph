@@ -1123,17 +1123,182 @@ export const useItems = () => {
 #[test]
 fn a_binding_that_is_not_itself_a_function_encloses_nothing() {
     // A value computed at module scope is not a function, and a function
-    // handed to a wrapper call or kept in an object literal is not bound to
-    // the declared name: what `debounce` returns is not known here. These
-    // stay at module scope rather than being given a name that may be wrong.
+    // handed to a wrapper call is not bound to the declared name: what
+    // `debounce` returns is not known here. These stay at module scope rather
+    // than being given a name that may be wrong. A function kept in an object
+    // literal is not bound to the declared name either; its property key
+    // names it (#166, below).
     let calls = enclosing_by_line(
         "src/misc.ts",
         "const response = fetch('/api/a');
 export const debounced = debounce(() => fetch('/api/b'), 100);
-export const api = { load: () => fetch('/api/c') };
 ",
     );
-    assert_eq!(calls, vec![(1, None), (2, None), (3, None)]);
+    assert_eq!(calls, vec![(1, None), (2, None)]);
+}
+
+// ---- #166: an object-literal property function is named by its key --------
+
+#[test]
+fn an_object_literal_property_function_encloses_its_requests() {
+    // The issue's reproduction, and every way of writing the property: an
+    // arrow function, a function expression, a method shorthand (named
+    // before #166) and a quoted key that is an identifier.
+    let calls = enclosing_by_line(
+        "web/store.ts",
+        r#"import axios from "axios";
+export const store = {
+  fetchIcons: async () => {
+    const r = await axios.get("/icons/");
+    return r.data;
+  },
+  saveIcon: async function (icon) {
+    return axios.post("/icons/", icon);
+  },
+  removeIcon(id) {
+    return axios.delete("/icons/1/");
+  },
+  "renameIcon": () => axios.patch("/icons/1/"),
+  typed: (() => axios.get("/icons/typed/")) as Loader,
+};
+export function loadIcons() {
+  return axios.get("/icons/");
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        vec![
+            at(4, "fetchIcons"),
+            at(8, "saveIcon"),
+            at(11, "removeIcon"),
+            at(13, "renameIcon"),
+            at(14, "typed"),
+            at(17, "loadIcons"),
+        ]
+    );
+}
+
+#[test]
+fn a_zustand_store_method_is_named_by_its_key() {
+    // InvenTree's `IconState.tsx`: the object is returned by an anonymous
+    // callback handed to `create`, so no named scope is open around it. The
+    // property is still a member reachable as `useIconState.getState()
+    // .fetchIcons`, not a local like the `submit` of R-07.
+    let calls = enclosing_by_line(
+        "src/states/IconState.tsx",
+        r#"import { create } from "zustand";
+import { api } from "../App";
+export const useIconState = create<IconState>()((set, get) => ({
+  hasLoaded: false,
+  fetchIcons: async () => {
+    if (get().hasLoaded) return;
+    await api.get("/api/icons/").then((response) => set({ packs: response.data }));
+  },
+}));
+export const useOther = create((set) => ({ load: () => fetch("/api/other/") }));
+"#,
+    );
+    assert_eq!(calls, vec![at(7, "fetchIcons"), at(10, "load")]);
+}
+
+#[test]
+fn a_nested_object_property_function_is_named_by_its_own_key() {
+    // The key whose value is the function names it, as a class method is
+    // named `create`, not `OrderApi.create`: node names are never qualified.
+    let calls = enclosing_by_line(
+        "src/api.ts",
+        "export const api = {
+  orders: {
+    list: () => fetch('/api/orders'),
+    detail: { load: async () => fetch('/api/orders/1') },
+  },
+};
+",
+    );
+    assert_eq!(calls, vec![at(3, "list"), at(4, "load")]);
+}
+
+#[test]
+fn a_property_function_inside_a_named_function_keeps_its_host() {
+    // As with a local `const f = () => …` (T-004), a named function already
+    // encloses the request; the property does not replace its host.
+    let calls = enclosing_by_line(
+        "src/hooks.ts",
+        "export function useOrders() {
+  return { load: () => fetch('/api/orders') };
+}
+export const useItems = () => ({ load: async () => fetch('/api/items') });
+export class OrderApi {
+  defaults = { load: () => fetch('/api/defaults') };
+}
+",
+    );
+    assert_eq!(
+        calls,
+        vec![at(2, "useOrders"), at(4, "useItems"), at(6, "OrderApi")]
+    );
+}
+
+#[test]
+fn a_property_function_whose_key_names_no_identifier_stays_unnamed() {
+    // A computed key's value is not known here, so naming it would be a
+    // guess. A numeric key or a string that is not an identifier (a path,
+    // say) is no name a function could be called by with `.`, and every
+    // function node is named by an identifier; a node called `/api/c` would
+    // read as a route. A function passed through a wrapper call is not the
+    // property's value, as with `const f = debounce(…)`. All of these keep
+    // the behaviour they had before #166.
+    let calls = enclosing_by_line(
+        "src/misc.ts",
+        "const key = 'load';
+export const a = { [key]: () => fetch('/api/a') };
+export const b = { 0: () => fetch('/api/b') };
+export const c = { '/api/c': () => fetch('/api/c') };
+export const d = { 'load-d': () => fetch('/api/d') };
+export const e = { load: debounce(() => fetch('/api/e'), 100) };
+export const f = { ['load']: () => fetch('/api/f') };
+",
+    );
+    assert_eq!(
+        calls,
+        vec![
+            (2, None),
+            (3, None),
+            (4, None),
+            (5, None),
+            (6, None),
+            (7, None)
+        ]
+    );
+}
+
+#[test]
+fn an_object_literal_property_function_is_a_method_symbol() {
+    // Recorded as the method shorthand is: a method, so no import or module
+    // lookup takes it for a module binding, and its locals are not module
+    // variables.
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "web/store.ts",
+            "export const store = {\n  fetchIcons: async () => {\n    const r = 1;\n    return fetch('/icons/');\n  },\n  sync: function () { return 1; },\n  count: 3,\n};\n",
+        )
+        .expect("analyses");
+    let symbols: Vec<_> = analysis
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind, s.is_async, s.enclosing.clone()))
+        .collect();
+    assert_eq!(
+        symbols,
+        vec![
+            ("store", SymbolKind::Variable, false, None),
+            ("fetchIcons", SymbolKind::Method, true, None),
+            ("sync", SymbolKind::Method, false, None),
+        ]
+    );
+    assert_eq!(analysis.symbols[1].span.start_line, 2);
 }
 
 #[test]

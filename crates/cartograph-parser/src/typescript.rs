@@ -317,6 +317,39 @@ fn is_function_like(kind: &str) -> bool {
     )
 }
 
+/// The function a value is, looking through parentheses and type assertions:
+/// `(() => …) as Handler` is still that function. A function passed to a
+/// wrapper call (`debounce(() => …)`) is not: what the wrapper returns is not
+/// known here.
+fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        match value.kind() {
+            "arrow_function" | "function_expression" | "function" | "generator_function" => {
+                return Some(value);
+            }
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "type_assertion" => {
+                let mut cursor = value.walk();
+                let inner = value.named_children(&mut cursor).next()?;
+                value = inner;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `name` is an identifier: what a property is called by with `.`.
+fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
 /// Whether the pattern or declaration `node` binds `name`.
 ///
 /// Only binding positions count: a default value (`c = Ax`), a type
@@ -511,7 +544,37 @@ impl Walker<'_> {
                 self.extract_export(node, next);
                 return;
             }
-            "pair" => self.extract_module_aliases(node),
+            "pair" => {
+                self.extract_module_aliases(node);
+                // `{ fetchIcons: async () => … }` is the method shorthand
+                // `{ fetchIcons() { … } }` written another way, and is named
+                // the same way: by its key, as a method (#166). Zustand stores
+                // are written like this, and their requests were attributed to
+                // the file.
+                //
+                // Only where no named scope is open, the rule T-004 applies to
+                // a `const` bound to a function: inside a named function the
+                // request already has a caller, and the property does not
+                // replace it. Inside an anonymous callback it does, unlike the
+                // local `submit` of R-07: a property is a member, reached
+                // through its object from anywhere the object goes.
+                if self.scope.is_empty() {
+                    if let Some((name, function)) = self.property_function(node) {
+                        let is_async = has_keyword_child(function, "async");
+                        self.push_symbol(
+                            SymbolKind::Method,
+                            &name,
+                            is_async,
+                            ExportContext::None,
+                            node,
+                        );
+                        self.scope.push(name);
+                        next.push(Step::Children(node));
+                        next.push(Step::LeaveScope);
+                        return;
+                    }
+                }
+            }
             "function_declaration" | "generator_function_declaration" => {
                 self.extract_function(node, SymbolKind::Function, export, next);
                 return;
@@ -1011,25 +1074,33 @@ impl Walker<'_> {
         ) {
             return None;
         }
-        let mut value = node.child_by_field_name("value")?;
-        loop {
-            match value.kind() {
-                "arrow_function" | "function_expression" | "function" | "generator_function" => {
-                    let name = self.text(name);
-                    return (!name.is_empty()).then_some(name);
-                }
-                "parenthesized_expression"
-                | "as_expression"
-                | "satisfies_expression"
-                | "non_null_expression"
-                | "type_assertion" => {
-                    let mut cursor = value.walk();
-                    let inner = value.named_children(&mut cursor).next()?;
-                    value = inner;
-                }
-                _ => return None,
-            }
+        function_value(node.child_by_field_name("value")?)?;
+        let name = self.text(name);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The name and function of an object-literal property whose value is a
+    /// function, as [`Self::function_binding`] reads a declarator.
+    ///
+    /// The key must state an identifier: a bare one, or a quoted one, which
+    /// is the same property (`{ "load": f }` is `{ load: f }`). A computed
+    /// key's value is not known here, and naming it would be a guess. A
+    /// numeric key, or a string such as `'/api/items'`, is no name the
+    /// function is called by with `.`; every function node is named by an
+    /// identifier, and one called `/api/items` would read as a route. Those
+    /// keep the scope they had: none.
+    fn property_function<'t>(&self, pair: Node<'t>) -> Option<(String, Node<'t>)> {
+        let key = pair.child_by_field_name("key")?;
+        let name = match key.kind() {
+            "property_identifier" => self.text(key),
+            "string" => string_content(key, self.source),
+            _ => return None,
+        };
+        if !is_identifier_name(&name) {
+            return None;
         }
+        let function = function_value(pair.child_by_field_name("value")?)?;
+        Some((name, function))
     }
 
     fn extract_named_only(&mut self, node: Node<'_>, kind: SymbolKind, export: ExportContext) {
