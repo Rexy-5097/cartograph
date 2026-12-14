@@ -19,11 +19,13 @@ through, and the ORM resolver treats them as it treats a `class` declared in a
 function (#155): a binding in a function shadows the model in all of that
 function and the functions nested in it, a tuple or loop target in a class body
 only in that body's own statements, and a module-scope or `global` binding
-disqualifies the file. Shadowed accesses are dropped, not refused. On InvenTree
-this removes 117 of the 119 accesses from `test_migrations.py` files and nothing
-else; the two kept construct a model the test imports inside the function.
-`parse --json` lists the bindings as a new `name_bindings` array on a file,
-omitted when empty.
+disqualifies the file. A parameter named like a model is now a local too, so
+`def render(Order): return Order()` no longer draws an access to the
+`SQLAlchemy` `Order` model (#178). Shadowed accesses are dropped, not refused.
+On InvenTree this removes 117 of the 119 accesses from `test_migrations.py`
+files and nothing else; the two kept construct a model the test imports inside
+the function. `parse --json` lists the bindings as a new `name_bindings` array
+on a file, omitted when empty.
 
 ### Fixed — the architecture review runs on pull requests again
 

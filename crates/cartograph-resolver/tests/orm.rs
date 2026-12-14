@@ -2755,3 +2755,48 @@ fn a_class_body_binding_shadows_the_class_bodys_own_queryset() {
     ];
     assert_eq!(accesses(&unbound).len(), 1, "{:?}", accesses(&unbound));
 }
+
+#[test]
+fn a_parameter_named_like_a_sqlalchemy_model_is_not_the_model() {
+    // Issue #178, verbatim: `render(Order)` constructs whatever it is given.
+    const REPRO: &str = "from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Order(Base):
+    __tablename__ = 'orders'
+def render(Order):
+    return Order()
+";
+    let files = [("api.py", REPRO)];
+    let a = orm(&files);
+    assert_eq!(
+        a.models.get("Order").and_then(|m| m.table.name()),
+        Some("orders"),
+        "the model and its table are kept"
+    );
+    assert_eq!(accesses(&files), vec![], "no access from `render`");
+    let (_, graph) = graph_of(&files);
+    assert_eq!(
+        graph
+            .edges()
+            .filter(|e| e.kind() == EdgeKind::Queries)
+            .count(),
+        1,
+        "Order -> orders"
+    );
+    assert_eq!(
+        graph
+            .edges()
+            .filter(|e| e.kind() == EdgeKind::OrmAccess)
+            .count(),
+        0
+    );
+
+    // Positive control: a sibling without the parameter still constructs the
+    // model.
+    let with_sibling = format!("{REPRO}def make():\n    return Order()\n");
+    let files = [("api.py", with_sibling.as_str())];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("make".to_owned()), "Order".to_owned())]
+    );
+}
