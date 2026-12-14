@@ -15,6 +15,14 @@ canonical URL on the published domain, with matching Open Graph tags, and the
 home page carries `WebSite` structured data and a title and description that
 say what Cartograph is: architecture maps of TypeScript and Python codebases.
 
+### Fixed — a long pull request keeps one architecture review comment
+
+The review script read only the first 100 comments of a pull request, so on a
+longer one it never found its own comment and posted a new review on every
+push (#169). It now reads the comments a page at a time, oldest first, until it
+finds its own or they run out, up to 3,000; past that it posts a new comment
+and the run says why. A comment written by anyone else is still never adopted.
+
 ### Fixed — the architecture review runs on pull requests again
 
 Every run of the review workflow had failed at startup since 2026-12-03, so no
