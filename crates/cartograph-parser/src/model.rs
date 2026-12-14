@@ -365,6 +365,16 @@ pub struct CallSite {
     pub argument_count: u32,
     /// Where the call is.
     pub span: Span,
+    /// The named scope the call sits in, by the rule
+    /// [`HttpCallObservation::enclosing`] uses: a function, a method, or a
+    /// module-level `const` bound to a function, and the class for a call in a
+    /// class body, such as a field initialiser. `None` at module scope and
+    /// inside an anonymous function, including where a variable holds the
+    /// call's result: `const user = await createUser()` is not a function
+    /// that calls `createUser`. A class is a scope but makes no call, so this
+    /// is not by itself the call's caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing: Option<String>,
 }
 
 /// One piece of a template literal, in source order.

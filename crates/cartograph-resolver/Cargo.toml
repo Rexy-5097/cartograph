@@ -22,6 +22,9 @@ cartograph-graph.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+# `required_env`, so an ignored real-repository test without its corpus fails
+# rather than passing having run nothing.
+cartograph-testkit.workspace = true
 serde_json.workspace = true
 criterion.workspace = true
 
