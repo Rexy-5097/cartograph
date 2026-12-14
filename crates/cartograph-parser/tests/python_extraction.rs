@@ -1176,3 +1176,132 @@ def build():
         ],
     );
 }
+
+// ── Name bindings (issue #167) ──────────────────────────────────────
+
+/// (name, function, line) of every recorded binding, sorted.
+fn bindings(analysis: &FileAnalysis) -> Vec<(String, Option<String>, u32)> {
+    let mut found: Vec<_> = analysis
+        .name_bindings
+        .iter()
+        .map(|b| (b.name.clone(), b.function.clone(), b.span.start_line))
+        .collect();
+    found.sort();
+    found
+}
+
+fn binding(name: &str, function: Option<&str>, line: u32) -> (String, Option<String>, u32) {
+    (name.to_owned(), function.map(str::to_owned), line)
+}
+
+#[test]
+fn a_name_rebound_in_a_function_is_recorded_as_local_to_it() {
+    let analysis = analyze_source(
+        "class TestMigration:\n    def prepare(self):\n        Part = self.old_state.apps.get_model('part', 'part')\n        Part.objects.create(name='x')\n",
+    );
+    // `self` is a parameter the `self.old_state…` call goes through.
+    assert_eq!(
+        bindings(&analysis),
+        vec![
+            binding("Part", Some("prepare"), 3),
+            binding("self", Some("prepare"), 2)
+        ]
+    );
+}
+
+#[test]
+fn every_python_binding_form_in_a_function_is_recorded() {
+    let analysis = analyze_source(
+        "def f(A, B=1, C: int = 2, *D, E: int, **F):
+    G, [H, *I] = x()
+    J += 1
+    K: int = 3
+    for L in x():
+        pass
+    with x() as M, x() as (N, O):
+        pass
+    if (P := x()):
+        pass
+    try:
+        pass
+    except E as Q:
+        pass
+    self.R = 1
+    S[0] = 1
+    A(); B(); C(); D(); E(); F(); G(); H(); I(); J(); K(); L(); M(); N(); O(); P(); Q(); R(); S()
+",
+    );
+    let names: Vec<_> = bindings(&analysis)
+        .into_iter()
+        .map(|(name, function, _)| {
+            assert_eq!(function.as_deref(), Some("f"), "{name} is local to f");
+            name
+        })
+        .collect();
+    // `self.R` and `S[0]` bind no name.
+    assert_eq!(
+        names,
+        [
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q"
+        ]
+    );
+}
+
+#[test]
+fn bindings_outside_a_function_are_recorded_as_not_local() {
+    let analysis = analyze_source(
+        "A, B = x()
+for C in x():
+    pass
+D = 1
+class Holder:
+    E, F = x()
+    G = 1
+    def m(self):
+        global H
+        H = 1
+A(); B(); C(); D(); E(); F(); G(); H()
+",
+    );
+    // `D` and `G` are already module- and class-scope variables, so they
+    // are not repeated; `global H` is visible file-wide, and the assignment
+    // after it is recorded where it sits.
+    assert_eq!(
+        bindings(&analysis),
+        vec![
+            binding("A", None, 1),
+            binding("B", None, 1),
+            binding("C", None, 2),
+            binding("E", None, 6),
+            binding("F", None, 6),
+            binding("H", None, 9),
+            binding("H", Some("m"), 10),
+        ]
+    );
+}
+
+#[test]
+fn a_binding_no_call_goes_through_is_not_recorded() {
+    // Neither `total` nor `Part` is the root of any call here; `Model` and
+    // `apps` are.
+    let analysis = analyze_source(
+        "def f(apps, total):\n    Part = apps.get_model('part', 'part')\n    Model = apps.get_model('part', 'part')\n    return Model.objects.count() + total\n",
+    );
+    assert_eq!(
+        bindings(&analysis),
+        vec![
+            binding("Model", Some("f"), 3),
+            binding("apps", Some("f"), 1)
+        ]
+    );
+}
+
+#[test]
+fn a_local_import_and_a_comprehension_variable_are_not_bindings() {
+    // The import is resolved as an import; the comprehension's variable is
+    // local to the comprehension.
+    let analysis = analyze_source(
+        "def f(xs):\n    from part.models import Part\n    names = [Part for Part in xs]\n    return Part.objects.all()\n",
+    );
+    assert_eq!(bindings(&analysis), vec![]);
+}

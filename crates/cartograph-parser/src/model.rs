@@ -145,6 +145,10 @@ pub struct FileAnalysis {
     /// String enum and URL wrapper syntax that can be resolved across modules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub url_facts: Vec<UrlFact>,
+    /// Names bound by statements that declare no [`Symbol`]. Python only, and
+    /// only names some call in the file goes through — see [`NameBinding`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_bindings: Vec<NameBinding>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -200,6 +204,34 @@ pub enum UrlFact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second: Option<String>,
     },
+}
+
+/// A name bound by something other than a declaration or an import.
+///
+/// Python binds a name by assignment (including tuple, starred and annotated
+/// targets, augmented assignment and `:=`), by a `for`, `with … as`,
+/// `except … as` or `case … as` target, and by a function's parameters. A
+/// binding inside a function makes the name local to all of that function,
+/// which is how `Part = apps.get_model("part", "Part")` in a migration test
+/// stops meaning the imported `Part` model (issue #167). Module-scope plain
+/// assignments are already [`SymbolKind::Variable`] symbols and are not
+/// repeated here.
+///
+/// Only names that are the callee, or the root of the callee's chain, of some
+/// call in the same file are recorded: a binding no call goes through cannot
+/// change what a call resolves to, and recording every local would drown the
+/// useful facts (the reason [`SymbolKind::Variable`] is module scope only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameBinding {
+    /// The bound name.
+    pub name: String,
+    /// The function or method the name is local to. `None` when it is bound
+    /// at module or class scope, or declared `global` in a function, so that
+    /// the binding may be what any code in the file sees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    /// Where the binding target, parameter or `global` statement is.
+    pub span: Span,
 }
 
 /// An import statement.

@@ -90,11 +90,24 @@ An unrecognised manager method produces nothing. An access on a non-model
 produces nothing. A module-scope access names no handler and produces no edge —
 attributing it to one would be a guess.
 
-**Shadowing disqualifies.** If any variable in the file binds the model's name,
-accesses in that file are dropped: the analysis cannot tell which binding a
-call site sees. A class or function of that name declared inside a function
-shadows the model in that function and in the functions nested in it, as
-Python's scoping does; accesses elsewhere in the file are unaffected.
+**Shadowing disqualifies.** If anything outside a function binds the model's
+name — a module- or class-scope variable, a tuple, `for` or `with` target, or a
+`global` declaration in a function — accesses in that file are dropped: the
+analysis cannot tell which binding a call site sees. A name bound inside a
+function shadows the model in all of that function, before the binding as well
+as after, and in the functions nested in it, as Python's scoping does; accesses
+elsewhere in the file are unaffected. That covers a `class` or `def` of the
+name (#155) and an assignment (tuple, starred, annotated and augmented
+included), a `for`, `with`, `except` or `case` target, a `:=` and a parameter
+(#167). So a Django migration test's
+`Part = self.old_state.apps.get_model("part", "part")`, or
+`apps.get_model("part", "Part")` in a migration's `RunPython` function, stops
+the `Part.objects.create(...)` after it from being credited to the current
+`Part` class. A shadowed access is dropped, not reported as a refusal: it is
+not an access to any model the analysis knows. The historical model it does
+reach is not resolved. An attribute (`self.Part = ...`) binds no name and
+shadows nothing; neither does an import inside a function, which is resolved as
+an import.
 
 **Ambiguous names resolve to nothing.** Two classes claiming one name are
 removed from the model set entirely and listed in `ambiguous` — 25 such names
@@ -210,7 +223,8 @@ Raw SQL mapping is a possible future milestone.
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is
   conservative — it can drop a valid access.
-- Inside a function, only a `class` or `def` of the model's name is seen as
-  shadowing it. The parser records neither assignments nor parameters there,
-  so `def f(Element): Element()` or `Element = Mock()` in a function is still
-  attributed to the model.
+- Inside a function, a `del` of the model's name, a capture pattern in a
+  `match` statement and a `nonlocal` declaration are not seen as shadowing it
+  (a `nonlocal` name is bound in the outer function, which is seen).
+  Comprehension and lambda bindings are credited to the function around them,
+  which can hide an access but never invent one.
