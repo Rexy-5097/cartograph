@@ -52,6 +52,10 @@
 //!   type. The `TypeScript` trace does not resolve `this.x()` either.
 //! - **A star import** in the calling or the declaring file, which may rebind
 //!   any name.
+//! - **A deferred call.** One in a `lambda` body or a generator expression
+//!   runs only if the function's caller invokes or iterates it, so the
+//!   function does not make it. A list, set or dict comprehension runs at
+//!   once, and its calls count.
 //! - **Anything else**: builtins, third-party modules, `getattr`, a module
 //!   path matching several files, and a call at module scope or directly in a
 //!   class body, which no function makes.
@@ -221,6 +225,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 }
             };
             if call.bound_in_expression
+                || call.deferred
                 || crate::orm::shadows_model(file, root, call.span)
                 || imported_in_another_function(file, root, call.span)
             {

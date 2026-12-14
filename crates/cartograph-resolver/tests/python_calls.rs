@@ -323,3 +323,29 @@ fn a_call_outside_any_function_has_no_caller() {
     )]);
     assert!(edges.is_empty(), "{edges:?}");
 }
+
+#[test]
+fn a_call_deferred_into_a_lambda_or_generator_is_not_made_by_the_function() {
+    for views in [
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return (lambda: load_orders())\n",
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return (load_orders() for _ in r)\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            [] as [&str; 0],
+            "{views}"
+        );
+    }
+}
+
+#[test]
+fn a_call_in_a_comprehension_or_a_generators_first_iterable_is_made_at_once() {
+    for views in [
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return [load_orders() for _ in r]\n",
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return {load_orders() for _ in r}\n",
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return {k: load_orders() for k in r}\n",
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return (o for o in load_orders())\n",
+    ] {
+        assert_eq!(calls(&[("app/views.py", views)]), [VIEW_EDGE], "{views}");
+    }
+}

@@ -426,6 +426,14 @@ pub struct CallSite {
     /// function would hide accesses written outside the comprehension.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bound_in_expression: bool,
+    /// Python only: a `lambda` or generator expression around the call,
+    /// inside its function, holds it, so the call runs only if that is
+    /// invoked or iterated, which the function itself may never do. A
+    /// generator's first iterable and a `lambda`'s parameter defaults run
+    /// where they are written and are not deferred; nor is anything in a
+    /// list, set or dict comprehension, which runs at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.

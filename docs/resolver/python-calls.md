@@ -35,6 +35,11 @@ path must match exactly one analysed file. The caller is the function or method
 the call is written in, which is the node an ORM access in that function
 starts from.
 
+Callers are merged by name too (ADR-0011): two methods named `get` in one
+file share a node, so an edge from one of them reads as from both, as an ORM
+access edge from either already does. The edge's location, the call site,
+says which one made the call.
+
 Edges carry provenance `static-import-resolution`, like the `TypeScript` call
 edges, and are cited at the call site.
 
@@ -71,6 +76,10 @@ And these are never resolved:
   `this.x()` either.
 - **Classes.** `Order()` constructs an object; a model's construction is
   already an `OrmAccess` from the ORM resolver.
+- **Deferred calls.** A call in a `lambda` body or a generator expression
+  runs only if the function's caller invokes the lambda or iterates the
+  generator, so the function itself does not make it. A generator's first
+  iterable runs at once and counts, as do list, set and dict comprehensions.
 - Builtins, third-party modules, `getattr(...)` and any other computed callee,
   a module path that matches several files, and a call at module scope or
   directly in a class body, which no function makes.

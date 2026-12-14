@@ -199,6 +199,40 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
     false
 }
 
+/// Whether a `lambda` body or a generator expression around `call`, inside
+/// its nearest `def` or `class`, holds it (issue #163).
+///
+/// `def v(): return (lambda: load())` and `def v(): return (load() for _ in x)`
+/// make no call to `load` themselves: the call runs only if the caller of `v`
+/// invokes the lambda or iterates the generator. A generator's first iterable
+/// is evaluated where it is written, and so is a `lambda`'s parameter
+/// default; a list, set or dict comprehension runs at once.
+fn deferred(call: Node<'_>) -> bool {
+    let within = |outer: Option<Node<'_>>| {
+        outer
+            .is_some_and(|o| o.start_byte() <= call.start_byte() && call.end_byte() <= o.end_byte())
+    };
+    let mut current = call.parent();
+    while let Some(node) = current {
+        match node.kind() {
+            "function_definition" | "class_definition" | "module" => return false,
+            "lambda" if within(node.child_by_field_name("body")) => return true,
+            "generator_expression" => {
+                let mut cursor = node.walk();
+                let first = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "for_in_clause");
+                if !within(first.and_then(|clause| clause.child_by_field_name("right"))) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        current = node.parent();
+    }
+    false
+}
+
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
 fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
@@ -929,6 +963,7 @@ impl Walker<'_> {
 
         self.analysis.calls.push(CallSite {
             bound_in_expression: bound_in_expression(node, &callee, self.source),
+            deferred: deferred(node),
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.

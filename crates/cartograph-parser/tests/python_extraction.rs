@@ -1441,3 +1441,30 @@ fn a_comprehension_target_does_not_mark_a_call_outside_it() {
         analyze_source("def f(xs):\n    return [g for g in xs]\n\ndef k():\n    return g()\n");
     assert_eq!(bound_in_expression(&analysis), [("g".to_owned(), false)]);
 }
+
+#[test]
+fn a_call_in_a_lambda_body_or_a_generator_is_marked_deferred() {
+    let analysis = analyze_source(
+        "def f(xs):\n    a = lambda p=q(): g()\n    b = (h() for x in r())\n    c = [i() for x in xs]\n    d = {j(): k() for x in xs}\n    return (y for y in xs if m())\n",
+    );
+    let deferred: Vec<(String, bool)> = analysis
+        .calls
+        .iter()
+        .map(|c| (c.callee.to_string(), c.deferred))
+        .collect();
+    assert_eq!(
+        deferred,
+        [
+            // A parameter default runs where the lambda is written.
+            ("q".to_owned(), false),
+            ("g".to_owned(), true),
+            ("h".to_owned(), true),
+            // A generator's first iterable runs at once.
+            ("r".to_owned(), false),
+            ("i".to_owned(), false),
+            ("j".to_owned(), false),
+            ("k".to_owned(), false),
+            ("m".to_owned(), true),
+        ]
+    );
+}

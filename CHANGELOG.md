@@ -22,10 +22,12 @@ the call is made (the function-local bindings of #167, plus `lambda`
 parameters and comprehension targets, which `parse --json` now marks on the
 call as `bound_in_expression`), declared twice or shared with any other symbol
 in its file (ADR-0011), both declared and imported, decorated, or in a file
-with a star import. Methods (`self.x()`, `obj.x()`), classes, builtins and
+with a star import. A call in a `lambda` body or a generator expression, which
+runs only if the function's caller invokes or iterates it, is marked
+`deferred` and refused. Methods (`self.x()`, `obj.x()`), classes, builtins and
 third-party modules are not followed. This replaces the narrower rule of
-#144, which followed only `return helper()` in the same module; an async
-helper is now followed and a decorated one no longer is. On InvenTree it adds
+#144, which followed only `return helper()` to a synchronous helper in the
+same module; an async helper is now followed too. On InvenTree it adds
 38 Python `Call` edges and 25 nodes; `blast` reaches 324 dependents of `Part`
 instead of 323, and 27 of `CustomUnit` instead of 12. The edges count toward
 the graph's `edge_count` but not `client_call_edges`, and a `diff` between

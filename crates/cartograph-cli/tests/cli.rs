@@ -365,6 +365,9 @@ fn match_json_exports_the_graph_it_built() {
         edges.len() as u64,
         "the exported edge list must be the whole graph"
     );
+    // Exact only because this fixture has no Python helper call: a Python
+    // `Call` edge into a helper (issue #163) is in the graph but in none of
+    // these totals, whose fields are frozen.
     assert_eq!(
         edges.len() as u64,
         value["totals"]["edges"].as_u64().unwrap()
