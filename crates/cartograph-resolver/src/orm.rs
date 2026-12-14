@@ -159,6 +159,48 @@ pub struct OrmAccessSite {
     pub file: String,
     /// Where the access is.
     pub span: Span,
+    /// What `handler` names: a function or method, or a class whose body
+    /// assigns `queryset` (a Django or DRF class-based view, issue #126).
+    #[serde(default, skip_serializing_if = "AccessOwner::is_function")]
+    pub owner: AccessOwner,
+    /// For a class that inherits its `queryset`, the class body that assigns
+    /// it. `None` when the access is written where `handler` is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<InheritedQueryset>,
+}
+
+/// What an [`OrmAccessSite`]'s `handler` names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessOwner {
+    /// A function or method that makes the call.
+    #[default]
+    Function,
+    /// A class whose `queryset` attribute is the access. `line` is where the
+    /// class is declared, which is where its graph node is.
+    Class {
+        /// Line the class declaration starts on.
+        line: u32,
+    },
+}
+
+impl AccessOwner {
+    /// Whether this is the default, a function or method.
+    #[must_use]
+    pub const fn is_function(&self) -> bool {
+        matches!(self, Self::Function)
+    }
+}
+
+/// Where an inherited `queryset` is assigned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedQueryset {
+    /// The class whose body assigns it.
+    pub class: String,
+    /// Repository-relative file declaring that class.
+    pub file: String,
+    /// Line of the assignment's call.
+    pub line: u32,
 }
 
 /// What an access does, as far as the syntax says.
@@ -1272,9 +1314,19 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
     deps: &mut ResolutionContext,
 ) -> Vec<OrmAccessSite> {
     deps.record_file(&file.path);
-    let mut sites = Vec::new();
+    let mut sites = class_queryset_sites(file, models, index, deps);
+    // The calls those sites already account for. Left in the loop below they
+    // would be recorded again, as module-scope accesses that name no handler.
+    let claimed: HashSet<(u32, u32)> = sites
+        .iter()
+        .filter(|s| s.inherited_from.is_none())
+        .map(|s| (s.span.start_line, s.span.start_column))
+        .collect();
 
     for call in &file.calls {
+        if claimed.contains(&(call.span.start_line, call.span.start_column)) {
+            continue;
+        }
         let Some((model, kind)) = classify_access(&call.callee, models) else {
             continue;
         };
@@ -1297,9 +1349,376 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
             kind,
             file: file.path.clone(),
             span: call.span,
+            owner: AccessOwner::Function,
+            inherited_from: None,
         });
     }
     sites
+}
+
+// ── Class-level `queryset` (issue #126) ─────────────────────────────
+//
+// A Django or DRF class-based view names its model on the class:
+// `queryset = Company.objects.all()`, often on a mixin it inherits. That
+// assignment is how the view reaches its table, and the class is the node a
+// URL conf's `CompanyList.as_view()` already resolves to, so the access is
+// drawn from the class.
+
+/// The deepest inheritance chain followed before giving up.
+const MAX_INHERITANCE_DEPTH: usize = 24;
+
+/// What a class body says about `queryset`.
+enum OwnQueryset {
+    /// The body does not assign it.
+    Absent,
+    /// It assigns a queryset of a known model, in one statement.
+    Model {
+        model: String,
+        expression: String,
+        span: Span,
+    },
+    /// It assigns something this analysis cannot read: another expression,
+    /// a name that is not the model, or more than one assignment.
+    Unknown,
+}
+
+/// The `queryset` a class body assigns.
+///
+/// Only a value that *starts* with `Model.objects.<method>(…)` counts, so
+/// `queryset = Company.objects.select_related("x").all()` is Company, and
+/// `queryset = wrap(Company.objects.all())` is unknown: what `wrap` returns
+/// is not read here. Any manager method counts, `none()` included: the
+/// attribute names the view's model whatever the view later does with it.
+fn own_queryset<S: BuildHasher>(
+    file: &FileAnalysis,
+    class: &Symbol,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> OwnQueryset {
+    // Every member named `queryset`: an assignment, one under an `if` or
+    // `try` (recorded with no value), or a method or property that overrides
+    // the attribute. Only a single plain assignment is read.
+    let mut members = file.symbols.iter().filter(|s| {
+        s.name == "queryset"
+            && s.enclosing.as_deref() == Some(class.name.as_str())
+            && within(s.span, class.span)
+    });
+    let assignment = match (members.next(), members.next()) {
+        (None, _) => return OwnQueryset::Absent,
+        (Some(only), None) if only.kind == SymbolKind::Variable => only,
+        _ => return OwnQueryset::Unknown,
+    };
+    let Some(value) = assignment.value_span else {
+        return OwnQueryset::Unknown;
+    };
+    let root = file.calls.iter().find(|call| {
+        (call.span.start_line, call.span.start_column) == (value.start_line, value.start_column)
+            && within(call.span, value)
+            && matches!(&call.callee, Callee::Member { object, .. }
+                if object.len() >= 2 && object.last().is_some_and(|o| o == "objects"))
+    });
+    let Some(call) = root else {
+        return OwnQueryset::Unknown;
+    };
+    let Callee::Member { object, .. } = &call.callee else {
+        return OwnQueryset::Unknown;
+    };
+    // `A.objects.all() if c else B.objects.all()`, `… or …`: a second manager
+    // call standing in the value on its own means the value is not one
+    // queryset. One that is an argument of another call is not a rival, such
+    // as `.prefetch_related(Prefetch("x", queryset=B.objects.all()))`.
+    let is_argument = |inner: &cartograph_parser::model::CallSite| {
+        file.calls.iter().any(|outer| {
+            !std::ptr::eq(outer, inner)
+                && outer.span != inner.span
+                && within(inner.span, outer.span)
+                && within(outer.span, value)
+        })
+    };
+    let another = file.calls.iter().any(|other| {
+        !std::ptr::eq(other, call)
+            && within(other.span, value)
+            && matches!(&other.callee, Callee::Member { object, .. }
+                if object.last().is_some_and(|o| o == "objects"))
+            && !is_argument(other)
+    });
+    if another {
+        return OwnQueryset::Unknown;
+    }
+    let model = match &object[..object.len() - 1] {
+        // `Company.objects`: the rule every other access follows.
+        [name] => {
+            if !models.contains_key(name)
+                || shadows_model(file, name, call.span)
+                || !resolves_to_the_model(file, name, models, index, deps)
+            {
+                return OwnQueryset::Unknown;
+            }
+            name.clone()
+        }
+        // `models.Company.objects`: the module, then the model inside it,
+        // which must be the model of that name.
+        path => {
+            let Some((declared_in, name, _, _)) =
+                crate::handlers::resolve_reference_tracked(index, file, &path.join("."), deps)
+            else {
+                return OwnQueryset::Unknown;
+            };
+            match models.get(&name) {
+                Some(m) if m.file == declared_in && m.name == name => name,
+                _ => return OwnQueryset::Unknown,
+            }
+        }
+    };
+    OwnQueryset::Model {
+        model,
+        expression: call.callee.to_string(),
+        span: call.span,
+    }
+}
+
+/// Every class in `file` whose `queryset`, its own or inherited, is a
+/// queryset of a known model.
+fn class_queryset_sites<S: BuildHasher>(
+    file: &FileAnalysis,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> Vec<OrmAccessSite> {
+    let mut sites = Vec::new();
+    let mut memo = HashMap::new();
+    // Module-level classes only: a class in a function or another class is
+    // not what a URL conf names, and its calls stay with the enclosing
+    // function. A name declared twice is refused: Python binds the last one,
+    // and the node `(kind, name, file)` would merge them.
+    for class in file
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
+        .filter(|s| declared_once(file, &s.name))
+    {
+        let owner = AccessOwner::Class {
+            line: class.span.start_line,
+        };
+        match own_queryset(file, class, models, index, deps) {
+            OwnQueryset::Model {
+                model,
+                expression,
+                span,
+            } => sites.push(OrmAccessSite {
+                model,
+                handler: Some(class.name.clone()),
+                expression,
+                kind: AccessKind::Query,
+                file: file.path.clone(),
+                span,
+                owner,
+                inherited_from: None,
+            }),
+            OwnQueryset::Unknown => {}
+            OwnQueryset::Absent => {
+                if let Some(site) = inherited_queryset(file, class, models, index, deps, &mut memo)
+                {
+                    sites.push(site);
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// A class in the inheritance walk: one this analysis can read, or a base it
+/// cannot (a library class, a dotted name, a name it cannot resolve).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Ancestor {
+    /// Keyed by file, name and declaration line.
+    Class(String, String, u32),
+    /// A base as written, whose attributes are unknown.
+    Opaque(String),
+}
+
+/// The `queryset` a class inherits, found the way Python finds it: in the
+/// class's method resolution order (C3), the first ancestor whose body
+/// assigns it.
+///
+/// Refused — `None` — when an ancestor this analysis cannot read comes first:
+/// DRF's `GenericAPIView` assigns `queryset = None`, so a library base ahead
+/// of a mixin hides the mixin's queryset. Also refused when the first
+/// ancestor that assigns it assigns something unreadable, when the order is
+/// inconsistent, and past [`MAX_INHERITANCE_DEPTH`].
+fn inherited_queryset<S: BuildHasher>(
+    file: &FileAnalysis,
+    class: &Symbol,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
+) -> Option<OrmAccessSite> {
+    if class.bases.is_empty() {
+        return None;
+    }
+    let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
+    let order = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
+    for ancestor in order.iter().skip(1) {
+        let Ancestor::Class(path, name, line) = ancestor else {
+            return None;
+        };
+        let holder = index.file(path)?;
+        deps.record_file(path);
+        let declared = class_at(holder, name, *line)?;
+        match own_queryset(holder, declared, models, index, deps) {
+            OwnQueryset::Absent => {}
+            OwnQueryset::Unknown => return None,
+            OwnQueryset::Model {
+                model,
+                expression,
+                span,
+            } => {
+                return Some(OrmAccessSite {
+                    model,
+                    handler: Some(class.name.clone()),
+                    expression,
+                    kind: AccessKind::Query,
+                    file: file.path.clone(),
+                    span: class.span,
+                    owner: AccessOwner::Class {
+                        line: class.span.start_line,
+                    },
+                    inherited_from: Some(InheritedQueryset {
+                        class: declared.name.clone(),
+                        file: holder.path.clone(),
+                        line: span.start_line,
+                    }),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The C3 linearisation of a class, with unreadable bases as opaque leaves.
+fn linearize(
+    index: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    class: &Symbol,
+    me: &Ancestor,
+    stack: &mut Vec<Ancestor>,
+    deps: &mut ResolutionContext,
+    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
+) -> Option<Vec<Ancestor>> {
+    // A class's order does not depend on who asks, so each is computed once:
+    // without this a ladder of diamonds is exponential in its depth. Only a
+    // success is kept, since a refusal may come from the depth of the caller.
+    if let Some(order) = memo.get(me) {
+        return Some(order.clone());
+    }
+    if stack.len() > MAX_INHERITANCE_DEPTH || stack.contains(me) {
+        return None;
+    }
+    stack.push(me.clone());
+    let mut lists = Vec::new();
+    let mut direct = Vec::new();
+    for base in class.bases.iter().filter(|b| b.as_str() != "object") {
+        let (ancestor, declared) = resolve_base(index, file, base, deps);
+        let order = match declared {
+            Some((holder, symbol)) => {
+                linearize(index, holder, symbol, &ancestor, stack, deps, memo)?
+            }
+            None => vec![ancestor.clone()],
+        };
+        lists.push(order);
+        direct.push(ancestor);
+    }
+    stack.pop();
+    lists.push(direct);
+    let mut order = vec![me.clone()];
+    order.extend(merge(lists)?);
+    memo.insert(me.clone(), order.clone());
+    Some(order)
+}
+
+/// C3's merge step: `None` when the bases' orders cannot be reconciled.
+fn merge(mut lists: Vec<Vec<Ancestor>>) -> Option<Vec<Ancestor>> {
+    let mut out = Vec::new();
+    loop {
+        lists.retain(|l| !l.is_empty());
+        if lists.is_empty() {
+            return Some(out);
+        }
+        let head = lists
+            .iter()
+            .map(|l| &l[0])
+            .find(|candidate| !lists.iter().any(|l| l[1..].contains(candidate)))?
+            .clone();
+        for list in &mut lists {
+            if list.first() == Some(&head) {
+                list.remove(0);
+            }
+        }
+        out.push(head);
+    }
+}
+
+/// A base class as written, resolved to its declaration when it is a class
+/// this analysis can read.
+fn resolve_base<'a>(
+    index: &ModuleIndex<'a>,
+    file: &'a FileAnalysis,
+    base: &str,
+    deps: &mut ResolutionContext,
+) -> (Ancestor, Option<(&'a FileAnalysis, &'a Symbol)>) {
+    let opaque = || (Ancestor::Opaque(base.to_owned()), None);
+    // `Mixin` and `mixins.Mixin` alike; a library base such as
+    // `generics.ListAPIView` names no file in the repository and stays opaque.
+    let Some((path, name, line, _)) =
+        crate::handlers::resolve_reference_tracked(index, file, base, deps)
+    else {
+        return opaque();
+    };
+    let Some(holder) = index.file(&path) else {
+        return opaque();
+    };
+    deps.record_file(&path);
+    match class_at(holder, &name, line).filter(|s| declared_once(holder, &s.name)) {
+        Some(symbol) => (
+            Ancestor::Class(holder.path.clone(), symbol.name.clone(), line),
+            Some((holder, symbol)),
+        ),
+        None => opaque(),
+    }
+}
+
+/// The module-level class `name` declared on `line` of `file`.
+fn class_at<'f>(file: &'f FileAnalysis, name: &str, line: u32) -> Option<&'f Symbol> {
+    file.symbols.iter().find(|s| {
+        s.kind == SymbolKind::Class
+            && s.name == name
+            && s.enclosing.is_none()
+            && s.span.start_line == line
+    })
+}
+
+/// Whether `name` is bound by exactly one module-level declaration in `file`.
+fn declared_once(file: &FileAnalysis, name: &str) -> bool {
+    file.symbols
+        .iter()
+        .filter(|s| {
+            s.enclosing.is_none()
+                && s.name == name
+                && matches!(
+                    s.kind,
+                    SymbolKind::Class | SymbolKind::Function | SymbolKind::Variable
+                )
+        })
+        .count()
+        == 1
+}
+
+/// Whether `inner` lies inside `outer`.
+fn within(inner: Span, outer: Span) -> bool {
+    (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+        && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
 /// Classifies a call as an ORM access against a known model, or not at all.
@@ -1433,7 +1852,7 @@ pub fn add_orm_edges(
 struct OrmNodes {
     models: HashMap<String, NodeId>,
     tables: HashMap<String, NodeId>,
-    handlers: HashMap<(String, String), NodeId>,
+    handlers: HashMap<(NodeKind, String, String), NodeId>,
 }
 
 fn bad_node() -> GraphError {
@@ -1522,7 +1941,7 @@ fn add_access_edges(
         (&a.file, a.span.start_line, &a.model).cmp(&(&b.file, b.span.start_line, &b.model))
     });
 
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen: HashSet<(NodeKind, String, String, String)> = HashSet::new();
     let mut added = 0;
     for access in accesses {
         let Some(handler) = access.handler.as_deref() else {
@@ -1531,7 +1950,14 @@ fn add_access_edges(
         let Some(model) = analysis.models.get(&access.model) else {
             continue;
         };
+        // A class-based view's node is the class, at its declaration: the
+        // node a URL conf's `View.as_view()` resolves to (issue #126).
+        let (kind, line) = match access.owner {
+            AccessOwner::Function => (NodeKind::Function, access.span.start_line),
+            AccessOwner::Class { line } => (NodeKind::Class, line),
+        };
         if !seen.insert((
+            kind,
             access.file.clone(),
             handler.to_owned(),
             access.model.clone(),
@@ -1539,15 +1965,15 @@ fn add_access_edges(
             continue; // the same fact, stated again
         }
 
-        let key = (access.file.clone(), handler.to_owned());
+        let key = (kind, access.file.clone(), handler.to_owned());
         let source = if let Some(id) = nodes.handlers.get(&key) {
             *id
         } else {
             let id = graph
                 .node_for(
-                    NodeKind::Function,
+                    kind,
                     handler.to_owned(),
-                    SourceLocation::new(access.file.clone(), access.span.start_line).ok(),
+                    SourceLocation::new(access.file.clone(), line).ok(),
                 )
                 .map_err(|_| bad_node())?;
             nodes.handlers.insert(key, id);
@@ -1561,10 +1987,16 @@ fn add_access_edges(
             kind: EdgeKind::OrmAccess,
             confidence: Provenance::OrmResolution.prior_confidence(),
             provenance: Provenance::OrmResolution,
-            evidence: Evidence::new(format!(
-                "{}(...) in {} at {}:{}",
-                access.expression, handler, access.file, access.span.start_line
-            ))
+            evidence: Evidence::new(match &access.inherited_from {
+                None => format!(
+                    "{}(...) in {} at {}:{}",
+                    access.expression, handler, access.file, access.span.start_line
+                ),
+                Some(from) => format!(
+                    "{}(...) in {} at {}:{}, inherited by {}",
+                    access.expression, from.class, from.file, from.line, handler
+                ),
+            })
             .map_err(|_| bad_node())?,
             location: SourceLocation::new(access.file.clone(), access.span.start_line)
                 .map_err(|_| bad_node())?,

@@ -1648,3 +1648,63 @@ fn a_route_prefix_unknown_refusal_names_the_route() {
         "{stdout}"
     );
 }
+
+/// Issue #126: a DRF view that names its model through a mixin's class-level
+/// `queryset` is traced from the client call to the table.
+#[test]
+fn trace_reaches_the_table_through_a_view_class_queryset() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-class-queryset-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "company/models.py",
+            "from django.db import models\n\nclass Company(models.Model):\n    \
+             class Meta:\n        db_table = \"companies\"\n",
+        ),
+        (
+            "company/mixins.py",
+            "from company.models import Company\n\nclass CompanyMixin:\n    \
+             queryset = Company.objects.all()\n",
+        ),
+        (
+            "company/api.py",
+            "from rest_framework import generics\nfrom company.mixins import CompanyMixin\n\n\
+             class CompanyList(CompanyMixin, generics.ListAPIView):\n    pass\n",
+        ),
+        (
+            "proj/urls.py",
+            "from django.urls import path\nfrom company import api\n\n\
+             urlpatterns = [path(\"companies/\", api.CompanyList.as_view())]\n",
+        ),
+        (
+            "web/client.ts",
+            "import axios from \"axios\";\nexport const companies = () => axios.get(\"/companies/\");\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .args(["trace", "web/client.ts:companies", "--path"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("CompanyList  (class)  company/api.py:4")
+            && stdout.contains("in CompanyMixin at company/mixins.py:4, inherited by CompanyList")
+            && stdout.contains("reaches a database table"),
+        "{stdout}"
+    );
+}

@@ -98,11 +98,62 @@ call site sees.
 removed from the model set entirely and listed in `ambiguous` — 25 such names
 in SQLAlchemy's own repository, 158 in Django's.
 
+## Class-based views: `queryset` (#126)
+
+A Django or DRF class-based view names its model on the class:
+
+```python
+class CompanyMixin:
+    queryset = Company.objects.all()
+
+class CompanyList(CompanyMixin, generics.ListAPIView):
+    ...
+```
+
+The class is the accessor, and the edge starts at the class node, which is
+the node a URL conf's `CompanyList.as_view()` resolves to. A request can then
+be traced through the view to its table.
+
+| Written on the class | Read as |
+|---|---|
+| `queryset = Company.objects.all()` | an access to `Company`, any manager method, `none()` included |
+| `queryset = Company.objects.select_related("x").all()` | `Company`: the value starts with the manager call |
+| `queryset = models.Company.objects.all()` | `Company`, through the import that binds `models` |
+| `queryset = only_active(Company.objects.all())` | nothing: what `only_active` returns is not read |
+| `queryset = build()`, or two assignments in one body | nothing, and the search stops here |
+| `queryset = A.objects.all() if c else B.objects.all()` | nothing: a second manager call in the value that is not an argument of another call |
+| `queryset = A.objects.prefetch_related(Prefetch("b", queryset=B.objects.all()))` | `A`: the second call is an argument of `Prefetch` |
+| `queryset` under an `if` or `try`, or a `queryset` method or property | nothing, and the search stops here |
+
+Only module-level classes are read, and only a name declared once in its
+file: Python binds the last of two `class V`, and the graph would merge them
+into one node. A class inside a function keeps its call as the function's
+access.
+
+A class with no `queryset` of its own inherits one. It is looked up the way
+Python looks it up, in C3 method resolution order. The first class in that
+order whose body assigns `queryset` decides:
+
+- a readable assignment gives the access, with evidence naming that class;
+- an unreadable one gives nothing;
+- a base the analysis cannot read (a library class such as DRF's
+  `ListAPIView`, or a name that does not resolve) gives nothing. It may assign
+  `queryset` itself, as `GenericAPIView` does (`queryset = None`), so
+  `class V(ListAPIView, CompanyMixin)` does not inherit the mixin's queryset.
+
+Bases are followed across files, through `from m import Mixin` and
+`import m` / `m.Mixin`. A cycle, an order C3 cannot reconcile, or a chain
+deeper than 24 classes gives nothing.
+
+Every access is a `Query`: the attribute names what the view reads, not what
+it writes.
+
 ## Edges
 
 Two distinct relationships, never conflated:
 
-- **handler → model**, `OrmAccess`, evidenced by the call as written.
+- **handler → model**, `OrmAccess`, evidenced by the call as written. The
+  handler is a function or method, or a class whose `queryset` names the model.
 - **model → table**, `Queries`, evidenced by the declaration that named it.
 
 Both carry provenance `orm-resolution` and its prior (0.80), which remains
@@ -119,6 +170,16 @@ relationship, and inferring `INSERT INTO orders` → `Order` would be a guess.
 Raw SQL mapping is a possible future milestone.
 
 ## Known limitations
+
+- A class-based view's `serializer_class` (its `Meta.model`) is not read, and
+  neither is a `get_queryset()` method's body as the class's access. Calls in
+  methods are accesses by the method, whose node two classes in one file may
+  share (ADR-0011), so they are not joined to the class.
+- `queryset = Company.objects.all() if c else None` is read as `Company`, and so
+  is `… else wrap(Contact.objects.all())`: only a second manager call standing
+  on its own is noticed, not another branch.
+- `models.Company.objects` is followed in a class's `queryset` only. Inside a
+  function, only `Company.objects` is recognised.
 
 - SQLAlchemy `session.query(Order)` / `select(Order)` are not recognised:
   the model appears as a call *argument*, and M02 records argument counts

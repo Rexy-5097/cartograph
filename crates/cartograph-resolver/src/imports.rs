@@ -116,6 +116,13 @@ impl Resolution {
 /// large repository is already the dominant allocation.
 pub struct ModuleIndex<'a> {
     by_path: HashMap<&'a str, &'a FileAnalysis>,
+    /// Every path under each of its `/`-anchored suffixes, the path itself
+    /// included: `a/b/c.py` under `a/b/c.py`, `b/c.py` and `c.py`. Answers
+    /// "which paths equal this candidate or end with `/candidate`" without
+    /// scanning every path, which made Python module resolution linear in the
+    /// size of the repository on each lookup (issue #126 resolves every class
+    /// base, and Sentry ran 1.8 times slower).
+    by_suffix: HashMap<&'a str, Vec<&'a str>>,
     /// Module aliases the project's build configuration declares, each with
     /// the directory its target is relative to.
     aliases: Vec<(String, String, String)>,
@@ -155,8 +162,18 @@ impl<'a> ModuleIndex<'a> {
                 .then_with(|| a.0.cmp(&b.0))
         });
 
+        let by_path: HashMap<&'a str, &'a FileAnalysis> =
+            files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut by_suffix: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for path in by_path.keys() {
+            by_suffix.entry(path).or_default().push(path);
+            for (at, _) in path.match_indices('/') {
+                by_suffix.entry(&path[at + 1..]).or_default().push(path);
+            }
+        }
         Self {
-            by_path: files.iter().map(|f| (f.path.as_str(), f)).collect(),
+            by_path,
+            by_suffix,
             aliases,
         }
     }
@@ -702,10 +719,9 @@ impl<'a> ModuleIndex<'a> {
 
         let mut found: Vec<&str> = Vec::new();
         for candidate in &candidates {
-            for path in self.by_path.keys() {
-                if *path == candidate.as_str() || path.ends_with(&format!("/{candidate}")) {
-                    found.push(path);
-                }
+            // `path == candidate` or `path` ends with `/candidate`.
+            if let Some(paths) = self.by_suffix.get(candidate.as_str()) {
+                found.extend(paths.iter().copied());
             }
             if !found.is_empty() {
                 break;
