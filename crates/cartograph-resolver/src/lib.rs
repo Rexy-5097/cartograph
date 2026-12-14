@@ -138,9 +138,9 @@ pub use matching::{
 };
 pub use normalize::{normalize_client_call, normalize_method, normalize_route_declaration};
 pub use orm::{
-    AccessKind, ModelSetFingerprint, OrmAccessSite, OrmAnalysis, OrmFlavor, OrmModel,
-    PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set, discover_accesses,
-    discover_accesses_tracked, discover_models,
+    AccessKind, AccessOwner, InheritedQueryset, ModelSetFingerprint, OrmAccessSite, OrmAnalysis,
+    OrmFlavor, OrmModel, PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set,
+    discover_accesses, discover_accesses_tracked, discover_models,
 };
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use symbolic::SymbolicValue;

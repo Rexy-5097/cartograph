@@ -8,7 +8,9 @@ use cartograph_core::{EdgeKind, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
-use cartograph_resolver::{AccessKind, OrmAnalysis, OrmFlavor, TableName, add_orm_edges};
+use cartograph_resolver::{
+    AccessKind, AccessOwner, OrmAnalysis, OrmFlavor, TableName, add_orm_edges,
+};
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
     let mut a = Analyzer::new().expect("grammars load");
@@ -1804,6 +1806,524 @@ fn an_option_is_read_whatever_its_spacing_or_form() {
     assert_eq!(a.models["An"].table.name(), Some("annotated"));
     assert_eq!(a.models["Ch"].table.name(), Some("chained"));
     assert_ne!(a.models["Op"].table.name(), Some("t"));
+}
+
+// ── Class-level `queryset` on a class-based view (issue #126) ───────
+
+const COMPANY_MODELS: &str = r#"
+from django.db import models
+
+class Company(models.Model):
+    class Meta:
+        db_table = "companies"
+
+class Contact(models.Model):
+    class Meta:
+        db_table = "contacts"
+"#;
+
+fn class_accesses(a: &OrmAnalysis) -> Vec<(String, String, Option<String>)> {
+    let mut out: Vec<_> = a
+        .accesses
+        .iter()
+        .filter(|s| !s.owner.is_function())
+        .map(|s| {
+            (
+                s.handler.clone().unwrap_or_default(),
+                s.model.clone(),
+                s.inherited_from.as_ref().map(|f| f.class.clone()),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_class_queryset_is_an_access_by_the_class() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from rest_framework import generics
+from company.models import Company
+
+class CompanyList(generics.ListAPIView):
+    queryset = Company.objects.all()
+",
+        ),
+    ]);
+    let site = a
+        .accesses
+        .iter()
+        .find(|s| s.handler.as_deref() == Some("CompanyList"))
+        .expect("the class is the accessor");
+    assert_eq!(site.model, "Company");
+    assert_eq!(site.kind, AccessKind::Query);
+    assert_eq!(site.owner, AccessOwner::Class { line: 5 });
+    assert_eq!(site.inherited_from, None);
+    // The call is attributed once, to the class, not again as a module-scope
+    // access that names no handler.
+    assert_eq!(a.accesses.len(), 1, "{:?}", a.accesses);
+}
+
+#[test]
+fn a_chained_queryset_names_its_model_and_a_wrapped_one_does_not() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r#"
+from company.models import Company, Contact
+
+class Chained:
+    queryset = Company.objects.select_related("owner").all()
+
+class Empty:
+    queryset = Contact.objects.none()
+
+class Wrapped:
+    queryset = only_active(Company.objects.all())
+
+class NotAModel:
+    queryset = Ledger.objects.all()
+"#,
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![
+            ("Chained".into(), "Company".into(), None),
+            ("Empty".into(), "Contact".into(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_queryset_inherited_from_a_mixin_is_an_access_by_the_subclass() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/mixins.py",
+            r"
+from company.models import Company
+
+class CompanyMixin:
+    queryset = Company.objects.all()
+",
+        ),
+        (
+            "company/api.py",
+            r"
+from rest_framework import generics
+from company.mixins import CompanyMixin
+
+class CompanyList(CompanyMixin, generics.ListAPIView):
+    pass
+
+class CompanyDetail(CompanyList):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![
+            (
+                "CompanyDetail".into(),
+                "Company".into(),
+                Some("CompanyMixin".into())
+            ),
+            (
+                "CompanyList".into(),
+                "Company".into(),
+                Some("CompanyMixin".into())
+            ),
+            ("CompanyMixin".into(), "Company".into(), None),
+        ]
+    );
+    let inherited = a
+        .accesses
+        .iter()
+        .find(|s| s.handler.as_deref() == Some("CompanyList"))
+        .and_then(|s| s.inherited_from.clone())
+        .expect("inherited");
+    assert_eq!(inherited.file, "company/mixins.py");
+    assert_eq!(inherited.line, 5);
+}
+
+/// DRF's `GenericAPIView` assigns `queryset = None`. A library base listed
+/// before the mixin comes first in the method resolution order, and what it
+/// assigns is not read here, so the mixin's queryset is not claimed.
+#[test]
+fn a_library_base_ahead_of_the_mixin_hides_its_queryset() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from rest_framework import generics
+from company.models import Company
+
+class CompanyMixin:
+    queryset = Company.objects.all()
+
+class CompanyList(generics.ListAPIView, CompanyMixin):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![("CompanyMixin".into(), "Company".into(), None)]
+    );
+}
+
+/// Python looks a class attribute up in C3 order, not depth-first: with a
+/// diamond, a shared base comes after every class that derives from it.
+#[test]
+fn inheritance_follows_the_method_resolution_order() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company, Contact
+
+class Base:
+    queryset = Company.objects.all()
+
+class Left(Base):
+    pass
+
+class Right(Base):
+    queryset = Contact.objects.all()
+
+class View(Left, Right):
+    pass
+",
+        ),
+    ]);
+    let view = a
+        .accesses
+        .iter()
+        .find(|s| s.handler.as_deref() == Some("View"))
+        .expect("View inherits a queryset");
+    // Depth-first would find Base's Company; the MRO is View, Left, Right,
+    // Base, so Right's Contact is the one Python sees.
+    assert_eq!(view.model, "Contact");
+}
+
+#[test]
+fn an_unreadable_queryset_stops_the_search_rather_than_skipping_it() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company
+
+class Base:
+    queryset = Company.objects.all()
+
+class Middle(Base):
+    queryset = build_queryset()
+
+class View(Middle):
+    pass
+
+class Cycle(Cycle):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![("Base".into(), "Company".into(), None)]
+    );
+}
+
+#[test]
+fn the_view_class_reaches_its_table() {
+    let (_, g) = graph_of(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company
+
+class CompanyMixin:
+    queryset = Company.objects.all()
+
+class CompanyList(CompanyMixin):
+    pass
+",
+        ),
+    ]);
+    let class = g
+        .nodes()
+        .find(|n| n.kind() == NodeKind::Class && n.name() == "CompanyList")
+        .expect("the view is a class node");
+    assert_eq!(
+        class.location().map(cartograph_core::SourceLocation::line),
+        Some(7)
+    );
+    let model = g
+        .edges_from(class.id())
+        .find(|e| e.kind() == EdgeKind::OrmAccess)
+        .map(cartograph_core::Edge::target)
+        .expect("the class accesses its model");
+    let table = g
+        .edges_from(model)
+        .find(|e| e.kind() == EdgeKind::Queries)
+        .and_then(|e| g.node(e.target()))
+        .expect("the model queries its table");
+    assert_eq!(table.name(), "companies");
+    let evidence = g
+        .edges_from(class.id())
+        .find(|e| e.kind() == EdgeKind::OrmAccess)
+        .map(|e| e.evidence().as_str().to_owned())
+        .expect("evidence");
+    assert!(
+        evidence.contains("in CompanyMixin at company/api.py:5, inherited by CompanyList"),
+        "{evidence}"
+    );
+}
+
+#[test]
+fn a_module_qualified_model_and_base_are_followed() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/mixins.py",
+            r"
+from company import models
+
+class CompanyMixin:
+    queryset = models.Company.objects.all()
+
+class NotAModel:
+    queryset = models.Ledger.objects.all()
+",
+        ),
+        (
+            "company/api.py",
+            r"
+from rest_framework import generics
+from company import mixins
+
+class CompanyList(mixins.CompanyMixin, generics.ListAPIView):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![
+            (
+                "CompanyList".into(),
+                "Company".into(),
+                Some("CompanyMixin".into())
+            ),
+            ("CompanyMixin".into(), "Company".into(), None),
+        ]
+    );
+}
+
+#[test]
+fn an_inherited_queryset_records_the_files_it_was_read_from() {
+    let analyses = analyze(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/mixins.py",
+            "from company.models import Company\n\nclass CompanyMixin:\n    queryset = Company.objects.all()\n",
+        ),
+        (
+            "company/api.py",
+            "from company.mixins import CompanyMixin\n\nclass CompanyList(CompanyMixin):\n    pass\n",
+        ),
+    ]);
+    let orm = OrmAnalysis::build(&analyses);
+    let index = cartograph_resolver::ModuleIndex::build(&analyses);
+    let api = index.file("company/api.py").expect("analysed");
+    let mut deps = cartograph_resolver::ResolutionContext::new();
+    let sites = cartograph_resolver::discover_accesses_tracked(api, &orm.models, &index, &mut deps);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    // Editing the mixin or the model must invalidate the view's cached result.
+    assert!(deps.reads("company/mixins.py"));
+    assert!(deps.reads("company/models.py"));
+    assert!(deps.is_complete());
+}
+
+// Independent review of the #126 fix.
+
+/// Python binds the last of two classes of one name, and the graph node
+/// `(kind, name, file)` would merge them: neither is read.
+#[test]
+fn a_class_declared_twice_is_refused_as_a_view_and_as_a_base() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company, Contact
+
+class V:
+    queryset = Company.objects.all()
+
+class V:
+    queryset = Contact.objects.all()
+
+class B:
+    queryset = Company.objects.all()
+
+class B:
+    queryset = Contact.objects.all()
+
+class Child(B):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(class_accesses(&a), vec![]);
+}
+
+/// An override the parser cannot read stops the search: the base's
+/// queryset is not this class's.
+#[test]
+fn an_unreadable_override_hides_the_base_queryset() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company, Contact
+
+class B:
+    queryset = Company.objects.all()
+
+class Conditional(B):
+    if FLAG:
+        queryset = Contact.objects.all()
+
+class Guarded(B):
+    try:
+        queryset = Contact.objects.all()
+    except Exception:
+        pass
+
+class Method(B):
+    def queryset(self):
+        return Contact.objects.all()
+
+class Property(B):
+    @property
+    def queryset(self):
+        return Contact.objects.all()
+",
+        ),
+    ]);
+    assert_eq!(
+        class_accesses(&a),
+        vec![("B".into(), "Company".into(), None)]
+    );
+}
+
+/// A class in a function is not what a URL conf names; its call stays the
+/// function's access, as it was before #126.
+#[test]
+fn a_nested_class_keeps_its_call_with_the_enclosing_function() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r"
+from company.models import Company
+
+def make():
+    class V:
+        queryset = Company.objects.all()
+    return V
+",
+        ),
+    ]);
+    assert_eq!(class_accesses(&a), vec![]);
+    let site = a.accesses.first().expect("the function's access");
+    assert_eq!(site.handler.as_deref(), Some("make"));
+    assert!(site.owner.is_function());
+}
+
+#[test]
+fn a_value_naming_two_models_names_neither() {
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        (
+            "company/api.py",
+            r#"
+from company.models import Company, Contact
+
+class Either:
+    queryset = Company.objects.all() if FLAG else Contact.objects.all()
+
+class Or:
+    queryset = Company.objects.none() or Contact.objects.all()
+
+class Prefetched:
+    queryset = Company.objects.prefetch_related(
+        Prefetch("contacts", queryset=Contact.objects.all())
+    )
+
+class Chained:
+    queryset = (
+        Company.objects.all()
+        .order_by("name")
+        .prefetch_related(Prefetch("contacts", queryset=Contact.objects.all()))
+    )
+"#,
+        ),
+    ]);
+    // A manager call in an argument of the first one does not count.
+    assert_eq!(
+        class_accesses(&a),
+        vec![
+            ("Chained".into(), "Company".into(), None),
+            ("Prefetched".into(), "Company".into(), None),
+        ]
+    );
+}
+
+/// A ladder of diamonds: without memoising each class's order, the work
+/// doubles per level.
+#[test]
+fn a_ladder_of_diamonds_is_linear_not_exponential() {
+    use std::fmt::Write as _;
+    let mut source = String::from(
+        "from company.models import Company\n\nclass A0:\n    queryset = Company.objects.all()\n\nclass B0:\n    pass\n",
+    );
+    for i in 1..=22 {
+        let p = i - 1;
+        writeln!(
+            source,
+            "\nclass A{i}(A{p}, B{p}):\n    pass\n\nclass B{i}(A{p}, B{p}):\n    pass"
+        )
+        .expect("writing to a String cannot fail");
+    }
+    let started = std::time::Instant::now();
+    let a = orm(&[
+        ("company/models.py", COMPANY_MODELS),
+        ("company/api.py", &source),
+    ]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        a.accesses
+            .iter()
+            .any(|s| s.handler.as_deref() == Some("A22") && s.model == "Company")
+    );
 }
 
 // ── A class or function declared inside the calling function ────────

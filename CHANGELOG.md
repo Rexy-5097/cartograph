@@ -190,6 +190,48 @@ only; nothing else changes):
 
 Still not seen: an assignment or a parameter of the model's name inside a
 function, which the parser does not record (`docs/resolver/orm.md`).
+### Fixed — a class-based view's `queryset` links the view to its model (#126)
+
+A Django REST Framework view names its model on the class, often through a
+mixin: `queryset = Company.objects.all()`. Cartograph recorded only calls made
+inside a function, so none of these produced an edge, and a request reaching a
+class-based view stopped at the view instead of continuing to its table.
+InvenTree's API has 149 of these assignments. Corrected, each with a
+regression test:
+
+- **A class whose body assigns `queryset = Model.objects.<method>(…)` accesses
+  that model.** The edge starts at the class, the node a URL conf's
+  `View.as_view()` already resolves to, so the trace runs request → view →
+  model → table. The value must start with the manager call: a chain such as
+  `.select_related(…).all()` counts, and a wrapper such as
+  `only_active(Model.objects.all())` does not. `models.Company.objects` and
+  `common.models.Company.objects` are followed through the module's import.
+- **A class that inherits its `queryset` accesses that model too.** The
+  attribute is found the way Python finds it, in C3 method resolution order.
+  Mixins and bases are followed across files, including dotted bases such as
+  `mixins.CompanyMixin`. The search stops, and nothing is claimed, when a base
+  the analysis cannot read comes first: DRF's `GenericAPIView` assigns
+  `queryset = None`, so `class V(ListAPIView, CompanyMixin)` does not inherit
+  the mixin's queryset. The evidence names the class the queryset is read from.
+- **What cannot be read is refused rather than guessed.** A `queryset`
+  override under an `if` or `try`, or as a method or property, stops the
+  search: the base's queryset is not claimed for it. A value naming two models
+  names neither; one that is an argument of another call, such as a `Prefetch`, does not count. Only module-level classes declared once in their file are
+  read, and the order of each class is computed once.
+- **Python module lookup no longer scans every path in the repository.**
+  Resolving every class base made that scan dominate: Sentry first ran 1.8
+  times slower (436 s against 243 s). Paths are now indexed by their
+  `/`-anchored suffixes once, with the same answers. Sentry runs in 26–44 s
+  against `main`'s 222 s, and Plane in 2.7 s against 8.8 s, warm.
+
+Measured against `main` at `8d0e126`. On InvenTree there are 232 new class
+edges, and 31 of 69 HTTP edges now end at a view that reaches a model (none
+did). On the evaluation's ground-truth sample of 30 views, 25 of 38
+view-to-model links are found (none were) with no wrong link. The 13 not found are
+11 accesses inside methods and 2 querysets of third-party models. Label Studio
+gains 64 edges and Paperless-ngx 18; Plane, Redash and Sentry are unchanged. No
+existing edge changed in any of the six repositories. `serializer_class` and
+`get_queryset()` are not read (see [the ORM notes](docs/resolver/orm.md)).
 
 ### Fixed — M17 analysis and reporting audit
 
