@@ -60,6 +60,21 @@ pub struct Repository {
     /// recognises. A rooted path — absolute, or Windows drive-less such as
     /// `\rooted\secret` — is replaced by `<absolute>` rather than reproduced.
     pub requested: String,
+    /// Directories named `build`, `dist`, `coverage` or `target` that were
+    /// not analysed, repository-relative and sorted. Such a directory is read
+    /// only when `__init__.py`, or a TypeScript file that is not a declaration
+    /// and has no compiled JavaScript of the same name beside it, sits directly
+    /// inside it, and no pip `*.dist-info` directory does
+    /// ([`discovery::SKIP_RULE`]). Always present, and empty when nothing was
+    /// skipped, so a consumer reads one field unconditionally.
+    pub skipped_directories: Vec<String>,
+    /// Directories named `build`, `dist`, `coverage` or `target` that were
+    /// analysed because they hold source under the same rule,
+    /// repository-relative and sorted. Reported as well, because the rule
+    /// reads what a directory holds, not how it was made: a stale copy of the
+    /// project's source in `build/` is read, and its routes and models give
+    /// edges into the copy. Always present, and empty when none was read.
+    pub read_build_named_directories: Vec<String>,
 }
 
 /// The analysed repository's own name.
@@ -81,15 +96,16 @@ pub fn repository_name(requested: &Path, root: &Path) -> String {
 }
 
 impl Repository {
-    /// Derives the repository identity from the requested path.
+    /// Derives the repository identity from the requested path and what
+    /// discovery found under it.
     ///
     /// Public so every command names a repository the same way. The schema
     /// conformance tests caught `parse` emitting a bare string here while the
     /// summary emitted an object — two shapes for one field is how a contract
     /// quietly breaks.
     #[must_use]
-    pub fn describe(requested: &Path, root: &Path) -> Self {
-        let name = repository_name(requested, root);
+    pub fn describe(requested: &Path, sources: &discovery::Sources) -> Self {
+        let name = repository_name(requested, &sources.root);
 
         let requested = if discovery::is_rooted(requested) {
             // Never reproduced: a rooted path names this machine. Rooted
@@ -100,7 +116,12 @@ impl Repository {
             requested.to_string_lossy().replace('\\', "/")
         };
 
-        Self { name, requested }
+        Self {
+            name,
+            requested,
+            skipped_directories: sources.skipped.clone(),
+            read_build_named_directories: sources.read_build_named.clone(),
+        }
     }
 }
 
@@ -129,6 +150,8 @@ pub struct Totals {
     pub routes: usize,
     /// Routes whose served path was composed from enclosing router prefixes.
     pub routes_composed: usize,
+    /// Routes excluded from matching because their mount is unresolved.
+    pub unresolved_mounts: usize,
     /// Syntactically HTTP-looking call sites observed in source.
     pub http_observations: usize,
     /// Client observations matched exactly.
@@ -139,7 +162,8 @@ pub struct Totals {
     pub ambiguous: usize,
     /// Client observations with no candidate route at all.
     pub no_match: usize,
-    /// Client observations outside the supported subset.
+    /// Client observations that could not be linked safely: not comparable,
+    /// or the route they fit not known to be served there.
     pub unsupported: usize,
     /// Dynamic URLs the evaluator fully determined.
     pub dynamic_resolved: usize,
@@ -157,6 +181,8 @@ pub struct Totals {
     pub edges: usize,
     /// `HttpCall` edges, the HTTP boundary crossings.
     pub http_call_edges: usize,
+    /// Subset originating in conventionally named test files or directories.
+    pub test_path_http_edges: usize,
     /// `Call` edges into a function that issues a request.
     pub client_call_edges: usize,
     /// `OrmAccess` and `Queries` edges.
@@ -242,6 +268,10 @@ pub struct Analysis {
     pub graph: ArchitectureGraph,
     /// Parse problems, in file order.
     pub diagnostics: Vec<FileDiagnostic>,
+    /// Every file discovery found and the analysis read: repository-relative,
+    /// sorted, with forward slashes. `diff` asks it whether a directory one
+    /// tree skipped was read in the other.
+    pub files: Vec<String>,
     /// Wall-clock time for extraction, resolution and graph construction.
     pub elapsed: std::time::Duration,
 }
@@ -295,8 +325,9 @@ pub fn run_with_cache(
     options: Options,
     state: &mut IncrementalState,
 ) -> Result<Analysis, CliError> {
-    let (root, files) = discovery::discover(path)?;
-    let repository = Repository::describe(path, &root);
+    let sources = discovery::discover(path)?;
+    let repository = Repository::describe(path, &sources);
+    let discovery::Sources { root, files, .. } = sources;
 
     if files.is_empty() {
         return Err(CliError::new(
@@ -306,11 +337,7 @@ pub fn run_with_cache(
                 repository.requested
             ),
         )
-        .with_hint(
-            "Cartograph analyses .ts, .tsx, .mts, .cts, .py and .pyi files. \
-             Vendored and generated trees (node_modules, dist, build, target, \
-             __pycache__, .venv, migrations) are skipped by design.",
-        ));
+        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
     }
 
     let mut analyzer = Analyzer::new().map_err(|error| {
@@ -375,8 +402,91 @@ pub fn run_with_cache(
         orm,
         graph,
         diagnostics,
+        files,
         elapsed: started.elapsed(),
     })
+}
+
+fn collect_routes(
+    analysis: &FileAnalysis,
+    routers: &RouterIndex,
+    urlconfs: &UrlConfIndex,
+    backend: &mut Vec<cartograph_resolver::CanonicalRoute>,
+    totals: &mut Totals,
+) {
+    for route in &analysis.routes {
+        let mount = route
+            .receiver
+            .as_ref()
+            .and_then(|r| routers.prefix_for(&analysis.path, r));
+        if mount.is_some_and(|m| m.known().is_none()) {
+            totals.unresolved_mounts += 1;
+            let conditional = route
+                .receiver
+                .as_ref()
+                .and_then(|r| routers.conditional_prefix(&analysis.path, r))
+                .and_then(|m| with_composed_prefix(route, m));
+            let mut candidate = normalize_route_declaration(
+                conditional.as_ref().unwrap_or(route),
+                &analysis.path,
+                analysis.language,
+            );
+            candidate
+                .notes
+                .push(cartograph_resolver::NormalizationNote::MountPrefixUnknown);
+            backend.push(candidate);
+            continue;
+        }
+        let composed = mount
+            .and_then(|m| with_composed_prefix(route, m))
+            .or_else(|| urlconfs.served(&analysis.path, route));
+        if composed.is_some() {
+            totals.routes_composed += 1;
+        }
+        // Every URL-conf entry whose placement is not a path it is known to
+        // be served on is marked, so no request is joined to it (issue
+        // #122).
+        backend.push(urlconfs.mark_unknown_prefix(
+            &analysis.path,
+            route,
+            normalize_route_declaration(
+                composed.as_ref().unwrap_or(route),
+                &analysis.path,
+                analysis.language,
+            ),
+        ));
+    }
+}
+
+fn collect_clients(
+    analysis: &FileAnalysis,
+    modules: &ModuleIndex<'_>,
+    scope: &cartograph_resolver::Scope,
+    clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
+    totals: &mut Totals,
+) {
+    for call in &analysis.http_calls {
+        let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
+        let enum_path = from_enum.is_some();
+        let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
+        if let Some(r) = &resolved {
+            if r.is_fully_known() {
+                totals.dynamic_resolved += 1;
+            } else {
+                totals.dynamic_partial += 1;
+            }
+        }
+        let effective = resolved
+            .as_ref()
+            .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
+        let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
+        if enum_path {
+            normalized
+                .notes
+                .push(cartograph_resolver::NormalizationNote::EnumUrlBuilder);
+        }
+        clients.push(normalized);
+    }
 }
 
 /// Resolution and graph construction — the part that decides nothing itself.
@@ -404,44 +514,8 @@ fn resolve(
     for analysis in analyses {
         let scope = scope_for_file(analysis, &exported);
 
-        for route in &analysis.routes {
-            // An unresolved or ambiguous prefix leaves the route exactly as
-            // declared, so composition can only ever make a path more complete
-            // — never replace a known path with a guessed one.
-            let composed = route
-                .receiver
-                .as_ref()
-                .and_then(|r| routers.prefix_for(&analysis.path, r))
-                .and_then(|resolution| with_composed_prefix(route, resolution))
-                .or_else(|| urlconfs.served(&analysis.path, route));
-            if composed.is_some() {
-                totals.routes_composed += 1;
-            }
-            backend.push(normalize_route_declaration(
-                composed.as_ref().unwrap_or(route),
-                &analysis.path,
-                analysis.language,
-            ));
-        }
-
-        for call in &analysis.http_calls {
-            let resolved = resolve_url(call, analysis, &scope);
-            if let Some(r) = &resolved {
-                if r.is_fully_known() {
-                    totals.dynamic_resolved += 1;
-                } else {
-                    totals.dynamic_partial += 1;
-                }
-            }
-            let effective = resolved
-                .as_ref()
-                .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
-            clients.push(normalize_client_call(
-                &effective,
-                &analysis.path,
-                analysis.language,
-            ));
-        }
+        collect_routes(analysis, &routers, &urlconfs, &mut backend, &mut totals);
+        collect_clients(analysis, &modules, &scope, &mut clients, &mut totals);
     }
 
     let index = RouteIndex::build(backend);
@@ -464,6 +538,8 @@ fn resolve(
             .is_some()
         {
             totals.http_call_edges += 1;
+            totals.test_path_http_edges +=
+                usize::from(is_test_path(&result.client.provenance.file));
         }
     }
 
@@ -506,8 +582,12 @@ fn resolve(
     totals.orm_ambiguous = orm.ambiguous.len();
     totals.orm_edges = add_orm_edges(&mut graph, &orm, None).map_err(|e| graph_failure(&e))?;
 
+    cartograph_resolver::client_trace::add_python_return_edges(&mut graph, analyses, &orm)
+        .map_err(|e| graph_failure(&e))?;
     Ok((graph, results, orm, totals))
 }
+
+pub use cartograph_resolver::routers::is_test_path;
 
 fn graph_failure(error: &cartograph_graph::GraphError) -> CliError {
     CliError::new(

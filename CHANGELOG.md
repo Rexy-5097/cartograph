@@ -24,6 +24,201 @@ and CI, prove it finds what it looks for in each file type, including binary
 ones, and stays quiet on a clean tree, a bare prefix and the fixtures' runtime
 form.
 
+### Fixed — M17 analysis and reporting audit
+
+- Track branch commits in CLI builds, report match diagnostics and honour strict
+  parsing across analysis commands, including both trees in a diff.
+- Distinguish HTTP calls made from test paths. Mark unconfirmed router mounts
+  and uncalibrated match scores in JSON.
+- Refuse incompatible bare fetch requests, compose literal Axios client bases
+  and compare canonical HTTP contracts even when both functions keep their names.
+- Trace direct same-file Python returns to ORM helpers. Resolve a guarded
+  TypeScript URL helper with a single string enum argument.
+- Compose literal FastAPI application prefixes. A settings default yields
+  review candidates only. See the [verification record](docs/development/m17-audit.md).
+
+### Fixed — directories named `build`, `dist`, `coverage` or `target` are analysed when they hold the project's own source directly (#123)
+
+Discovery skipped every directory with one of those names, at any depth, as
+build output. On InvenTree that dropped the manufacturing app, a Django package
+called `build` holding the `Build`, `BuildLine` and `BuildItem` models, and nine
+frontend files under `pages/build/` and `tables/build/`. Nothing said so: the
+summary still read `every file parsed cleanly`. Corrected, each with a
+regression test (the terminal interface's are scripts run by hand):
+
+- **A directory with one of those names is read only when `__init__.py`, or a
+  TypeScript file that is not a declaration and has no compiled JavaScript of
+  the same name beside it, sits directly inside it, and no pip `*.dist-info`
+  directory does.** `__init__.py` makes it a regular Python package. A loose
+  `.py` file is not enough, since mypyc and protoc write loose files into
+  `build/`. `tsc` writes JavaScript and declarations into `dist/`, and
+  setuptools copies a package a level down, into `build/lib/`. A `*.dist-info`
+  directory is the record `pip install -t` leaves beside each package it
+  installs. A function staged for deployment holds its package's
+  `__init__.py` as well as its vendored dependencies, and reading it would
+  duplicate every module and model and erase the edges into the real ones. An
+  `.egg-info` does not count: setuptools writes one beside a project's own
+  `setup.py`. Hidden directories, `node_modules`, `__pycache__`,
+  `site-packages`, `venv`, `.venv`, `migrations` and `cdk.out` are skipped
+  whatever they hold.
+- **Every directory skipped by that rule is reported**, with the rule rather
+  than a conclusion about its contents. It appears on a `skipped` line in the
+  summary and at the end of `trace` and `blast` text, and in those two
+  commands' hint when a symbol is not found. It is in a new
+  `repository.skipped_directories` list in every `--json` document that
+  describes a repository, and in the error when nothing was left to analyse.
+  The summary's diagnostics line now reads `every analysed file parsed
+  cleanly`.
+- **Every build-named directory the rule read is named too**, on a `read as
+  source` line in the summary and in a new
+  `repository.read_build_named_directories` list. The rule reads what a
+  directory holds, not how it was made, so a stale copy of the project's
+  source in `build/` is read; this line is where it shows.
+- **`diff` reports both trees' skipped lists**, in a new `result.skipped`,
+  since its envelope describes only the after tree. Its text and Markdown
+  forms name them, and warn about a directory one tree skipped and the other
+  read: everything below it appears as added or removed although no code
+  changed. "Read" is checked against the other tree's files, so a directory
+  present in one tree only, such as an untracked `dist/` beside a fresh
+  worktree, gets no warning. The warning names five directories and counts
+  the rest. Markdown puts each path, and the rule's `__init__.py` and
+  `*.dist-info`, in a code span, whose fence is longer than any run of
+  backticks in the path; a control character in a path (a line break) is
+  shown as its Unicode control picture, so it cannot end the note.
+- **`cdk.out` is skipped whatever it holds.** `cdk synth` copies each Lambda
+  function's code into `cdk.out/asset.<hash>/`, and reading the copy made
+  every route and model it duplicates ambiguous. This predates the rule above.
+- The JSON contract moves to 1.3. It adds fields and changes no 1.2 field.
+  Every 1.3 document that describes a repository carries both lists, and
+  every `diff` result carries `skipped`. An error document carries neither.
+- **The pipeline and its incremental tests share the rule.** The incremental
+  engine's test walker calls discovery's `skip` instead of keeping its own
+  list, and copies files by the same case-insensitive extension test. The
+  terminal interface's folder scan mirrors the rule, ASCII case folding
+  included, its check compares its name lists with discovery's both ways, and
+  its summary screen names the skipped folders, paths first.
+
+Measured with the summary and `match --json` before and after: InvenTree reads
+25 more files (the 16 of the `build` app that are not migrations, and the 9
+frontend ones) and gains 304 graph edges, every one to or from those files. It
+loses none, and its HTTP edges are unchanged. Sentry reads the 7 files of its
+`sentry.build` package, which change no edge. Plane, Label Studio,
+Paperless-ngx and Redash are unchanged edge for edge and in every total. The
+read list names InvenTree's three build-named source directories and Sentry's
+`src/sentry/build`, and is empty for the other four
+([BUG-0011](agentos/artifacts/bugs/ART-BUG-0011-build-named-source-skipped.md)).
+
+Known limits. The rule reads what a directory holds, not how it was made, so
+it can be wrong both ways:
+
+- **Read although it is output.** A plain copy of a package into `build/`
+  (`cp -r`, no `pip install -t`) is read. Its duplicates can erase correct
+  edges, and a stale copy's routes and models give confident edges into the
+  copy: a call to a route deleted from the source matches the copy's route
+  instead of being reported as having no match. The `read as source` line
+  names every build-named directory read, so such a copy can be seen there.
+  Output that holds `__init__.py`, or TypeScript with no JavaScript beside
+  it, is read. One `.ts` file that is not TypeScript, such as an MPEG
+  transport stream or a Qt translation, makes the whole build-named directory
+  read. Ignore rules are not consulted.
+- **Skipped although it is source, and reported.** TypeScript compiled in place
+  (`tsc` with no `outDir`, the layout `cdk init` creates) puts `index.js`
+  beside `index.ts`, so a build-named source directory compiled that way is
+  skipped. Only the directory itself is examined, so one whose source sits
+  only in subdirectories is skipped too: a namespace package, a Next.js
+  `app/build/[id]/` or SvelteKit `routes/build/[id]/` segment, a monorepo's
+  `packages/build/src/`. A build-named directory that cannot be listed is
+  skipped and reported with the rule, although nothing in it was checked.
+- **Not shown everywhere.** A JSON error document carries no `repository`
+  object. The symbol-not-found and no-sources errors name the skipped
+  directories in their hint; other errors do not. The text forms of `parse`,
+  `normalize` and `match` do not name the skipped directories; their `--json`
+  documents do. `normalize` with nothing left to read reports 0 files rather
+  than an error. The directories read because they hold source are named only
+  on the summary's line and in `--json`: not in the text of `trace`, `blast`,
+  `parse`, `normalize` or `match`, not in any form of `diff`, and not for
+  `diff`'s before tree. The MCP server's `map`, `trace`, `blast` and `diff`
+  answers and its symbol-not-found errors, the terminal interface's trace,
+  blast, gaps and map screens, the desktop window and the browser explorer
+  show neither list.
+
+### Fixed — Django URL lists mounted through a dotted name are composed, and an entry not known to be served where it is placed is never joined (#122)
+
+Evaluating InvenTree found three false HTTP edges: `GET /part/` joined to
+`SupplierPartList`, which is served at `/api/company/part/`, and two calls to
+`/user/` joined to `UserSettingsList`. InvenTree mounts its API lists with
+`include(part.api.part_api_urls)` after `import part.api`, a form the URL-conf
+composition did not resolve, so each list looked mounted by nothing and was
+served at the root. Corrected, each with a regression test:
+
+- **A name in `include(...)` is read through the bindings in force at the
+  mount.** The module-level imports before it bind a dotted name's first
+  part: `import a.b`, `import a.b as c`, `from p import c` and relative imports
+  bind a module, so `include(part.api.part_api_urls)` mounts that list, and
+  `include(shop.urls.urlpatterns)` the whole module. A bare name is also the
+  list the file assigns to it before the mount (every one, as alternatives),
+  so
+  `urlpatterns = [path("api/", include(urlpatterns))]` mounts the earlier
+  binding, never itself. A name with several bindings — an import and an
+  assignment, or two imports in `try`/`except ImportError` or `if`/`else` —
+  mounts every one, since this analysis does not tell branches apart. An
+  import inside a function binds nothing; a mount inside a function reads
+  every module-level binding. A name that is an object — declared
+  in the file, imported as one, or an attribute a package declares or rebinds
+  by import — still mounts nothing.
+- **A list spliced into `urlpatterns` is a mount.** `urlpatterns = [...] +
+  api_urls`, `urlpatterns += api_urls`, `urlpatterns.extend(api_urls)` and
+  `urlpatterns = api_urls` mount the list with no prefix, as a `*spread` does,
+  and a lone `[*a.b]` is read as a spread.
+- **Mounts that agree compose, and test modules never move production code.**
+  A module or list every mount places under the same prefix is placed there,
+  where before it was placed as written. A mount written in a test module
+  (`tests/`, `test*.py`, `*_test.py`, …) never places a production module or
+  list production also mounts: InvenTree's `test_serializers.py` has
+  `urlpatterns += backendpatterns`. Production code only test modules mount
+  under a prefix (a root conf wrapped at `testing/`, a reusable app its test
+  conf mounts) is marked, never joined at the test prefix or the root.
+- **An entry not known to be served where it is placed is never joined to a
+  request.** Each entry's placement is checked against every path it can be
+  served on. A module nothing visibly mounts is served from the root only if it
+  binds `urlpatterns` at module level (assigned, imported, or star-imported
+  from a module that binds it) and so could be `ROOT_URLCONF`. An entry placed
+  elsewhere than those paths — under a module mounted by something unresolved,
+  a regex or variable mount, a cycle, or mounted twice under other prefixes —
+  carries `MountPrefixUnknown`. It still rivals where it is placed. When the
+  call would be `Exact` or `Strong` with it ranked first, the call is refused
+  with the new `RoutePrefixUnknown` reason instead of being handed to the route
+  behind it, and the text `match` output names that route. The summary now
+  describes `unsupported` as "could not be linked safely".
+- **A call is never joined to an `int` parameter that faces a literal with no
+  digit.** Django, Starlette and Flask match `int` against digits only.
+  Composing InvenTree's part API correctly would otherwise have joined its
+  tests' calls to `/api/part/sale-price/` (served by InvenTree's own
+  `moved_path` helper) to `<int:pk>/`. When every candidate is refused the call
+  is no match; when the best is, it is ambiguous. No rival is promoted. A
+  literal with a digit (`5.json`, `2024-05`) and a placeholder (`{id}`, `:id`)
+  keep the result they had.
+
+Measured with `match --json` before and after, on six repositories: InvenTree
+goes from 14 HTTP edges to 20. It loses the three false edges and two
+(`/barcode/`, `/plugins/{}/activate/`) that reached the right view only because
+client and route both lacked the same `/api/`. It gains eleven, all correct:
+its own API tests' calls to `/api/part/{pk}/`, `/api/bom/{pk}/`, `/api/action/`
+and `/api/webhook/{endpoint}/`, which now meet the routes at the paths Django
+serves. Routes composed rise from 208 to 249. Plane, Label Studio,
+Paperless-ngx, Sentry and Redash are unchanged edge for edge and in every
+total. The new refusal fired on none of them; it guards the case where an
+entry not known to be served where it is placed outranks a known route
+([BUG-0010](agentos/artifacts/bugs/ART-BUG-0010-unmounted-urlconf-served-at-root.md)).
+
+Known limits: a module that binds `urlpatterns` and is mounted only by
+something this analysis cannot follow (the legacy `url()`, an `include(...)` of
+a call, a dotted path that matches several files) is still a possible root;
+a dead binding of a mounted name is mounted too; test modules are recognised
+by name; entries appended to a mounted list with `+=` or `.append()` are
+placed with the module; `i18n_patterns` entries are placed without the
+language prefix ([urlconf.md](docs/resolver/urlconf.md)).
+
 ### Fixed — a name in the architecture-review comment can no longer inject Markdown
 
 `cartograph diff --markdown` wrote artefact names into its tables as plain

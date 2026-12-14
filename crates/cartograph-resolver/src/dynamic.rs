@@ -302,10 +302,108 @@ pub fn with_resolved_url(
     resolved: &ResolvedUrl,
 ) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: call.request_context.clone(),
         callee: call.callee.clone(),
         method_hint: call.method_hint,
         url: resolved.observation.clone(),
         enclosing: call.enclosing.clone(),
         span: call.span,
     }
+}
+
+/// Resolve a guarded URL builder only when the string enum, the wrapper
+/// and its constant prefix function are all uniquely declared.
+#[must_use]
+pub fn resolve_enum_url(
+    call: &HttpCallObservation,
+    file: &FileAnalysis,
+    modules: &crate::ModuleIndex<'_>,
+) -> Option<ResolvedUrl> {
+    use cartograph_parser::model::{SymbolKind, UrlFact};
+    let (helper, enumeration, key) = file.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::EnumArgument {
+            span,
+            helper,
+            enumeration,
+            key,
+        } if *span == call.span => Some((helper, enumeration, key)),
+        _ => None,
+    })?;
+    let (helpers, builder) = unique_declaration(file, modules, helper, SymbolKind::Function)?;
+    let (enums, enum_name) = unique_declaration(file, modules, enumeration, SymbolKind::Enum)?;
+    let mut values = enums.url_facts.iter().filter_map(|fact| match fact {
+        UrlFact::EnumString {
+            name,
+            key: k,
+            value,
+        } if name == &enum_name && key == k => Some(value),
+        _ => None,
+    });
+    let suffix = values.next()?;
+    if values.next().is_some()
+        || suffix.contains(['\\', ':', '?', '#'])
+        || suffix.starts_with("//")
+        || suffix.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let prefix_fn = helpers.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::PrefixIfRelative {
+            name,
+            prefix_function,
+        } if name == &builder => Some(prefix_function),
+        _ => None,
+    })?;
+    let (prefixes, prefix_name) =
+        unique_declaration(helpers, modules, prefix_fn, SymbolKind::Function)?;
+    let prefix = prefixes.url_facts.iter().find_map(|fact| match fact {
+        UrlFact::LiteralReturn { name, path } if name == &prefix_name => Some(path),
+        _ => None,
+    })?;
+    let value = if suffix.starts_with('/') {
+        suffix.clone()
+    } else {
+        format!("{prefix}{suffix}")
+    };
+    Some(ResolvedUrl {
+        observation: UrlObservation::Literal {
+            value: value.clone(),
+        },
+        value: SymbolicValue::Literal { value },
+        derivation: vec![format!(
+            "{builder} in {} applied to {enum_name}.{key} in {}",
+            helpers.path, enums.path
+        )],
+    })
+}
+
+fn unique_declaration<'a>(
+    file: &'a FileAnalysis,
+    modules: &crate::ModuleIndex<'a>,
+    binding: &str,
+    kind: cartograph_parser::model::SymbolKind,
+) -> Option<(&'a FileAnalysis, String)> {
+    use crate::Resolution;
+    use cartograph_parser::model::{ExportStatus, ParseStatus};
+    if file.status != ParseStatus::Complete {
+        return None;
+    }
+    let (owner, name) = match modules.resolve_typescript(file, binding) {
+        Resolution::Declared {
+            file: path, name, ..
+        } => (modules.file(&path)?, name),
+        Resolution::Local { .. } => (file, binding.to_owned()),
+        _ => return None,
+    };
+    let mut declarations = owner.symbols.iter().filter(|s| s.name == name);
+    let decl = declarations.next()?;
+    if owner.status != ParseStatus::Complete
+        || decl.kind != kind
+        || decl.enclosing.is_some()
+        || declarations.next().is_some()
+        || (owner.path != file.path && decl.export != ExportStatus::Exported)
+    {
+        return None;
+    }
+    Some((owner, name))
 }

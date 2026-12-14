@@ -740,7 +740,7 @@ fn declaration_in<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> 
             && s.enclosing.is_none()
             && matches!(
                 s.kind,
-                SymbolKind::Class | SymbolKind::Function | SymbolKind::Variable
+                SymbolKind::Class | SymbolKind::Function | SymbolKind::Variable | SymbolKind::Enum
             )
     })
 }

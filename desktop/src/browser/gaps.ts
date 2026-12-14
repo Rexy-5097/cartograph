@@ -29,7 +29,10 @@ export interface Explained {
   known: boolean;
 }
 
-/** `UnsupportedReason`: why a request could not be compared at all. */
+/**
+ * `UnsupportedReason`: why a request could not be compared at all, or could
+ * not be joined to the route it fits.
+ */
 export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }> = {
   ClientPathNotCanonical: {
     title: "Address built while the app runs",
@@ -42,6 +45,10 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
   ClientTargetsAbsoluteHost: {
     title: "Address names a full host",
     text: "The address names a host (for example https://…), so it may call another service rather than this application. Cartograph does not assume it is local.",
+  },
+  RoutePrefixUnknown: {
+    title: "Route not known to be served there",
+    text: "The best route for this request is a Django URL entry that Cartograph cannot confirm is served at the address it matched: its list is mounted by something Cartograph could not follow, under a pattern it cannot read, or only under other prefixes. Joining them would assume it is served there, so no link is drawn.",
   },
 };
 

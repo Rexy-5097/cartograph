@@ -18,7 +18,7 @@
 //! - **Added** — the triple exists on the right and not on the left.
 //! - **Removed** — the triple exists on the left and not on the right.
 //! - **Changed** — the triple exists on both, and the evidence differs
-//!   meaningfully: confidence, provenance, or the file the claim was observed
+//!   meaningfully: confidence, provenance, HTTP contract, or the file the claim was observed
 //!   in.
 //!
 //! A different endpoint or a different kind is **not** a change. It is a
@@ -104,6 +104,8 @@ pub struct EdgeFacts {
     pub line: u32,
     /// The observation supporting the edge.
     pub evidence: String,
+    /// Canonical client and server methods and paths, independent of line moves.
+    pub http_contract: Option<(String, String)>,
 }
 
 impl EdgeFacts {
@@ -112,7 +114,7 @@ impl EdgeFacts {
     /// Deliberately excludes the line and the evidence summary: both move when
     /// code shifts without the relationship differing, and the summary embeds a
     /// location of its own.
-    fn comparable(&self) -> (u32, Provenance, &str) {
+    fn comparable(&self) -> (u32, Provenance, &str, Option<&(String, String)>) {
         // Confidence is compared through its bit pattern rather than with `==`
         // so the comparison is total and reflexive; the values come from the
         // same analyser on both sides, so equal claims produce equal bits.
@@ -120,6 +122,7 @@ impl EdgeFacts {
             self.confidence.to_bits(),
             self.provenance,
             self.file.as_str(),
+            self.http_contract.as_ref(),
         )
     }
 
@@ -143,6 +146,8 @@ pub enum ChangedField {
     Provenance,
     /// The file the claim was observed in.
     File,
+    /// HTTP method or canonical path changed at either endpoint.
+    HttpContract,
 }
 
 impl ChangedField {
@@ -153,6 +158,7 @@ impl ChangedField {
             Self::Confidence => "confidence",
             Self::Provenance => "provenance",
             Self::File => "file",
+            Self::HttpContract => "http-contract",
         }
     }
 }
@@ -250,6 +256,7 @@ fn describe(graph: &ArchitectureGraph, edge: &Edge) -> Option<(EdgeIdentity, Edg
             file: edge.location().file().to_owned(),
             line: edge.location().line(),
             evidence: edge.evidence().as_str().to_owned(),
+            http_contract: edge.http_contract().cloned(),
         },
     ))
 }
@@ -281,6 +288,9 @@ fn changed_fields(before: &EdgeFacts, after: &EdgeFacts) -> Vec<ChangedField> {
     }
     if before.file != after.file {
         fields.push(ChangedField::File);
+    }
+    if before.http_contract != after.http_contract {
+        fields.push(ChangedField::HttpContract);
     }
     fields
 }
