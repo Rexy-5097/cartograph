@@ -3,6 +3,10 @@
 **Schema:** [`cartograph-output-1.3.schema.json`](cartograph-output-1.3.schema.json)
 · **Version:** `1.3` · **Since:** M09 / v0.1.0
 
+**With `--exclude-tests`:**
+[`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
+· **Version:** `1.4`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -38,6 +42,32 @@ Every version so far has been additive. `1.1` added the `blast` command and
 skipped, `repository.skipped_directories`, and the ones it read because they
 hold source, `repository.read_build_named_directories`; the `diff` result's
 `skipped` carries both trees' skipped lists.
+
+`1.4` adds what `--exclude-tests` left out (#164): `summary.excluded_tests`
+in `trace`, `blast` and `diff` documents, and `excluded_tests` in the `diff`
+result with one count per tree, `before` and `after`. Both are optional and
+appear only when the flag is given, and **only a document that carries them
+declares `1.4`**. A document produced without the flag is byte-for-byte what
+it was and still declares `1.3`, so every existing consumer, and the frozen
+`match` payload the M07 benchmark reads, sees no change; a document is
+validated against the schema file for the version it declares.
+
+```jsonc
+"excluded_tests": {
+  "rule": "path-test/1",       // test paths are recognised by name alone
+  "edges": 12,                 // relationships whose source is in a test path
+  "http_call_edges": 3,        // of those, http-call
+  "client_call_edges": 0,      // of those, calls into a client wrapper
+  "orm_edges": 9,              // of those, orm-access and queries
+  "nodes": 7,                  // artefacts left with no relationship
+  "client_calls": 3            // client calls in test paths, with their decisions
+}
+```
+
+Every other count in the document already excludes what is listed here. The
+rule is a naming convention, so a test named otherwise is still counted; the
+[CLI reference](../development/cli.md#leaving-test-code-out) says exactly what
+is left out.
 
 ## Shape
 
@@ -187,3 +217,11 @@ calibration dataset. Their `totals`, `graph`, `matches` and `orm` sections are
 extended but never reshaped; `benchmarks/run_benchmark.py` reads those field
 names directly, and renaming one would silently invalidate an accepted
 measurement.
+
+`match --exclude-tests` reports what it left out in `totals.excluded_tests`,
+the object shown under [Versioning](#versioning), and declares `1.4`. Without
+the flag `totals` has no such key, and the document is unchanged. Like the
+rest of the `match` body, `totals.excluded_tests` is not covered by the
+envelope schema files, 1.4 included: they describe the envelope, and the
+`match` body sits outside them. This page and the CLI reference are its
+contract.

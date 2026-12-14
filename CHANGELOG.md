@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — `--exclude-tests` leaves test code out of `match`, `blast`, `trace` and `diff`
+
+Test code could not be left out of any answer, so on InvenTree most ORM edges
+and most of `blast Part`'s dependents came from tests (#164). The four
+commands now take `--exclude-tests`, which drops every relationship whose
+source is in a test path under the existing rule `path-test/1`, and every
+artefact left with no relationship by that; `match` also drops the decisions
+for client calls observed in a test path. Only the source decides, so a route
+declared in a test path keeps its production callers. `diff` filters both
+trees alike. Each form says how much was left out: one `Tests excluded` line
+in text and Markdown, `totals.excluded_tests` in `match --json`, and
+`summary.excluded_tests` (and, for `diff`, both trees' counts in the result)
+elsewhere. Only a document produced with the flag carries those fields, and
+only it declares schema 1.4; without the flag every output is unchanged. The
+rule is a naming convention, so a test named otherwise is still counted:
+Django's `tests.py` is one. On InvenTree `d96174c` the flag takes `match` from
+75 to 62 HTTP edges and from 2,129 to 894 ORM edges, and `blast` of
+`part/models.py:Part` from 333 dependents to 93, 61 of them in `tests.py`
+files the rule does not name.
+
 ### Fixed — a URL nothing determines is refused for what it is
 
 A request whose whole URL is a variable or a call Cartograph does not follow,

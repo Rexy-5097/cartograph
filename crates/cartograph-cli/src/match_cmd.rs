@@ -26,14 +26,18 @@ use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, Unsupport
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
-use crate::json::{self, JsonEdge, JsonNode, SCHEMA_VERSION};
+use crate::json::{self, JsonEdge, JsonNode};
 use crate::pipeline::{self, Analysis};
+use cartograph_pipeline::exclude_tests::TestExclusion;
 
 /// Aggregate counts across a run.
 ///
 /// Field names are a contract: `benchmarks/run_benchmark.py` reads them by
 /// name, and the M07 results in `benchmarks/results/` were recorded through
 /// them. Renaming one silently invalidates a measurement.
+///
+/// `excluded_tests` is the one optional field: present only under
+/// `--exclude-tests`, so a document produced without the flag is unchanged.
 #[derive(Debug, Default, Serialize)]
 struct Totals {
     files_failed: usize,
@@ -61,9 +65,21 @@ struct Totals {
     dynamic_resolved: usize,
     /// Dynamic URLs partly determined, with the gaps kept explicit.
     dynamic_partial: usize,
+    /// What `--exclude-tests` left out; every count above already excludes
+    /// it. Absent unless the flag was given (schema 1.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excluded_tests: Option<TestExclusion>,
 }
 
 impl Totals {
+    /// Projects an analysis's counts onto this command's frozen field names.
+    fn of(analysis: &Analysis) -> Self {
+        Self {
+            excluded_tests: analysis.test_exclusion.clone(),
+            ..Self::from_pipeline(&analysis.totals)
+        }
+    }
+
     /// Projects the pipeline's counts onto this command's frozen field names.
     fn from_pipeline(totals: &pipeline::Totals) -> Self {
         Self {
@@ -87,6 +103,7 @@ impl Totals {
             client_call_edges: totals.client_call_edges,
             dynamic_resolved: totals.dynamic_resolved,
             dynamic_partial: totals.dynamic_partial,
+            excluded_tests: None,
         }
     }
 }
@@ -173,8 +190,13 @@ struct JsonReport<'a> {
 /// # Errors
 ///
 /// Whatever the pipeline could not do; see [`pipeline::run`].
-pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
-    let analysis = pipeline::run(path, pipeline::Options { quiet: json })?;
+pub fn run(
+    path: &Path,
+    json: bool,
+    strict: bool,
+    tests: crate::Tests,
+) -> Result<(String, ExitCode), CliError> {
+    let analysis = tests.analyse(path, pipeline::Options { quiet: json })?;
 
     let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if json {
@@ -218,14 +240,14 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
     orm_rows.sort_by(|a, b| a.model.cmp(&b.model));
 
     let report = JsonReport {
-        schema_version: SCHEMA_VERSION,
+        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
         command: "match",
         repository: &analysis.repository,
         elapsed_ms: analysis.elapsed.as_millis(),
         errors: complaint.into_iter().collect(),
         diagnostics: &analysis.diagnostics,
         confidence_calibrated: cartograph_core::confidence::CALIBRATED,
-        totals: Totals::from_pipeline(&analysis.totals),
+        totals: Totals::of(analysis),
         graph: JsonGraph {
             node_count: analysis.graph.node_count(),
             edge_count: analysis.graph.edge_count(),
@@ -289,7 +311,7 @@ fn json_match(result: &MatchResult) -> JsonMatch {
 }
 
 fn render_text(analysis: &Analysis) -> String {
-    let totals = Totals::from_pipeline(&analysis.totals);
+    let totals = Totals::of(analysis);
     let mut out = String::with_capacity(4096);
     render_decisions(&mut out, analysis);
     if !analysis.diagnostics.is_empty() {
@@ -458,6 +480,14 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
             out,
             "                   {} model name(s) claimed by more than one class — no edge",
             totals.orm_ambiguous
+        );
+    }
+    if let Some(exclusion) = &totals.excluded_tests {
+        let _ = writeln!(
+            out,
+            "Tests excluded     {} client call(s) in test paths, with their decisions; also {}",
+            exclusion.client_calls,
+            json::describe_exclusion(exclusion)
         );
     }
     let _ = writeln!(out, "Completed in       {elapsed:.2?}");

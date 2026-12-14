@@ -36,7 +36,12 @@
 //! The `diff` result carries the skipped list for both of its trees. Only a
 //! document that describes a repository carries `repository`; an error
 //! document carries neither list. Additive: every 1.2 field is unchanged, and
-//! a 1.2 consumer can ignore the new ones.
+//! a 1.2 consumer can ignore the new ones. **1.4** — `--exclude-tests` (#164)
+//! adds `summary.excluded_tests`, what the filter left out, and the `diff`
+//! result's `excluded_tests` for both trees. Only a document produced with
+//! the flag carries them, and only such a document declares 1.4: every
+//! document produced without it is byte-for-byte what it was, 1.3 included,
+//! because `match`'s is the frozen input to the M07 benchmark.
 //!
 //! # Compatibility
 //!
@@ -50,13 +55,31 @@ use cartograph_graph::ArchitectureGraph;
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::pipeline::{FileDiagnostic, Languages, Repository, Totals};
+use crate::pipeline::{Analysis, FileDiagnostic, Languages, Repository, Totals};
+use cartograph_pipeline::exclude_tests::TestExclusion;
 
 /// The version of this output contract.
 ///
 /// Bump the minor part for additive changes, the major part for anything a
 /// consumer could be broken by. Documented in `docs/architecture/json-schema.md`.
 pub const SCHEMA_VERSION: &str = "1.3";
+
+/// The version a document produced with `--exclude-tests` declares.
+///
+/// One minor above [`SCHEMA_VERSION`], because such a document carries fields
+/// 1.3 does not define, and a document without them is still exactly 1.3.
+pub const SCHEMA_VERSION_EXCLUDING_TESTS: &str = "1.4";
+
+/// The version a document declares, given whether its analysis left test code
+/// out.
+#[must_use]
+pub const fn schema_version(exclusion: Option<&TestExclusion>) -> &'static str {
+    if exclusion.is_some() {
+        SCHEMA_VERSION_EXCLUDING_TESTS
+    } else {
+        SCHEMA_VERSION
+    }
+}
 
 /// One graph node.
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +208,10 @@ pub struct Summary {
     pub files_failed: usize,
     /// Wall-clock milliseconds for extraction, resolution and construction.
     pub duration_ms: u128,
+    /// What `--exclude-tests` left out; every count above already excludes
+    /// it. Absent unless the flag was given. Added in 1.4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_tests: Option<TestExclusion>,
 }
 
 impl Summary {
@@ -211,8 +238,44 @@ impl Summary {
             diagnostics: totals.diagnostics,
             files_failed: totals.files_failed,
             duration_ms: elapsed.as_millis(),
+            excluded_tests: None,
         }
     }
+
+    /// The counts of one analysis, with what `--exclude-tests` left out of it
+    /// when it was asked for.
+    #[must_use]
+    pub fn of(analysis: &Analysis) -> Self {
+        Self {
+            excluded_tests: analysis.test_exclusion.clone(),
+            ..Self::from_totals(&analysis.totals, analysis.elapsed)
+        }
+    }
+}
+
+/// What `--exclude-tests` left out, as one plain sentence for the text forms.
+///
+/// The rule is named, and called a naming convention, wherever the count
+/// appears: a reader must not take the remainder for production code only.
+#[must_use]
+pub fn describe_exclusion(exclusion: &TestExclusion) -> String {
+    format!(
+        "left out {} relationship{} whose source is in a test path ({} HTTP call, {} ORM, \
+         {} client wrapper) and {} artefact{} left with none; test paths are recognised by \
+         the naming convention {}, so a test named otherwise is still counted",
+        exclusion.edges,
+        plural(exclusion.edges),
+        exclusion.http_call_edges,
+        exclusion.orm_edges,
+        exclusion.client_call_edges,
+        exclusion.nodes,
+        plural(exclusion.nodes),
+        exclusion.rule,
+    )
+}
+
+const fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
 }
 
 /// The top-level `--json` document.

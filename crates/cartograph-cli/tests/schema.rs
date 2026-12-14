@@ -36,12 +36,20 @@ fn fixtures() -> PathBuf {
 }
 
 fn schema() -> Value {
+    schema_version_file("1.3")
+}
+
+/// The published schema for one version. A document is validated against the
+/// file for the version it declares: 1.4 is what `--exclude-tests` produces.
+fn schema_version_file(version: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
-        .join("docs/architecture/cartograph-output-1.3.schema.json");
+        .join(format!(
+            "docs/architecture/cartograph-output-{version}.schema.json"
+        ));
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     serde_json::from_str(&text).expect("the published schema is valid JSON")
@@ -287,6 +295,7 @@ fn unsupported_keywords_are_not_silently_ignored() {
 
     let mut unsupported = Vec::new();
     walk(&schema(), "schema", &mut unsupported);
+    walk(&schema_version_file("1.4"), "schema-1.4", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -562,4 +571,133 @@ fn every_serialised_edge_carries_the_case_for_believing_it() {
             );
         }
     }
+}
+
+// ── 1.4: `--exclude-tests` (#164) ───────────────────────────────────────
+
+fn assert_conforms_to(version: &str, label: &str, document: &Value) {
+    let mut problems = Vec::new();
+    validate(
+        document,
+        &schema_version_file(version),
+        label,
+        &mut problems,
+    );
+    assert!(
+        problems.is_empty(),
+        "{label} does not conform to schema {version}:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// A document produced with the flag declares 1.4 and conforms to it, and to
+/// 1.3 it is a different version: the minor bump is real, not a label.
+#[test]
+fn documents_with_excluded_tests_conform_to_1_4() {
+    for args in [
+        vec![
+            "trace",
+            "http.ts",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            "<fixtures>",
+        ],
+        vec![
+            "blast",
+            "http.ts",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            "<fixtures>",
+        ],
+        vec![
+            "diff",
+            "<fixtures>",
+            "<fixtures>",
+            "--json",
+            "--exclude-tests",
+        ],
+        vec!["match", "--json", "--exclude-tests", "<fixtures>"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.4", "{args:?}");
+        assert_conforms_to("1.4", &format!("{args:?}"), &document);
+
+        let mut problems = Vec::new();
+        validate(&document, &schema(), "as 1.3", &mut problems);
+        assert!(
+            problems.iter().any(|p| p.contains("schema_version")),
+            "{args:?}: a 1.4 document validated as 1.3: {problems:?}"
+        );
+    }
+}
+
+/// A document produced without the flag is a 1.3 document, and is also
+/// exactly what 1.4 allows once its version is read as 1.4: 1.4 only adds.
+#[test]
+fn documents_without_the_flag_still_declare_1_3_and_1_4_only_adds() {
+    for args in [
+        vec!["trace", "http.ts", "--json", "--path", "<fixtures>"],
+        vec!["blast", "http.ts", "--json", "--path", "<fixtures>"],
+        vec!["diff", "<fixtures>", "<fixtures>", "--json"],
+    ] {
+        let mut document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.3", "{args:?}");
+        assert!(document["summary"].get("excluded_tests").is_none());
+        document["schema_version"] = Value::String("1.4".to_owned());
+        assert_conforms_to("1.4", &format!("{args:?} read as 1.4"), &document);
+    }
+}
+
+/// 1.4 is 1.3 with two optional properties and a new version: nothing else
+/// may differ, or "additive" would be a claim rather than a fact.
+#[test]
+fn schema_1_4_is_1_3_plus_the_exclusion_and_nothing_else() {
+    let mut newer = schema_version_file("1.4");
+    let mut older = schema();
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    newer["properties"]["summary"]["properties"]
+        .as_object_mut()
+        .expect("object")
+        .remove("excluded_tests")
+        .expect("1.4 adds summary.excluded_tests");
+    newer["properties"]["result"]["oneOf"][2]["properties"]
+        .as_object_mut()
+        .expect("object")
+        .remove("excluded_tests")
+        .expect("1.4 adds the diff result's excluded_tests");
+    assert_eq!(newer, older);
+}
+
+/// The diff result's exclusion counts and the envelope summary's carry one
+/// shape, so one key means one thing in a document.
+#[test]
+fn the_exclusion_has_one_shape_wherever_it_appears() {
+    let schema = schema_version_file("1.4");
+    let summary = &schema["properties"]["summary"]["properties"]["excluded_tests"];
+    let diff =
+        &schema["properties"]["result"]["oneOf"][2]["properties"]["excluded_tests"]["properties"];
+    for side in ["before", "after"] {
+        assert_eq!(summary["required"], diff[side]["required"], "{side}");
+        assert_eq!(summary["properties"], diff[side]["properties"], "{side}");
+    }
+    assert!(!summary["required"].as_array().expect("required").is_empty());
+    assert!(
+        !schema["properties"]["summary"]["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .any(|r| r == "excluded_tests"),
+        "the exclusion is optional: a document without the flag has none"
+    );
 }

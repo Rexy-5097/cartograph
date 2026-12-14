@@ -30,6 +30,15 @@
 //! and every relationship below it then looks added or removed although no
 //! code changed. The text and Markdown forms warn whenever that happens.
 //!
+//! # Without test code
+//!
+//! `--exclude-tests` applies one filter to **both** trees before they are
+//! compared, so the review compares like with like: a relationship from a test
+//! file is absent on both sides rather than reported as removed because one
+//! side filtered it. Each tree's count of what was left out is reported in
+//! every form, because the two can differ and the difference is not a change
+//! in the code under test.
+//!
 //! # Exit codes
 //!
 //! `0` when the comparison succeeds, whether or not anything differs — an
@@ -45,6 +54,7 @@ use serde::Serialize;
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
 use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ExitCode};
+use cartograph_pipeline::exclude_tests::TestExclusion;
 use cartograph_pipeline::pipeline::{self, Analysis};
 
 use crate::json::{self, Envelope, Summary};
@@ -127,6 +137,20 @@ pub struct DiffJson {
     pub correspondence: &'static str,
     /// The directories each tree's discovery skipped. Added in 1.3.
     pub skipped: SkippedJson,
+    /// What `--exclude-tests` left out of each tree. Absent unless the flag
+    /// was given. Added in 1.4. Named as `summary.excluded_tests` is, and
+    /// holding the same shape, so one key means one thing in the document.
+    #[serde(rename = "excluded_tests", skip_serializing_if = "Option::is_none")]
+    pub excluded_tests: Option<ExcludedJson>,
+}
+
+/// What `--exclude-tests` left out of each tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExcludedJson {
+    /// The earlier tree's.
+    pub before: TestExclusion,
+    /// The later tree's, the same count the envelope's `summary` carries.
+    pub after: TestExclusion,
 }
 
 fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
@@ -181,7 +205,40 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
             before: left.repository.skipped_directories.clone(),
             after: right.repository.skipped_directories.clone(),
         },
+        excluded_tests: excluded(left, right),
     }
+}
+
+/// Both trees' exclusions, when the filter ran. It runs on both or neither,
+/// so one without the other is not a state a diff can be in.
+fn excluded(left: &Analysis, right: &Analysis) -> Option<ExcludedJson> {
+    match (&left.test_exclusion, &right.test_exclusion) {
+        (Some(before), Some(after)) => Some(ExcludedJson {
+            before: before.clone(),
+            after: after.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// The exclusion note for the text and Markdown forms, when the filter ran.
+/// The rule's name is written by `name`, so Markdown can put it in a code
+/// span.
+fn exclusion_note(
+    left: &Analysis,
+    right: &Analysis,
+    name: impl Fn(&str) -> String,
+) -> Option<String> {
+    let both = excluded(left, right)?;
+    Some(format!(
+        "Tests excluded from both trees: {} relationship{} before and {} after whose \
+         source is in a test path were left out, by the naming convention {}, so a \
+         test named otherwise is still compared.",
+        both.before.edges,
+        if both.before.edges == 1 { "" } else { "s" },
+        both.after.edges,
+        name(both.after.rule),
+    ))
 }
 
 /// What each tree's discovery skipped, for the text and Markdown forms: a
@@ -303,12 +360,14 @@ pub fn run(
     after: &Path,
     form: Form,
     strict: bool,
+    tests: crate::Tests,
 ) -> Result<(String, ExitCode), CliError> {
     // Progress chatter belongs on a terminal. Both machine forms are consumed
     // by something that parses or posts them, so the analyser stays quiet.
     let quiet = form != Form::Text;
-    let left = pipeline::run(before, pipeline::Options { quiet })?;
-    let right = pipeline::run(after, pipeline::Options { quiet })?;
+    // One choice, applied to both trees: see the module documentation.
+    let left = tests.analyse(before, pipeline::Options { quiet })?;
+    let right = tests.analyse(after, pipeline::Options { quiet })?;
 
     let result = diff(&left.graph, &right.graph);
 
@@ -336,11 +395,11 @@ fn render_json(
 ) -> Result<String, CliError> {
     let section = payload(left, right, result);
     let envelope = Envelope {
-        schema_version: json::SCHEMA_VERSION,
+        schema_version: json::schema_version(right.test_exclusion.as_ref()),
         command: "diff",
         repository: &right.repository,
         languages: &right.languages,
-        summary: Summary::from_totals(&right.totals, right.elapsed),
+        summary: Summary::of(right),
         nodes: json::nodes(&right.graph),
         edges: json::edges(&right.graph),
         diagnostics: &right.diagnostics,
@@ -374,6 +433,9 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
     }
     if let Some(warning) = warning {
         let _ = writeln!(out, "Warning: {warning}");
+    }
+    if let Some(note) = exclusion_note(left, right, str::to_owned) {
+        let _ = writeln!(out, "{note}");
     }
 
     if result.is_empty() {
@@ -538,6 +600,7 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
     let notes: Vec<String> = notes
         .into_iter()
         .chain(warning.map(|w| format!("**Warning:** {w}")))
+        .chain(exclusion_note(left, right, code))
         .collect();
     if !notes.is_empty() {
         let _ = writeln!(out, "> {}", notes.join("\n>\n> "));
