@@ -102,7 +102,9 @@ class AuditLogEntry(AbstractLogEntry):
 `AuditLogEntry` is a model, and which table it has, cannot be proven, and no
 table is claimed. The class is not left out silently either: it is reported as
 an **unresolved candidate**, apart from the models, with a reason naming every
-base that leaves the tree and the module each is imported from:
+base that leaves the tree and the module each is imported from. A base reached
+through classes in the project names the nearest of them, the one that
+inherits it directly (``inherited through `LogBase` ``):
 
 > base `AbstractLogEntry` (imported from `auditlog.models`) is not in the
 > analysed tree, so whether the class is a model, and its table, are unknown
@@ -124,11 +126,15 @@ Django model says:
 
 | Evidence | Counts | Does not count |
 |---|---|---|
-| a field assigned in its body | `models.CharField(…)` with `models` bound to `django.db.models`; `ForeignKey(…)` imported from `django.db.models`, `django.contrib.postgres.fields`, `django.contrib.contenttypes.fields` or GeoDjango's models | `forms.CharField`, `serializers.CharField`, mongoengine's `StringField` |
+| a field assigned in its body | a `…Field` or `…ForeignKey` class from `django.db.models`, `django.contrib.postgres.fields`, `django.contrib.contenttypes.fields` or GeoDjango's models, however the module is bound: `models.CharField(…)` after `from django.db import models`, `pg.ArrayField(…)` after `from django.contrib.postgres import fields as pg`, `django.db.models.CharField(…)` after `import django.db.models`, `ForeignKey(…)` after `from django.db.models import ForeignKey` | `forms.CharField`, `serializers.CharField`, mongoengine's `StringField`, mptt's `TreeForeignKey` |
 | an option in its own `Meta` | `db_table`, `db_tablespace`, `managed`, `proxy`, `app_label`, `indexes`, `constraints`, `unique_together`, `index_together`, `default_related_name`, `get_latest_by`, `order_with_respect_to`, `base_manager_name`, `default_manager_name` | `model`, `fields`, `ordering`, `abstract` (factory_boy's factories take it too), a bare `Meta` |
+| — | | `abstract = True` on the class itself: an abstract class never has a table, so it is not reported whatever else it declares. Read by value, as above: `abstract = False` or a non-literal leaves it reported |
 | inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)` | |
 
-Use with `.objects` is not evidence: mongoengine documents have it too. A base
+A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
+says nothing a model says and is not reported, while a subclass declaring a
+field is. Use with `.objects` is not evidence: mongoengine documents have it
+too. A base
 inside the project that does not resolve to one class is not named as leaving
 the tree.
 
@@ -280,9 +286,11 @@ Raw SQL mapping is a possible future milestone.
   `models.Model`, `AbstractUser` and `AbstractBaseUser` (for example
   `AbstractBaseSession`) makes nothing a model; the class is reported as an
   unresolved candidate when it declares a model field or a model-only `Meta`
-  option (see above), and is otherwise not reported. An abstract base whose
-  only model evidence is `Meta.abstract = True`, such as InvenTree's
-  `InvenTreeTree(ContentTypeMixin, MPTTModel)`, is therefore not reported.
+  option (see above) and is not abstract, and is otherwise not reported.
+  InvenTree's `InvenTreeTree(ContentTypeMixin, MPTTModel)`, which declares no
+  field and sets `abstract = True`, is therefore not reported. On InvenTree
+  `d96174c` the only class reported is `AuditLogEntry`
+  (`audit/models.py:322`).
 - Relationships between models (`ForeignKey`, `relationship(...)`) are not
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is

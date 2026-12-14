@@ -1304,6 +1304,11 @@ fn unresolved_candidate(
     file: &FileAnalysis,
     class: &Symbol,
 ) -> Option<OrmModel> {
+    // An abstract class never has a table, so listing it says nothing. Its
+    // subclasses are judged on their own evidence.
+    if declares_abstract(file, class) {
+        return None;
+    }
     let outside = outside_bases(python, index, file, class);
     let first = outside.first()?;
     Some(OrmModel {
@@ -1320,13 +1325,31 @@ fn unresolved_candidate(
     })
 }
 
+/// Whether a class's own `Meta` sets `abstract` to a literal `True`.
+///
+/// Read by value, as `meta_flag_refusal` reads it (#161). Anything else — a
+/// literal `False`, a name, a conditional binding — leaves the class reported.
+fn declares_abstract(file: &FileAnalysis, class: &Symbol) -> bool {
+    metas_of(file, class).any(|meta| {
+        file.symbols.iter().any(|s| {
+            s.kind == SymbolKind::Variable
+                && s.name == "abstract"
+                && s.enclosing.as_deref() == Some("Meta")
+                && s.span.start_line >= meta.span.start_line
+                && s.span.end_line <= meta.span.end_line
+                && s.value_bool == Some(true)
+        })
+    })
+}
+
 /// A base class whose import leaves the project.
 struct OutsideBase {
     /// The base as written where it is inherited.
     base: String,
     /// The module its import names.
     module: String,
-    /// The class's own base it is reached through, when not inherited directly.
+    /// The project class that inherits it directly — the nearest one to the
+    /// unread base — when that is not the class itself.
     through: Option<String>,
 }
 
@@ -1388,8 +1411,7 @@ fn outside_bases(
                     if let Some(base_class) = base_file.symbols.iter().find(|s| {
                         s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name
                     }) {
-                        let via = through.clone().unwrap_or_else(|| base.clone());
-                        pending.push_back((base_file, base_class, Some(via)));
+                        pending.push_back((base_file, base_class, Some(name.clone())));
                     }
                 }
             }
@@ -1486,47 +1508,85 @@ fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
         })
 }
 
-/// Whether a call constructs a Django model field: `models.CharField(…)`
-/// with `models` bound to `django.db.models`, or `ForeignKey(…)` imported
-/// from a module of model fields.
+/// Whether a call constructs a Django model field: `models.CharField(…)`,
+/// `pg.ArrayField(…)` or `django.db.models.CharField(…)` whose object is bound
+/// to a module of model fields, or `ForeignKey(…)` imported from one.
 ///
 /// Judged by the import, not the name: `forms.CharField`,
-/// `serializers.CharField` and mongoengine's `StringField` are not columns.
+/// `serializers.CharField`, mongoengine's `StringField` and mptt's
+/// `TreeForeignKey` are not counted.
 fn is_model_field(file: &FileAnalysis, callee: &Callee) -> bool {
     let field_class = |name: &str| name.ends_with("Field") || name.ends_with("ForeignKey");
     match callee {
         Callee::Member { object, property } => {
             field_class(property)
-                && matches!(object.as_slice(), [module] if binds_django_models(file, module))
+                && object_module(file, object).is_some_and(|module| is_field_module(&module))
         }
         Callee::Identifier { name } => file.imports.iter().any(|import| {
-            MODEL_FIELD_MODULES.iter().any(|module| {
-                import
-                    .specifier
-                    .strip_prefix(module)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-            }) && import.named.iter().any(|n| {
-                n.local.as_deref().unwrap_or(n.imported.as_str()) == name
-                    && field_class(&n.imported)
-            })
+            is_field_module(&import.specifier)
+                && import.named.iter().any(|n| {
+                    n.local.as_deref().unwrap_or(n.imported.as_str()) == name
+                        && field_class(&n.imported)
+                })
         }),
     }
 }
 
-/// Whether `local` is bound in `file` to `django.db.models` (or `GeoDjango`'s).
-fn binds_django_models(file: &FileAnalysis, local: &str) -> bool {
-    file.imports
+/// Whether `module` is one of [`MODEL_FIELD_MODULES`] or inside one.
+fn is_field_module(module: &str) -> bool {
+    MODEL_FIELD_MODULES.iter().any(|fields| {
+        module
+            .strip_prefix(fields)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// The module a dotted callee's object names, through the file's imports:
+/// `models` after `from django.db import models` is `django.db.models`, `pg`
+/// after `from django.contrib.postgres import fields as pg` is
+/// `django.contrib.postgres.fields`, and `django.db.models` after
+/// `import django.db.models` is itself.
+///
+/// `None` unless exactly one import binds the object's first name and no
+/// module-level declaration rebinds it.
+fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
+    let (head, rest) = object.split_first()?;
+    if file
+        .symbols
         .iter()
-        .any(|import| match import.specifier.as_str() {
-            "django.db" | "django.contrib.gis.db" => import
-                .named
-                .iter()
-                .any(|n| n.imported == "models" && n.local.as_deref().unwrap_or("models") == local),
-            "django.db.models" | "django.contrib.gis.db.models" => {
-                import.namespace_name.as_deref() == Some(local)
+        .any(|s| s.enclosing.is_none() && s.name == *head)
+    {
+        return None;
+    }
+    let mut bound: Vec<String> = Vec::new();
+    for import in &file.imports {
+        for n in &import.named {
+            if n.local.as_deref().unwrap_or(n.imported.as_str()) == head {
+                bound.push(format!("{}.{}", import.specifier, n.imported));
             }
-            _ => false,
-        })
+        }
+        if import.named.is_empty() {
+            match import.namespace_name.as_deref() {
+                Some(alias) if alias == head => bound.push(import.specifier.clone()),
+                // `import django.db.models` binds `django`.
+                None if import.specifier.split('.').next() == Some(head.as_str()) => {
+                    bound.push(head.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    bound.sort();
+    bound.dedup();
+    let [module] = bound.as_slice() else {
+        return None;
+    };
+    let mut path = module.clone();
+    for part in rest {
+        path.push('.');
+        path.push_str(part);
+    }
+    Some(path)
 }
 
 fn discover_direct_models(file: &FileAnalysis) -> Vec<OrmModel> {

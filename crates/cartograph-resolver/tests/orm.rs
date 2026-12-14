@@ -3332,7 +3332,10 @@ class Named(TaggedItemBase):
 }
 
 #[test]
-fn a_base_left_open_through_a_project_class_is_named_with_the_class_it_comes_through() {
+fn a_base_left_open_through_project_classes_is_named_with_the_nearest_one() {
+    // Child -> Entry -> LogBase -> AbstractLogEntry: depth two from Child.
+    // The class named is the project class that inherits the unread base
+    // itself, wherever the chain starts.
     let a = orm(&[
         (
             "audit/base.py",
@@ -3345,25 +3348,16 @@ fn a_base_left_open_through_a_project_class_is_named_with_the_class_it_comes_thr
     ]);
     // `LogBase` and `Unrelated` say nothing a model says; `Child` inherits
     // `Entry`'s fields, so it is as much a possible model as `Entry` is.
-    let reasons = candidates(&a);
+    let expected = "base `AbstractLogEntry` (imported from `auditlog.models`, inherited through \
+                    `LogBase`) is not in the analysed tree, so whether the class is a model, and \
+                    its table, are unknown";
     assert_eq!(
-        reasons.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-        ["Child", "Entry"]
+        candidates(&a),
+        [
+            ("Child".to_owned(), expected.to_owned()),
+            ("Entry".to_owned(), expected.to_owned())
+        ]
     );
-    for (name, reason) in &reasons {
-        assert!(
-            reason.starts_with(
-                "base `AbstractLogEntry` (imported from `auditlog.models`, inherited through `"
-            ),
-            "{name}: {reason}"
-        );
-    }
-    assert!(
-        reasons[1].1.contains("through `LogBase`"),
-        "{}",
-        reasons[1].1
-    );
-    assert!(reasons[0].1.contains("through `Entry`"), "{}", reasons[0].1);
 }
 
 #[test]
@@ -3455,4 +3449,83 @@ class Local(core.base.Plain):
                 .to_owned()
         )]
     );
+}
+
+#[test]
+fn an_abstract_class_is_not_reported_but_a_concrete_subclass_with_fields_is() {
+    let a = orm(&[(
+        "audit/models.py",
+        "from django.db import models
+from auditlog.models import AbstractLogEntry
+
+
+class TimestampMixin(AbstractLogEntry):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+
+class Named(AbstractLogEntry):
+    class Meta:
+        abstract = True
+        db_table = \"named\"
+
+
+class Both(TimestampMixin):
+    pass
+
+
+class Entry(TimestampMixin):
+    note = models.TextField()
+
+
+class Undecided(AbstractLogEntry):
+    note = models.TextField()
+
+    class Meta:
+        abstract = False
+
+
+class Unknown(AbstractLogEntry):
+    note = models.TextField()
+
+    class Meta:
+        abstract = FLAG
+",
+    )]);
+    // An abstract class never has a table: `TimestampMixin` and `Named` are
+    // not listed, and `Both` has no evidence of its own. `Entry` declares a
+    // field, and only a literal `True` makes a class abstract.
+    assert_eq!(candidate_names(&a), ["Entry", "Undecided", "Unknown"]);
+    let reasons: HashMap<String, String> = candidates(&a).into_iter().collect();
+    assert!(
+        reasons["Entry"].contains("inherited through `TimestampMixin`"),
+        "{}",
+        reasons["Entry"]
+    );
+}
+
+#[test]
+fn a_field_reached_through_a_module_alias_or_a_full_path_counts_and_mptts_does_not() {
+    let a = orm(&[(
+        "shop/models.py",
+        "import django.db.models
+from django.contrib.postgres import fields as pg
+from mptt.models import MPTTModel, TreeForeignKey
+
+
+class Labels(MPTTModel):
+    names = pg.ArrayField(django.db.models.CharField(max_length=10))
+
+
+class Dotted(MPTTModel):
+    note = django.db.models.TextField()
+
+
+class Tree(MPTTModel):
+    parent = TreeForeignKey('self', null=True)
+",
+    )]);
+    assert_eq!(candidate_names(&a), ["Dotted", "Labels"]);
 }

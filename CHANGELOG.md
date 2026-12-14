@@ -21,10 +21,17 @@ says something only a Django model says (a field from `django.db.models`
 assigned in its body, or a model-only `Meta` option such as `db_table`,
 `proxy` or `indexes`), or inherits from such a class in the project; forms,
 serializers, filter sets, factories, enums, exceptions and test cases do not.
+A field counts however its module is bound (`models.CharField`,
+`pg.ArrayField` after `from django.contrib.postgres import fields as pg`,
+`django.db.models.CharField`); mptt's `TreeForeignKey` does not. A class whose
+own `Meta` sets `abstract = True` is not reported, since it never has a table;
+its subclasses are judged on their own evidence. A base reached through
+project classes names the nearest of them.
 A candidate is not counted in `totals.orm_models`, draws no node or edge,
 makes no name ambiguous, and no access resolves to it. On InvenTree `d96174c`
-exactly one class is added, `AuditLogEntry` (`audit/models.py:322`); totals,
-graph and matches are unchanged.
+the complete list of added classes is one, `AuditLogEntry`
+(`src/backend/InvenTree/audit/models.py:322`); totals, graph and matches are
+unchanged.
 
 Public interface: `OrmAnalysis` gains `unresolved_candidates`. The `match`
 JSON gains no field; `SCHEMA_VERSION` is unchanged.
