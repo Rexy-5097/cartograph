@@ -277,7 +277,9 @@ fn not_found(
         let _ = write!(
             hint,
             ". --exclude-tests left out every relationship whose source is in a test path, \
-             and every artefact left with none; run without it to include them"
+             and every artefact left with none, so a test symbol is not in the graph, and \
+             neither is a production symbol reached only from tests; run without it to \
+             include them"
         );
     }
     error.with_hint(hint)

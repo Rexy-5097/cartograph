@@ -220,4 +220,8 @@ measurement.
 
 `match --exclude-tests` reports what it left out in `totals.excluded_tests`,
 the object shown under [Versioning](#versioning), and declares `1.4`. Without
-the flag `totals` has no such key, and the document is unchanged.
+the flag `totals` has no such key, and the document is unchanged. Like the
+rest of the `match` body, `totals.excluded_tests` is not covered by the
+envelope schema files, 1.4 included: they describe the envelope, and the
+`match` body sits outside them. This page and the CLI reference are its
+contract.

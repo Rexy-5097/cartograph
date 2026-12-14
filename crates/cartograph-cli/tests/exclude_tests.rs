@@ -672,3 +672,216 @@ fn commands_without_the_flag_reject_it() {
         assert!(stdout.is_empty(), "{args:?}");
     }
 }
+
+// ── text and Markdown forms (review follow-up) ──────────────────────────
+
+/// Test churn plus one production change: the after tree adds a production
+/// view reading the model, adds a test, and deletes another. With the flag,
+/// the review shows the production change and nothing from either tree's
+/// test paths.
+fn mixed_pair(tag: &str) -> Scratch {
+    let scratch = diff_pair(tag);
+    scratch.write(
+        "after/api/reports.py",
+        b"from api.models import Order\n\n\ndef order_report():\n    return Order.objects.all()\n",
+    );
+    scratch
+}
+
+#[test]
+fn diff_markdown_with_the_flag_notes_the_filter_and_shows_only_production_change() {
+    let scratch = mixed_pair("diff-markdown");
+
+    let (plain, _, code) = diff_args(&scratch, &["--markdown"]);
+    assert_eq!(code, 0);
+    assert!(plain.contains("test_more"), "precondition: {plain}");
+    assert!(plain.contains("client.test.ts"), "precondition: {plain}");
+
+    let (markdown, stderr, code) = diff_args(&scratch, &["--markdown", "--exclude-tests"]);
+    assert_eq!(code, 0, "{stderr}");
+    let note = markdown
+        .lines()
+        .find(|l| l.starts_with("> Tests excluded from both trees:"))
+        .unwrap_or_else(|| panic!("no exclusion note: {markdown}"));
+    assert!(
+        note.contains("4 relationships before and 4 after"),
+        "{note}"
+    );
+    assert!(note.contains("`path-test/1`"), "{note}");
+    assert!(note.contains("naming convention"), "{note}");
+    // The note precedes the counts, because it changes what they mean.
+    let counts = markdown.find("**1 added").expect("counts");
+    assert!(markdown.find(note).expect("note") < counts, "{markdown}");
+    assert!(
+        markdown.contains("### Added relationships (1)"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("order_report"), "{markdown}");
+    assert!(!markdown.contains("Removed relationships"), "{markdown}");
+    // Neither tree's test paths reach the review.
+    for test_path in [
+        "test_more",
+        "test_count",
+        "client.test.ts",
+        "orders.spec.ts",
+    ] {
+        assert!(
+            !markdown.contains(test_path),
+            "{test_path} reached the review: {markdown}"
+        );
+    }
+}
+
+#[test]
+fn diff_text_with_the_flag_notes_the_filter_and_shows_only_production_change() {
+    let scratch = mixed_pair("diff-text");
+    let (text, stderr, code) = diff_args(&scratch, &["--exclude-tests"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        text.lines()
+            .filter(|l| l
+                .starts_with("Tests excluded from both trees: 4 relationships before and 4 after"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("1 added, 0 removed, 0 changed"), "{text}");
+    assert!(text.contains("order_report"), "{text}");
+    for test_path in [
+        "test_more",
+        "test_count",
+        "client.test.ts",
+        "orders.spec.ts",
+    ] {
+        assert!(
+            !text.contains(test_path),
+            "{test_path} reached the diff: {text}"
+        );
+    }
+}
+
+#[test]
+fn trace_and_blast_text_with_the_flag_name_no_test_file() {
+    let scratch = tree("text-forms");
+    let repo = scratch.path("repo");
+
+    let (blast, _, code) = run_in(
+        &[
+            "blast",
+            "api/models.py:Order",
+            "--exclude-tests",
+            "--path",
+            "<repo>",
+        ],
+        &repo,
+    );
+    assert_eq!(code, 0);
+    let (trace, _, code) = run_in(
+        &["trace", "loadOrders", "--exclude-tests", "--path", "<repo>"],
+        &repo,
+    );
+    assert_eq!(code, 0);
+    for (form, text) in [("blast", &blast), ("trace", &trace)] {
+        for test_path in ["test_orders.py", "client.test.ts", "orders.spec.ts"] {
+            assert!(!text.contains(test_path), "{form}: {test_path}: {text}");
+        }
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("Tests excluded: left out 4 relationships"))
+            .unwrap_or_else(|| panic!("{form}: no exclusion line: {text}"));
+        assert!(line.contains("path-test/1"), "{form}: {line}");
+        assert!(
+            line.contains("a test named otherwise is still counted"),
+            "{form}: {line}"
+        );
+    }
+    // `tests.py` is outside the convention, so it still appears.
+    assert!(blast.contains("check_orders"), "{blast}");
+}
+
+/// A production symbol whose only relationships come from tests leaves the
+/// graph with them, and the refusal says so: a route handler that only a test
+/// client calls.
+#[test]
+fn a_production_symbol_reached_only_from_tests_is_not_found_with_a_hint() {
+    let scratch = tree("prod-only-tests");
+    scratch.write(
+        "repo/api/health.py",
+        b"from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/api/health')\ndef health():\n    return 'ok'\n",
+    );
+    scratch.write(
+        "repo/web/health.test.ts",
+        b"export async function checkHealth() {\n  return fetch('/api/health');\n}\n",
+    );
+    let repo = scratch.path("repo");
+    let (_, stderr, code) = run_in(
+        &["blast", "api/health.py:health", "--path", "<repo>"],
+        &repo,
+    );
+    assert_eq!(
+        code, 0,
+        "precondition: the handler is in the full graph: {stderr}"
+    );
+
+    for command in ["blast", "trace"] {
+        let (stdout, stderr, code) = run_in(
+            &[
+                command,
+                "api/health.py:health",
+                "--exclude-tests",
+                "--path",
+                "<repo>",
+            ],
+            &repo,
+        );
+        assert_eq!(code, 5, "{command}: {stderr}");
+        assert!(stdout.is_empty(), "{command}");
+        assert!(
+            stderr.contains("neither is a production symbol reached only from tests"),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_not_found_hint_names_production_symbols_reached_only_from_tests() {
+    let scratch = tree("hint");
+    let repo = scratch.path("repo");
+    for command in ["trace", "blast"] {
+        let (_, stderr, code) = run_in(
+            &[command, "test_count", "--exclude-tests", "--path", "<repo>"],
+            &repo,
+        );
+        assert_eq!(code, 5, "{command}: {stderr}");
+        assert!(
+            stderr.contains("neither is a production symbol reached only from tests"),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+/// Parse failures are counted before the filter runs: an unreadable file in
+/// a test path still makes `--strict` fail.
+#[test]
+fn strict_still_fails_on_an_unreadable_file_in_a_test_path() {
+    let scratch = tree("strict-test-path");
+    scratch.write("repo/web/__tests__/broken.ts", &[0xff, 0xfe, 0x00, 0x41]);
+    let repo = scratch.path("repo");
+    for args in [
+        vec!["match", "<repo>", "--json", "--strict", "--exclude-tests"],
+        vec![
+            "blast",
+            "api/models.py:Order",
+            "--json",
+            "--strict",
+            "--exclude-tests",
+            "--path",
+            "<repo>",
+        ],
+    ] {
+        let (stdout, stderr, code) = run_in(&args, &repo);
+        assert_eq!(code, 7, "{args:?}: {stderr}");
+        let document: Value = serde_json::from_str(&stdout).expect("JSON");
+        assert_eq!(document["errors"][0]["code"], "partial-analysis");
+    }
+}

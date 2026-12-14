@@ -398,12 +398,18 @@ alone do not count.
 Strict mode applies to summary, parse, normalize, match, trace, blast and
 both diff inputs. An otherwise successful partial result is still emitted,
 with a partial-analysis error and exit code 7. It composes with
-`--exclude-tests`, which changes what is reported, never the exit code.
+`--exclude-tests`, which changes what is reported, never the exit code. Parse
+failures are counted before the filter runs, so `--strict --exclude-tests`
+still exits 7 when the file that could not be read is in a test path.
 
 client_test_path and totals.test_path_http_edges come from an older audit
 heuristic, not from `path-test/1`: it also matches `tests.py` and not
 `e2e/` or `testing/`. With `--exclude-tests`, an edge from a path only the
-heuristic names is kept and still counted in test_path_http_edges.
+heuristic names is kept and still counted in test_path_http_edges. Because
+`tests.py` is not a test path under `path-test/1`, Django's `tests.py` files
+stay in: on InvenTree `d96174c`, `blast` of `part/models.py:Part` falls from
+333 dependents to 93 with the flag, and 61 of those 93 are in `tests.py`.
+A broader rule would be a new rule, `path-test/2`, not a change to this one.
 
 ### What strict mode actually keys on
 
