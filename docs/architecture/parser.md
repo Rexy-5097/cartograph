@@ -40,7 +40,13 @@ source text ──► Analyzer ──► FileAnalysis (facts + diagnostics)
 | `Diagnostic` | severity, kind, structural-metadata message, span |
 
 Spans are 1-based lines/columns (end column exclusive), matching the
-`CheckoutButton.tsx:34` rendering the product promises. Paths are validated
+`CheckoutButton.tsx:34` rendering the product promises. An
+`HttpCallObservation` starts at the method name a member call invokes, not at
+its receiver: `api` on one line and `.get(url)` on the next is a request on
+the `.get` line, whether behind `await`, through `client.api.v2`, with type
+arguments or with `?.` (#168). A call to a plain name (`fetch(…)`,
+`axios({…})`) starts at that name, however many lines its arguments take.
+`CallSite` spans still cover the whole call expression. Paths are validated
 with the domain model's rules — absolute paths and `..` are rejected at the
 API boundary, so a machine layout cannot enter persisted results.
 

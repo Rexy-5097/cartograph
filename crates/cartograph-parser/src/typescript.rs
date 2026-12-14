@@ -35,7 +35,7 @@ use crate::model::{
     Import, ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
     TemplatePart, UrlFact, UrlObservation,
 };
-use crate::syntax::{has_keyword_child, span_of};
+use crate::syntax::{has_keyword_child, request_span, span_of};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -627,6 +627,21 @@ fn is_handler_argument(node: &Node<'_>) -> bool {
             | "member_expression"
             | "call_expression"
     )
+}
+
+/// Where a request is: at the method it invokes when its callee is a member
+/// (`.get` in `api\n  .get(url)`, `api?.get(url)`, `api.get<T>(url)`), and
+/// at the call's own start otherwise (#168).
+///
+/// Every location recorded for a request goes through this, the URL-builder
+/// fact's included: the resolver joins that fact to its request by span, so
+/// the two must agree.
+fn request_location(call: Node<'_>) -> crate::model::Span {
+    let method = call
+        .child_by_field_name("function")
+        .filter(|callee| callee.kind() == "member_expression")
+        .and_then(|callee| callee.child_by_field_name("property"));
+    request_span(call, method)
 }
 
 impl Walker<'_> {
@@ -1401,7 +1416,7 @@ impl Walker<'_> {
                 method_hint: method,
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: span_of(call_node),
+                span: request_location(call_node),
             });
             return;
         }
@@ -1497,7 +1512,7 @@ impl Walker<'_> {
             method_hint,
             url,
             enclosing: self.scope.last().cloned(),
-            span: span_of(call_node),
+            span: request_location(call_node),
         });
     }
 
@@ -1582,7 +1597,7 @@ impl Walker<'_> {
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
-            span: span_of(call_node),
+            span: request_location(call_node),
         });
     }
 
@@ -2019,7 +2034,7 @@ impl Walker<'_> {
             return None;
         }
         Some(UrlFact::EnumArgument {
-            span: span_of(call),
+            span: request_location(call),
             helper,
             enumeration: enumeration.clone(),
             key: property,

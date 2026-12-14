@@ -1403,6 +1403,32 @@ fn a_local_import_and_a_comprehension_variable_are_not_bindings() {
     );
     assert_eq!(bindings(&analysis), vec![]);
 }
+/// #168: a request is where its method name is, in Python as in TypeScript.
+/// A parenthesised chain is the one way Python spreads a call's receiver over
+/// several lines; a call whose arguments do so keeps its first line.
+#[test]
+fn a_request_is_located_at_its_method_name() {
+    let analysis = analyze_source(
+        r#"
+response = (
+    requests
+    .get("/orders")
+)
+created = requests.post(
+    "/orders",
+)
+"#,
+    );
+    let positions: Vec<(&str, u32, u32)> = analysis
+        .http_calls
+        .iter()
+        .map(|h| (h.callee.as_str(), h.span.start_line, h.span.start_column))
+        .collect();
+    assert_eq!(
+        positions,
+        [("requests.get", 4, 6), ("requests.post", 6, 20)]
+    );
+}
 
 /// Which recorded calls are marked as reaching a lambda parameter or a
 /// comprehension target (issue #163), by callee text.

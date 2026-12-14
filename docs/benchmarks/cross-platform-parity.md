@@ -123,7 +123,11 @@ python3 benchmarks/compare_edges.py posthog.json \
 
 Exit status 0 means the run agrees with the M08 dataset edge for edge, numbering
 included; 1 means it does not, and the report lists every difference in path
-order with the first one first. Two `match --json` documents can be compared
+order with the first one first. The dataset was labelled with binaries from before #168, which
+reported a chained request (`api` on one line, `.get(…)` on the next) at the
+line where the expression starts; a binary from after it reports the line of the
+call, so such edges appear as removed at one line and added at the next. Build
+the `cartograph-m07` tag, as below, to reproduce the dataset exactly. Two `match --json` documents can be compared
 directly, with each edge's source and target and each client call's match
 outcome included:
 

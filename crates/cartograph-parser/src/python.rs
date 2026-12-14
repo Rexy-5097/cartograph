@@ -39,7 +39,7 @@ use crate::model::{
     RouteObservation, RouterDeclaration, RouterInclusion, SourceLanguage, StringFact, Symbol,
     SymbolKind, TemplatePart, UrlConfInclusion, UrlObservation,
 };
-use crate::syntax::{span_of, text_of};
+use crate::syntax::{request_span, span_of, text_of};
 
 /// Per-file cap on recorded diagnostics; matches the TypeScript extractor.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -1531,7 +1531,14 @@ impl Walker<'_> {
             method_hint: Some(verb),
             url: self.url_observation(first),
             enclosing: self.scope.last().cloned(),
-            span: span_of(call),
+            // At `.get`, not at the start of a parenthesised chain whose
+            // receiver sits on an earlier line (#168), as in TypeScript.
+            span: request_span(
+                call,
+                call.child_by_field_name("function")
+                    .filter(|callee| callee.kind() == "attribute")
+                    .and_then(|callee| callee.child_by_field_name("attribute")),
+            ),
         });
     }
 

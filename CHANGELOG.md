@@ -33,6 +33,96 @@ instead of 323, and 27 of `CustomUnit` instead of 12. The edges count toward
 the graph's `edge_count` but not `client_call_edges`, and a `diff` between
 analyses from before and after this change reports them as added.
 
+### Fixed — a model whose base is a third-party abstract model is reported, not dropped
+
+A class whose base comes from a library outside the analysed tree, such as
+`class AuditLogEntry(AbstractLogEntry)` with the base from django-auditlog,
+was in neither `orm` nor `orm_ambiguous`: nothing said it had been seen
+(#162). Whether it is a model cannot be proven from source the analysis does
+not read, so no table is claimed. It is now reported as an unresolved
+candidate, listed in `match --json`'s `orm` in the shape every unresolved
+model has: no `table`, and a `table_evidence` naming each base outside the
+tree and the module it is imported from. A class qualifies only when it also
+says something only a Django model says (a field from `django.db.models`
+assigned in its body, or a model-only `Meta` option such as `db_table`,
+`proxy` or `indexes`), or inherits from such a class in the project; forms,
+serializers, filter sets, factories, enums, exceptions and test cases do not.
+A field counts however its module is bound (`models.CharField`,
+`pg.ArrayField` after `from django.contrib.postgres import fields as pg`,
+`django.db.models.CharField`); mptt's `TreeForeignKey` does not. A class whose
+own `Meta` sets `abstract = True` is not reported, since it never has a table;
+its subclasses are judged on their own evidence. A base reached through
+project classes names the nearest of them.
+A candidate is not counted in `totals.orm_models`, draws no node or edge,
+makes no name ambiguous, and no access resolves to it. On InvenTree `d96174c`
+the complete list of added classes is one, `AuditLogEntry`
+(`src/backend/InvenTree/audit/models.py:322`); totals, graph and matches are
+unchanged.
+
+Public interface: `OrmAnalysis` gains `unresolved_candidates`. The `match`
+JSON gains no field; `SCHEMA_VERSION` is unchanged.
+
+### Fixed — a chained request is reported at the line of the call
+
+A request written as a formatted chain, `api` on one line and
+`.post(url, …)` on the next, was reported at the line where the expression
+starts rather than the line of the call (#168). A member call's location now
+starts at the method name it invokes, whether the receiver is behind `await`,
+several properties deep (`client.api.v2`), written with type arguments or with
+`?.`; a call to a plain name (`fetch(…)`, `axios({…})`) stays at that name.
+Python follows the same rule. This moves `client_line` in `match --json` and
+the HTTP edge's `line` everywhere it is shown; which calls are observed and how
+they match is unchanged, and `diff` does not count a line move as a change. On
+InvenTree (`d96174c`) 133 of 331 request observations, and 46 of its 75 HTTP
+edges, moved down one line to their call; every match status, edge and
+endpoint is otherwise identical. Comparing a new run with the M08 dataset
+(`benchmarks/compare_edges.py --m08`) therefore lists a chained request's edge
+as moved; the dataset and its calibrated numbers are unchanged, and CI only
+checks the committed files against each other.
+
+### Added — `--exclude-tests` leaves test code out of `match`, `blast`, `trace` and `diff`
+
+Test code could not be left out of any answer, so on InvenTree most ORM edges
+and most of `blast Part`'s dependents came from tests (#164). The four
+commands now take `--exclude-tests`, which drops every relationship whose
+source is in a test path under the existing rule `path-test/1`, and every
+artefact left with no relationship by that; `match` also drops the decisions
+for client calls observed in a test path. Only the source decides, so a route
+declared in a test path keeps its production callers. `diff` filters both
+trees alike. Each form says how much was left out: one `Tests excluded` line
+in text and Markdown, `totals.excluded_tests` in `match --json`, and
+`summary.excluded_tests` (and, for `diff`, both trees' counts in the result)
+elsewhere. Only a document produced with the flag carries those fields, and
+only it declares schema 1.4; without the flag every output is unchanged. The
+rule is a naming convention, so a test named otherwise is still counted:
+Django's `tests.py` is one. On InvenTree `d96174c` the flag takes `match` from
+75 to 62 HTTP edges and from 2,129 to 894 ORM edges, and `blast` of
+`part/models.py:Part` from 333 dependents to 93, 61 of them in `tests.py`
+files the rule does not name.
+
+### Fixed — a URL nothing determines is refused for what it is
+
+A request whose whole URL is a variable or a call Cartograph does not follow,
+such as `api.get(apiUrl(endpoint))` with `endpoint` a parameter, was refused by
+`match` as `ClientPrefixUnresolved` with route `GET /{*}`, as if only its prefix
+were unknown, while `normalize` called the same call a dynamic path (#165). Such
+a URL is now kept as the expression it is, so `match` refuses it as
+`ClientPathNotCanonical`, the reason `normalize`'s `dynamic-path-not-interpreted`
+maps to, and its text output names the expression. A template, or a `+` chain
+whose leading identifier or property is unknown, followed by known text
+(`` `${BASE}/orders` ``, `BASE + "/orders"`), is still `ClientPrefixUnresolved`.
+The difference between a bare `url` and a template written as `` `${url}` `` is
+deliberate: the bare variable is `ClientPathNotCanonical`, while the template
+is still `ClientPrefixUnresolved`, which `normalize` notes as
+`template-prefix-unknown`, so the two commands agree on both. No decision
+changes: on InvenTree all 331 decisions keep their status, and the 161 calls
+affected (18 helper calls and 39 URL variables in the frontend) change only
+their reason and their route's path, now `/` (was `/{*}`) like every other path
+that is not canonical. Comparing a `match --json` from before this change with
+one from after it using `benchmarks/compare_edges.py` therefore lists these
+calls as changed, because their `client_route` reads `/` instead of `/{*}`. No
+JSON field or enum value is added.
+
 ### Fixed — a model name rebound in a function no longer means the imported model
 
 In a Django migration test, `Part = self.old_state.apps.get_model("part",

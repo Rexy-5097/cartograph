@@ -88,6 +88,56 @@ the first `db_table` in a file to every model in it. That was a real defect,
 found by inspecting output: a model with a dynamic `db_table` inherited an
 unrelated model's table.
 
+## A base outside the analysed tree (#162)
+
+```python
+from django.db import models
+from auditlog.models import AbstractLogEntry
+
+class AuditLogEntry(AbstractLogEntry):
+    note = models.TextField()
+```
+
+`AbstractLogEntry` comes from a library the analysis does not read, so whether
+`AuditLogEntry` is a model, and which table it has, cannot be proven, and no
+table is claimed. The class is not left out silently either: it is reported as
+an **unresolved candidate**, apart from the models, with a reason naming every
+base that leaves the tree and the module each is imported from. A base reached
+through classes in the project names the nearest of them, the one that
+inherits it directly (``inherited through `LogBase` ``):
+
+> base `AbstractLogEntry` (imported from `auditlog.models`) is not in the
+> analysed tree, so whether the class is a model, and its table, are unknown
+
+`match --json` lists it in `orm` in the shape every model with an unresolved
+table already has: no `table`, that reason in `table_evidence`
+(`table not resolved: …`), and no `accessed_by`. It is not counted in
+`totals.orm_models`. A candidate draws no node and no edge, never makes a model
+name ambiguous, and no access resolves to it: `AuditLogEntry.objects.all()` is
+not an ORM access, because no model, and no table, is known. There is no list
+of unresolved accesses to put it in, so it is left out.
+
+Subclassing an imported name is what forms, serializers, filter sets,
+factories, enums, exceptions and test cases all do, so that alone makes
+nothing a candidate. A class qualifies only when it is not a recognised model,
+some class it inherits from (directly, or through classes in the project) is
+imported from a module outside the project, and it says something only a
+Django model says:
+
+| Evidence | Counts | Does not count |
+|---|---|---|
+| a field assigned in its body | a `…Field` or `…ForeignKey` class from `django.db.models`, `django.contrib.postgres.fields`, `django.contrib.contenttypes.fields` or GeoDjango's models, however the module is bound: `models.CharField(…)` after `from django.db import models`, `pg.ArrayField(…)` after `from django.contrib.postgres import fields as pg`, `django.db.models.CharField(…)` after `import django.db.models`, `ForeignKey(…)` after `from django.db.models import ForeignKey` | `forms.CharField`, `serializers.CharField`, mongoengine's `StringField`, mptt's `TreeForeignKey` |
+| an option in its own `Meta` | `db_table`, `db_tablespace`, `managed`, `proxy`, `app_label`, `indexes`, `constraints`, `unique_together`, `index_together`, `default_related_name`, `get_latest_by`, `order_with_respect_to`, `base_manager_name`, `default_manager_name` | `model`, `fields`, `ordering`, `abstract` (factory_boy's factories take it too), a bare `Meta` |
+| — | | `abstract = True` on the class itself: an abstract class never has a table, so it is not reported whatever else it declares. Read by value, as above: `abstract = False` or a non-literal leaves it reported |
+| inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)` | |
+
+A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
+says nothing a model says and is not reported, while a subclass declaring a
+field is. Use with `.objects` is not evidence: mongoengine documents have it
+too. A base
+inside the project that does not resolve to one class is not named as leaving
+the tree.
+
 ## Handler → model access
 
 A deliberate supported subset, not every ORM API.
@@ -238,7 +288,13 @@ Raw SQL mapping is a possible future milestone.
 - A model is found through its bases only when each base resolves through
   imports to a class in this project. A base from a library other than
   `models.Model`, `AbstractUser` and `AbstractBaseUser` (for example
-  `AbstractBaseSession`) makes nothing a model.
+  `AbstractBaseSession`) makes nothing a model; the class is reported as an
+  unresolved candidate when it declares a model field or a model-only `Meta`
+  option (see above) and is not abstract, and is otherwise not reported.
+  InvenTree's `InvenTreeTree(ContentTypeMixin, MPTTModel)`, which declares no
+  field and sets `abstract = True`, is therefore not reported. On InvenTree
+  `d96174c` the only class reported is `AuditLogEntry`
+  (`audit/models.py:322`).
 - Relationships between models (`ForeignKey`, `relationship(...)`) are not
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is

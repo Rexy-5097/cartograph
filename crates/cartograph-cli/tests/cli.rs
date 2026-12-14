@@ -1772,3 +1772,250 @@ fn match_resolves_a_url_helper_detail_call_as_strong() {
         "{stdout}"
     );
 }
+/// #165's project: an enum-argument helper call that resolves, beside a
+/// helper call with a parameter, one with a property, and a URL variable.
+const UNFOLLOWED_HELPER_PROJECT: [(&str, &str); 4] = [
+    (
+        "api.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/api/part/\")\ndef part_list():\n    return []\n",
+    ),
+    (
+        "web/enums.ts",
+        "export enum ApiEndpoints { part_list = 'part/' }\n",
+    ),
+    (
+        "web/api.ts",
+        "export function apiPrefix(): string {\n  return '/api/';\n}\n\n\
+             export function apiUrl(endpoint: string): string {\n  \
+             let _url = endpoint;\n  if (!_url.startsWith('/')) {\n    _url = apiPrefix() + _url;\n  }\n  \
+             return _url;\n}\n",
+    ),
+    (
+        "web/part.ts",
+        "import { ApiEndpoints } from './enums';\nimport { apiUrl } from './api';\n\
+             export const list = () => api.get(apiUrl(ApiEndpoints.part_list));\n\
+             export const tree = (endpoint: string) => api.get(apiUrl(endpoint), {});\n\
+             export const save = (modelInfo: any, orderId: number) =>\n  \
+             api.patch(apiUrl(modelInfo.api_endpoint, orderId), {});\n\
+             export const fetchUrl = (url: string) => api.get(url);\n",
+    ),
+];
+
+/// #165: a URL that a helper call or an undetermined variable supplies is
+/// refused, and `match` and `normalize` give the same reason for it. The
+/// enum-argument call beside them still resolves.
+#[test]
+fn match_and_normalize_agree_on_a_url_from_an_unfollowed_helper_call() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-unfollowed-helper-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in UNFOLLOWED_HELPER_PROJECT {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = cartograph()
+            .args(args)
+            .arg(&tree.0)
+            .output()
+            .expect("binary runs");
+        serde_json::from_slice(&output.stdout).expect("stdout is pure JSON")
+    };
+    let matched = run(&["match", "--json"]);
+    let normalized = run(&["normalize", "--json"]);
+
+    let reason_at = |line: u64| -> (String, Option<String>) {
+        let m = matched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["client_file"] == "web/part.ts" && m["client_line"] == line)
+            .unwrap_or_else(|| panic!("no decision at line {line}: {matched}"));
+        (
+            m["status"].as_str().unwrap().to_owned(),
+            m["unsupported_reason"].as_str().map(ToOwned::to_owned),
+        )
+    };
+    let notes_at = |line: u64| -> Vec<String> {
+        normalized["canonical_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["provenance"]["file"] == "web/part.ts"
+                    && r["provenance"]["span"]["start_line"] == line
+            })
+            .unwrap_or_else(|| panic!("no observation at line {line}: {normalized}"))["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        reason_at(3),
+        ("exact".to_owned(), None),
+        "the enum call resolves"
+    );
+    for line in [4, 6, 7] {
+        assert_eq!(
+            reason_at(line),
+            (
+                "unsupported".to_owned(),
+                Some("ClientPathNotCanonical".to_owned())
+            ),
+            "line {line}: the whole URL is undetermined, not its prefix"
+        );
+        assert_eq!(
+            notes_at(line),
+            vec!["dynamic-path-not-interpreted"],
+            "line {line}"
+        );
+    }
+
+    // The text output names the expression that was not interpreted.
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("UNSUPPORTED — ClientPathNotCanonical")
+            && stdout
+                .contains("url `apiUrl(endpoint)` is an expression Cartograph does not interpret")
+            && stdout.contains("url `url` is an expression Cartograph does not interpret"),
+        "{stdout}"
+    );
+}
+
+/// #168: a request written as a formatted chain is reported at the line of
+/// the call, in `match --json` and on the graph edge alike. Before the fix
+/// both said line 3, where `axios` is.
+#[test]
+fn match_reports_a_chained_request_at_the_line_of_the_call() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-chained-line-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "api.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/icons/\")\ndef icons():\n    return []\n",
+        ),
+        (
+            "web/app.ts",
+            "import axios from \"axios\";\nexport function load() {\n  return axios\n    \
+             .get(\"/icons/\")\n    .then((r) => r.data);\n}\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let matches = value["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 1, "{value}");
+    assert_eq!(matches[0]["client_file"], "web/app.ts");
+    assert_eq!(matches[0]["client_line"], 4, "{value}");
+    assert_eq!(matches[0]["status"], "exact", "{value}");
+    let edges: Vec<_> = value["graph"]["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .filter(|e| e["kind"] == "http-call")
+        .collect();
+    assert_eq!(edges.len(), 1, "{value}");
+    assert_eq!(edges[0]["file"], "web/app.ts");
+    assert_eq!(edges[0]["line"], 4, "{value}");
+}
+
+/// Issue #162: a class whose base is a third-party abstract model is listed in
+/// `orm` as an unresolved model naming the base, in the shape every
+/// unresolved model has, rather than left out. It is not counted as a model,
+/// and its access draws no edge.
+#[test]
+fn a_model_whose_base_is_outside_the_tree_is_listed_unresolved_in_match_json() {
+    let tree = Fixture::new(
+        "outside-base",
+        &[
+            (
+                "audit/models.py",
+                "from django.db import models\nfrom auditlog.models import AbstractLogEntry\n\n\nclass AuditLogEntry(AbstractLogEntry):\n    note = models.TextField()\n",
+            ),
+            (
+                "audit/views.py",
+                "from audit.models import AuditLogEntry\n\n\ndef list_entries(request):\n    return AuditLogEntry.objects.all()\n",
+            ),
+        ],
+    );
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["orm"],
+        serde_json::json!([{
+            "model": "AuditLogEntry",
+            "table_evidence": "table not resolved: base `AbstractLogEntry` (imported from \
+                `auditlog.models`) is not in the analysed tree, so whether the class is a model, \
+                and its table, are unknown",
+            "flavor": "Django",
+            "base": "AbstractLogEntry",
+            "file": "audit/models.py",
+            "line": 5,
+            "accessed_by": [],
+        }]),
+        "{value:#}"
+    );
+    assert_eq!(value["orm_ambiguous"], serde_json::json!([]));
+    assert_eq!(value["totals"]["orm_models"], 0);
+    assert_eq!(value["totals"]["orm_edges"], 0);
+    let orm_edges = value["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "orm-access" || e["kind"] == "queries")
+        .count();
+    assert_eq!(orm_edges, 0);
+
+    let text = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("1 possible model(s) whose base is outside the analysed tree"),
+        "{text}"
+    );
+}
