@@ -138,6 +138,7 @@ impl TypeScriptExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
+            declared_names: declared_names(root, source),
             axios_bases: std::collections::HashMap::new(),
             local_fetch: declares(root, "fetch", source) || {
                 let mut cursor = root.walk();
@@ -201,6 +202,9 @@ struct Walker<'a> {
     /// `export { a, b as c }` / `export default ident` clauses, applied to
     /// module-scope symbols after the walk.
     deferred_exports: Vec<(String, ExportStatus)>,
+    /// How many declarations in the file bear each name; see
+    /// [`declared_names`].
+    declared_names: std::collections::HashMap<String, usize>,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -315,6 +319,162 @@ fn is_function_like(kind: &str) -> bool {
             | "generator_function_declaration"
             | "method_definition"
     )
+}
+
+/// The function a value is, looking through parentheses and type assertions:
+/// `(() => …) as Handler` is still that function. A function passed to a
+/// wrapper call (`debounce(() => …)`) is not: what the wrapper returns is not
+/// known here.
+fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        match value.kind() {
+            "arrow_function" | "function_expression" | "function" | "generator_function" => {
+                return Some(value);
+            }
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "type_assertion" => {
+                let mut cursor = value.walk();
+                let inner = value.named_children(&mut cursor).next()?;
+                value = inner;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The name and function of an object-literal property whose value is a
+/// function, as [`Walker::function_binding`] reads a declarator.
+///
+/// The key must state an identifier: a bare one, or a quoted one, which is the
+/// same property (`{ "load": f }` is `{ load: f }`). A computed key's value is
+/// not known here, and naming it would be a guess. A numeric key, or a string
+/// such as `'/api/items'`, is no name the function is called by with `.`;
+/// every function node is named by an identifier, and one called `/api/items`
+/// would read as a route. Those keep the scope they had: none.
+fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'t>)> {
+    let key = pair.child_by_field_name("key")?;
+    let name = match key.kind() {
+        "property_identifier" => key.utf8_text(source.as_bytes()).ok()?.to_owned(),
+        "string" => string_content(key, source),
+        _ => return None,
+    };
+    if !is_identifier_name(&name) {
+        return None;
+    }
+    let function = function_value(pair.child_by_field_name("value")?)?;
+    Some((name, function))
+}
+
+/// How many declarations anywhere in the file bear each name.
+///
+/// Counted: functions, classes, methods (of a class or an object), class
+/// fields, interfaces, type aliases, enums, every identifier a variable
+/// declaration or an import binds, an anonymous default export (`default`),
+/// and each object-literal property [`property_function`] would name.
+/// Locals count too. A property function is named only when its key is
+/// counted once, so counting more than the graph would merge only ever keeps
+/// a request on its file; counting less could credit it to a function that
+/// does not make it (#166 review).
+fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<String, usize> {
+    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let text = |node: Node<'_>| {
+        node.utf8_text(source.as_bytes())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut found: Vec<String> = Vec::new();
+        match node.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "method_definition"
+            | "public_field_definition"
+            | "field_definition"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration" => {
+                let declared = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("property"));
+                if let Some(name) = declared {
+                    let name = match name.kind() {
+                        "string" => string_content(name, source),
+                        _ => text(name),
+                    };
+                    found.push(name);
+                }
+            }
+            "export_statement" if has_keyword_child(node, "default") => {
+                found.push("default".to_owned());
+            }
+            "pair" => {
+                if let Some((name, _)) = property_function(node, source) {
+                    found.push(name);
+                }
+            }
+            // Every identifier in the binding pattern, and in the import's
+            // clause. A default value in a pattern is a use, not a binding;
+            // counting it only refuses more.
+            "variable_declarator" => {
+                if let Some(pattern) = node.child_by_field_name("name") {
+                    collect_identifiers(pattern, source, &mut found);
+                }
+            }
+            "import_statement" => {
+                let mut cursor = node.walk();
+                for clause in node
+                    .named_children(&mut cursor)
+                    .filter(|c| c.kind() == "import_clause")
+                {
+                    collect_identifiers(clause, source, &mut found);
+                }
+            }
+            _ => {}
+        }
+        for name in found.into_iter().filter(|n| !n.is_empty()) {
+            *names.entry(name).or_default() += 1;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    names
+}
+
+/// Every identifier under `node`, as text.
+fn collect_identifiers(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if matches!(
+            current.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
+            out.push(
+                current
+                    .utf8_text(source.as_bytes())
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
+        let mut cursor = current.walk();
+        stack.extend(current.named_children(&mut cursor));
+    }
+}
+
+/// Whether `name` is an identifier: what a property is called by with `.`.
+fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 /// Whether the pattern or declaration `node` binds `name`.
@@ -511,7 +671,47 @@ impl Walker<'_> {
                 self.extract_export(node, next);
                 return;
             }
-            "pair" => self.extract_module_aliases(node),
+            "pair" => {
+                self.extract_module_aliases(node);
+                // `{ fetchIcons: async () => … }` is the method shorthand
+                // `{ fetchIcons() { … } }` written another way, and is named
+                // the same way: by its key, as a method (#166). Zustand stores
+                // are written like this, and their requests were attributed to
+                // the file.
+                //
+                // Only where no named scope is open, the rule T-004 applies to
+                // a `const` bound to a function: inside a named function the
+                // request already has a caller, and the property does not
+                // replace it. Inside an anonymous callback it does, unlike the
+                // local `submit` of R-07: a property is a member, reached
+                // through its object from anywhere the object goes.
+                //
+                // And only when nothing else in the file bears the key's name.
+                // A function node is identified by kind, name and file
+                // (ADR-0011): a property `save` beside a module function
+                // `save` would credit the property's request to a function
+                // that does not make it, and two objects' `fetchIcons` would
+                // merge into one node that cannot say which made a request.
+                // The file is the less specific answer, but not a wrong one.
+                if self.scope.is_empty() {
+                    if let Some((name, function)) = property_function(node, self.source)
+                        .filter(|(name, _)| self.declared_names.get(name) == Some(&1))
+                    {
+                        let is_async = has_keyword_child(function, "async");
+                        self.push_symbol(
+                            SymbolKind::Method,
+                            &name,
+                            is_async,
+                            ExportContext::None,
+                            node,
+                        );
+                        self.scope.push(name);
+                        next.push(Step::Children(node));
+                        next.push(Step::LeaveScope);
+                        return;
+                    }
+                }
+            }
             "function_declaration" | "generator_function_declaration" => {
                 self.extract_function(node, SymbolKind::Function, export, next);
                 return;
@@ -1011,25 +1211,9 @@ impl Walker<'_> {
         ) {
             return None;
         }
-        let mut value = node.child_by_field_name("value")?;
-        loop {
-            match value.kind() {
-                "arrow_function" | "function_expression" | "function" | "generator_function" => {
-                    let name = self.text(name);
-                    return (!name.is_empty()).then_some(name);
-                }
-                "parenthesized_expression"
-                | "as_expression"
-                | "satisfies_expression"
-                | "non_null_expression"
-                | "type_assertion" => {
-                    let mut cursor = value.walk();
-                    let inner = value.named_children(&mut cursor).next()?;
-                    value = inner;
-                }
-                _ => return None,
-            }
-        }
+        function_value(node.child_by_field_name("value")?)?;
+        let name = self.text(name);
+        (!name.is_empty()).then_some(name)
     }
 
     fn extract_named_only(&mut self, node: Node<'_>, kind: SymbolKind, export: ExportContext) {
