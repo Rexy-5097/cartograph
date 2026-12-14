@@ -21,7 +21,7 @@ original audit. Findings 6 and 12 describe the same missing comparison.
 | High | 1. Axios | The base /v2 with /orders went from one wrong handler to one correct /v2/orders handler. Local module-level const instances are supported. Dynamic bases, shadowed instances and uncertain overrides are refused. Cross-module instances, interceptors and later defaults mutations remain outside this proof. |
 | High | 3. Python helper | A handler returning helper() used to stop at the handler. The trace now reaches the orders table through the helper. This covers direct returns through unique synchronous helpers in one module, up to four hops. Aliases and indirect dispatch remain outside scope. |
 | High | 8. FastAPI | Follow literal application mounts and dotted router imports. A settings default produces a refused candidate, never a confirmed edge. |
-| High | 7. InvenTree | Follow imported string enums through a narrow conditional URL prefix helper. The helper must take a single supplied argument. Additional arguments, unresolved imports and substitutions remain unsupported. |
+| High | 7. InvenTree | Follow imported string enums through a narrow conditional URL prefix helper. A second argument resolves to the detail path through the helper's detail branch, taken as supplied (#125). A third argument, unresolved imports and other substitutions remain unsupported. |
 | Research | 9. Calibration | Match JSON explicitly sets confidence_calibrated to false. Priors and acceptance thresholds are unchanged. Independent labels for the currently unverifiable cases are still needed. See the [measurement policy](../benchmarks/m08-confidence-policy.md). |
 
 ## Real repositories

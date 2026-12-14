@@ -175,8 +175,15 @@ pub enum UrlFact {
         name: String,
         /// Function called for the prefix.
         prefix_function: String,
+        /// Whether the second parameter has the detail branch: when it is
+        /// truthy, an `:id` segment of the path is replaced by it, and
+        /// otherwise it is appended as a final segment (`{pk}/`). Without
+        /// this branch, a call that supplies a second argument is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        detail: bool,
     },
-    /// A request whose URL is a helper applied to a single enum member.
+    /// A request whose URL is a helper applied to an enum member, and at
+    /// most a second argument.
     EnumArgument {
         /// Location of the HTTP call.
         span: Span,
@@ -186,6 +193,12 @@ pub enum UrlFact {
         enumeration: String,
         /// Enum member name.
         key: String,
+        /// The second argument's source text, when one is supplied. A literal
+        /// that is falsy in JavaScript (`undefined`, `null`, `false`, `0`, an
+        /// empty string) is recorded as no argument, since a helper branch
+        /// that tests it is not taken.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second: Option<String>,
     },
 }
 

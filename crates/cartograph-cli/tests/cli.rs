@@ -1708,3 +1708,64 @@ fn trace_reaches_the_table_through_a_view_class_queryset() {
         "{stdout}"
     );
 }
+
+/// #125: a URL helper given a primary key reaches the detail route, as a
+/// strong match (the key is an unknown position), never an exact one.
+#[test]
+fn match_resolves_a_url_helper_detail_call_as_strong() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-helper-detail-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "api.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/api/part/\")\ndef part_list():\n    return []\n\n\
+             @app.patch(\"/api/part/{pk}/\")\ndef part_detail(pk: int):\n    return {}\n",
+        ),
+        (
+            "web/enums.ts",
+            "export enum ApiEndpoints { part_list = 'part/' }\n",
+        ),
+        (
+            "web/api.ts",
+            "export function apiPrefix(): string {\n  return '/api/';\n}\n\n\
+             export function apiUrl(endpoint: string, pk?: any): string {\n  \
+             let _url = endpoint;\n  if (!_url.startsWith('/')) {\n    _url = apiPrefix() + _url;\n  }\n  \
+             if (_url && pk) {\n    if (_url.indexOf(':id') >= 0) {\n      \
+             _url = _url.replace(':id', `${pk}`);\n    } else {\n      _url += `${pk}/`;\n    }\n  }\n  \
+             return _url;\n}\n",
+        ),
+        (
+            "web/part.ts",
+            "import { ApiEndpoints } from './enums';\nimport { apiUrl } from './api';\n\
+             export const rename = (pk: number) => api.patch(apiUrl(ApiEndpoints.part_list, pk), {});\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(
+        stdout.contains("PATCH /api/part/{*}/")
+            && stdout.contains("MATCH (strong)")
+            && stdout.contains("part_detail")
+            && !stdout.contains("MATCH (exact)"),
+        "{stdout}"
+    );
+}
