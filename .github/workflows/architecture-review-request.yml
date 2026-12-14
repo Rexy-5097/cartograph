@@ -1,0 +1,27 @@
+# Asks for Cartograph's architecture review of a pull request.
+#
+# This workflow does nothing itself. Its run is the signal that
+# `architecture-review.yml` waits for (`workflow_run`), and that workflow takes
+# only the run's metadata from it: which commit, from which repository and
+# branch. GitHub supplies those values; this run cannot change them. Nothing
+# this workflow produces is read.
+#
+# It runs on `pull_request`, so on a fork's pull request it runs the fork's copy
+# of this file with a read-only token and no secrets. That is why it is a
+# separate workflow: a fork may edit or delete it, and the worst it can do is
+# not ask for a review (#160).
+name: architecture review request
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  request:
+    name: request the architecture review
+    runs-on: ubuntu-latest
+    steps:
+      - name: Signal the review workflow
+        run: echo "architecture review requested"
