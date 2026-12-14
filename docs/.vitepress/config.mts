@@ -155,7 +155,9 @@ export default defineConfig({
     ['script', {}, loadingScreen],
   ],
   transformHead({ pageData, assets, title, description }) {
-    // The site is published at the domain root, even when previewed under a subpath.
+    // Preload the Latin subsets of the two faces every page opens with, as the
+    // default theme does for its own Inter; the file names are content-hashed,
+    // so they are read from the build rather than written here.
     const page = pageData.relativePath
     const tags: HeadConfig[] = assets
       .filter((file) => /geist(-mono)?-latin-wght-normal\.[\w-]+\.woff2$/.test(file))
@@ -163,6 +165,8 @@ export default defineConfig({
 
     if (page === '404.md') return tags
 
+    // Canonical and Open Graph URLs name the published site, at the domain
+    // root, even when the build is previewed under a subpath.
     const route = page.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '.html')
     const url = new URL(route, SITE_ORIGIN).href
     tags.push(
