@@ -187,6 +187,7 @@ fn failed_analysis(
         router_inclusions: Vec::new(),
         url_inclusions: Vec::new(),
         url_facts: Vec::new(),
+        name_bindings: Vec::new(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,
