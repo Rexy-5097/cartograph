@@ -92,7 +92,9 @@ attributing it to one would be a guess.
 
 **Shadowing disqualifies.** If any variable in the file binds the model's name,
 accesses in that file are dropped: the analysis cannot tell which binding a
-call site sees.
+call site sees. A class or function of that name declared inside a function
+shadows the model in that function and in the functions nested in it, as
+Python's scoping does; accesses elsewhere in the file are unaffected.
 
 **Ambiguous names resolve to nothing.** Two classes claiming one name are
 removed from the model set entirely and listed in `ambiguous` — 25 such names
@@ -147,3 +149,7 @@ Raw SQL mapping is a possible future milestone.
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is
   conservative — it can drop a valid access.
+- Inside a function, only a `class` or `def` of the model's name is seen as
+  shadowing it. The parser records neither assignments nor parameters there,
+  so `def f(Element): Element()` or `Element = Mock()` in a function is still
+  attributed to the model.

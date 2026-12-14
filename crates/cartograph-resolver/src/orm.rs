@@ -1376,15 +1376,49 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
     }
 }
 
-/// Is a model name rebound as a local before this position?
+/// Is a model name rebound where this access can see it?
 ///
-/// Conservative: any module-scope or class-scope variable sharing the model's
-/// name disqualifies accesses in the file, because the analysis cannot tell
-/// which binding a call site sees.
-fn shadows_model(file: &FileAnalysis, model: &str, _at: Span) -> bool {
+/// Two ways:
+///
+/// - Conservative: any module-scope or class-scope variable sharing the
+///   model's name disqualifies accesses in the file, because the analysis
+///   cannot tell which binding a call site sees.
+/// - Exact: a class or function of that name declared directly in a function
+///   containing the access. Python makes a name bound anywhere in a function
+///   local to all of it and to the functions nested in it, so the access
+///   reaches that declaration, never the model. Module-scope resolution cannot
+///   see it, and attributed `def test(): class Element: ...; Element()` to
+///   `PostHog`'s `Element` model (M08's one false positive, FW-12).
+fn shadows_model(file: &FileAnalysis, model: &str, at: Span) -> bool {
     file.symbols
         .iter()
         .any(|s| s.kind == SymbolKind::Variable && s.name == model)
+        || declared_in_an_enclosing_function(file, model, at)
+}
+
+/// Is `name` declared as a class or function directly in a function or
+/// method whose body contains `at`?
+///
+/// "Directly": the declaration's own scope is that function. A class nested
+/// in a class body inside it binds an attribute of that class, not a local.
+/// Models are module-scope classes, so a model's own declaration never
+/// matches.
+fn declared_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
+    let contains = |outer: Span, inner: Span| {
+        outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
+    };
+    file.symbols
+        .iter()
+        .filter(|f| matches!(f.kind, SymbolKind::Function | SymbolKind::Method))
+        .filter(|f| contains(f.span, at))
+        .any(|f| {
+            file.symbols.iter().any(|s| {
+                s.name == name
+                    && matches!(s.kind, SymbolKind::Class | SymbolKind::Function)
+                    && s.enclosing.as_deref() == Some(f.name.as_str())
+                    && contains(f.span, s.span)
+            })
+        })
 }
 
 /// The innermost function or method containing a position.
