@@ -718,10 +718,11 @@ fn a_call_to_an_object_literal_method_reaches_its_request() {
 }
 
 #[test]
-fn a_property_sharing_a_module_functions_name_makes_the_name_ambiguous() {
-    // The graph merges the two `fetchIcons` into one node (ADR-0011), so a
-    // call to the module function cannot be said to reach the property's
-    // request. It is refused, as a name declared twice always is.
+fn a_property_sharing_a_module_functions_name_lends_it_no_request() {
+    // Named, the property would share the module function's node
+    // (ADR-0011), and a call to the function would seem to reach the
+    // property's request. The property is left unnamed, so its request is
+    // the file's and neither call reaches one.
     let edges = call_edges(&[
         (
             "web/store.ts",

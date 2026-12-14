@@ -568,10 +568,10 @@ export const useIconState = create<IconState>()((set, get) => ({
 }
 
 #[test]
-fn two_object_methods_sharing_a_key_in_one_file_share_one_node() {
-    // A function node is identified by (kind, name, file) (ADR-0011), as two
-    // classes' same-named methods already are. Each edge still cites its own
-    // call site, which says which declaration made the request.
+fn two_object_methods_sharing_a_key_in_one_file_stay_on_the_file() {
+    // A function node is identified by (kind, name, file) (ADR-0011): named,
+    // the two would merge into one `fetchIcons` that could not say which made
+    // which request. Neither is named (#166 review).
     let fixture = Fixture::build(
         r#"import axios from "axios";
 export const icons = { fetchIcons: () => axios.get("/icons/") };
@@ -585,17 +585,56 @@ export const backup = { fetchIcons: () => axios.get("/icons/") };
     assert_eq!(
         sources(&fixture),
         vec![
-            (NodeKind::Function, "fetchIcons".to_owned(), 2),
-            (NodeKind::Function, "fetchIcons".to_owned(), 3),
+            (NodeKind::File, "web/stores.ts".to_owned(), 2),
+            (NodeKind::File, "web/stores.ts".to_owned(), 3),
         ]
     );
-    let mut ids: Vec<_> = fixture
-        .graph
-        .edges()
-        .map(cartograph_core::Edge::source)
-        .collect();
-    ids.dedup();
-    assert_eq!(ids.len(), 1, "one node for the shared name");
+}
+
+#[test]
+fn a_property_sharing_a_declared_name_is_not_credited_to_that_declaration() {
+    // Review of #166: naming these properties put the requests of `b` and
+    // `h` on the module functions `fetchIcons` and `save`, which do not make
+    // them. They stay on the file; the module function keeps its own.
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+export function fetchIcons() { return axios.get("/api/real"); }
+export const b = { fetchIcons: () => axios.get("/api/b-icons") };
+export function save() { return 1; }
+export const h = { save: () => axios.post("/api/jsx") };
+"#,
+        "web/s.ts",
+        r#"
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/api/real")
+async def real():
+    return []
+
+
+@app.get("/api/b-icons")
+async def b_icons():
+    return []
+
+
+@app.post("/api/jsx")
+async def jsx():
+    return []
+"#,
+        "api.py",
+    );
+    assert_eq!(fixture.edges, 3);
+    assert_eq!(
+        sources(&fixture),
+        vec![
+            (NodeKind::Function, "fetchIcons".to_owned(), 2),
+            (NodeKind::File, "web/s.ts".to_owned(), 3),
+            (NodeKind::File, "web/s.ts".to_owned(), 5),
+        ]
+    );
 }
 
 #[test]

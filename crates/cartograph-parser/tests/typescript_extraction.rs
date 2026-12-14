@@ -1274,6 +1274,67 @@ export const f = { ['load']: () => fetch('/api/f') };
 }
 
 #[test]
+fn a_property_sharing_a_module_functions_name_stays_unnamed() {
+    // Review of #166: a function node is identified by kind, name and file,
+    // so a property `fetchIcons` named beside a module function `fetchIcons`
+    // credited the property's request to the function. The function keeps
+    // its own request; the property's stays with the file.
+    let calls = enclosing_by_line(
+        "web/s.ts",
+        "export function fetchIcons() { return fetch('/api/real'); }
+export const b = { fetchIcons: () => fetch('/api/b-icons') };
+export function save() { return 1; }
+export const h = { save: () => fetch('/api/jsx', { method: 'POST' }) };
+",
+    );
+    assert_eq!(calls, vec![at(1, "fetchIcons"), (2, None), (4, None)]);
+}
+
+#[test]
+fn a_property_sharing_a_class_methods_name_stays_unnamed() {
+    let calls = enclosing_by_line(
+        "web/s.ts",
+        "export class Api {
+  load() { return fetch('/api/class'); }
+}
+export const store = { load: () => fetch('/api/store') };
+",
+    );
+    assert_eq!(calls, vec![at(2, "load"), (4, None)]);
+}
+
+#[test]
+fn a_property_sharing_an_import_or_variable_name_stays_unnamed() {
+    // An imported `load`, or any binding called `refresh`, is a name the file
+    // already uses for something else; a local counts too.
+    let calls = enclosing_by_line(
+        "web/s.ts",
+        "import { load } from './api';
+import * as refresh from './refresh';
+export const a = { load: () => fetch('/api/a') };
+export const b = { refresh: () => fetch('/api/b') };
+export function host() { const { sync } = load(); return sync; }
+export const c = { sync: () => fetch('/api/c') };
+",
+    );
+    assert_eq!(calls, vec![(3, None), (4, None), (6, None)]);
+}
+
+#[test]
+fn two_objects_sharing_a_key_leave_both_unnamed() {
+    // Named, both would be one `fetchIcons` node that cannot say which made
+    // which request. A unique key in the same file is still named.
+    let calls = enclosing_by_line(
+        "web/stores.ts",
+        "export const icons = { fetchIcons: () => fetch('/icons/') };
+export const backup = { fetchIcons: async () => fetch('/icons/backup/') };
+export const other = create((set) => ({ fetchOther: async () => fetch('/other/') }));
+",
+    );
+    assert_eq!(calls, vec![(1, None), (2, None), at(3, "fetchOther")]);
+}
+
+#[test]
 fn an_object_literal_property_function_is_a_method_symbol() {
     // Recorded as the method shorthand is: a method, so no import or module
     // lookup takes it for a module binding, and its locals are not module

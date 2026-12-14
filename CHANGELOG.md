@@ -15,17 +15,22 @@ file, so its HTTP edge read as "the module makes this request" (#166). Such a
 property is now named by its key and recorded as a method, as the shorthand
 `fetchIcons() { … }` already was. The key names the function itself, never a
 qualified `store.fetchIcons`, as a class method is `create`, not
-`OrderApi.create`; two same-named properties in one file are one node
-(ADR-0011), and a call to that name is refused as for any name declared twice.
-Only where no named function encloses the object: inside one, the request
-keeps that function as its caller, as a local `const f = () => …` does. A
-computed key, a numeric key, a string key that is not an identifier, and a
-function passed through a wrapper call (`load: debounce(() => …)`) name
-nothing and keep the file. On InvenTree (`d96174c`) the HTTP edges starting at
-a file node fell from 6 of 75 to 0, every edge kept its target, and four true
+`OrderApi.create`. Only where no named function encloses the object: inside
+one, the request keeps that function as its caller, as a local
+`const f = () => …` does. These name nothing and keep the file: a computed
+key, a numeric key, a string key that is not an identifier, a function passed
+through a wrapper call (`load: debounce(() => …)`), and a key that any other
+declaration in the file also bears (a function, class, method, class field,
+variable, import binding, or another object's property function). A function
+node is identified by kind, name and file (ADR-0011), so naming such a key
+would credit the request to a function that does not make it, which review
+found for `{ save: () => … }` beside a module `save`, or merge two objects'
+methods into one node. On InvenTree (`d96174c`) the HTTP edges starting at a
+file node fell from 6 of 75 to 2, every edge kept its target, and four true
 `Call` edges appeared (`setLanguage`, `setTheme`, `setWidgets` and
 `setLayouts` in `LocalState.tsx`'s store call `patchUser`); nothing else
-changed.
+changed. The two left are `SettingsStates.tsx`'s two stores, which both
+declare `fetchSettings`.
 
 ### Fixed — the architecture review runs on pull requests again
 
