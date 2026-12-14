@@ -51,6 +51,15 @@ still produces a `File` node.
 
 - A call whose callee resolves to nothing, to a package, or ambiguously.
 - A call whose enclosing function is unknown — an edge needs both ends.
+- A call to a name declared more than once in its file, such as `createUser`
+  in two service classes of one generated client. The graph names a function
+  by kind, name and file (ADR-0011), so those declarations are one node, and
+  the edge could not say which one the call reaches. A function declared
+  inside another counts only for calls made inside that function, unless it
+  makes calls of its own, which the graph would credit to the shared name.
+- A call made in a class body, such as a field initialiser. The parser names
+  the class as its scope, but a class makes no call, and a method elsewhere
+  in the file that shares the class's name did not make this one.
 - A call that reaches no request. This is **not a general call graph**: without
   that rule Airflow alone would contribute hundreds of thousands of edges,
   burying the few that matter.
