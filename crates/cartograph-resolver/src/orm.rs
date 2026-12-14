@@ -1841,30 +1841,86 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
 ///
 /// Two ways:
 ///
-/// - Conservative: any module-scope or class-scope variable sharing the
-///   model's name disqualifies accesses in the file, because the analysis
-///   cannot tell which binding a call site sees.
-/// - Exact: a class or function of that name declared directly in a function
-///   containing the access. Python makes a name bound anywhere in a function
-///   local to all of it and to the functions nested in it, so the access
-///   reaches that declaration, never the model. Module-scope resolution cannot
-///   see it, and attributed `def test(): class Element: ...; Element()` to
-///   `PostHog`'s `Element` model (M08's one false positive, FW-12).
+/// - Conservative: any module-scope binding of the model's name — a variable,
+///   a tuple or loop target, or a `global` declaration in a function — or a
+///   class-scope variable disqualifies accesses in the file, because the
+///   analysis cannot tell which binding a call site sees.
+/// - Exact: the name bound directly in a function containing the access, by a
+///   `class` or `def` (#155) or by an assignment, loop or `with` target,
+///   parameter or the like (#167). Python makes a name bound anywhere in a
+///   function local to all of it, before the binding as well as after, and to
+///   the functions nested in it, so the access reaches that binding, never
+///   the model. A tuple or loop target in a class body hides the model only
+///   from that body's own statements. Module-scope resolution cannot see it. It attributed
+///   `def test(): class Element: ...; Element()` to `PostHog`'s `Element`
+///   model (M08's one false positive, FW-12), and `InvenTree`'s migration
+///   tests' `Part = self.old_state.apps.get_model("part", "part")` to the
+///   current `Part` model.
+///
+/// Either way the access is dropped, not refused with a reason: the call is
+/// not an access to any model this analysis knows.
 fn shadows_model(file: &FileAnalysis, model: &str, at: Span) -> bool {
     file.symbols
         .iter()
         .any(|s| s.kind == SymbolKind::Variable && s.name == model)
-        || declared_in_an_enclosing_function(file, model, at)
+        || file
+            .name_bindings
+            .iter()
+            .any(|b| b.name == model && b.function.is_none() && b.class.is_none())
+        || bound_in_an_enclosing_function(file, model, at)
+        || bound_in_the_class_body(file, model, at)
 }
 
-/// Is `name` declared as a class or function directly in a function or
-/// method whose body contains `at`?
+/// Is `name` bound in the body of a class, by a tuple, loop or similar target,
+/// and is `at` written directly in that body rather than in a method or class
+/// nested in it?
 ///
-/// "Directly": the declaration's own scope is that function. A class nested
-/// in a class body inside it binds an attribute of that class, not a local.
+/// A class body's names are attributes of the class: Python resolves a name
+/// in a method, or in the function around the class, without looking at
+/// them. So `class K: Part, z = …` hides the model only from the body's own
+/// statements, such as a `queryset = Part.objects.all()` after it. A plain
+/// `Part = …` in a class body is a variable and stays file-wide, the older
+/// and wider rule above.
+fn bound_in_the_class_body(file: &FileAnalysis, name: &str, at: Span) -> bool {
+    let contains = |outer: Span, inner: Span| {
+        outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
+    };
+    file.symbols
+        .iter()
+        .filter(|c| c.kind == SymbolKind::Class && contains(c.span, at))
+        .filter(|c| {
+            file.name_bindings.iter().any(|b| {
+                b.name == name
+                    && b.class.as_deref() == Some(c.name.as_str())
+                    && contains(c.span, b.span)
+            })
+        })
+        .any(|c| {
+            // Directly in the body: no definition nested in the class holds
+            // the access.
+            !file.symbols.iter().any(|s| {
+                !std::ptr::eq(s, c)
+                    && matches!(
+                        s.kind,
+                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                    )
+                    && contains(c.span, s.span)
+                    && contains(s.span, at)
+            })
+        })
+}
+
+/// Is `name` bound directly in a function or method whose body contains
+/// `at`?
+///
+/// "Directly": the binding's own scope is that function. A class nested in a
+/// class body inside it binds an attribute of that class, not a local, and the
+/// parser records a binding in a class body against the class, not the
+/// function.
 /// Models are module-scope classes, so a model's own declaration never
-/// matches.
-fn declared_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
+/// matches. Scope names alone cannot tell two same-named methods apart, so
+/// the binding must also lie inside the function's span.
+fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
     let contains = |outer: Span, inner: Span| {
         outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
     };
@@ -1873,12 +1929,18 @@ fn declared_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) 
         .filter(|f| matches!(f.kind, SymbolKind::Function | SymbolKind::Method))
         .filter(|f| contains(f.span, at))
         .any(|f| {
-            file.symbols.iter().any(|s| {
+            let declared = file.symbols.iter().any(|s| {
                 s.name == name
                     && matches!(s.kind, SymbolKind::Class | SymbolKind::Function)
                     && s.enclosing.as_deref() == Some(f.name.as_str())
                     && contains(f.span, s.span)
-            })
+            });
+            declared
+                || file.name_bindings.iter().any(|b| {
+                    b.name == name
+                        && b.function.as_deref() == Some(f.name.as_str())
+                        && contains(f.span, b.span)
+                })
         })
 }
 

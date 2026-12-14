@@ -2464,7 +2464,6 @@ fn a_class_declared_in_a_same_named_method_elsewhere_does_not_hide_the_model() {
         vec![(Some("setup".to_owned()), "Invoice.objects.all".to_owned())]
     );
 }
-
 // ---- issue #161: `Meta.abstract` and `Meta.proxy` are read by value --------
 
 /// The reason a model's table was left unresolved, or a panic naming what it
@@ -2791,5 +2790,341 @@ class PlainExtends(NotProxied):
     assert_eq!(
         a.models["PlainExtends"].table.name(),
         Some("shop_plainextends")
+    );
+}
+
+// ── A name rebound inside the calling function (#167) ───────────────
+//
+// The same scoping rule as above, for the other ways Python binds a name. A
+// Django migration test rebinds the model's name to the historical model:
+// InvenTree `build/test_migrations.py:16` assigns
+// `Part = self.old_state.apps.get_model('part', 'part')` and then calls
+// `Part.objects.create(...)`. That is not the current `Part` class, so the
+// access cannot be credited to it, whatever the file imports.
+
+const MIGRATION_TEST: &str = "from api.models import Invoice
+
+class TestInvoiceMigration(MigratorTestCase):
+    def prepare(self):
+        Invoice = self.old_state.apps.get_model('api', 'invoice')
+        Invoice.objects.create(number=1)
+
+    def test_current(self):
+        return Invoice.objects.all()
+";
+
+#[test]
+fn a_model_name_rebound_by_get_model_in_a_test_is_not_the_model() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        ("api/test_migrations.py", MIGRATION_TEST),
+    ];
+    assert!(
+        orm(&files).models.contains_key("Invoice"),
+        "the model was discovered"
+    );
+    // `prepare` uses the historical model; `test_current` still uses the
+    // imported one, so a binding in one function does not shadow another.
+    assert_eq!(
+        accesses(&files),
+        vec![(
+            Some("test_current".to_owned()),
+            "Invoice.objects.all".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_model_name_rebound_by_get_model_in_run_python_is_not_the_model() {
+    // A migration's RunPython function imports nothing: the name would fall
+    // through to the permissive not-bound branch.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/migrations/0002_backfill.py",
+            "def forwards(apps, schema_editor):\n    Invoice = apps.get_model(\"api\", \"Invoice\")\n    for invoice in Invoice.objects.filter(number=None):\n        invoice.save()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_rebinding_shadows_the_whole_function_not_only_what_follows_it() {
+    // Python makes the name local to all of the function: the first call
+    // raises UnboundLocalError rather than reaching the import.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\ndef test_x(apps):\n    Invoice.objects.all()\n    Invoice = apps.get_model('api', 'invoice')\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn a_rebinding_in_an_outer_function_shadows_in_a_nested_one_but_not_back() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\ndef outer(apps):\n    Invoice = apps.get_model('api', 'invoice')\n    def inner():\n        return Invoice.objects.all()\n    return inner\n\ndef other(apps):\n    def inner2():\n        Invoice = apps.get_model('api', 'invoice')\n        return Invoice\n    return Invoice.objects.count()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("other".to_owned()), "Invoice.objects.count".to_owned())]
+    );
+}
+
+#[test]
+fn an_attribute_or_another_name_assigned_does_not_shadow_the_model() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\nclass T:\n    def test_x(self, apps):\n        self.Invoice = apps.get_model('api', 'invoice')\n        Model = apps.get_model('api', 'invoice')\n        Model.objects.all()\n        return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("test_x".to_owned()), "Invoice.objects.all".to_owned())]
+    );
+}
+
+#[test]
+fn a_tuple_or_augmented_rebinding_in_a_function_shadows_the_model() {
+    for body in [
+        "    Invoice, Receipt = get_models(apps)\n",
+        "    (Other, [*Invoice]) = get_models(apps)\n",
+        "    Invoice += 1\n",
+        "    Invoice: type = apps.get_model('api', 'invoice')\n",
+        "    for Invoice in get_models(apps):\n        pass\n",
+        "    with historical(apps) as Invoice:\n        pass\n",
+        "    if (Invoice := apps.get_model('api', 'invoice')):\n        pass\n",
+        "    try:\n        pass\n    except Exception as Invoice:\n        pass\n",
+    ] {
+        let source = format!(
+            "from api.models import Invoice, Receipt\n\ndef test_x(apps):\n{body}    Invoice.objects.all()\n    return Receipt.objects.all()\n"
+        );
+        let files = [
+            ("api/models.py", DJANGO_MODELS),
+            ("api/tests/test_x.py", source.as_str()),
+        ];
+        let found = accesses(&files);
+        assert!(
+            !found.iter().any(|(_, e)| e == "Invoice.objects.all"),
+            "rebound by {body:?}: {found:?}"
+        );
+        // The same function's other model is still credited, unless the
+        // statement rebound it too.
+        let rebinds_receipt = body.contains("Receipt");
+        assert_eq!(
+            found.iter().any(|(_, e)| e == "Receipt.objects.all"),
+            !rebinds_receipt,
+            "{body:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_parameter_named_like_the_model_shadows_it() {
+    for signature in [
+        "Invoice",
+        "Invoice=None",
+        "Invoice: type",
+        "Invoice: type = None",
+        "*Invoice",
+        "**Invoice",
+        "self, *, Invoice",
+    ] {
+        let source = format!(
+            "from api.models import Invoice\n\ndef f({signature}):\n    return Invoice.objects.all()\n\ndef g():\n    return Invoice.objects.count()\n"
+        );
+        let files = [
+            ("api/models.py", DJANGO_MODELS),
+            ("api/tests/test_x.py", source.as_str()),
+        ];
+        assert_eq!(
+            accesses(&files),
+            vec![(Some("g".to_owned()), "Invoice.objects.count".to_owned())],
+            "parameter {signature:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tuple_rebinding_at_module_scope_disqualifies_the_file() {
+    // As a plain module-scope assignment already does: the analysis cannot
+    // tell which binding a call site sees.
+    for statement in [
+        "Invoice, Receipt = get_models()\n",
+        "for Invoice in get_models():\n    pass\n",
+        "with historical() as Invoice:\n    pass\n",
+    ] {
+        let source = format!(
+            "from api.models import Invoice\n\n{statement}\ndef f():\n    return Invoice.objects.all()\n"
+        );
+        let files = [
+            ("api/models.py", DJANGO_MODELS),
+            ("api/tests/test_x.py", source.as_str()),
+        ];
+        assert_eq!(accesses(&files), vec![], "{statement:?}");
+    }
+}
+
+#[test]
+fn a_global_rebinding_in_a_function_disqualifies_the_file() {
+    // `global` makes the assignment rebind the module's name, which every
+    // function in the file sees.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\ndef setup_module(apps):\n    global Invoice\n    Invoice = apps.get_model('api', 'invoice')\n\ndef test_x():\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+}
+
+#[test]
+fn an_import_of_the_model_inside_a_function_still_resolves_to_it() {
+    // A local import binds the name too, but to the model itself; it is
+    // resolved through the file's imports as before, not treated as a
+    // rebinding.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "def list_invoices():\n    from api.models import Invoice\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(
+            Some("list_invoices".to_owned()),
+            "Invoice.objects.all".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_comprehension_variable_does_not_shadow_the_function() {
+    // A comprehension's loop variable is local to the comprehension.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "from api.models import Invoice\n\ndef f(xs):\n    names = [Invoice for Invoice in xs]\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("f".to_owned()), "Invoice.objects.all".to_owned())]
+    );
+}
+
+#[test]
+fn a_class_body_binding_in_a_function_shadows_neither_the_function_nor_the_file() {
+    // A class body's names are attributes of the class: `h` and `q` both see
+    // the imported model.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/tests/test_x.py",
+            "from api.models import Invoice\n\ndef h():\n    class K:\n        Invoice, z = 1, 2\n    return Invoice.objects.filter()\n\ndef q():\n    return Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![
+            (Some("h".to_owned()), "Invoice.objects.filter".to_owned()),
+            (Some("q".to_owned()), "Invoice.objects.all".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_class_body_loop_target_shadows_neither_its_methods_nor_the_file() {
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/admin.py",
+            "from api.models import Invoice\n\nclass Admin:\n    for Invoice in range(2):\n        pass\n    def get(self):\n        return Invoice.objects.all()\n\ndef q():\n    return Invoice.objects.count()\n",
+        ),
+    ];
+    assert_eq!(
+        accesses(&files),
+        vec![
+            (Some("get".to_owned()), "Invoice.objects.all".to_owned()),
+            (Some("q".to_owned()), "Invoice.objects.count".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_class_body_binding_shadows_the_class_bodys_own_queryset() {
+    // The one place a class-body binding is seen: the body's own statements.
+    let files = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "from api.models import Invoice\n\nclass InvoiceList(ListAPIView):\n    Invoice, other = load()\n    queryset = Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(accesses(&files), vec![]);
+    // Positive control: without the binding the queryset is the model's.
+    let unbound = [
+        ("api/models.py", DJANGO_MODELS),
+        (
+            "api/views.py",
+            "from api.models import Invoice\n\nclass InvoiceList(ListAPIView):\n    queryset = Invoice.objects.all()\n",
+        ),
+    ];
+    assert_eq!(accesses(&unbound).len(), 1, "{:?}", accesses(&unbound));
+}
+
+#[test]
+fn a_parameter_named_like_a_sqlalchemy_model_is_not_the_model() {
+    // Issue #178, verbatim: `render(Order)` constructs whatever it is given.
+    const REPRO: &str = "from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Order(Base):
+    __tablename__ = 'orders'
+def render(Order):
+    return Order()
+";
+    let files = [("api.py", REPRO)];
+    let a = orm(&files);
+    assert_eq!(
+        a.models.get("Order").and_then(|m| m.table.name()),
+        Some("orders"),
+        "the model and its table are kept"
+    );
+    assert_eq!(accesses(&files), vec![], "no access from `render`");
+    let (_, graph) = graph_of(&files);
+    assert_eq!(
+        graph
+            .edges()
+            .filter(|e| e.kind() == EdgeKind::Queries)
+            .count(),
+        1,
+        "Order -> orders"
+    );
+    assert_eq!(
+        graph
+            .edges()
+            .filter(|e| e.kind() == EdgeKind::OrmAccess)
+            .count(),
+        0
+    );
+
+    // Positive control: a sibling without the parameter still constructs the
+    // model.
+    let with_sibling = format!("{REPRO}def make():\n    return Order()\n");
+    let files = [("api.py", with_sibling.as_str())];
+    assert_eq!(
+        accesses(&files),
+        vec![(Some("make".to_owned()), "Order".to_owned())]
     );
 }
