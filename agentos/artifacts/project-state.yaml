@@ -622,6 +622,7 @@ milestones:
       31.7s warm before this milestone, and M15 added no caching.
 
   M17:
+    # Integration verification: docs/development/m17-audit.md. Acceptance remains pending.
     # In progress; acceptance has not happened. The status field in this
     # ledger has only ever taken ACCEPTED or NOT_STARTED, and it flips to
     # ACCEPTED at the formal acceptance step - not before. The comment carries

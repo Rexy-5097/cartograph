@@ -51,6 +51,12 @@ describe("every reason the resolver can give has an explanation", () => {
     }
   });
 
+  it("names a route not known to be served where it matched", () => {
+    const explained = explainUnsupported("RoutePrefixUnknown");
+    expect(explained.known).toBe(true);
+    expect(explained.title).toBe("Route not known to be served there");
+  });
+
   it("MethodCompatibility and PathCompatibility", () => {
     for (const v of variants(source, "MethodCompatibility")) {
       expect(METHOD_COMPATIBILITY[v], v).toBeDefined();

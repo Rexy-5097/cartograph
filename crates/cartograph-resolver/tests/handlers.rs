@@ -363,7 +363,12 @@ fn graph_of(files: &[(&str, &str)]) -> ArchitectureGraph {
         let urlconfs = &urlconfs;
         file.routes.iter().map(move |route| {
             let served = urlconfs.served(&file.path, route);
-            normalize_route_declaration(served.as_ref().unwrap_or(route), &file.path, file.language)
+            let canonical = normalize_route_declaration(
+                served.as_ref().unwrap_or(route),
+                &file.path,
+                file.language,
+            );
+            urlconfs.mark_unknown_prefix(&file.path, route, canonical)
         })
     });
     let index = RouteIndex::build(routes);

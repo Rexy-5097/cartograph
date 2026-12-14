@@ -408,3 +408,89 @@ fn bad_node() -> GraphError {
         id: NodeId::from_raw(u64::MAX),
     }
 }
+
+/// Keep direct, same-module Python return calls on paths to an ORM access.
+/// A helper must be unique, callable and unshadowed. A route is never
+/// connected straight to a model that only its helper touches.
+///
+/// # Errors
+/// Propagates errors inserting the evidenced call into the graph.
+pub fn add_python_return_edges(
+    graph: &mut ArchitectureGraph,
+    files: &[FileAnalysis],
+    orm: &crate::OrmAnalysis,
+) -> Result<usize, GraphError> {
+    use std::collections::HashSet;
+    let mut reaching: HashSet<_> = orm
+        .accesses
+        .iter()
+        .filter_map(|a| Some((a.file.as_str(), a.handler.as_deref()?)))
+        .collect();
+    let mut candidates = Vec::new();
+    for file in files
+        .iter()
+        .filter(|file| file.language == SourceLanguage::Python)
+    {
+        if !file.calls.iter().any(|c| c.direct_return_from.is_some()) {
+            continue;
+        }
+        let mut functions = HashMap::new();
+        for sym in &file.symbols {
+            let line = (sym.enclosing.is_none() && sym.kind == SymbolKind::Function)
+                .then_some(sym.span.start_line);
+            functions
+                .entry(sym.name.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(line);
+        }
+        for call in &file.calls {
+            let (Some(from), Callee::Identifier { name: to }) =
+                (&call.direct_return_from, &call.callee)
+            else {
+                continue;
+            };
+            let (Some(&Some(a)), Some(&Some(b))) =
+                (functions.get(from.as_str()), functions.get(to.as_str()))
+            else {
+                continue;
+            };
+            candidates.push((
+                file.path.as_str(),
+                from.as_str(),
+                to.as_str(),
+                a,
+                b,
+                call.span.start_line,
+            ));
+        }
+    }
+    let mut seen = HashSet::new();
+    for _ in 0..MAX_CALL_HOPS {
+        let mut next = Vec::new();
+        for &(file, from, to, a, b, line) in &candidates {
+            if !reaching.contains(&(file, to)) || !seen.insert((file, from, to)) {
+                continue;
+            }
+            let location = |n| SourceLocation::new(file.to_owned(), n).map_err(|_| bad_node());
+            let source = graph
+                .node_for(NodeKind::Function, from, Some(location(a)?))
+                .map_err(|_| bad_node())?;
+            let target = graph
+                .node_for(NodeKind::Function, to, Some(location(b)?))
+                .map_err(|_| bad_node())?;
+            graph.add_edge(EdgeSpec{
+                source,target,kind:EdgeKind::Call,
+                confidence:Provenance::StaticImportResolution.prior_confidence(),
+                provenance:Provenance::StaticImportResolution,
+                evidence:Evidence::new(format!("{from} returns a call to {to} at {file}:{line}, defined in the same file at line {b}")).map_err(|_|bad_node())?,
+                location:location(line)?,commit:None,
+            })?;
+            next.push((file, from));
+        }
+        if next.is_empty() {
+            break;
+        }
+        reaching.extend(next);
+    }
+    Ok(seen.len())
+}

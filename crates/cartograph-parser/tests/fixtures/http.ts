@@ -12,6 +12,6 @@ axios.get("/orders");
 axios.post(`${BASE}/orders/${orderId}`, {});
 client.get("/health");
 routes.get("lookup-key");        // map access: NOT an HTTP observation
-widget.get("/orders/latest");    // unknown object, path-like arg: observed
+widget.get("/orders/42");        // unknown object, path-like arg: observed
 declare const widget: any;
 declare const dynamicMethod: string;
