@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the architecture review no longer adopts a comment someone else planted
+
+The review workflow found its own pull-request comment by a hidden marker
+alone. The marker renders as nothing, so anyone who could comment could plant
+it before the bot ran, and every later run then edited their comment: the
+review appeared under their name, or the edit failed and the pull request
+never got an accurate review (#120). A comment is now adopted only when it
+carries the marker and was written by the account the workflow posts as,
+which the workflow states in `REVIEW_AUTHOR` (`github-actions[bot]`, a login
+no person can register). A planted comment is left alone and the review is
+posted as a comment of its own. Four tests pin it, including a lower-id
+planted comment beside the bot's own.
+
 ### Fixed — an ignored real-repository test no longer passes without running
 
 The 28 tests that analyse a real checkout are ignored, because their corpora

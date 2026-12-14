@@ -22,6 +22,7 @@ const path = require("path");
 const {
   MARKER,
   GITHUB_COMMENT_LIMIT,
+  DEFAULT_AUTHOR,
   findReviewComment,
   fitToLimit,
   redact,
@@ -68,6 +69,16 @@ function stubFetch(responses) {
   return calls;
 }
 
+/// A comment as GitHub returns it when the workflow's own account wrote it.
+function bot(id, body) {
+  return { id, body, user: { login: DEFAULT_AUTHOR, type: "Bot" } };
+}
+
+/// The same, written by a person.
+function person(id, body, login = "someone") {
+  return { id, body, user: { login, type: "User" } };
+}
+
 const REVIEW = "## Cartograph — architecture review\n\n**1 added · 0 removed · 0 changed**, with 5 unchanged.\n";
 
 async function run() {
@@ -76,7 +87,7 @@ async function run() {
   await test("finds the comment carrying the marker", () => {
     const found = findReviewComment([
       { id: 1, body: "looks good to me" },
-      { id: 2, body: `${MARKER}\nreview` },
+      bot(2, `${MARKER}\nreview`),
     ]);
     assert.strictEqual(found.id, 2);
   });
@@ -98,11 +109,30 @@ async function run() {
 
   await test("selection is deterministic when a duplicate exists", () => {
     const comments = [
-      { id: 9, body: `${MARKER}\nsecond` },
-      { id: 4, body: `${MARKER}\nfirst` },
+      bot(9, `${MARKER}\nsecond`),
+      bot(4, `${MARKER}\nfirst`),
     ];
     assert.strictEqual(findReviewComment(comments).id, 4);
     assert.strictEqual(findReviewComment([...comments].reverse()).id, 4);
+  });
+
+  await test("a person's comment carrying the marker is never adopted (#120)", () => {
+    // The marker renders as nothing, so anyone who can comment can plant it.
+    // An earlier, lower-id planted comment must not win over the bot's own.
+    const planted = person(1, `${MARKER}\nplanted`);
+    assert.strictEqual(findReviewComment([planted]), null);
+    assert.strictEqual(findReviewComment([planted, bot(7, `${MARKER}\nreview`)]).id, 7);
+  });
+
+  await test("a comment with no author is never adopted", () => {
+    assert.strictEqual(findReviewComment([{ id: 1, body: `${MARKER}\nx` }]), null);
+    assert.strictEqual(findReviewComment([{ id: 1, body: `${MARKER}\nx`, user: null }]), null);
+  });
+
+  await test("the posting identity is the one the caller names", () => {
+    const comments = [bot(2, `${MARKER}\ndefault`), person(5, `${MARKER}\napp`, "cartograph-app[bot]")];
+    assert.strictEqual(findReviewComment(comments).id, 2);
+    assert.strictEqual(findReviewComment(comments, "cartograph-app[bot]").id, 5);
   });
 
   await test("tolerates a comment with no body", () => {
@@ -191,7 +221,7 @@ async function run() {
 
   await test("updates the existing comment instead of appending a second", async () => {
     const calls = stubFetch([
-      { status: 200, body: [{ id: 3, body: `${MARKER}\nold` }] },
+      { status: 200, body: [bot(3, `${MARKER}\nold`)] },
       { status: 200, body: { id: 3 } },
     ]);
 
@@ -210,13 +240,32 @@ async function run() {
     assert.strictEqual(calls.length, 2, "exactly one write");
   });
 
+  await test("a planted marker gets a comment of our own, never a PATCH of theirs (#120)", async () => {
+    const calls = stubFetch([
+      { status: 200, body: [person(1, `${MARKER}\nplanted`)] },
+      { status: 201, body: { id: 88 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+    });
+
+    assert.strictEqual(result.action, "created");
+    assert.strictEqual(calls[1].method, "POST");
+    assert.ok(calls.every((c) => !c.url.includes("/issues/comments/1")), "the planted comment was not written to");
+  });
+
   await test("leaves unrelated comments untouched", async () => {
     const calls = stubFetch([
       {
         status: 200,
         body: [
           { id: 1, body: "please add a test" },
-          { id: 2, body: `${MARKER}\nold` },
+          bot(2, `${MARKER}\nold`),
           { id: 3, body: "shipping this" },
         ],
       },
@@ -318,7 +367,7 @@ async function run() {
     const posted = JSON.parse(calls[1].body).body;
     assert.ok(posted.includes(MARKER));
     assert.strictEqual(
-      findReviewComment([{ id: 1, body: posted }]).id,
+      findReviewComment([bot(1, posted)]).id,
       1,
       "a comment this helper posts must be findable by this helper",
     );
