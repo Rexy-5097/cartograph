@@ -142,11 +142,54 @@ pub struct FileAnalysis {
     /// Module aliases this file declares, when it is a build configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub module_aliases: Vec<ModuleAlias>,
+    /// String enum and URL wrapper syntax that can be resolved across modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_facts: Vec<UrlFact>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// An `import` statement.
+/// Restricted URL expressions. No JS is executed to collect these.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UrlFact {
+    /// A literal enum member.
+    EnumString {
+        /// Declaration name.
+        name: String,
+        /// Enum member name.
+        key: String,
+        /// Literal member value.
+        value: String,
+    },
+    /// A function whose only statement returns a literal path.
+    LiteralReturn {
+        /// Declaration name.
+        name: String,
+        /// Literal prefix.
+        path: String,
+    },
+    /// A function applying a prefix to a relative first argument.
+    PrefixIfRelative {
+        /// Declaration name.
+        name: String,
+        /// Function called for the prefix.
+        prefix_function: String,
+    },
+    /// A request whose URL is a helper applied to a single enum member.
+    EnumArgument {
+        /// Location of the HTTP call.
+        span: Span,
+        /// Local name of the URL helper.
+        helper: String,
+        /// Local name of the enum.
+        enumeration: String,
+        /// Enum member name.
+        key: String,
+    },
+}
+
+/// An import statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Import {
     /// The module specifier as written: `"./api"`, `"react"`.
@@ -311,6 +354,9 @@ impl std::fmt::Display for Callee {
 /// worse than an absent one (RULE 009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallSite {
+    /// Top-level Python function returning this unshadowed local call directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_return_from: Option<String>,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.
@@ -473,6 +519,18 @@ pub enum UrlObservation {
     },
 }
 
+/// Request options evidenced separately from an explicit method or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestContext {
+    /// A string fetch with no method option and no local fetch binding.
+    FetchWithoutMethod,
+    /// A module-level axios.create binding with a literal local base path.
+    AxiosBase(String),
+    /// A configured client whose base cannot be determined safely.
+    AxiosBaseUnresolved,
+}
+
 /// A syntactically HTTP-looking call site.
 ///
 /// **This is an observation, not a claim.** It asserts only that the file
@@ -486,6 +544,9 @@ pub enum UrlObservation {
 /// later against real routes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpCallObservation {
+    /// Optional constraints from the syntax surrounding this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<RequestContext>,
     /// The callee as written, e.g. `fetch` or `axios.get`.
     pub callee: String,
     /// Method suggested by the callee name or a literal `method:` property.
@@ -650,6 +711,9 @@ pub enum IncludedUrlConf {
 /// One router being mounted inside another: `parent.include_router(child)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
+    /// The binding and field in a simple prefix reference like settings.BASE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_attribute: Option<(String, String)>,
     /// The router being mounted into.
     pub parent: String,
     /// The router being mounted.

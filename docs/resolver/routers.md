@@ -34,8 +34,16 @@ router declared in one module and mounted in another composes correctly.
 | `Ambiguous` | a router is mounted in more than one parent |
 | — | the receiver names no router this project declares |
 
-**Composition can only make a path more complete.** Every refusal above leaves
-the route exactly as declared. An unknown prefix never becomes an empty one.
+An unresolved or ambiguous mount can appear as a candidate for review.
+It cannot produce an edge. For a simple attribute on a settings instance,
+Cartograph can show the path under a literal class default. The application
+may override that value. The candidate remains marked with
+`mount_prefix_unresolved` and the engine never reads environment values.
+
+The resolver recognises an imported `FastAPI` application, a literal
+`include_router` prefix and a router on a directly imported submodule.
+A mount on a test path is ignored when resolving a non-test router.
+The [Django URL-conf rules](urlconf.md) also guard unconfirmed mounts.
 
 A trailing slash survives composition, because M03 keeps `/items` and `/items/`
 distinct: `@router.post("")` under `/pools` serves `/pools`, and

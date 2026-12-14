@@ -78,6 +78,7 @@ impl PythonExtractor {
             routers: Vec::new(),
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
+            url_facts: Vec::new(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -100,6 +101,7 @@ impl PythonExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             exported_names: Vec::new(),
+            local_functions: unshadowed_functions(root, source),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
@@ -117,7 +119,81 @@ impl PythonExtractor {
     }
 }
 
+/// A deliberately narrow syntactic proof. A name must have one module-level
+/// definition and every other occurrence must be the callee of a bare call.
+/// This also refuses arguments, imports, assignments and nested definitions.
+fn unshadowed_functions<'a>(root: Node<'_>, source: &'a str) -> std::collections::HashSet<&'a str> {
+    let mut names = std::collections::HashSet::new();
+    if root.has_error() || !source.contains("return") {
+        return names;
+    }
+    let mut cursor = root.walk();
+    for node in root
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "function_definition" && !node_has_async(*n))
+    {
+        if let Some(name) = node.child_by_field_name("name") {
+            names.insert(&source[name.byte_range()]);
+        }
+    }
+    if names.is_empty() {
+        return names;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "wildcard_import" {
+            return std::collections::HashSet::new();
+        }
+        if node.kind() == "identifier" {
+            let name = &source[node.byte_range()];
+            if !names.contains(name) {
+                continue;
+            }
+            if let Some(parent) = node.parent() {
+                if parent.kind() == "call" && parent.child_by_field_name("function") == Some(node) {
+                    continue;
+                }
+                if parent.kind() == "function_definition"
+                    && parent.child_by_field_name("name") == Some(node)
+                    && parent.parent() == Some(root)
+                    && seen.insert(name)
+                {
+                    continue;
+                }
+            }
+            names.remove(name);
+        } else {
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+    names
+}
+
+/// Only a return in the function body itself, never a closure or a default
+/// argument. A return may wrap the call in an explicit await.
+fn returning_function(call: Node<'_>) -> Option<Node<'_>> {
+    let mut parent = call.parent()?;
+    if parent.kind() == "await" {
+        parent = parent.parent()?;
+    }
+    if parent.kind() != "return_statement" {
+        return None;
+    }
+    let function = parent.parent()?.parent()?;
+    if function.kind() != "function_definition" {
+        return None;
+    }
+    let mut owner = function.parent()?;
+    if owner.kind() == "decorated_definition" {
+        owner = owner.parent()?;
+    }
+    (owner.kind() == "module").then_some(function)
+}
+
 struct Walker<'a> {
+    local_functions: std::collections::HashSet<&'a str>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -472,8 +548,9 @@ impl Walker<'_> {
         }
     }
 
-    /// `urlpatterns += [...]` at module scope. Nothing else an augmented
-    /// assignment does is recorded: it declares no new name.
+    /// `urlpatterns += [...]` or `urlpatterns += api_urls` at module scope.
+    /// Nothing else an augmented assignment does is recorded: it declares no
+    /// new name.
     fn extract_augmented_assignment(&mut self, node: Node<'_>) {
         if !self.scope.is_empty() {
             return;
@@ -567,7 +644,17 @@ impl Walker<'_> {
             u32::try_from(a.named_children(&mut cursor).count()).unwrap_or(u32::MAX)
         });
 
+        let direct_return_from = match &callee {
+            Callee::Identifier { name } if self.local_functions.contains(name.as_str()) => {
+                returning_function(node)
+                    .and_then(|function| function.child_by_field_name("name"))
+                    .map(|n| self.text(n))
+                    .filter(|caller| caller != name)
+            }
+            _ => None,
+        };
         self.analysis.calls.push(CallSite {
+            direct_return_from,
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.
@@ -579,7 +666,27 @@ impl Walker<'_> {
 
         self.extract_django_route(&callee, arguments, node);
         self.extract_router_inclusion(&callee, arguments, node);
+        self.extract_urlpatterns_extend(&callee, arguments);
         self.observe_http(&callee, arguments, node);
+    }
+
+    /// `urlpatterns.extend(api_urls)` at module scope splices a list into
+    /// `urlpatterns`, as `urlpatterns += api_urls` does.
+    fn extract_urlpatterns_extend(&mut self, callee: &Callee, arguments: Option<Node<'_>>) {
+        let Callee::Member { object, property } = callee else {
+            return;
+        };
+        if !self.scope.is_empty() || property != "extend" || object.as_slice() != ["urlpatterns"] {
+            return;
+        }
+        let Some(arguments) = arguments else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        let only: Vec<_> = arguments.named_children(&mut cursor).collect();
+        if let [value] = only.as_slice() {
+            self.extract_urlpatterns_spreads(*value);
+        }
     }
 
     /// `router = APIRouter(prefix="/pools")`.
@@ -604,7 +711,16 @@ impl Walker<'_> {
             Some(Callee::Member { property, .. }) => property,
             None => return,
         };
-        if !constructor.ends_with("Router") {
+        let application = constructor == "FastAPI"
+            && self.scope.is_empty()
+            && function.kind() == "identifier"
+            && self.analysis.imports.iter().any(|i| {
+                i.specifier == "fastapi"
+                    && i.named
+                        .iter()
+                        .any(|n| n.imported == "FastAPI" && n.local.is_none())
+            });
+        if !constructor.ends_with("Router") && !application {
             return;
         }
         let arguments = right.child_by_field_name("arguments");
@@ -650,7 +766,24 @@ impl Walker<'_> {
             return;
         };
         let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
+        let prefix_attribute = args.named_children(&mut cursor).find_map(|arg| {
+            if arg.kind() != "keyword_argument"
+                || self.text(arg.child_by_field_name("name")?) != "prefix"
+            {
+                return None;
+            }
+            let value = arg.child_by_field_name("value")?;
+            let object = value.child_by_field_name("object")?;
+            if value.kind() != "attribute" || object.kind() != "identifier" {
+                return None;
+            }
+            Some((
+                self.text(object),
+                self.text(value.child_by_field_name("attribute")?),
+            ))
+        });
         self.analysis.router_inclusions.push(RouterInclusion {
+            prefix_attribute,
             parent: object.join("."),
             child: self.text(*child),
             prefix,
@@ -975,38 +1108,79 @@ impl Walker<'_> {
         })
     }
 
-    /// `urlpatterns = [*analytic_urls, path(...)]` and
-    /// `urlpatterns += [*more]`: each spread name mounts its patterns here,
-    /// under no prefix of its own.
+    /// What a module-level `urlpatterns` is built from. Each list spliced
+    /// into it mounts that list's patterns here, under no prefix of its own:
+    ///
+    /// ```text
+    /// urlpatterns = [*analytic_urls, path(...)]      a spread
+    /// urlpatterns = [path(...)] + api_urls           a concatenation
+    /// urlpatterns += api_urls                        an extension
+    /// urlpatterns = api_urls                         an alias
+    /// urlpatterns.extend(shop.api.api_urls)          (see extract_call)
+    /// ```
     ///
     /// Only the module-level `urlpatterns` list is read. It is the name Django
-    /// serves from; a spread into any other list mounts nothing until that
-    /// list is itself included, and the inclusion says so.
+    /// serves from; a list spliced into any other list mounts nothing until
+    /// that list is itself included, and the inclusion says so. A name that
+    /// is `urlpatterns` itself (`urlpatterns = urlpatterns + [...]`) adds
+    /// nothing, and a call (`static(...)`, `format_suffix_patterns(...)`) is
+    /// not a list this analysis can name.
     fn extract_urlpatterns_spreads(&mut self, value: Node<'_>) {
-        if value.kind() != "list" {
+        match value.kind() {
+            "list" => {
+                let mut cursor = value.walk();
+                let elements: Vec<_> = value.named_children(&mut cursor).collect();
+                for element in elements {
+                    if element.kind() == "list_splat" {
+                        if let Some(inner) = element.named_child(0) {
+                            self.splice_into_urlpatterns(inner, element);
+                        }
+                    } else if element.kind() == "attribute" && starts_with_splat(element) {
+                        // tree-sitter-python reads a lone `[*a.b]` as the
+                        // attribute `.b` of `*a`, not as a spread of `a.b`.
+                        let name = self.text(element);
+                        self.splice_name(name.trim_start_matches('*').trim(), element);
+                    }
+                }
+            }
+            "binary_operator" if is_plus_operator(value, self.source) => {
+                for side in ["left", "right"] {
+                    if let Some(operand) = value.child_by_field_name(side) {
+                        self.extract_urlpatterns_spreads(operand);
+                    }
+                }
+            }
+            "parenthesized_expression" => {
+                if let Some(inner) = value.named_child(0) {
+                    self.extract_urlpatterns_spreads(inner);
+                }
+            }
+            "identifier" | "attribute" => self.splice_into_urlpatterns(value, value),
+            _ => {}
+        }
+    }
+
+    /// Records `name`, spliced into `urlpatterns` at `whole`, as a mount with
+    /// an empty prefix.
+    fn splice_into_urlpatterns(&mut self, name: Node<'_>, whole: Node<'_>) {
+        if matches!(name.kind(), "identifier" | "attribute") {
+            let name = self.text(name);
+            self.splice_name(&name, whole);
+        }
+    }
+
+    fn splice_name(&mut self, name: &str, whole: Node<'_>) {
+        if name == "urlpatterns" {
             return;
         }
-        let mut cursor = value.walk();
-        let spreads: Vec<_> = value
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() == "list_splat")
-            .collect();
-        for spread in spreads {
-            let Some(inner) = spread.named_child(0) else {
-                continue;
-            };
-            if !matches!(inner.kind(), "identifier" | "attribute") {
-                continue;
-            }
-            self.analysis.url_inclusions.push(UrlConfInclusion {
-                prefix: Some(String::new()),
-                prefix_unresolved: false,
-                target: IncludedUrlConf::Name {
-                    name: self.text(inner),
-                },
-                span: span_of(spread),
-            });
-        }
+        self.analysis.url_inclusions.push(UrlConfInclusion {
+            prefix: Some(String::new()),
+            prefix_unresolved: false,
+            target: IncludedUrlConf::Name {
+                name: name.to_owned(),
+            },
+            span: span_of(whole),
+        });
     }
 
     // ── HTTP observations ────────────────────────────────────────────
@@ -1043,6 +1217,7 @@ impl Walker<'_> {
         }
 
         self.analysis.http_calls.push(HttpCallObservation {
+            request_context: None,
             callee: callee.to_string(),
             method_hint: Some(verb),
             url: self.url_observation(first),
@@ -1188,6 +1363,19 @@ impl Walker<'_> {
 }
 
 // ── Free helpers ────────────────────────────────────────────────────
+
+/// Whether an attribute chain starts with a spread, `*a.b.c`: how
+/// tree-sitter-python reads the only element of `[*a.b.c]`.
+fn starts_with_splat(attribute: Node<'_>) -> bool {
+    let mut object = attribute;
+    while object.kind() == "attribute" {
+        let Some(inner) = object.child_by_field_name("object") else {
+            return false;
+        };
+        object = inner;
+    }
+    object.kind() == "list_splat"
+}
 
 /// The leading dots of a relative import (`from ..pkg import x` → `..`).
 fn relative_prefix(node: Node<'_>, source: &str) -> String {
