@@ -1175,7 +1175,7 @@ mod differential {
     ///
     /// ```text
     /// CARTOGRAPH_BENCH_REPO=/path/to/repo \
-    ///   cargo test --bin cartograph -- --ignored --nocapture warm_cache
+    ///   cargo test -p cartograph-pipeline --lib -- --ignored --nocapture warm_cache
     /// ```
     ///
     /// It measures rather than asserts. The counts are the correctness signal;
@@ -1183,9 +1183,7 @@ mod differential {
     #[test]
     #[ignore = "needs CARTOGRAPH_BENCH_REPO; measures rather than asserts"]
     fn warm_cache_baseline_on_a_real_repository() {
-        let Ok(path) = std::env::var("CARTOGRAPH_BENCH_REPO") else {
-            return;
-        };
+        let path = cartograph_testkit::required_env("CARTOGRAPH_BENCH_REPO");
         let root = std::path::PathBuf::from(path);
         let mut cache = IncrementalState::new();
 
@@ -2052,9 +2050,7 @@ mod real_repository {
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_ZULIP; real-repository differential suite"]
     fn zulip_mutations_keep_incremental_equal_to_clean() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_ZULIP") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_ZULIP");
         let repo = Mutable::materialise(std::path::Path::new(&src), "zulip");
         assert!(
             repo.files > 1000,
@@ -2236,9 +2232,7 @@ mod real_repository {
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_ZULIP; real-repository failure atomicity"]
     fn zulip_failure_atomicity() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_ZULIP") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_ZULIP");
         let repo = Mutable::materialise(std::path::Path::new(&src), "zulip-fail");
         let mut state = IncrementalState::new();
         let baseline = repo.incremental(&mut state);
@@ -2318,9 +2312,7 @@ class Message(models.Model):
     #[test]
     #[ignore = "needs CARTOGRAPH_MUTATION_AIRFLOW; real-repository differential suite"]
     fn airflow_alias_mutations_keep_incremental_equal_to_clean() {
-        let Ok(src) = std::env::var("CARTOGRAPH_MUTATION_AIRFLOW") else {
-            return;
-        };
+        let src = cartograph_testkit::required_env("CARTOGRAPH_MUTATION_AIRFLOW");
         let repo = Mutable::materialise(std::path::Path::new(&src), "airflow");
         assert!(
             repo.files > 500,
@@ -2544,6 +2536,57 @@ mod atomicity {
         );
         assert!(state.accesses.stats().published);
         canonical(&analysis.graph)
+    }
+
+    /// The refusal a person reads when an update is abandoned says what
+    /// happened, in plain text.
+    ///
+    /// The atomicity tests prove the state is right; this one proves the
+    /// words are. The hint once carried a 26-space gap from a line
+    /// continuation lost when the literal was joined.
+    #[test]
+    fn an_abandoned_update_is_explained_in_readable_text() {
+        let repo = Repo::new("abandoned-wording");
+        four_entries(&repo);
+        let mut state = IncrementalState::new();
+        baseline(&repo, &mut state);
+        repo.write(
+            "app/models.py",
+            &format!("{BASE}class Order(Base):\n    __tablename__ = 'mutated'\n"),
+        );
+        state.accesses.inject_failure(fail_after(0));
+
+        let Err(error) = repo.run(&mut state) else {
+            panic!("the run must fail, not answer");
+        };
+        let hint = error.hint.clone().expect("an abandoned update has a hint");
+
+        assert_eq!(error.code, ErrorCode::AnalysisFailed);
+        assert_eq!(
+            error.message,
+            "the incremental update failed and was abandoned"
+        );
+        assert!(
+            hint.starts_with("underlying cause: stage C recomputation failed for `"),
+            "the hint must lead with the cause: {hint:?}"
+        );
+        assert!(
+            hint.contains("injected failure"),
+            "the cause's reason must survive: {hint:?}"
+        );
+        assert!(
+            hint.ends_with(
+                "; the previous analysis was left untouched and no result is reported \
+                 for the current state"
+            ),
+            "the hint must say what was kept and what was withheld: {hint:?}"
+        );
+        for text in [&error.message, &hint] {
+            assert!(
+                !text.contains("  "),
+                "a run of spaces in user-facing text: {text:?}"
+            );
+        }
     }
 
     /// PART 6 — failure before any entry is recomputed.
@@ -3049,9 +3092,7 @@ mod profile {
     #[test]
     #[ignore = "needs CARTOGRAPH_PROFILE_REPO; measures rather than asserts"]
     fn post_cache_pipeline_profile() {
-        let Ok(repo) = std::env::var("CARTOGRAPH_PROFILE_REPO") else {
-            return;
-        };
+        let repo = cartograph_testkit::required_env("CARTOGRAPH_PROFILE_REPO");
         let root = std::path::PathBuf::from(repo);
 
         // 1. Discovery.
@@ -3059,6 +3100,10 @@ mod profile {
         let crate::discovery::Sources { root, files, .. } =
             crate::discovery::discover(&root).expect("discoverable");
         let discovery_ms = ms(t);
+        assert!(
+            !files.is_empty(),
+            "precondition: CARTOGRAPH_PROFILE_REPO holds source files; with none there is nothing to measure"
+        );
 
         // 2. Cold parse (cache empty).
         let mut state = IncrementalState::new();
