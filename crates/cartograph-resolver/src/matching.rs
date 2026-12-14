@@ -245,8 +245,11 @@ pub enum UnsupportedReason {
     /// the whole URL is unknown, not only its prefix (#165).
     ClientPathNotCanonical,
     /// The client path's prefix is unknown, so its length is unknown and no
-    /// alignment is safe: text after the unknown part is known
-    /// (`${BASE}/orders`). M05's constant propagation is what unlocks these.
+    /// alignment is safe: text after the unknown part is known — a template
+    /// (`${BASE}/orders`), or a `+` chain whose leading identifier or property
+    /// is unknown (`BASE + "/orders"`; `buildBase() + "/orders"` is
+    /// [`Self::ClientPathNotCanonical`]). M05's constant propagation is what
+    /// unlocks these.
     ClientPrefixUnresolved,
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.

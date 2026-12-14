@@ -232,8 +232,12 @@ pub fn resolve_url(
     // matcher would refuse it for that (`ClientPrefixUnresolved`), when in
     // fact the whole URL is undetermined. Kept as it is, it is refused as the
     // dynamic path it is, for the reason `normalize` gives it too (#165).
-    // Text after an unknown part (`base + "/orders"`) is a determined suffix,
-    // so such a value is still a template with an unknown prefix.
+    // Only a `+` chain whose leading identifier or property evaluates to
+    // unknown text, followed by known text (`base + "/orders"`,
+    // `config.base + "/orders"`), has a determined suffix, so it is still a
+    // template with an unknown prefix. A chain with any other leading operand
+    // (`buildBase() + "/orders"`) is not read as a chain at all: it evaluates
+    // to one unsupported value and is kept as the expression.
     let observation = match &call.url {
         UrlObservation::Dynamic { .. } if !has_determined_text(&value) => call.url.clone(),
         _ => to_observation(&value, call.span),

@@ -15,12 +15,20 @@ such as `api.get(apiUrl(endpoint))` with `endpoint` a parameter, was refused by
 were unknown, while `normalize` called the same call a dynamic path (#165). Such
 a URL is now kept as the expression it is, so `match` refuses it as
 `ClientPathNotCanonical`, the reason `normalize`'s `dynamic-path-not-interpreted`
-maps to, and its text output names the expression. A URL with known text after
-an unknown part (`` `${BASE}/orders` ``) is still `ClientPrefixUnresolved`. No
-decision changes: on InvenTree all 331 decisions keep their status, and the 161
-calls affected (18 helper calls and 39 URL variables in the frontend) change
-only their reason and their route's path, now `/` (was `/{*}`) like every other
-path that is not canonical. No JSON field or enum value is added.
+maps to, and its text output names the expression. A template, or a `+` chain
+whose leading identifier or property is unknown, followed by known text
+(`` `${BASE}/orders` ``, `BASE + "/orders"`), is still `ClientPrefixUnresolved`.
+The difference between a bare `url` and a template written as `` `${url}` `` is
+deliberate: the bare variable is `ClientPathNotCanonical`, while the template
+is still `ClientPrefixUnresolved`, which `normalize` notes as
+`template-prefix-unknown`, so the two commands agree on both. No decision
+changes: on InvenTree all 331 decisions keep their status, and the 161 calls
+affected (18 helper calls and 39 URL variables in the frontend) change only
+their reason and their route's path, now `/` (was `/{*}`) like every other path
+that is not canonical. Comparing a `match --json` from before this change with
+one from after it using `benchmarks/compare_edges.py` therefore lists these
+calls as changed, because their `client_route` reads `/` instead of `/{*}`. No
+JSON field or enum value is added.
 
 ### Added — the website can be found by search engines
 
