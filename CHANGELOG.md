@@ -7,6 +7,31 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — an ignored real-repository test no longer passes without running
+
+The 28 tests that analyse a real checkout are ignored, because their corpora
+are not vendored, and each reads its corpus path from an environment
+variable. When the variable was unset they returned early, so
+`cargo test -- --ignored` reported all 28 `ok` in 0.00 s having checked
+nothing, which a reader could not tell from a real pass. They now fail, naming
+the variable to set, through one shared `cartograph_testkit::required_env`.
+Four of them also passed when the variable named a wrong or an empty
+directory, because they measure rather than assert and their walkers skip what
+they cannot read; each now checks its corpus as a precondition. The documented
+command for the warm-cache baseline named the CLI binary, which has not held
+that test since it moved to `cartograph-pipeline`, so it ran no test at all; it
+now names the crate that does. Default runs are unchanged: these tests stay
+ignored, and CI runs none of them.
+### Fixed — the hint for an abandoned incremental update reads as one sentence
+
+When an incremental Stage C update failed, the error's hint read "the previous
+analysis was left", then 26 spaces, then "untouched": the literal had lost its
+line continuation. It now reads as one sentence. A new test checks the message
+and the hint, including that neither holds a run of spaces. No production path
+raises this error today, only an injected failure does, so no user has seen
+it; the test keeps the wording right for when one does. A sweep of every
+string literal in the workspace found one more of the kind, in a lint `reason`
+that appears only in the source. It is fixed too.
 ### Fixed — doc comments that described behaviour the code does not have
 
 Three doc comments disagreed with the code below them. `ModelInference` and
