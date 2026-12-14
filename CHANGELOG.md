@@ -7,6 +7,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a Django model whose Meta says `abstract = False` gets its table
+
+A model whose own `Meta` said `abstract = False` was refused as abstract, so it
+got no table (#161): the check read that `abstract` was assigned, not its
+value. `abstract` and `proxy` are now read by value. Only a literal `True`
+makes a model abstract or a proxy; a literal `False` is the same as not
+assigning it; anything else (a name, a call, `not x`, `1`), the option
+assigned twice, or bound other than by a plain assignment (under `if` or
+`try`, in a tuple target, by `:=` or `|=`) refuses the table as unknown rather
+than reading it as either. As in Django, only the model's own `Meta` decides
+`abstract`: a subclass of an abstract model, with no `Meta` or with
+`class Meta(Base.Meta)`, is concrete unless it says `abstract = True` itself.
+`proxy` is not reset that way, so a base whose `Meta` sets it to anything but
+a literal `False` refuses the subclass's table, as an inherited `app_label` or
+`db_table` already did; that refusal now reads "Meta options that name or
+decide the table are inherited from a base class". The refusal for an abstract model now names the
+value (``Meta declares `abstract = True` ``). On InvenTree `d96174c`, `ApiToken`
+(`users/models.py:92`) now gets `users_apitoken` and its model-to-table edge;
+its 15 access edges were already drawn, and nothing else changes.
+
+Public interface: the parse output gains an optional `value_bool` on Python
+variable symbols whose value is a literal `True` or `False`, and records a
+class-body `abstract` or `proxy` bound in those other forms as a variable with
+no value. Both are additive, and `SCHEMA_VERSION` is unchanged, because the
+`match`, `blast`, `diff` and `normalize` documents are unaffected.
+
 ### Fixed — a request in an object-literal method started at the file node
 
 A request made in a function kept in an object literal, such as a Zustand

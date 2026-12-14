@@ -48,6 +48,13 @@ const HTTP_CLIENT_OBJECTS: [&str; 6] =
 /// Decorator receivers that declare routes in FastAPI-style frameworks.
 const ROUTE_DECORATOR_OBJECTS: [&str; 4] = ["app", "router", "api", "blueprint"];
 
+/// Class-body names whose *value* decides what a Django `Meta` means
+/// (issue #161). A plain assignment records its value; any other binding in a
+/// class body — under `if`/`try`, a tuple target, `:=`, `|=` — is recorded
+/// with no value, so the option is refused as unknown rather than read as
+/// unset because no assignment was seen.
+const VALUE_DECIDED_OPTIONS: [&str; 2] = ["abstract", "proxy"];
+
 pub(crate) struct PythonExtractor {
     parser: Parser,
 }
@@ -272,6 +279,7 @@ impl Walker<'_> {
             }
             "assignment" => self.extract_assignment(node),
             "augmented_assignment" => self.extract_augmented_assignment(node),
+            "named_expression" => self.extract_named_expression(node),
             "call" => self.extract_call(node),
             "string" => {
                 if self.concat_depth == 0 {
@@ -534,11 +542,17 @@ impl Walker<'_> {
             // One exception: `queryset` assigned under an `if` or `try` in a
             // class body. Its value is not read, but recording that the class
             // may set it keeps a base class's queryset from being claimed for
-            // this one (issue #126).
+            // this one (issue #126). A value-decided option is recorded the
+            // same way, valueless, so it is refused rather than read as unset.
             if Self::is_conditional_class_attribute(node) {
                 if let Some(left) = node.child_by_field_name("left") {
-                    if left.kind() == "identifier" && self.text(left) == "queryset" {
-                        self.push_symbol(SymbolKind::Variable, "queryset", false, Vec::new(), node);
+                    if left.kind() == "identifier" {
+                        let name = self.text(left);
+                        if name == "queryset" || VALUE_DECIDED_OPTIONS.contains(&name.as_str()) {
+                            self.push_symbol(SymbolKind::Variable, &name, false, Vec::new(), node);
+                        }
+                    } else {
+                        self.record_unread_options(left, node);
                     }
                 }
             }
@@ -548,7 +562,12 @@ impl Walker<'_> {
             return;
         };
         if left.kind() != "identifier" {
-            return; // tuple/attribute targets are not recorded in M02
+            // Tuple/attribute targets are not recorded in M02, except that a
+            // class body binding a value-decided option this way says so.
+            if !self.scope.is_empty() {
+                self.record_unread_options(left, node);
+            }
+            return;
         }
         let name = self.text(left);
 
@@ -569,15 +588,67 @@ impl Walker<'_> {
             self.analysis.symbols.last_mut(),
             node.child_by_field_name("right"),
         ) {
-            symbol.value_span = Some(span_of(unwrap_python_value(right)));
+            let value = unwrap_python_value(right);
+            symbol.value_span = Some(span_of(value));
+            // The grammar's own boolean nodes, so `True` cannot be a rebound
+            // name: Python 3 makes both keywords.
+            symbol.value_bool = match value.kind() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+
+    /// Records, with no value, each value-decided option (`abstract`,
+    /// `proxy`) that `target` binds in a class body: a tuple or list target,
+    /// or a starred one. `x.abstract` and `x[abstract]` bind nothing of that
+    /// name and are skipped. The span is the whole binding statement.
+    fn record_unread_options(&mut self, target: Node<'_>, statement: Node<'_>) {
+        let mut found: Vec<String> = Vec::new();
+        let mut stack = vec![target];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "attribute" | "subscript") {
+                continue;
+            }
+            if node.kind() == "identifier" {
+                let name = self.text(node);
+                if VALUE_DECIDED_OPTIONS.contains(&name.as_str()) && !found.contains(&name) {
+                    found.push(name);
+                }
+                continue;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        for name in found {
+            self.push_symbol(SymbolKind::Variable, &name, false, Vec::new(), statement);
+        }
+    }
+
+    /// `(abstract := X)` in a class body binds the option; recorded with no
+    /// value, like [`Self::record_unread_options`]. Nothing else a walrus
+    /// binds is recorded.
+    fn extract_named_expression(&mut self, node: Node<'_>) {
+        if self.scope.is_empty() || !Self::is_conditional_class_attribute(node) {
+            return;
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            self.record_unread_options(name, node);
         }
     }
 
     /// `urlpatterns += [...]` or `urlpatterns += api_urls` at module scope.
     /// Nothing else an augmented assignment does is recorded: it declares no
-    /// new name.
+    /// new name. In a class body, `abstract |= X` rebinds a value-decided
+    /// option and is recorded with no value.
     fn extract_augmented_assignment(&mut self, node: Node<'_>) {
         if !self.scope.is_empty() {
+            if Self::is_conditional_class_attribute(node) {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.record_unread_options(left, node);
+                }
+            }
             return;
         }
         let is_urlpatterns = node
@@ -650,6 +721,7 @@ impl Walker<'_> {
             bases,
             span: span_of(node),
             value_span: None,
+            value_bool: None,
         });
     }
 
