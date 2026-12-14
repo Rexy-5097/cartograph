@@ -7,6 +7,21 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a URL nothing determines is refused for what it is
+
+A request whose whole URL is a variable or a call Cartograph does not follow,
+such as `api.get(apiUrl(endpoint))` with `endpoint` a parameter, was refused by
+`match` as `ClientPrefixUnresolved` with route `GET /{*}`, as if only its prefix
+were unknown, while `normalize` called the same call a dynamic path (#165). Such
+a URL is now kept as the expression it is, so `match` refuses it as
+`ClientPathNotCanonical`, the reason `normalize`'s `dynamic-path-not-interpreted`
+maps to, and its text output names the expression. A URL with known text after
+an unknown part (`` `${BASE}/orders` ``) is still `ClientPrefixUnresolved`. No
+decision changes: on InvenTree all 331 decisions keep their status, and the 161
+calls affected (18 helper calls and 39 URL variables in the frontend) change
+only their reason and their route's path, now `/` (was `/{*}`) like every other
+path that is not canonical. No JSON field or enum value is added.
+
 ### Added — the website can be found by search engines
 
 cartograph.co.in now serves a `sitemap.xml` and a `robots.txt` that points to

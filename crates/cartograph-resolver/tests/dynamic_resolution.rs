@@ -10,9 +10,9 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, SourceLanguage};
 use cartograph_resolver::{
-    MatchStatus, RouteIndex, UnsupportedReason, add_edge_for_match, collect_exported_constants,
-    match_client, normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file,
-    with_resolved_url,
+    MatchStatus, NormalizationNote, RouteIndex, UnsupportedReason, add_edge_for_match,
+    collect_exported_constants, match_client, normalize_client_call, normalize_route_declaration,
+    resolve_url, scope_for_file, with_resolved_url,
 };
 
 /// One client call's outcome: status, refusal reason, and the derived URL.
@@ -937,4 +937,132 @@ fn the_detail_path_says_the_argument_was_taken_as_supplied() {
         "{:?}",
         resolved.derivation
     );
+}
+
+// ── #165: a URL nothing determines is a dynamic path, not a prefix ────
+
+/// One client call as `match` and `normalize` each see it: the match
+/// decision and reason, the notes on the canonical route `match` compared,
+/// and the notes `normalize` gives the call as the parser saw it.
+type Reading = (
+    MatchStatus,
+    Option<UnsupportedReason>,
+    Vec<NormalizationNote>,
+    Vec<NormalizationNote>,
+);
+
+fn readings(client: &str) -> Vec<Reading> {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let files = [
+        analyzer
+            .analyze_source("web/src/config.ts", r#"export const API_BASE = "/api/v1";"#)
+            .expect("fixture parses"),
+        analyzer
+            .analyze_source("web/src/orders.ts", client)
+            .expect("fixture parses"),
+        analyzer
+            .analyze_source("api/orders.py", ORDERS_API)
+            .expect("fixture parses"),
+    ];
+    let exported = collect_exported_constants(&files);
+    let index = RouteIndex::build(files.iter().flat_map(|f| {
+        f.routes
+            .iter()
+            .map(move |r| normalize_route_declaration(r, &f.path, f.language))
+    }));
+    let file = &files[1];
+    let scope = scope_for_file(file, &exported);
+    file.http_calls
+        .iter()
+        .map(|call| {
+            let effective = resolve_url(call, file, &scope)
+                .map_or_else(|| call.clone(), |r| with_resolved_url(call, &r));
+            let compared = normalize_client_call(&effective, &file.path, file.language);
+            let result = match_client(&compared, &index);
+            let alone = normalize_client_call(call, &file.path, file.language);
+            (
+                result.status,
+                result.unsupported_reason,
+                compared.notes,
+                alone.notes,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_url_returned_by_a_helper_call_is_refused_as_not_canonical() {
+    // InvenTree `TreeField.tsx:234` and `OrderCalendar.tsx:154` (#165): the
+    // whole URL is a call Cartograph does not follow, so nothing about its
+    // prefix — or anything else — is known.
+    for client in [
+        "export const load = (endpoint) => axios.get(apiUrl(endpoint), {});",
+        "export const save = (modelInfo, orderId) =>\n  axios.patch(apiUrl(modelInfo.api_endpoint, orderId), {});",
+        "await axios.post(buildBase() + \"/orders\", {});",
+    ] {
+        let read = readings(client);
+        assert_eq!(read.len(), 1, "{client}");
+        let (status, reason, compared, alone) = &read[0];
+        assert_eq!(*status, MatchStatus::Unsupported, "{client}");
+        assert_eq!(
+            *reason,
+            Some(UnsupportedReason::ClientPathNotCanonical),
+            "{client}: the whole URL is undetermined, not just its prefix"
+        );
+        assert_eq!(
+            compared, alone,
+            "{client}: match must read the call as normalize does"
+        );
+        assert_eq!(alone, &vec![NormalizationNote::DynamicPathNotInterpreted]);
+    }
+}
+
+#[test]
+fn a_url_variable_nothing_determines_is_refused_as_not_canonical() {
+    for client in [
+        "export const load = (url) => axios.get(url);",
+        "export const load = (row) => axios.get(row.url);",
+        "await axios.get(process.env.API_URL);",
+        "export const load = (a, b) => axios.get(a + b);",
+    ] {
+        let read = readings(client);
+        let (status, reason, compared, alone) = &read[0];
+        assert_eq!(*status, MatchStatus::Unsupported, "{client}");
+        assert_eq!(
+            *reason,
+            Some(UnsupportedReason::ClientPathNotCanonical),
+            "{client}"
+        );
+        assert_eq!(compared, alone, "{client}");
+    }
+}
+
+#[test]
+fn a_url_with_a_known_part_after_an_unknown_one_still_has_an_unresolved_prefix() {
+    // The evaluator read these: the text after the gap is known, so the gap
+    // really is a prefix of unknown length. They stay `ClientPrefixUnresolved`.
+    for client in [
+        "await axios.post(config.apiBase + \"/orders\", {});",
+        "await axios.post(process.env.API_URL + \"/orders\", {});",
+        "export const load = (url) => axios.get(`${url}`);",
+        "export const load = (base) => axios.get(`${base}/orders`);",
+    ] {
+        let read = readings(client);
+        let (status, reason, _, _) = &read[0];
+        assert_eq!(*status, MatchStatus::Unsupported, "{client}");
+        assert_eq!(
+            *reason,
+            Some(UnsupportedReason::ClientPrefixUnresolved),
+            "{client}"
+        );
+    }
+}
+
+#[test]
+fn a_url_variable_bound_to_a_constant_still_resolves_and_matches() {
+    let read = readings(
+        "import { API_BASE } from \"./config\";\nconst ORDERS = API_BASE + \"/orders\";\nawait axios.post(ORDERS, {});",
+    );
+    assert_eq!(read[0].0, MatchStatus::Exact, "{read:?}");
+    assert_eq!(read[0].1, None);
 }

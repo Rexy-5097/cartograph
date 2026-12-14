@@ -22,7 +22,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use cartograph_resolver::{MatchResult, MatchStatus, UnsupportedReason};
+use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, UnsupportedReason};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -361,6 +361,20 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         .unsupported_reason
                         .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
                 );
+                // A URL that is an uninterpreted expression has no canonical
+                // path to print above (it shows as `/`), so name the
+                // expression: it is what was not followed (#165).
+                if result
+                    .client
+                    .notes
+                    .contains(&NormalizationNote::DynamicPathNotInterpreted)
+                {
+                    let _ = writeln!(
+                        out,
+                        "      url `{}` is an expression Cartograph does not interpret",
+                        one_line(&result.client.provenance.raw_path)
+                    );
+                }
                 // The client was compared; the route it fits is what is in
                 // doubt, so name it.
                 if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
@@ -386,6 +400,11 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
             }
         }
     }
+}
+
+/// Source text on one line: a call written across lines is still one URL.
+fn one_line(source: &str) -> String {
+    source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The run's aggregate counts.
