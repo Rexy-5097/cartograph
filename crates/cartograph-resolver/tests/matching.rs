@@ -44,6 +44,7 @@ fn backend(routes: &[(&str, &[HttpMethodHint], &str)]) -> RouteIndex {
 
 fn client(url: &str, method: Option<HttpMethodHint>) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: None,
         enclosing: None,
         callee: "axios.post".into(),
         method_hint: method,
@@ -210,6 +211,7 @@ fn an_unknown_client_value_aligns_with_a_parameter_but_stays_undetermined() {
     let index = backend(&[("/orders/{id}", &[HttpMethodHint::Post], "replace")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.post".into(),
             method_hint: POST,
@@ -391,6 +393,7 @@ fn an_unresolved_client_prefix_is_refused_rather_than_suffix_matched() {
     let index = backend(&[("/orders/{id}", &[HttpMethodHint::Post], "replace")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.post".into(),
             method_hint: POST,
@@ -429,6 +432,7 @@ fn a_client_path_that_could_not_be_canonicalised_is_refused() {
     let index = backend(&[("/orders", &[HttpMethodHint::Post], "create")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "requests.post".into(),
             method_hint: POST,
@@ -519,6 +523,7 @@ fn an_unknown_client_value_against_a_literal_is_possible_but_never_an_edge() {
     let index = backend(&[("/orders/latest", &[HttpMethodHint::Get], "latest")]);
     let canonical = normalize_client_call(
         &HttpCallObservation {
+            request_context: None,
             enclosing: None,
             callee: "axios.get".into(),
             method_hint: GET,
@@ -771,6 +776,7 @@ fn templated(url: &str, method: Option<HttpMethodHint>) -> MatchResultInput {
         });
     }
     MatchResultInput(HttpCallObservation {
+        request_context: None,
         enclosing: None,
         callee: "axios.request".into(),
         method_hint: method,
@@ -981,5 +987,187 @@ fn among_equally_specific_routes_method_evidence_still_ranks() {
     assert_eq!(
         result.candidates[0].route.provenance.handler.as_deref(),
         Some("get_orders")
+    );
+}
+
+#[test]
+fn audit_bare_fetch_cannot_post_and_dynamic_method_stays_unknown() {
+    let mut parser = cartograph_parser::Analyzer::new().expect("parser");
+    let file = parser
+        .analyze_source(
+            "web.ts",
+            r#"
+        fetch("/orders");
+        fetch("/orders", { headers: {} });
+        fetch("/orders", { method: "POST" });
+        fetch("/orders", { method: variable });
+        fetch("/orders", { ...options });
+        function shadow(fetch: any) { fetch("/orders"); }
+    "#,
+        )
+        .expect("parse");
+    let calls: Vec<_> = file
+        .http_calls
+        .iter()
+        .map(|c| normalize_client_call(c, "web.ts", file.language))
+        .collect();
+    let post = backend(&[("/orders", &[HttpMethodHint::Post], "post")]);
+    let get = backend(&[("/orders", &[HttpMethodHint::Get], "get")]);
+    for c in &calls[..2] {
+        assert!(!c.methods.is_known());
+        assert_eq!(match_client(c, &post).status, MatchStatus::NoMatch);
+        assert_eq!(match_client(c, &get).status, MatchStatus::Strong);
+    }
+    assert_eq!(match_client(&calls[2], &post).status, MatchStatus::Exact);
+    for c in &calls[3..] {
+        assert!(!c.methods.is_known());
+        assert!(
+            !c.notes
+                .contains(&cartograph_resolver::NormalizationNote::FetchWithoutMethod)
+        );
+    }
+}
+
+#[test]
+fn audit_axios_base_does_not_link_to_an_unprefixed_handler() {
+    let mut parser = cartograph_parser::Analyzer::new().expect("parser");
+    let file = parser
+        .analyze_source(
+            "web.ts",
+            r#"
+        import ax from "axios";
+        function load(){ return api.get("/orders"); }
+        const api = ax.create({baseURL:"/v2/"});
+        api.get("orders");
+        const other = ax.create({baseURL: config});
+        other.get("/orders");
+        api.get("/orders", {baseURL:"/v1"});
+        api.get("https://external.example/orders");
+        function shadow(api:any){ api.get("/orders"); }
+        const unknown = ax.create({baseURL:"/v2",...opts});
+        unknown.get("/orders");
+    "#,
+        )
+        .expect("parse");
+    let index = backend(&[
+        ("/orders", &[HttpMethodHint::Get], "root"),
+        ("/v2/orders", &[HttpMethodHint::Get], "versioned"),
+    ]);
+    let calls: Vec<_> = file
+        .http_calls
+        .iter()
+        .map(|c| match_client(&normalize_client_call(c, "web.ts", file.language), &index))
+        .collect();
+    assert_eq!(calls.len(), 7);
+    for c in &calls[..2] {
+        assert_eq!(
+            c.accepted().unwrap().route.provenance.handler.as_deref(),
+            Some("versioned")
+        );
+    }
+    for c in &calls[2..] {
+        assert_eq!(c.status, MatchStatus::Unsupported);
+    }
+}
+
+// ── Converters ──────────────────────────────────────────────────────
+
+/// An `int` converter matches digits only, in Django (`[0-9]+`), Starlette
+/// (`[0-9]+`) and Flask (`\d+`). `InvenTree`'s tests call
+/// `/api/part/sale-price/`, a path its own `moved_path` helper serves; once
+/// `<int:pk>/` was composed under `api/part/`, the literal `sale-price` was
+/// bound to `pk` and drew a false edge to `PartDetail` (issue #122 review).
+/// A call only `int` routes could serve, with a literal that holds no digit,
+/// is no match, and keeps no candidate.
+#[test]
+fn a_call_only_int_routes_could_serve_with_a_digit_free_literal_is_no_match() {
+    for route in ["/api/part/<int:pk>/", "/api/part/{pk:int}"] {
+        let index = backend(&[(route, &[HttpMethodHint::Get], "detail")]);
+        let refused = go("/api/part/sale-price/", GET, &index);
+        assert_eq!(refused.status, MatchStatus::NoMatch, "{route}: {refused:?}");
+        assert!(refused.candidates.is_empty(), "{route}: {refused:?}");
+        let bound = go("/api/part/10000/", GET, &index);
+        assert_eq!(bound.status, MatchStatus::Strong, "{route}: {bound:?}");
+    }
+    // Only a literal with no digit is judged. Leading zeros are digits;
+    // `5.json` is DRF's `format_suffix_patterns` variant, which the index
+    // does not hold; `2024-05` faces `<int:year>-<int:month>`, a segment of
+    // two converters read as one `int`. Each keeps the result it had.
+    let index = backend(&[("/api/part/<int:pk>/", &[HttpMethodHint::Get], "detail")]);
+    for literal in ["007", "5.json", "2024-05", "%31"] {
+        let result = go(&format!("/api/part/{literal}/"), GET, &index);
+        assert_eq!(result.status, MatchStatus::Strong, "{literal}: {result:?}");
+    }
+    // Every other converter is preserved, not interpreted, including an `int`
+    // with arguments.
+    for route in ["/api/part/<slug:pk>/", "/api/part/<int(signed=True):pk>/"] {
+        let index = backend(&[(route, &[HttpMethodHint::Get], "detail")]);
+        assert_eq!(
+            go("/api/part/sale-price/", GET, &index).status,
+            MatchStatus::Strong,
+            "{route}"
+        );
+    }
+}
+
+/// Generated API clients (openapi-fetch, openapi-typescript-codegen, hey-api,
+/// zodios) send the path template and fill it in at run time, so `{id}` and
+/// `:id` are placeholders for a value, not literals the converter refuses.
+#[test]
+fn an_int_converter_still_binds_a_path_template_placeholder() {
+    let index = backend(&[("/api/orders/<int:pk>/", &[HttpMethodHint::Get], "detail")]);
+    for client in [
+        "/api/orders/{id}/",
+        "/api/orders/:id/",
+        "/api/orders/<id>/",
+        "/api/orders/{}/",
+        "/api/orders/{id}.json/",
+    ] {
+        let result = go(client, GET, &index);
+        assert_eq!(result.status, MatchStatus::Strong, "{client}: {result:?}");
+    }
+    // Beside a `slug` route the placeholder fits both, as before.
+    let index = backend(&[
+        ("/api/items/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/api/items/<slug:slug>/", &[HttpMethodHint::Get], "by_slug"),
+    ]);
+    assert_eq!(
+        go("/api/items/{id}/", GET, &index).status,
+        MatchStatus::Ambiguous
+    );
+}
+
+/// The `int` rule only ever removes an edge. When a rival remains it is not
+/// promoted: the framework may serve the path with a route declared earlier
+/// that the index never holds (a `re_path`, a `<path:>`), so a tie stays a
+/// tie, and an `int` route that ranks first on its own leaves the call
+/// undecided between it and the rival rather than joined to either.
+#[test]
+fn the_int_rule_never_promotes_a_rival() {
+    let index = backend(&[
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<str:name>/", &[HttpMethodHint::Get], "by_name"),
+    ]);
+    let result = go("/files/report/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+
+    // `<int:pk>/` outranks the `<path:>` route on specificity and was joined
+    // to `report` before; the call is now ambiguous between them.
+    let index = backend(&[
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<path:rest>", &[HttpMethodHint::Get], "serve"),
+    ]);
+    let result = go("/files/report/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(
+        result.candidates[0].route.provenance.handler.as_deref(),
+        Some("by_id")
+    );
+    // A literal the converter accepts is joined as before.
+    assert_eq!(
+        go("/files/12/", GET, &index).status,
+        MatchStatus::Strong,
+        "/files/12/"
     );
 }

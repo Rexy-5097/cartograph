@@ -599,3 +599,66 @@ fn a_function_local_import_hides_the_constant_from_requests_in_its_body() {
     );
     assert_eq!(derived[1], "/api/orders/");
 }
+
+#[test]
+fn inventree_audit_resolves_only_one_argument_enum_wrappers_with_a_proven_prefix() {
+    let mut parser = Analyzer::new().unwrap();
+    let mut files = Vec::new();
+    for (path, source) in [
+        (
+            "paths.ts",
+            "export enum Paths { List='orders/', Raw='/auth/', Dynamic='items/:id' }",
+        ),
+        (
+            "helper.ts",
+            r"
+            function prefix(){return '/v1/';}
+            export function url(p: string, id?: number) {
+                let path=p;
+                if (!path.startsWith('/')) { path = prefix() + path; }
+                if (path && id) { path += id; }
+                return path;
+            }
+            export function other(p:string) {return '/somewhere/';}
+        ",
+        ),
+        (
+            "index.ts",
+            "export {Paths} from './paths'; export {url,other} from './helper';",
+        ),
+        (
+            "caller.ts",
+            r"
+            import {Paths,url,other} from './index';
+            api.get(url(Paths.List));
+            api.get(url(Paths.Raw));
+            api.get(url(Paths.Dynamic));
+            api.get(url(Paths.List,1));
+            api.get(other(Paths.List));
+            function shadow(Paths:any){api.get(url(Paths.List));}
+        ",
+        ),
+    ] {
+        files.push(parser.analyze_source(path, source).unwrap());
+    }
+    let modules = cartograph_resolver::ModuleIndex::build(&files);
+    let urls: Vec<_> = files[3]
+        .http_calls
+        .iter()
+        .map(|c| {
+            cartograph_resolver::dynamic::resolve_enum_url(c, &files[3], &modules)
+                .and_then(|r| r.value.as_literal())
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            Some("/v1/orders/".to_owned()),
+            Some("/auth/".to_owned()),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}

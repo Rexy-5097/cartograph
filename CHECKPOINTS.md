@@ -4,6 +4,9 @@ Every milestone produces a reproducible checkpoint: an annotated tag, a gate
 result and a rollback point. Policy:
 [ADR-0010](docs/adr/ADR-0010-checkpoint-tag-policy.md).
 
+The M17 [audit verification record](docs/development/m17-audit.md) covers
+the integration branch only. M16 remains the most recent accepted checkpoint.
+
 ## Checkpoint policy
 
 | Class | Tag | Created when | Points at | Guarantees |

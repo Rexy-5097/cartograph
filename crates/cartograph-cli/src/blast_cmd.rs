@@ -92,21 +92,23 @@ pub fn run(
     path: &std::path::Path,
     symbol: &str,
     as_json: bool,
+    strict: bool,
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = pipeline::run(path, pipeline::Options { quiet: as_json })?;
-    let target = trace_cmd::resolve_symbol(&analysis.graph, symbol)?;
+    let target = trace_cmd::resolve_symbol(&analysis, symbol)?;
 
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
 
+    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
     let text = if as_json {
-        render_json(&analysis, target, &radius)?
+        render_json(&analysis, target, &radius, complaint.as_ref())?
     } else {
-        render_text(&analysis, symbol, target, &radius)
+        trace_cmd::with_skipped(render_text(&analysis, symbol, target, &radius), &analysis)
     };
 
     // An empty radius is a successful query. See the module documentation.
-    Ok((text, ExitCode::Success))
+    Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
 }
 
 /// Shapes the core result for the wire, adding nothing to it.
@@ -133,6 +135,7 @@ fn render_json(
     analysis: &Analysis,
     target: NodeId,
     radius: &BlastRadius,
+    complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let result = payload(analysis, target, radius);
     let envelope = Envelope {
@@ -144,7 +147,7 @@ fn render_json(
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
-        errors: Vec::new(),
+        errors: complaint.into_iter().collect(),
         result: Some(&result),
     };
 

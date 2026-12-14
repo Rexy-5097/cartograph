@@ -76,6 +76,8 @@ pub struct Edge {
     confidence: Confidence,
     provenance: Provenance,
     evidence: Evidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_contract: Option<Box<(String, String)>>,
     location: SourceLocation,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<CommitId>,
@@ -84,6 +86,22 @@ pub struct Edge {
 }
 
 impl Edge {
+    /// Attach the canonical request and served route before graph insertion.
+    /// Keep these separate from human evidence, which includes line numbers.
+    #[must_use]
+    pub fn with_http_contract(mut self, request: String, route: String) -> Self {
+        if self.kind == EdgeKind::HttpCall {
+            self.http_contract = Some(Box::new((request, route)));
+        }
+        self
+    }
+
+    /// The canonical method and path on each side of an HTTP call.
+    #[must_use]
+    pub fn http_contract(&self) -> Option<&(String, String)> {
+        self.http_contract.as_deref()
+    }
+
     /// Constructs an edge.
     ///
     /// Every argument is mandatory except `commit`, which is `None` until Git
@@ -111,6 +129,7 @@ impl Edge {
             confidence,
             provenance,
             evidence,
+            http_contract: None,
             location,
             commit,
             created_at,
