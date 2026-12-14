@@ -312,9 +312,7 @@ fn on_a_real_repository_the_desktop_answer_equals_the_core() {
 #[test]
 #[ignore = "needs CARTOGRAPH_BLAST_REPO; the pinned corpora are not vendored"]
 fn on_a_pinned_corpus_the_desktop_answer_equals_the_core() {
-    let Ok(path) = std::env::var("CARTOGRAPH_BLAST_REPO") else {
-        return;
-    };
+    let path = cartograph_testkit::required_env("CARTOGRAPH_BLAST_REPO");
     let repository = cartograph_desktop::repository::validate(std::path::Path::new(&path))
         .expect("the corpus validates");
     let id = AnalysisId::first();
