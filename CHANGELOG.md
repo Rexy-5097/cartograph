@@ -20,7 +20,10 @@ the HTTP edge's `line` everywhere it is shown; which calls are observed and how
 they match is unchanged, and `diff` does not count a line move as a change. On
 InvenTree (`d96174c`) 133 of 331 request observations, and 46 of its 75 HTTP
 edges, moved down one line to their call; every match status, edge and
-endpoint is otherwise identical.
+endpoint is otherwise identical. Comparing a new run with the M08 dataset
+(`benchmarks/compare_edges.py --m08`) therefore lists a chained request's edge
+as moved; the dataset and its calibrated numbers are unchanged, and CI only
+checks the committed files against each other.
 
 ### Fixed — a request in an object-literal method started at the file node
 
