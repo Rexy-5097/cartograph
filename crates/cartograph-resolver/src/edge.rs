@@ -108,21 +108,25 @@ pub fn add_edge_for_match_with(
     let source = client_node(graph, result)?;
     let target = backend_node(graph, candidate, declaration, refused)?;
 
-    let id = graph.add_edge(EdgeSpec {
-        source,
-        target,
-        kind: EdgeKind::HttpCall,
-        confidence: candidate.confidence,
-        // Deterministic static matching produced this, so the provenance is
-        // the route matcher. Not LSP: no language server was consulted. Not
-        // model inference: no model was consulted, and none ever will be
-        // (RULE 007).
-        provenance: Provenance::RouteMatcher,
-        evidence: evidence_with_declaration(result, candidate, declaration),
-        // The claim was observed at the client call site.
-        location: client_location(result)?,
-        commit,
-    })?;
+    let id = graph.add_http_edge(
+        EdgeSpec {
+            source,
+            target,
+            kind: EdgeKind::HttpCall,
+            confidence: candidate.confidence,
+            // Deterministic static matching produced this, so the provenance is
+            // the route matcher. Not LSP: no language server was consulted. Not
+            // model inference: no model was consulted, and none ever will be
+            // (RULE 007).
+            provenance: Provenance::RouteMatcher,
+            evidence: evidence_with_declaration(result, candidate, declaration),
+            // The claim was observed at the client call site.
+            location: client_location(result)?,
+            commit,
+        },
+        result.client.to_string(),
+        candidate.route.to_string(),
+    )?;
     Ok(Some(id))
 }
 
@@ -239,7 +243,19 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
     }
     summary.push_str("; ");
     summary.push_str(&describe(&candidate.reasons, candidate.method));
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::AxiosBaseComposed)
+    {
+        summary.push_str("; local Axios baseURL composed with request path");
+    }
 
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::EnumUrlBuilder)
+    {
+        summary.push_str("; string enum resolved through guarded URL helper");
+    }
     // Evidence rejects an empty summary, and the format above cannot be empty.
     Evidence::new(summary)
         .unwrap_or_else(|_| Evidence::new("route matched").expect("non-empty literal"))

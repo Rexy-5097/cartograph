@@ -40,6 +40,7 @@ fn route(path: &str, method: HttpMethodHint, handler: &str) -> RouteObservation 
 
 fn call(url: &str, method: Option<HttpMethodHint>) -> HttpCallObservation {
     HttpCallObservation {
+        request_context: None,
         enclosing: None,
         callee: "axios.post".into(),
         method_hint: method,

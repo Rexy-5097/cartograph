@@ -23,16 +23,26 @@ fn main() {
 
     println!("cargo:rustc-env=CARTOGRAPH_COMMIT={}", commit());
 
-    // Rebuild when HEAD moves, so the recorded commit cannot lag the checkout.
-    // Both paths are probed: `.git/HEAD` covers a normal clone, and the
-    // packed-refs file covers a checkout whose branch ref has been packed.
-    for path in [".git/HEAD", ".git/packed-refs"] {
-        let candidate = std::path::Path::new("..").join("..").join(path);
-        if candidate.exists() {
-            println!("cargo:rerun-if-changed={}", candidate.display());
+    // HEAD itself stays unchanged on a branch commit. Ask Git for both
+    // the worktree HEAD and the shared ref, including packed-to-loose moves.
+    let branch = git_line(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "packed-refs"].into_iter().chain(branch.as_deref()) {
+        if let Some(path) = git_line(&["rev-parse", "--git-path", name]) {
+            let file = std::path::Path::new(&path);
+            if file.exists() || branch.as_deref() == Some(name) {
+                println!("cargo:rerun-if-changed={path}");
+            }
         }
     }
     println!("cargo:rerun-if-env-changed=CARTOGRAPH_BUILD_COMMIT");
+}
+
+fn git_line(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    let value = String::from_utf8(output.stdout).ok()?;
+    let line = value.trim();
+    (output.status.success() && !line.is_empty() && !line.contains(['\r', '\n']))
+        .then(|| line.to_owned())
 }
 
 /// The commit this binary was built from.
