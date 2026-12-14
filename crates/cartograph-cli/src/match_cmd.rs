@@ -224,7 +224,7 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
         elapsed_ms: analysis.elapsed.as_millis(),
         errors: complaint.into_iter().collect(),
         diagnostics: &analysis.diagnostics,
-        confidence_calibrated: false,
+        confidence_calibrated: cartograph_core::confidence::CALIBRATED,
         totals: Totals::from_pipeline(&analysis.totals),
         graph: JsonGraph {
             node_count: analysis.graph.node_count(),

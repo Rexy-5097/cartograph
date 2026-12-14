@@ -61,6 +61,52 @@ const ALWAYS_SKIPPED: [&str; 8] = [
 /// when [`holds_source`] says it does not hold the project's own source.
 const OUTPUT_NAMES: [&str; 4] = ["build", "dist", "coverage", "target"];
 
+/// The name of the project-boundary rule [`PROJECT_MANIFESTS`] implements.
+///
+/// Carried with every manifest inventory so a later change to the marker set
+/// is a new rule (`manifest-path/2`), never a silent edit to this one.
+pub const MANIFEST_RULE: &str = "manifest-path/1";
+
+/// The file names that mark a project folder under [`MANIFEST_RULE`].
+///
+/// Matched exactly and case-sensitively against a file's name, which is how
+/// npm and PEP 518 name them. `setup.py`, `setup.cfg` and `manage.py` are
+/// deliberately absent: on the measured corpora they marked modules that were
+/// not projects (Task 13.1 §1.1).
+///
+/// A manifest is a *fact about the tree*, not a claim about what the folder
+/// is. Nothing here says the folder is built, run or deployed on its own, and
+/// a manifest's contents are never read — so a template `package.json` still
+/// counts. That is an accepted limitation of v1, not an oversight.
+pub const PROJECT_MANIFESTS: [&str; 2] = ["package.json", "pyproject.toml"];
+
+/// The project-boundary manifests discovery found, by path only.
+///
+/// Both lists are repository-relative with forward slashes, sorted, and
+/// subject to exactly the same exclusions as source files: nothing inside a
+/// skipped or `.`-prefixed directory, and no symbolic link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestInventory {
+    /// Manifests in the analysed folder itself.
+    ///
+    /// Kept apart because the analysed folder is the repository, never a
+    /// project inside it: a workspace-root `package.json` describes the whole
+    /// tree, not one part of it.
+    pub root_manifests: Vec<String>,
+    /// Manifests below the analysed folder. Two manifests in one folder are
+    /// two entries, and a manifest beneath another manifest's folder is kept
+    /// on its own: nesting is left for the reader of this list to work out.
+    pub project_manifests: Vec<String>,
+}
+
+impl ManifestInventory {
+    /// The rule these manifests were found under.
+    #[must_use]
+    pub const fn rule(&self) -> &'static str {
+        MANIFEST_RULE
+    }
+}
+
 /// What a path holds for analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sources {
@@ -78,6 +124,10 @@ pub struct Sources {
     /// copy of the project's source in `build/` is read, and this list is
     /// where it shows.
     pub read_build_named: Vec<String>,
+    /// Project-boundary manifests ([`MANIFEST_RULE`]), by path, found by the
+    /// same walk that found the files. Empty when a single file was named,
+    /// because a file has no project structure beneath it.
+    pub manifests: ManifestInventory,
 }
 
 impl Sources {
@@ -87,6 +137,19 @@ impl Sources {
         self.files.sort();
         self.skipped.sort();
         self.read_build_named.sort();
+        // The walk collects every manifest in one list; the analysed folder's
+        // own are the repository's, never a project inside it.
+        let (mut root, mut nested): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.manifests.project_manifests)
+                .into_iter()
+                .chain(std::mem::take(&mut self.manifests.root_manifests))
+                .partition(|manifest| !manifest.contains('/'));
+        root.sort();
+        nested.sort();
+        self.manifests = ManifestInventory {
+            root_manifests: root,
+            project_manifests: nested,
+        };
     }
 }
 
@@ -362,6 +425,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             files: vec![name],
             skipped: Vec::new(),
             read_build_named: Vec::new(),
+            manifests: ManifestInventory::default(),
         });
     }
 
@@ -377,6 +441,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         files: Vec::new(),
         skipped: Vec::new(),
         read_build_named: Vec::new(),
+        manifests: ManifestInventory::default(),
     };
     walk(path, path, &mut sources)?;
     sources.sort();
@@ -478,6 +543,13 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
             if let Ok(rel) = path.strip_prefix(root) {
                 // Forward slashes: these are repository-relative fact paths.
                 out.files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        } else if PROJECT_MANIFESTS.contains(&name) {
+            // Recorded by path and never opened (manifest-path/1).
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.manifests
+                    .project_manifests
+                    .push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -1219,8 +1291,23 @@ mod tests {
                 "beta/dist".to_owned(),
                 "Mid/target".to_owned(),
             ],
+            manifests: ManifestInventory {
+                root_manifests: Vec::new(),
+                project_manifests: vec![
+                    "web/package.json".to_owned(),
+                    "package.json".to_owned(),
+                    "api/pyproject.toml".to_owned(),
+                ],
+            },
         };
         sources.sort();
+        // The walk collects every manifest in one list; sorting separates the
+        // analysed folder's own from those of projects inside it.
+        assert_eq!(sources.manifests.root_manifests, ["package.json"]);
+        assert_eq!(
+            sources.manifests.project_manifests,
+            ["api/pyproject.toml", "web/package.json"]
+        );
         assert_eq!(sources.files, ["B.py", "a.py", "b.py"]);
         assert_eq!(
             sources.skipped,
