@@ -7,6 +7,54 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — an ignored real-repository test no longer passes without running
+
+The 28 tests that analyse a real checkout are ignored, because their corpora
+are not vendored, and each reads its corpus path from an environment
+variable. When the variable was unset they returned early, so
+`cargo test -- --ignored` reported all 28 `ok` in 0.00 s having checked
+nothing, which a reader could not tell from a real pass. They now fail, naming
+the variable to set, through one shared `cartograph_testkit::required_env`.
+Four of them also passed when the variable named a wrong or an empty
+directory, because they measure rather than assert and their walkers skip what
+they cannot read; each now checks its corpus as a precondition. The documented
+command for the warm-cache baseline named the CLI binary, which has not held
+that test since it moved to `cartograph-pipeline`, so it ran no test at all; it
+now names the crate that does. Default runs are unchanged: these tests stay
+ignored, and CI runs none of them.
+### Fixed — the hint for an abandoned incremental update reads as one sentence
+
+When an incremental Stage C update failed, the error's hint read "the previous
+analysis was left", then 26 spaces, then "untouched": the literal had lost its
+line continuation. It now reads as one sentence. A new test checks the message
+and the hint, including that neither holds a run of spaces. No production path
+raises this error today, only an injected failure does, so no user has seen
+it; the test keeps the wording right for when one does. A sweep of every
+string literal in the workspace found one more of the kind, in a lint `reason`
+that appears only in the source. It is fixed too.
+### Fixed — doc comments that described behaviour the code does not have
+
+Three doc comments disagreed with the code below them. `ModelInference` and
+`Confidence::MODEL_INFERENCE` described "the calibrated statistical edge
+classifier fitted at M08", but M08 shipped no product change, no classifier
+exists, and no analysis produces that provenance; both now say it is reserved,
+and the rule that no language model may build graph structure is kept. The
+`Confidence` type said no claim could be made "until M08 lands"; it now records
+what M08 found. `add_edge_for_match` said a call's source is always its file,
+because enclosing functions were not resolved; they have been since M07, and
+the doc now describes both cases, as the existing tests pin them. Comments
+only: no code changed.
+### Changed — looking up an edge by its id no longer scans every edge
+
+`ArchitectureGraph::edge` scanned all edges, which made its loop callers
+quadratic: `blast`'s text table looks up one edge per reached artefact, and an
+evidence bundle one per edge. Edges are now indexed by id as they are added,
+the way nodes already were. The new `edge_lookup` benchmark measured 1,000
+lookups at 311 µs on a 1,000-edge graph and 26.9 ms on a 50,000-edge graph;
+they now take about 10 µs at every size. The end-to-end gain is smaller,
+because analysis dominates. On a synthetic repository whose table reaches
+20,001 artefacts, `blast` took 5.24 s and now takes 5.04 s, of which analysis
+alone is 4.79 s. Output is byte-identical.
 ### Fixed — a call edge drawn to the wrong one of two same-named methods
 
 The client-call trace looked a callee up by name in its file and took the
