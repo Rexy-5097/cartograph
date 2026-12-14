@@ -24,6 +24,18 @@ calls now resolve: 6 become strong edges, all to the right detail or action
 views and in agreement with the evaluation's ground truth where it covers them,
 9 are ambiguous between a detail and a static route and get no edge, and 6
 find no route. No existing match changed.
+### Fixed — the architecture review no longer adopts a comment someone else planted
+
+The review workflow found its own pull-request comment by a hidden marker
+alone. The marker renders as nothing, so anyone who could comment could plant
+it before the bot ran, and every later run then edited their comment: the
+review appeared under their name, or the edit failed and the pull request
+never got an accurate review (#120). A comment is now adopted only when it
+carries the marker and was written by the account the workflow posts as,
+which the workflow states in `REVIEW_AUTHOR` (`github-actions[bot]`, a login
+no person can register). A planted comment is left alone and the review is
+posted as a comment of its own. Four tests pin it, including a lower-id
+planted comment beside the bot's own.
 
 ### Fixed — an ignored real-repository test no longer passes without running
 

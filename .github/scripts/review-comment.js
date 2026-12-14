@@ -20,6 +20,12 @@ const fs = require("fs");
 /// idempotency: find this, update that comment; otherwise create one.
 const MARKER = "<!-- cartograph-architecture-review -->";
 
+/// The account the workflow posts as. `GITHUB_TOKEN` writes as
+/// `github-actions[bot]`; a workflow that posts with another identity names it
+/// in `REVIEW_AUTHOR`. A person cannot register this login: GitHub logins
+/// cannot contain `[`.
+const DEFAULT_AUTHOR = "github-actions[bot]";
+
 /// GitHub refuses a comment body over 65,536 characters. Posting one is a hard
 /// failure, so the review is trimmed to fit rather than the run breaking.
 const GITHUB_COMMENT_LIMIT = 65536;
@@ -30,14 +36,23 @@ const RESERVE = 1024;
 
 /// Finds Cartograph's own comment among a page of issue comments.
 ///
-/// Matching is on the marker alone, never on the author or on prose: a bot
-/// name can change, and a person quoting the review must not be mistaken for
-/// it. The lowest id wins so that a duplicate created by some earlier mishap
-/// resolves to the same comment on every subsequent run rather than
-/// alternating between them.
-function findReviewComment(comments) {
+/// A comment is ours when it carries the marker *and* was written by the
+/// account the workflow posts as. The marker alone is not enough: it renders
+/// as nothing, so anyone who can comment on a pull request can plant it, and a
+/// comment adopted on the marker alone would put the review under their name,
+/// or leave the pull request with no accurate review at all (#120). The author
+/// is passed in rather than fixed here, because the posting identity is the
+/// workflow's to state. Prose never matches, so a person quoting the review is
+/// not mistaken for it. The lowest id wins so that a duplicate created by some
+/// earlier mishap resolves to the same comment on every subsequent run rather
+/// than alternating between them.
+function findReviewComment(comments, author = DEFAULT_AUTHOR) {
   const mine = comments.filter(
-    (c) => typeof c.body === "string" && c.body.includes(MARKER),
+    (c) =>
+      typeof c.body === "string" &&
+      c.body.includes(MARKER) &&
+      c.user != null &&
+      c.user.login === author,
   );
   if (mine.length === 0) {
     return null;
@@ -134,7 +149,7 @@ function redact(url) {
 }
 
 /// Creates or updates the review comment.
-async function upsert({ api, repository, pull, token, review }) {
+async function upsert({ api, repository, pull, token, review, author = DEFAULT_AUTHOR }) {
   const { body, truncated, omitted } = fitToLimit(review);
   const base = `${api}/repos/${repository}`;
 
@@ -147,7 +162,9 @@ async function upsert({ api, repository, pull, token, review }) {
     `${base}/issues/${pull}/comments?per_page=100`,
     token,
   );
-  const existing = findReviewComment(comments);
+  // A comment carrying the marker under any other author is left alone, and
+  // the review is posted as a comment of our own.
+  const existing = findReviewComment(comments, author);
 
   if (existing) {
     await request("PATCH", `${base}/issues/comments/${existing.id}`, token, {
@@ -171,6 +188,7 @@ async function main() {
   const pull = process.env.PR_NUMBER;
   const file = process.env.REVIEW_FILE;
   const api = process.env.GITHUB_API_URL || "https://api.github.com";
+  const author = process.env.REVIEW_AUTHOR || DEFAULT_AUTHOR;
 
   for (const [name, value] of [
     ["GITHUB_TOKEN", token],
@@ -185,7 +203,7 @@ async function main() {
   }
 
   const review = fs.readFileSync(file, "utf8");
-  const result = await upsert({ api, repository, pull, token, review });
+  const result = await upsert({ api, repository, pull, token, review, author });
 
   console.log(
     `${result.action} comment ${result.id}` +
@@ -195,6 +213,7 @@ async function main() {
 
 module.exports = {
   MARKER,
+  DEFAULT_AUTHOR,
   GITHUB_COMMENT_LIMIT,
   findReviewComment,
   fitToLimit,

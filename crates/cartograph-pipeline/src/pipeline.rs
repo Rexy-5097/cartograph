@@ -33,6 +33,7 @@ use serde::Serialize;
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
 use crate::incremental::IncrementalState;
+use crate::test_path::{self, TestClass};
 
 /// Progress is reported once every this many files.
 ///
@@ -251,6 +252,37 @@ impl Languages {
     }
 }
 
+/// One file the analysis read: discovered, then opened by the parser.
+///
+/// Every field is the parser's own classification, copied rather than
+/// re-derived, so the inventory cannot disagree with what was analysed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFile {
+    /// Repository-relative path, forward slashes — the parser's own path,
+    /// the same string node locations and diagnostics carry.
+    pub path: String,
+    /// The language the parser read the file as. Its family, for anything
+    /// that groups TypeScript with TSX, is [`ReadFile::family`] — the one
+    /// definition, [`crate::map::language_family`].
+    pub language: SourceLanguage,
+    /// How far parsing got, exactly as the parser reported it. `Failed`
+    /// covers an unreadable file, a file that is not UTF-8, and a grammar that
+    /// returned no tree; the reason is the file's diagnostic.
+    pub status: ParseStatus,
+    /// The file's class under [`crate::test_path::TEST_PATH_RULE`], computed
+    /// once from `path` so nothing downstream classifies it again. Never
+    /// `Unknown`: every read file has a path.
+    pub test: TestClass,
+}
+
+impl ReadFile {
+    /// `"ts"`, `"py"` or `"other"`, by [`crate::map::language_family`].
+    #[must_use]
+    pub fn family(&self) -> &'static str {
+        crate::map::language_family(self.language)
+    }
+}
+
 /// Everything one run produced.
 pub struct Analysis {
     /// What was analysed.
@@ -272,6 +304,17 @@ pub struct Analysis {
     /// sorted, with forward slashes. `diff` asks it whether a directory one
     /// tree skipped was read in the other.
     pub files: Vec<String>,
+    /// Every file discovery returned and the parser opened, failed files
+    /// included, in discovery's (sorted) order, with its language, parse
+    /// status and test class. One entry per file counted in `totals.files`,
+    /// so the two always agree. `files` holds the same paths alone.
+    ///
+    /// Internal analysis fact for the Architecture Overview (ADR-0025, R-1).
+    /// Not serialised: no client payload changes because it exists.
+    pub read_files: Vec<ReadFile>,
+    /// Project-boundary manifests (`manifest-path/1`) found by the same walk
+    /// that found the files. Paths only; no manifest is ever opened.
+    pub manifests: discovery::ManifestInventory,
     /// Wall-clock time for extraction, resolution and graph construction.
     pub elapsed: std::time::Duration,
 }
@@ -327,7 +370,12 @@ pub fn run_with_cache(
 ) -> Result<Analysis, CliError> {
     let sources = discovery::discover(path)?;
     let repository = Repository::describe(path, &sources);
-    let discovery::Sources { root, files, .. } = sources;
+    let discovery::Sources {
+        root,
+        files,
+        manifests,
+        ..
+    } = sources;
 
     if files.is_empty() {
         return Err(CliError::new(
@@ -393,6 +441,7 @@ pub fn run_with_cache(
     let (graph, results, orm, mut totals) = resolve(&analyses, Some(state))?;
     let (languages, diagnostics) = tally_files(&analyses, &mut totals);
     finish_totals(&mut totals, &graph, &analyses);
+    let read = read_files(&analyses);
 
     Ok(Analysis {
         repository,
@@ -403,6 +452,8 @@ pub fn run_with_cache(
         graph,
         diagnostics,
         files,
+        read_files: read,
+        manifests,
         elapsed: started.elapsed(),
     })
 }
@@ -487,6 +538,24 @@ fn collect_clients(
         }
         clients.push(normalized);
     }
+}
+
+/// The read-file inventory: one entry per analysed file.
+///
+/// Built from the same slice `tally_files` counts into `Totals.files`, so the
+/// inventory and the total cannot drift apart. The analyser returns one
+/// analysis per discovered file or fails the whole run, so a file discovery
+/// returned is either here or the run produced nothing.
+fn read_files(analyses: &[FileAnalysis]) -> Vec<ReadFile> {
+    analyses
+        .iter()
+        .map(|analysis| ReadFile {
+            path: analysis.path.clone(),
+            language: analysis.language,
+            status: analysis.status,
+            test: test_path::classify(Some(&analysis.path)),
+        })
+        .collect()
 }
 
 /// Resolution and graph construction — the part that decides nothing itself.
