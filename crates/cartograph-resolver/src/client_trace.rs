@@ -16,15 +16,21 @@
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
 //! or to a build-tool alias. A call whose enclosing function is unknown, since
-//! an edge needs both ends. Nothing here matches on names alone.
+//! an edge needs both ends. A call to a name declared more than once in its
+//! file, since the graph merges those declarations into one node and the edge
+//! could not say which it reaches. A function declared inside another counts
+//! there only for a call it could be: one made inside that function, or any
+//! call at all if it makes calls of its own, which would be credited to the
+//! name it shares. Nothing here matches on names alone.
 
 use std::collections::HashMap;
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
 use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
-use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
+use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -98,7 +104,7 @@ struct ResolvedCall {
     from: FunctionId,
     to: FunctionId,
     at_file: String,
-    at_line: u32,
+    at: Span,
 }
 
 /// Resolves every `TypeScript` call whose callee reaches a declaration.
@@ -150,7 +156,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 from,
                 to,
                 at_file: file.path.clone(),
-                at_line: call.span.start_line,
+                at: call.span,
             });
         }
     }
@@ -180,21 +186,112 @@ fn reaching_functions(
     reaching
 }
 
+/// The declarations of one named callable in one file.
+struct Declaration {
+    /// Where the name is first declared, which is where a caller is cited:
+    /// its call site says which declaration made the call.
+    line: u32,
+    /// Every declaration of the name, in source order.
+    sites: Vec<Site>,
+}
+
+/// One declaration of a callable.
+struct Site {
+    line: u32,
+    /// The function it is declared inside, if any. Nothing outside that
+    /// function can import or otherwise reach it.
+    host: Option<Span>,
+    /// Whether a call sits in its body. Its calls are credited to its name,
+    /// which it shares with every other declaration here.
+    makes_calls: bool,
+}
+
 /// Where each named callable is declared.
-fn declaration_lines(files: &[FileAnalysis]) -> HashMap<FunctionId, u32> {
-    let mut out = HashMap::new();
+fn declaration_lines(files: &[FileAnalysis]) -> HashMap<FunctionId, Declaration> {
+    let callable = |symbol: &Symbol| {
+        matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
+        )
+    };
+    let mut out: HashMap<FunctionId, Declaration> = HashMap::new();
     for file in files {
-        for symbol in &file.symbols {
-            if matches!(
-                symbol.kind,
-                SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
-            ) {
-                out.entry((file.path.clone(), symbol.name.clone()))
-                    .or_insert(symbol.span.start_line);
-            }
+        let mut by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+        for symbol in file.symbols.iter().filter(|s| callable(s)) {
+            by_name
+                .entry(symbol.name.as_str())
+                .or_default()
+                .push(symbol);
+        }
+        for symbol in file.symbols.iter().filter(|s| callable(s)) {
+            // The parser names a declaration's innermost scope. Where that is
+            // a callable holding it, the declaration is local to that
+            // callable; where it is a class, it is a member anyone can reach.
+            let host = symbol.enclosing.as_deref().and_then(|scope| {
+                by_name
+                    .get(scope)?
+                    .iter()
+                    .filter(|s| !std::ptr::eq(**s, symbol) && contains(s.span, symbol.span))
+                    .map(|s| s.span)
+                    // Of nested spans that all hold it, the innermost starts last.
+                    .max_by_key(|span| (span.start_line, span.start_column))
+            });
+            let makes_calls = host.is_some()
+                && file
+                    .calls
+                    .iter()
+                    .any(|call| contains(symbol.span, call.span));
+            let site = Site {
+                line: symbol.span.start_line,
+                host,
+                makes_calls,
+            };
+            out.entry((file.path.clone(), symbol.name.clone()))
+                .or_insert_with(|| Declaration {
+                    line: symbol.span.start_line,
+                    sites: Vec::new(),
+                })
+                .sites
+                .push(site);
         }
     }
     out
+}
+
+/// The line of the one declaration a call can reach, if there is one.
+///
+/// The graph names a function by `(kind, name, file)` (ADR-0011), so two
+/// declarations sharing a name in one file are one node. A generated client
+/// does this routinely: fastapi/full-stack-fastapi-template declares
+/// `createUser` in `UsersService` and `PrivateService`, Airflow declares
+/// `getExtraLinks` in `ExtraLinksService` and `TaskInstanceService`. A call to
+/// the second was drawn to the first, because it was first in the file. Which
+/// one a call to such a name reaches is unanswered, so it gets no edge, as the
+/// ORM resolver refuses a model name declared twice.
+///
+/// A declaration inside a function is a different matter. Nothing outside
+/// that function can import or reach it, so it is not what a call from
+/// elsewhere means, unless it makes calls of its own: those are credited to
+/// the name, and would let a caller seem to reach a request through it.
+///
+/// The caller may share its name: the call site, which the edge cites, says
+/// which declaration made the call, and Zulip's many `success` callbacks are
+/// each a real caller. Since such a name is never a callee, it cannot carry
+/// reachability from one of its declarations to another.
+fn callee_line(
+    call: &ResolvedCall,
+    declarations: &HashMap<FunctionId, Declaration>,
+) -> Option<u32> {
+    if !declarations.contains_key(&call.from) {
+        return None;
+    }
+    let could_be = |site: &&Site| match site.host {
+        None => true,
+        Some(host) => site.makes_calls || (call.at_file == call.to.0 && contains(host, call.at)),
+    };
+    let mut candidates = declarations.get(&call.to)?.sites.iter().filter(could_be);
+    let only = candidates.next()?;
+    candidates.next().is_none().then_some(only.line)
 }
 
 /// Adds `Call` edges along every path that reaches a function issuing a request.
@@ -218,9 +315,15 @@ pub fn add_client_call_edges(
     if clients.is_empty() {
         return Ok(0);
     }
-    let calls = resolve_calls(files, modules);
-    let reaching = reaching_functions(&calls, &clients);
     let declarations = declaration_lines(files);
+    // A call that names no single callee is dropped before reachability is
+    // worked out, not only when edges are drawn: kept, it would let its caller
+    // appear to reach another declaration's request.
+    let calls: Vec<ResolvedCall> = resolve_calls(files, modules)
+        .into_iter()
+        .filter(|call| callee_line(call, &declarations).is_some())
+        .collect();
+    let reaching = reaching_functions(&calls, &clients);
 
     let mut seen: std::collections::HashSet<(FunctionId, FunctionId)> =
         std::collections::HashSet::new();
@@ -230,11 +333,13 @@ pub fn add_client_call_edges(
         if !reaching.contains(&call.to) || !seen.insert((call.from.clone(), call.to.clone())) {
             continue;
         }
-        let (Some(&from_line), Some(&to_line)) =
-            (declarations.get(&call.from), declarations.get(&call.to))
-        else {
+        let (Some(from), Some(to_line)) = (
+            declarations.get(&call.from),
+            callee_line(&call, &declarations),
+        ) else {
             continue;
         };
+        let from_line = from.line;
 
         let source = graph
             .node_for(
@@ -271,7 +376,8 @@ pub fn add_client_call_edges(
                 }
             ))
             .map_err(|_| bad_node())?,
-            location: SourceLocation::new(call.at_file, call.at_line).map_err(|_| bad_node())?,
+            location: SourceLocation::new(call.at_file, call.at.start_line)
+                .map_err(|_| bad_node())?,
             commit: commit.cloned(),
         })?;
         added += 1;
