@@ -251,6 +251,9 @@ async function run() {
       calls.slice(0, 3).map((c) => new URL(c.url).searchParams.get("page")),
       ["1", "2", "3"],
     );
+    // GitHub's default page is 30; without 100 the short-page rule would stop
+    // after the first page.
+    assert.ok(calls.slice(0, 3).every((c) => new URL(c.url).searchParams.get("per_page") === "100"));
     assert.ok(calls.slice(0, 3).every((c) => c.method === "GET"));
     assert.strictEqual(calls[3].method, "PATCH");
     assert.ok(calls[3].url.endsWith("/issues/comments/42"));
@@ -336,6 +339,25 @@ async function run() {
 
     assert.strictEqual(result.action, "created");
     assert.ok(calls.every((c) => !c.url.includes("/issues/comments/7")));
+  });
+
+  await test("a failure on a later page posts nothing", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 502, body: { message: "Bad Gateway" } },
+    ]);
+
+    await assert.rejects(
+      upsert({
+        api: "https://api.github.com",
+        repository: "o/r",
+        pull: "5",
+        token: "t",
+        review: REVIEW,
+      }),
+      /failed: 502/,
+    );
+    assert.ok(calls.every((c) => c.method === "GET"), "nothing was written");
   });
 
   await test("the search reads at most 3,000 comments", () => {
