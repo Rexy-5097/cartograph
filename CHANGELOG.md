@@ -24,6 +24,7 @@ calls now resolve: 6 become strong edges, all to the right detail or action
 views and in agreement with the evaluation's ground truth where it covers them,
 9 are ambiguous between a detail and a static route and get no edge, and 6
 find no route. No existing match changed.
+
 ### Fixed — the architecture review no longer adopts a comment someone else planted
 
 The review workflow found its own pull-request comment by a hidden marker
