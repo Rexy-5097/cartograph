@@ -141,11 +141,14 @@ jobs:
           ./target/release/cartograph diff trees/base trees/head --markdown > review.md
           echo "review is $(wc -c < review.md) bytes"
 
-      # 4. Deliver it. The helper finds Cartograph's own comment by a hidden
-      #    marker and updates it, or creates one when absent.
+      # 4. Deliver it. The helper finds Cartograph's own comment -- the hidden
+      #    marker, written by the account this token posts as -- and updates
+      #    it, or creates one when absent. A marker in anyone else's comment is
+      #    ignored (#120).
       - name: Post the review
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEW_AUTHOR: "github-actions[bot]"
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_FILE: review.md
