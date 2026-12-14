@@ -16,8 +16,11 @@
 //! `cartograph-graph`. The CLI composes library calls and holds no analysis
 //! logic of its own.
 
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::Path;
+
+use cartograph_core::EdgeId;
 
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
@@ -32,6 +35,7 @@ use serde::Serialize;
 
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
+use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::test_path::{self, TestClass};
 
@@ -317,6 +321,10 @@ pub struct Analysis {
     pub manifests: discovery::ManifestInventory,
     /// Wall-clock time for extraction, resolution and graph construction.
     pub elapsed: std::time::Duration,
+    /// What `--exclude-tests` left out, when it was asked for: `None` from
+    /// [`run`], `Some` from [`run_excluding_tests`], even when nothing matched.
+    /// Everything above already describes the filtered analysis.
+    pub test_exclusion: Option<TestExclusion>,
 }
 
 impl Analysis {
@@ -353,6 +361,23 @@ pub fn run(path: &Path, options: Options) -> Result<Analysis, CliError> {
     run_with_cache(path, options, &mut IncrementalState::new())
 }
 
+/// Runs the full pipeline over `path`, then leaves out what test code
+/// asserts: every edge whose source is in a test path under `path-test/1`,
+/// and what goes with it (#164). See [`crate::exclude_tests`] for exactly
+/// what that is.
+///
+/// The same analysis as [`run`] until the graph is built, so the two cannot
+/// disagree about anything but the filter. Every count, the graph and the
+/// decision list describe the filtered result, and
+/// [`Analysis::test_exclusion`] says what was left out.
+///
+/// # Errors
+///
+/// The same conditions as [`run`].
+pub fn run_excluding_tests(path: &Path, options: Options) -> Result<Analysis, CliError> {
+    analyse(path, options, &mut IncrementalState::new(), true)
+}
+
 /// Runs the pipeline, reusing per-file facts that are still valid.
 ///
 /// Identical to [`run`] except that unchanged files are not reparsed. Every
@@ -367,6 +392,15 @@ pub fn run_with_cache(
     path: &Path,
     options: Options,
     state: &mut IncrementalState,
+) -> Result<Analysis, CliError> {
+    analyse(path, options, state, false)
+}
+
+fn analyse(
+    path: &Path,
+    options: Options,
+    state: &mut IncrementalState,
+    exclude_tests: bool,
 ) -> Result<Analysis, CliError> {
     let sources = discovery::discover(path)?;
     let repository = Repository::describe(path, &sources);
@@ -438,8 +472,28 @@ pub fn run_with_cache(
         "parse cache"
     );
 
-    let (graph, results, orm, mut totals) = resolve(&analyses, Some(state))?;
+    let Resolved {
+        mut graph,
+        mut results,
+        mut orm,
+        mut totals,
+        url_evaluations,
+        client_call_edges,
+    } = resolve(&analyses, Some(state))?;
     let (languages, diagnostics) = tally_files(&analyses, &mut totals);
+    // After the tally, which counts every observation read, so the filter can
+    // take back the ones it leaves out; before `finish_totals`, which then
+    // counts the filtered graph exactly as it counts a full one.
+    let test_exclusion = exclude_tests.then(|| {
+        exclude_tests_from(
+            &mut graph,
+            &mut results,
+            &url_evaluations,
+            &client_call_edges,
+            &mut orm,
+            &mut totals,
+        )
+    });
     finish_totals(&mut totals, &graph, &analyses);
     let read = read_files(&analyses);
 
@@ -455,7 +509,66 @@ pub fn run_with_cache(
         read_files: read,
         manifests,
         elapsed: started.elapsed(),
+        test_exclusion,
     })
+}
+
+/// Applies `--exclude-tests` to a resolved analysis.
+///
+/// The graph's part is [`exclude_tests::exclude_test_sources`]. What is here
+/// is the pipeline's own bookkeeping: the decisions and ORM accesses observed
+/// in a test path, and every count that described them, so no total reports
+/// something the filtered analysis does not contain.
+fn exclude_tests_from(
+    graph: &mut ArchitectureGraph,
+    results: &mut Vec<MatchResult>,
+    url_evaluations: &[UrlEvaluation],
+    client_call_edges: &HashSet<EdgeId>,
+    orm: &mut OrmAnalysis,
+    totals: &mut Totals,
+) -> TestExclusion {
+    let mut exclusion = TestExclusion::none();
+    exclude_tests::exclude_test_sources(graph, client_call_edges, &mut exclusion);
+    totals.http_call_edges -= exclusion.http_call_edges;
+    totals.client_call_edges -= exclusion.client_call_edges;
+    totals.orm_edges -= exclusion.orm_edges;
+
+    // One evaluation per client observation, in the order the decisions were
+    // made, so the two are read together.
+    debug_assert_eq!(results.len(), url_evaluations.len());
+    let mut evaluations = url_evaluations.iter();
+    results.retain(|result| {
+        let evaluation = evaluations.next().copied().unwrap_or(UrlEvaluation::None);
+        let file = &result.client.provenance.file;
+        if !exclude_tests::is_test(file) {
+            return true;
+        }
+        exclusion.client_calls += 1;
+        totals.http_observations -= 1;
+        match result.status {
+            MatchStatus::Exact => totals.exact -= 1,
+            MatchStatus::Strong => totals.strong -= 1,
+            MatchStatus::Ambiguous => totals.ambiguous -= 1,
+            MatchStatus::NoMatch => totals.no_match -= 1,
+            MatchStatus::Unsupported => totals.unsupported -= 1,
+            _ => {}
+        }
+        match evaluation {
+            UrlEvaluation::Full => totals.dynamic_resolved -= 1,
+            UrlEvaluation::Partial => totals.dynamic_partial -= 1,
+            UrlEvaluation::None => {}
+        }
+        // Counted only for a decision that produced an edge, as `resolve`
+        // counted it.
+        if result.accepted().is_some() && is_test_path(file) {
+            totals.test_path_http_edges -= 1;
+        }
+        false
+    });
+
+    orm.accesses
+        .retain(|access| !exclude_tests::is_test(&access.file));
+    exclusion
 }
 
 fn collect_routes(
@@ -514,19 +627,24 @@ fn collect_clients(
     modules: &ModuleIndex<'_>,
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
+    url_evaluations: &mut Vec<UrlEvaluation>,
     totals: &mut Totals,
 ) {
     for call in &analysis.http_calls {
         let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
         let enum_path = from_enum.is_some();
         let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
-        if let Some(r) = &resolved {
-            if r.is_fully_known() {
-                totals.dynamic_resolved += 1;
-            } else {
-                totals.dynamic_partial += 1;
-            }
+        let evaluation = match &resolved {
+            Some(r) if r.is_fully_known() => UrlEvaluation::Full,
+            Some(_) => UrlEvaluation::Partial,
+            None => UrlEvaluation::None,
+        };
+        match evaluation {
+            UrlEvaluation::Full => totals.dynamic_resolved += 1,
+            UrlEvaluation::Partial => totals.dynamic_partial += 1,
+            UrlEvaluation::None => {}
         }
+        url_evaluations.push(evaluation);
         let effective = resolved
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
@@ -558,11 +676,36 @@ fn read_files(analyses: &[FileAnalysis]) -> Vec<ReadFile> {
         .collect()
 }
 
+/// How far the URL evaluator got with one client call (M05), kept per call
+/// so a filter that leaves a call out can take its count back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlEvaluation {
+    /// Not evaluated: the URL was read as written.
+    None,
+    /// Fully determined.
+    Full,
+    /// Partly determined, with the gaps kept explicit.
+    Partial,
+}
+
+/// What [`resolve`] produced.
+struct Resolved {
+    graph: ArchitectureGraph,
+    results: Vec<MatchResult>,
+    orm: OrmAnalysis,
+    totals: Totals,
+    /// One per client observation, in the order of `results`.
+    url_evaluations: Vec<UrlEvaluation>,
+    /// The `Call` edges counted as `client_call_edges`. Nothing on an edge
+    /// tells them from the other `Call` edges, so they are named here.
+    client_call_edges: HashSet<EdgeId>,
+}
+
 /// Resolution and graph construction — the part that decides nothing itself.
 fn resolve(
     analyses: &[FileAnalysis],
     state: Option<&mut IncrementalState>,
-) -> Result<(ArchitectureGraph, Vec<MatchResult>, OrmAnalysis, Totals), CliError> {
+) -> Result<Resolved, CliError> {
     let mut totals = Totals::default();
     let exported = collect_exported_constants(analyses);
     // A route's served path is not the path its decorator states: the router
@@ -579,12 +722,20 @@ fn resolve(
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
+    let mut url_evaluations = Vec::new();
 
     for analysis in analyses {
         let scope = scope_for_file(analysis, &exported);
 
         collect_routes(analysis, &routers, &urlconfs, &mut backend, &mut totals);
-        collect_clients(analysis, &modules, &scope, &mut clients, &mut totals);
+        collect_clients(
+            analysis,
+            &modules,
+            &scope,
+            &mut clients,
+            &mut url_evaluations,
+            &mut totals,
+        );
     }
 
     let index = RouteIndex::build(backend);
@@ -614,8 +765,14 @@ fn resolve(
 
     // The client wrapper stays on the path: a component calls a generated
     // client function, and that function issues the request (ADR-0012).
+    let before: HashSet<EdgeId> = graph.edges().map(cartograph_core::Edge::id).collect();
     totals.client_call_edges = add_client_call_edges(&mut graph, analyses, &modules, None)
         .map_err(|e| graph_failure(&e))?;
+    let client_call_edges: HashSet<EdgeId> = graph
+        .edges()
+        .map(cartograph_core::Edge::id)
+        .filter(|id| !before.contains(id))
+        .collect();
 
     // Stage C is the only resolution stage with a proven dependency identity,
     // so it is the only one that reads a cache. Everything else in this
@@ -654,7 +811,14 @@ fn resolve(
 
     cartograph_resolver::client_trace::add_python_return_edges(&mut graph, analyses, &orm)
         .map_err(|e| graph_failure(&e))?;
-    Ok((graph, results, orm, totals))
+    Ok(Resolved {
+        graph,
+        results,
+        orm,
+        totals,
+        url_evaluations,
+        client_call_edges,
+    })
 }
 
 pub use cartograph_resolver::routers::is_test_path;

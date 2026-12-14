@@ -22,6 +22,31 @@ pub(crate) fn span_of(node: Node<'_>) -> Span {
     }
 }
 
+/// Where a request is: from the method name it invokes to the end of the call.
+///
+/// A call node starts where its whole callee starts, and a method call's
+/// callee starts at its receiver. Written as a formatted chain —
+///
+/// ```text
+/// return api
+///   .post(apiUrl(ApiEndpoints.trace_end), {
+/// ```
+///
+/// — that is the line holding `api`, not the request (#168; `InvenTree` writes
+/// most of its requests this way). `method_name` is the invoked property of a
+/// member callee; `None`, for a plain name such as `fetch`, keeps the call's
+/// own start, which is already where its name is. Only the start moves: the
+/// span still ends where the call does.
+pub(crate) fn request_span(call: Node<'_>, method_name: Option<Node<'_>>) -> Span {
+    let mut span = span_of(call);
+    if let Some(name) = method_name {
+        let start = span_of(name);
+        span.start_line = start.start_line;
+        span.start_column = start.start_column;
+    }
+    span
+}
+
 /// The node's source text, or empty when it is not valid UTF-8.
 pub(crate) fn text_of(node: Node<'_>, source: &str) -> String {
     node.utf8_text(source.as_bytes())
