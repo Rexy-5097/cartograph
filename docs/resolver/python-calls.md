@@ -1,0 +1,87 @@
+# Python helper calls
+
+```text
+orders_view  ──Call──►  load_orders  ──OrmAccess──►  Order  ──Queries──►  orders
+ (views.py)             (helpers.py)                (models.py)
+```
+
+Added for issue #163. A Django or FastAPI view rarely queries a model itself:
+it calls a helper, a service or a selector that does. Before this, the graph
+held no `Call` edge between Python functions, so `cartograph blast` on a table
+missed every view behind a helper, and `cartograph trace` from such a view
+found no node at all.
+
+The helper stays on the path as a node, for the reason a client wrapper does
+([client tracing](client-tracing.md), ADR-0012): each hop is a line a reader
+can open and check.
+
+## What resolves
+
+A call made inside a function or method, to a **module-level `def`**:
+
+| Written at the call | Resolved to |
+|---|---|
+| `load_orders()`, with `def load_orders` in the same file | that function |
+| `load_orders()`, after `from app.helpers import load_orders` or `from .helpers import load_orders` (an alias too) | the function in `app/helpers.py` |
+| the same, where `app/services/__init__.py` re-exports it | the function where it is declared |
+| `h.load_orders()`, after `import app.helpers as h` | the function in `app/helpers.py` |
+| `helpers.load_orders()`, after `from app import helpers` | the function in `app/helpers.py` |
+| `app.helpers.load_orders()`, after `import app.helpers` | the function in `app/helpers.py` |
+
+Names are resolved through the file's own bindings, by the same
+[import resolution](imports.md) the ORM resolver uses for model names and the
+URL-conf resolver uses for `views.f` ([urlconf.md](urlconf.md)). A dotted module
+path must match exactly one analysed file. The caller is the function or method
+the call is written in, which is the node an ORM access in that function
+starts from.
+
+Edges carry provenance `static-import-resolution`, like the `TypeScript` call
+edges, and are cited at the call site.
+
+**Only calls that reach an ORM access become edges**, for at most four call
+hops from the access. This is not a general call graph, for the same reason the
+client trace is not one: every function calling every other would bury the few
+paths that end at a table.
+
+## What refuses
+
+Resolution is by binding, never by name. A call is refused when the name may
+not mean the helper:
+
+- **It is shadowed where the call is made**: a parameter, an assignment, a
+  loop, `with` or `except` target, or a nested `def` or `class` in a function
+  around the call (the function-local binding model of issue #167); a `lambda`
+  parameter or a comprehension target around the call; a module-scope
+  rebinding, or a `global` one in another function; or an import of the name
+  inside another function, which binds nothing where the call is.
+- **It is declared twice.** The graph names a function by kind, name and file
+  (ADR-0011). A callee whose name any other symbol in its file also bears — a
+  second `def`, a method, a module variable, a class — would share one node
+  with it, and the edge could not say which it reaches. A name a file both
+  declares and imports is refused for the same reason.
+- **It is decorated.** The name is bound to what the decorator returns, which
+  is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
+- **A star import** is in the calling or the declaring file: it may rebind
+  any name.
+
+And these are never resolved:
+
+- **Methods.** `self.helper()` and `obj.method()` need the receiver's type,
+  which this analysis does not infer. The `TypeScript` trace does not resolve
+  `this.x()` either.
+- **Classes.** `Order()` constructs an object; a model's construction is
+  already an `OrmAccess` from the ORM resolver.
+- Builtins, third-party modules, `getattr(...)` and any other computed callee,
+  a module path that matches several files, and a call at module scope or
+  directly in a class body, which no function makes.
+
+## Known limits
+
+- A helper that reaches a model only through a method — `Selector().load()`, or
+  a manager method — is not followed, and nor is a function declared inside
+  another function.
+- `match` statement capture patterns are not read as bindings.
+- Python call edges are not counted in `client_call_edges`, which counts calls
+  into an HTTP client wrapper; they are in the graph's edge count. A `diff`
+  between a tree analysed before this change and one after reports them as
+  added edges.

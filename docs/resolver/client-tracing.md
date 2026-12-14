@@ -81,6 +81,10 @@ A request at module scope, or in a function nothing names, also produces a
 - More than four call hops. Beyond that the path stops being something a
   reader could check by hand.
 
+Python functions reach a model through helpers in the same way, and those
+calls are resolved by the same discipline: see
+[Python helper calls](python-calls.md).
+
 ## Known limit
 
 A route registered with a named handler — `router.get('/items', handleItems)` —

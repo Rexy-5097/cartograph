@@ -1,0 +1,325 @@
+//! Python call edges: a function to the helper that reaches a model (#163).
+//!
+//! Every refusal asserts that no `Call` edge is produced, not merely that a
+//! collection is empty: a call drawn to the wrong function connects a view to
+//! a table it never touches.
+
+use std::fmt::Write as _;
+
+use cartograph_core::EdgeKind;
+use cartograph_graph::ArchitectureGraph;
+use cartograph_parser::Analyzer;
+use cartograph_parser::model::FileAnalysis;
+use cartograph_resolver::{ModuleIndex, OrmAnalysis, add_orm_edges, add_python_call_edges};
+
+fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
+    let mut a = Analyzer::new().expect("grammars load");
+    files
+        .iter()
+        .map(|(p, s)| a.analyze_source(p, s).expect("fixture parses"))
+        .collect()
+}
+
+const MODELS: &str = r#"
+from django.db import models
+
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+"#;
+
+/// A helper module whose function queries the model.
+const HELPERS: &str = r"
+from app.models import Order
+
+def load_orders():
+    return Order.objects.all()
+";
+
+/// `Call` edges as `file:caller -> file:callee`, with `app/models.py` and
+/// `app/helpers.py` (the latter only when `helpers` is set) added.
+fn calls_with(files: &[(&str, &str)], helpers: bool) -> Vec<String> {
+    let mut all: Vec<(&str, &str)> = vec![("app/models.py", MODELS)];
+    if helpers {
+        all.push(("app/helpers.py", HELPERS));
+    }
+    all.extend_from_slice(files);
+    let parsed = analyze(&all);
+    let modules = ModuleIndex::build(&parsed);
+    let orm = OrmAnalysis::build(&parsed);
+    let mut graph = ArchitectureGraph::new();
+    add_orm_edges(&mut graph, &orm, None).expect("endpoints exist");
+    let added =
+        add_python_call_edges(&mut graph, &parsed, &modules, &orm, None).expect("endpoints exist");
+    let describe = |id| {
+        let node = graph.node(id).expect("node");
+        format!(
+            "{}:{}",
+            node.location().map_or("?", |l| l.file()),
+            node.name()
+        )
+    };
+    let mut out: Vec<String> = graph
+        .edges()
+        .filter(|e| e.kind() == EdgeKind::Call)
+        .map(|e| format!("{} -> {}", describe(e.source()), describe(e.target())))
+        .collect();
+    assert_eq!(added, out.len(), "the count returned is the edges added");
+    out.sort();
+    out
+}
+
+fn calls(files: &[(&str, &str)]) -> Vec<String> {
+    calls_with(files, true)
+}
+
+const VIEW_EDGE: &str = "app/views.py:orders_view -> app/helpers.py:load_orders";
+
+// ── What resolves ───────────────────────────────────────────────────
+
+#[test]
+fn a_helper_in_the_same_module_is_followed_when_its_result_is_assigned() {
+    let edges = calls(&[(
+        "app/views.py",
+        r"
+from app.models import Order
+
+def load_orders():
+    return Order.objects.all()
+
+def orders_view(request):
+    rows = load_orders()
+    return rows
+",
+    )]);
+    assert_eq!(
+        edges,
+        ["app/views.py:orders_view -> app/views.py:load_orders"]
+    );
+}
+
+#[test]
+fn an_imported_helper_is_followed_through_every_import_form() {
+    for views in [
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return load_orders()\n",
+        "from .helpers import load_orders\ndef orders_view(r):\n    return load_orders()\n",
+        "from app.helpers import load_orders as load\ndef orders_view(r):\n    return load()\n",
+        "import app.helpers as h\ndef orders_view(r):\n    return h.load_orders()\n",
+        "from app import helpers\ndef orders_view(r):\n    return helpers.load_orders()\n",
+        "from . import helpers as hp\ndef orders_view(r):\n    return hp.load_orders()\n",
+        "import app.helpers\ndef orders_view(r):\n    return app.helpers.load_orders()\n",
+        // An import in the calling function binds the name there.
+        "def orders_view(r):\n    from app.helpers import load_orders\n    return load_orders()\n",
+    ] {
+        assert_eq!(calls(&[("app/views.py", views)]), [VIEW_EDGE], "{views}");
+    }
+}
+
+#[test]
+fn a_re_exported_helper_is_followed_to_its_declaration() {
+    let edges = calls_with(
+        &[
+            (
+                "app/services/orders.py",
+                "from app.models import Order\n\ndef load_orders():\n    return Order.objects.all()\n",
+            ),
+            (
+                "app/services/__init__.py",
+                "from .orders import load_orders\n",
+            ),
+            (
+                "app/views.py",
+                "from app.services import load_orders\n\ndef orders_view(r):\n    return load_orders()\n",
+            ),
+        ],
+        false,
+    );
+    assert_eq!(
+        edges,
+        ["app/views.py:orders_view -> app/services/orders.py:load_orders"]
+    );
+}
+
+#[test]
+fn a_chain_of_helpers_is_followed_hop_by_hop() {
+    let edges = calls(&[
+        (
+            "app/services.py",
+            "from app.helpers import load_orders\n\ndef open_orders():\n    return load_orders().filter(open=True)\n",
+        ),
+        (
+            "app/views.py",
+            "from app.services import open_orders\n\nclass OrderView:\n    def get(self, request):\n        return open_orders()\n\nasync def orders_view(r):\n    return await open_orders()\n",
+        ),
+    ]);
+    assert_eq!(
+        edges,
+        [
+            "app/services.py:open_orders -> app/helpers.py:load_orders",
+            "app/views.py:get -> app/services.py:open_orders",
+            "app/views.py:orders_view -> app/services.py:open_orders",
+        ]
+    );
+}
+
+#[test]
+fn an_async_helper_is_a_callee_like_any_other() {
+    let edges = calls(&[(
+        "app/views.py",
+        "from app.models import Order\n\nasync def load_orders():\n    return Order.objects.all()\n\nasync def orders_view(r):\n    return await load_orders()\n",
+    )]);
+    assert_eq!(
+        edges,
+        ["app/views.py:orders_view -> app/views.py:load_orders"]
+    );
+}
+
+#[test]
+fn a_call_that_reaches_no_model_produces_no_edge() {
+    let edges = calls(&[(
+        "app/views.py",
+        "def helper():\n    return 1\n\ndef orders_view(r):\n    return helper()\n",
+    )]);
+    assert!(edges.is_empty(), "{edges:?}");
+}
+
+#[test]
+fn a_long_chain_stops_after_the_hop_limit() {
+    let mut source =
+        String::from("from app.models import Order\n\ndef f0():\n    return Order.objects.all()\n");
+    for i in 1..8 {
+        writeln!(source, "\ndef f{i}():\n    return f{}()", i - 1).expect("a String accepts");
+    }
+    // The functions are declared callee-first, so a single pass over the
+    // calls in source order would chain all seven.
+    let edges = calls(&[("app/chain.py", &source)]);
+    assert_eq!(
+        edges,
+        [
+            "app/chain.py:f1 -> app/chain.py:f0",
+            "app/chain.py:f2 -> app/chain.py:f1",
+            "app/chain.py:f3 -> app/chain.py:f2",
+            "app/chain.py:f4 -> app/chain.py:f3",
+        ],
+        "four call hops from the access, and no more"
+    );
+}
+
+// ── What refuses: the name may not mean the helper ──────────────────
+
+#[test]
+fn a_name_shadowed_where_the_call_is_made_is_not_followed() {
+    for views in [
+        // A parameter.
+        "from app.helpers import load_orders\ndef orders_view(load_orders):\n    return load_orders()\n",
+        // A local assignment, before or after the call.
+        "from app.helpers import load_orders\ndef orders_view(r):\n    rows = load_orders()\n    load_orders = None\n    return rows\n",
+        // A nested definition.
+        "from app.helpers import load_orders\ndef orders_view(r):\n    def load_orders():\n        return []\n    return load_orders()\n",
+        // A lambda parameter.
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return (lambda load_orders: load_orders())(r)\n",
+        // A comprehension target.
+        "from app.helpers import load_orders\ndef orders_view(r):\n    return [load_orders() for load_orders in r]\n",
+        // A module-scope loop target.
+        "from app.helpers import load_orders\nfor load_orders in []:\n    pass\ndef orders_view(r):\n    return load_orders()\n",
+        // A module-scope rebinding of the alias.
+        "import app.helpers as h\nh = None\ndef orders_view(r):\n    return h.load_orders()\n",
+        // A `global` rebinding in another function.
+        "from app.helpers import load_orders\ndef reset():\n    global load_orders\n    load_orders = None\ndef orders_view(r):\n    return load_orders()\n",
+        // An import inside another function binds nothing here.
+        "def setup():\n    from app.helpers import load_orders\ndef orders_view(r):\n    return load_orders()\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            [] as [&str; 0],
+            "{views}"
+        );
+    }
+}
+
+#[test]
+fn a_name_that_is_not_one_plain_module_function_is_not_followed() {
+    for views in [
+        // Declared twice at module level.
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\ndef load_orders():\n    return []\ndef orders_view(r):\n    return load_orders()\n",
+        // Shares its name with a method, which the graph would merge with it.
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\nclass K:\n    def load_orders(self):\n        return []\ndef orders_view(r):\n    return load_orders()\n",
+        // Rebound at module scope after the definition.
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\nload_orders = wrap(load_orders)\ndef orders_view(r):\n    return load_orders()\n",
+        // Declared and imported.
+        "from app.models import Order\nfrom app.helpers import load_orders\ndef load_orders():\n    return Order.objects.all()\ndef orders_view(r):\n    return load_orders()\n",
+        // Decorated: the name is bound to whatever the decorator returns.
+        "from app.models import Order\n@cached\ndef load_orders():\n    return Order.objects.all()\ndef orders_view(r):\n    return load_orders()\n",
+        // A star import may rebind any name.
+        "from app.models import Order\nfrom app.other import *\ndef load_orders():\n    return Order.objects.all()\ndef orders_view(r):\n    return load_orders()\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            [] as [&str; 0],
+            "{views}"
+        );
+    }
+}
+
+#[test]
+fn a_star_import_in_the_declaring_module_refuses_the_helper() {
+    let edges = calls_with(
+        &[
+            (
+                "app/helpers.py",
+                "from app.models import Order\nfrom app.compat import *\n\ndef load_orders():\n    return Order.objects.all()\n",
+            ),
+            (
+                "app/views.py",
+                "from app.helpers import load_orders\ndef orders_view(r):\n    return load_orders()\n",
+            ),
+        ],
+        false,
+    );
+    assert!(edges.is_empty(), "{edges:?}");
+}
+
+#[test]
+fn methods_classes_and_unresolvable_names_are_not_followed() {
+    for views in [
+        // A method on `self` or on an instance needs the receiver's type.
+        "from app.models import Order\nclass V:\n    def load(self):\n        return Order.objects.all()\n    def get(self, r):\n        return self.load()\n",
+        "from app.models import Order\ndef orders_view(r):\n    return r.load_orders()\n",
+        // A class is constructed, not called; the ORM handles a model.
+        "from app.models import Order\ndef orders_view(r):\n    return Order()\n",
+        // A builtin, a third-party module, a dynamic lookup.
+        "def orders_view(r):\n    return len(r)\n",
+        "import requests\ndef orders_view(r):\n    return requests.get('/x')\n",
+        "from app import helpers\ndef orders_view(r):\n    return getattr(helpers, 'load_orders')()\n",
+        // A module attribute that is not a function.
+        "from app import models\ndef orders_view(r):\n    return models.Order.objects.all()\n",
+    ] {
+        let edges = calls(&[("app/views.py", views)]);
+        assert!(edges.is_empty(), "{views}: {edges:?}");
+    }
+}
+
+#[test]
+fn an_ambiguous_module_path_is_not_followed() {
+    let edges = calls_with(
+        &[
+            ("a/helpers.py", HELPERS),
+            ("b/helpers.py", HELPERS),
+            (
+                "app/views.py",
+                "from helpers import load_orders\ndef orders_view(r):\n    return load_orders()\n",
+            ),
+        ],
+        false,
+    );
+    assert!(edges.is_empty(), "{edges:?}");
+}
+
+#[test]
+fn a_call_outside_any_function_has_no_caller() {
+    let edges = calls(&[(
+        "app/views.py",
+        "from app.helpers import load_orders\nROWS = load_orders()\nclass V:\n    rows = load_orders()\n",
+    )]);
+    assert!(edges.is_empty(), "{edges:?}");
+}

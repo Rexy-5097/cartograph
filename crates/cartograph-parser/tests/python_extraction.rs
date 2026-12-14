@@ -1403,3 +1403,41 @@ fn a_local_import_and_a_comprehension_variable_are_not_bindings() {
     );
     assert_eq!(bindings(&analysis), vec![]);
 }
+
+/// Which recorded calls are marked as reaching a lambda parameter or a
+/// comprehension target (issue #163), by callee text.
+fn bound_in_expression(analysis: &FileAnalysis) -> Vec<(String, bool)> {
+    analysis
+        .calls
+        .iter()
+        .map(|c| (c.callee.to_string(), c.bound_in_expression))
+        .collect()
+}
+
+#[test]
+fn a_call_through_a_lambda_parameter_or_comprehension_target_is_marked() {
+    let analysis = analyze_source(
+        "def f(xs):\n    a = [g() for g in xs]\n    b = {k: h.run() for k, (h, _) in xs}\n    c = (lambda m, *n, p=q(): m() + n.x())\n    d = (lambda: g())\n    return g()\n",
+    );
+    assert_eq!(
+        bound_in_expression(&analysis),
+        [
+            ("g".to_owned(), true),
+            ("h.run".to_owned(), true),
+            // A parameter's default is evaluated outside the lambda.
+            ("q".to_owned(), false),
+            ("m".to_owned(), true),
+            ("n.x".to_owned(), true),
+            ("g".to_owned(), false),
+            ("g".to_owned(), false),
+        ]
+    );
+}
+
+#[test]
+fn a_comprehension_target_does_not_mark_a_call_outside_it() {
+    // `g` is local to the comprehension; the call in `k` is not inside it.
+    let analysis =
+        analyze_source("def f(xs):\n    return [g for g in xs]\n\ndef k():\n    return g()\n");
+    assert_eq!(bound_in_expression(&analysis), [("g".to_owned(), false)]);
+}

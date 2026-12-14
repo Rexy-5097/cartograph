@@ -212,6 +212,10 @@ Raw SQL mapping is a possible future milestone.
   on its own is noticed, not another branch.
 - `models.Company.objects` is followed in a class's `queryset` only. Inside a
   function, only `Company.objects` is recognised.
+- An access is attributed to the function that makes it. A view that reaches
+  a model through a helper function is joined to it by a `Call` edge into the
+  helper, never by an access edge of its own
+  ([Python helper calls](python-calls.md)).
 
 - SQLAlchemy `session.query(Order)` / `select(Order)` are not recognised:
   the model appears as a call *argument*, and M02 records argument counts

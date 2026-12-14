@@ -1314,7 +1314,7 @@ impl Walker<'_> {
         });
 
         let call = CallSite {
-            direct_return_from: None,
+            bound_in_expression: false,
             callee: callee.clone(),
             is_new,
             argument_count,

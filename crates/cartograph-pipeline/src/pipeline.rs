@@ -25,8 +25,9 @@ use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
     HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex,
     UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
-    collect_exported_constants, match_client, normalize_client_call, normalize_route_declaration,
-    resolve_url, scope_for_file, with_composed_prefix, with_resolved_url,
+    add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
+    normalize_route_declaration, resolve_url, scope_for_file, with_composed_prefix,
+    with_resolved_url,
 };
 use serde::Serialize;
 
@@ -652,7 +653,10 @@ fn resolve(
     totals.orm_ambiguous = orm.ambiguous.len();
     totals.orm_edges = add_orm_edges(&mut graph, &orm, None).map_err(|e| graph_failure(&e))?;
 
-    cartograph_resolver::client_trace::add_python_return_edges(&mut graph, analyses, &orm)
+    // A view that queries a model through a helper reaches it through a
+    // `Call` edge into the helper (issue #163). Not a separate total: the
+    // published counts are frozen, and the graph's own edge count holds it.
+    add_python_call_edges(&mut graph, analyses, &modules, &orm, None)
         .map_err(|e| graph_failure(&e))?;
     Ok((graph, results, orm, totals))
 }

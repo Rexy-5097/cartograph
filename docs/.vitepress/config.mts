@@ -247,6 +247,7 @@ export default defineConfig({
           { text: 'Imports', link: '/resolver/imports' },
           { text: 'ORM resolution', link: '/resolver/orm' },
           { text: 'Client wrapper tracing', link: '/resolver/client-tracing' },
+          { text: 'Python helper calls', link: '/resolver/python-calls' },
         ],
       },
       {

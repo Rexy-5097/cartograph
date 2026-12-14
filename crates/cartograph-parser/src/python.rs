@@ -113,7 +113,6 @@ impl PythonExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             exported_names: Vec::new(),
-            local_functions: unshadowed_functions(root, source),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
@@ -132,77 +131,72 @@ impl PythonExtractor {
     }
 }
 
-/// A deliberately narrow syntactic proof. A name must have one module-level
-/// definition and every other occurrence must be the callee of a bare call.
-/// This also refuses arguments, imports, assignments and nested definitions.
-fn unshadowed_functions<'a>(root: Node<'_>, source: &'a str) -> std::collections::HashSet<&'a str> {
-    let mut names = std::collections::HashSet::new();
-    if root.has_error() || !source.contains("return") {
-        return names;
-    }
-    let mut cursor = root.walk();
-    for node in root
-        .named_children(&mut cursor)
-        .filter(|n| n.kind() == "function_definition" && !node_has_async(*n))
-    {
-        if let Some(name) = node.child_by_field_name("name") {
-            names.insert(&source[name.byte_range()]);
-        }
-    }
-    if names.is_empty() {
-        return names;
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "wildcard_import" {
-            return std::collections::HashSet::new();
-        }
-        if node.kind() == "identifier" {
-            let name = &source[node.byte_range()];
-            if !names.contains(name) {
-                continue;
-            }
-            if let Some(parent) = node.parent() {
-                if parent.kind() == "call" && parent.child_by_field_name("function") == Some(node) {
-                    continue;
+/// Whether a `lambda` parameter or a comprehension target around `call`
+/// binds the callee's name, or the root of its chain (issue #163).
+///
+/// `[f() for f in handlers]` and `lambda f: f()` call whatever `f` is bound
+/// to there, not a function of that name declared elsewhere. The search stops
+/// at the nearest `def` or `class`: what binds the name beyond that is a
+/// [`NameBinding`]'s question. Every `for` clause of a comprehension counts,
+/// the first one's iterable included, which can only refuse more.
+fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
+    let root = match callee {
+        Callee::Identifier { name } => name.as_str(),
+        Callee::Member { object, .. } => match object.first() {
+            Some(first) => first.as_str(),
+            None => return false,
+        },
+    };
+    let binds = |target: Node<'_>| {
+        let mut stack = vec![target];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "identifier" => {
+                    if text_of(node, source) == root {
+                        return true;
+                    }
                 }
-                if parent.kind() == "function_definition"
-                    && parent.child_by_field_name("name") == Some(node)
-                    && parent.parent() == Some(root)
-                    && seen.insert(name)
+                // A parameter's default value binds nothing.
+                "default_parameter" => stack.extend(node.child_by_field_name("name")),
+                "keyword_separator" | "positional_separator" => {}
+                _ => {
+                    let mut cursor = node.walk();
+                    stack.extend(node.named_children(&mut cursor));
+                }
+            }
+        }
+        false
+    };
+    let mut current = call.parent();
+    while let Some(node) = current {
+        match node.kind() {
+            "function_definition" | "class_definition" | "module" => return false,
+            "lambda" => {
+                if node.child_by_field_name("parameters").is_some_and(binds) {
+                    return true;
+                }
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let mut cursor = node.walk();
+                let clauses: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() == "for_in_clause")
+                    .collect();
+                if clauses
+                    .into_iter()
+                    .any(|clause| clause.child_by_field_name("left").is_some_and(binds))
                 {
-                    continue;
+                    return true;
                 }
             }
-            names.remove(name);
-        } else {
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
+            _ => {}
         }
+        current = node.parent();
     }
-    names
-}
-
-/// Only a return in the function body itself, never a closure or a default
-/// argument. A return may wrap the call in an explicit await.
-fn returning_function(call: Node<'_>) -> Option<Node<'_>> {
-    let mut parent = call.parent()?;
-    if parent.kind() == "await" {
-        parent = parent.parent()?;
-    }
-    if parent.kind() != "return_statement" {
-        return None;
-    }
-    let function = parent.parent()?.parent()?;
-    if function.kind() != "function_definition" {
-        return None;
-    }
-    let mut owner = function.parent()?;
-    if owner.kind() == "decorated_definition" {
-        owner = owner.parent()?;
-    }
-    (owner.kind() == "module").then_some(function)
+    false
 }
 
 /// Drops the bindings no call in the file goes through: they cannot change
@@ -236,7 +230,6 @@ enum Owner {
 }
 
 struct Walker<'a> {
-    local_functions: std::collections::HashSet<&'a str>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -934,17 +927,8 @@ impl Walker<'_> {
             u32::try_from(a.named_children(&mut cursor).count()).unwrap_or(u32::MAX)
         });
 
-        let direct_return_from = match &callee {
-            Callee::Identifier { name } if self.local_functions.contains(name.as_str()) => {
-                returning_function(node)
-                    .and_then(|function| function.child_by_field_name("name"))
-                    .map(|n| self.text(n))
-                    .filter(|caller| caller != name)
-            }
-            _ => None,
-        };
         self.analysis.calls.push(CallSite {
-            direct_return_from,
+            bound_in_expression: bound_in_expression(node, &callee, self.source),
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.
