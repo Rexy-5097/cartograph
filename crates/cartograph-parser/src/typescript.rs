@@ -1132,6 +1132,7 @@ impl Walker<'_> {
             is_new,
             argument_count,
             span: span_of(node),
+            enclosing: self.scope.last().cloned(),
         };
         self.analysis.calls.push(call);
 

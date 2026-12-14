@@ -16,12 +16,13 @@
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
 //! or to a build-tool alias. A call whose enclosing function is unknown, since
-//! an edge needs both ends. A call to a name declared more than once in its
-//! file, since the graph merges those declarations into one node and the edge
-//! could not say which it reaches. A function declared inside another counts
-//! there only for a call it could be: one made inside that function, or any
-//! call at all if it makes calls of its own, which would be credited to the
-//! name it shares. Nothing here matches on names alone.
+//! an edge needs both ends. A call made in a class body, which no function
+//! makes. A call to a name declared more than once in its file, since the
+//! graph merges those declarations into one node and the edge could not say
+//! which it reaches. A function declared inside another counts there only for
+//! a call it could be: one made inside that function, or any call at all if it
+//! makes calls of its own, which would be credited to the name it shares.
+//! Nothing here matches on names alone.
 
 use std::collections::HashMap;
 
@@ -119,10 +120,25 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
         if file.language == SourceLanguage::Python {
             continue;
         }
+        let callables = callable_spans(file);
         for call in &file.calls {
-            let Some(origin) = enclosing_symbol(file, call.span.start_line) else {
+            // The parser's scope, the one a request written here would get.
+            // Which recorded symbol spans the line is not the same question:
+            // `const user = await createUser()` spans its call without making
+            // it.
+            let Some(origin) = &call.enclosing else {
                 continue; // an edge needs both ends
             };
+            // A class is the scope of a call in its body, a field initialiser
+            // say, and no function makes that call. Only a callable that holds
+            // the call is its caller: a method elsewhere in the file sharing
+            // the class's name is not.
+            let made_by_origin = callables
+                .get(origin.as_str())
+                .is_some_and(|spans| spans.iter().any(|&span| contains(span, call.span)));
+            if !made_by_origin {
+                continue;
+            }
             let (root, invoked) = match &call.callee {
                 Callee::Identifier { name } => (name.clone(), name.clone()),
                 Callee::Member { object, property } => {
@@ -147,7 +163,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 continue;
             };
 
-            let from = (file.path.clone(), origin.name.clone());
+            let from = (file.path.clone(), origin.clone());
             let to = (declaring_file, invoked);
             if from == to {
                 continue; // recursion is not a relationship worth an edge
@@ -161,6 +177,24 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
         }
     }
     resolved
+}
+
+/// Where each callable in a file is declared, by name.
+///
+/// Variables count for the reason given at [`enclosing_declaration`].
+fn callable_spans(file: &FileAnalysis) -> HashMap<&str, Vec<Span>> {
+    let mut out: HashMap<&str, Vec<Span>> = HashMap::new();
+    for symbol in &file.symbols {
+        if matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
+        ) {
+            out.entry(symbol.name.as_str())
+                .or_default()
+                .push(symbol.span);
+        }
+    }
+    out
 }
 
 /// Which callables reach a request, following calls backwards.
@@ -383,24 +417,6 @@ pub fn add_client_call_edges(
         added += 1;
     }
     Ok(added)
-}
-
-/// The innermost callable containing a line.
-///
-/// Variables are included for the same reason as in
-/// [`enclosing_declaration`]: the binding of an arrow function is the function
-/// that makes the call.
-fn enclosing_symbol(file: &FileAnalysis, line: u32) -> Option<&Symbol> {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                SymbolKind::Function | SymbolKind::Method | SymbolKind::Variable
-            )
-        })
-        .filter(|s| s.span.start_line <= line && s.span.end_line >= line)
-        .min_by_key(|s| s.span.end_line - s.span.start_line)
 }
 
 fn bad_node() -> GraphError {

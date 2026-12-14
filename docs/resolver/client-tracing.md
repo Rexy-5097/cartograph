@@ -57,6 +57,9 @@ still produces a `File` node.
   the edge could not say which one the call reaches. A function declared
   inside another counts only for calls made inside that function, unless it
   makes calls of its own, which the graph would credit to the shared name.
+- A call made in a class body, such as a field initialiser. The parser names
+  the class as its scope, but a class makes no call, and a method elsewhere
+  in the file that shares the class's name did not make this one.
 - A call that reaches no request. This is **not a general call graph**: without
   that rule Airflow alone would contribute hundreds of thousands of edges,
   burying the few that matter.
