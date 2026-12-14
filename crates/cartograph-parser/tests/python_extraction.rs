@@ -1176,6 +1176,75 @@ def build():
         ],
     );
 }
+// ── Issue #161: a literal boolean value is recorded ──────────────────
+
+#[test]
+fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
+    let analysis = analyze_source(
+        "class Token:\n    class Meta:\n        a = True\n        b = False\n        c = (True)\n        d: bool = False\n        e = f = True\n        g = CONCRETE\n        h = not CONCRETE\n        i = bool(1)\n        j = 1\n        k = \"True\"\n        l = True,\n        m = None\n        n = True if X else False\n",
+    );
+    let value = |name: &str| find(&analysis, name).value_bool;
+    assert_eq!(value("a"), Some(true));
+    assert_eq!(value("b"), Some(false));
+    assert_eq!(value("c"), Some(true), "parentheses are looked through");
+    assert_eq!(value("d"), Some(false), "an annotation is looked through");
+    assert_eq!(
+        value("e"),
+        Some(true),
+        "a chained assignment is looked through"
+    );
+    for name in ["g", "h", "i", "j", "k", "l", "m", "n"] {
+        assert_eq!(value(name), None, "`{name}` is not a literal boolean");
+    }
+    // Additive in the parse JSON: absent when there is no literal boolean.
+    let json = serde_json::to_value(find(&analysis, "g")).unwrap();
+    assert!(json.get("value_bool").is_none(), "{json}");
+    let json = serde_json::to_value(find(&analysis, "b")).unwrap();
+    assert_eq!(json["value_bool"], serde_json::json!(false));
+}
+
+#[test]
+fn a_value_decided_option_bound_in_a_form_not_read_is_recorded_without_a_value() {
+    let analysis = analyze_source(
+        "class Meta:\n    if A:\n        abstract = True\n    try:\n        proxy = True\n    except E:\n        pass\n    x, abstract = 1, True\n    (proxy := True)\n    abstract |= B\n    if A:\n        ordering = [\"id\"]\n        x, y = 1, 2\n",
+    );
+    let bound: Vec<(&str, bool)> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.value_span.is_some() || s.value_bool.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bound,
+        vec![
+            ("abstract", false),
+            ("proxy", false),
+            ("abstract", false),
+            ("proxy", false),
+            ("abstract", false),
+        ],
+        "only `abstract` and `proxy`, each with no value; `ordering` and `x` under `if` stay unrecorded"
+    );
+
+    // `queryset`'s conditional exception (issue #126) is unchanged, and a
+    // function's locals are still not class attributes.
+    let analysis = analyze_source(
+        "class View:\n    if A:\n        queryset = Order.objects.all()\n    def get(self):\n        abstract = True\n        x, proxy = 1, True\n        (abstract := True)\n",
+    );
+    let names: Vec<&str> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["queryset"]);
+    assert!(find(&analysis, "queryset").value_span.is_none());
+}
 
 // ── Name bindings (issue #167) ──────────────────────────────────────
 

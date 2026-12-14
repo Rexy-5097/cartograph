@@ -2464,6 +2464,334 @@ fn a_class_declared_in_a_same_named_method_elsewhere_does_not_hide_the_model() {
         vec![(Some("setup".to_owned()), "Invoice.objects.all".to_owned())]
     );
 }
+// ---- issue #161: `Meta.abstract` and `Meta.proxy` are read by value --------
+
+/// The reason a model's table was left unresolved, or a panic naming what it
+/// was instead.
+fn unresolved_reason(a: &OrmAnalysis, name: &str) -> String {
+    match &a.models[name].table {
+        TableName::Unresolved { reason } => reason.clone(),
+        other => panic!("{name}: expected an unresolved table, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_model_whose_meta_says_abstract_false_gets_its_default_table_and_edges() {
+    // InvenTree `users/models.py:92`: `ApiToken`'s own `Meta` says
+    // `abstract = False`. It was refused as abstract, and its table and every
+    // access to it were missed.
+    let files = [
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Token(models.Model):\n    key = models.CharField(max_length=40)\n\n    class Meta:\n        abstract = False\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Token\n\n\ndef list_tokens(request):\n    return Token.objects.all()\n",
+        ),
+    ];
+    let a = orm(&files);
+    assert_eq!(a.models["Token"].table.name(), Some("shop_token"));
+    assert!(matches!(a.models["Token"].table, TableName::Derived { .. }));
+
+    let (_, graph) = graph_of(&files);
+    let tables: Vec<&str> = graph
+        .nodes()
+        .filter(|n| n.kind() == NodeKind::Table)
+        .map(cartograph_core::Node::name)
+        .collect();
+    assert_eq!(tables, ["shop_token"]);
+    assert_eq!(
+        graph
+            .edges()
+            .filter(|e| e.kind() == EdgeKind::OrmAccess)
+            .count(),
+        1,
+        "list_tokens reaches the model"
+    );
+}
+
+#[test]
+fn a_model_whose_meta_says_proxy_false_gets_its_default_table() {
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        proxy = False\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+#[test]
+fn only_a_literal_true_makes_a_model_abstract_or_a_proxy() {
+    for (flag, value) in [
+        ("abstract", "True"),
+        ("abstract", "(True)"),
+        ("proxy", "True"),
+    ] {
+        let source = format!(
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {flag} = {value}\n"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(
+            reason.contains(&format!("Meta declares `{flag} = True`")),
+            "{flag} = {value}: {reason}"
+        );
+    }
+    // An annotation does not change the value.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        abstract: bool = True\n\n\nclass Line(models.Model):\n    class Meta:\n        abstract: bool = False\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), None);
+    assert_eq!(a.models["Line"].table.name(), Some("shop_line"));
+}
+
+#[test]
+fn an_abstract_or_proxy_value_that_is_not_a_literal_boolean_is_refused_as_unknown() {
+    // Neither abstract nor concrete: the value is not known, so the table is
+    // refused with a reason that says so rather than one claiming abstract.
+    for (flag, value) in [
+        ("abstract", "settings.ABSTRACT_TOKENS"),
+        ("abstract", "CONCRETE"),
+        ("abstract", "bool(1)"),
+        ("abstract", "not CONCRETE"),
+        ("abstract", "True if CONCRETE else False"),
+        ("abstract", "1"),
+        ("abstract", "0"),
+        ("abstract", "\"True\""),
+        ("abstract", "True,"),
+        ("abstract", "None"),
+        ("proxy", "PROXY"),
+        ("proxy", "False or PROXY"),
+    ] {
+        let source = format!(
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {flag} = {value}\n"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(
+            reason.contains(&format!("Meta.{flag} is not a literal `True` or `False`")),
+            "{flag} = {value}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn an_abstract_option_assigned_twice_is_refused() {
+    // Which assignment Django sees depends on control flow, even when both
+    // say `False`.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        abstract = False\n        abstract = True\n\n\nclass Line(models.Model):\n    class Meta:\n        abstract = False\n        abstract = False\n",
+        ),
+    ]);
+    for name in ["Order", "Line"] {
+        let reason = unresolved_reason(&a, name);
+        assert!(
+            reason.contains("Meta.abstract is assigned more than once"),
+            "{name}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn abstract_is_not_inherited_from_a_base_meta() {
+    // Django resets `abstract` to `False` on an abstract base's `Meta` once
+    // the base is built, so neither a subclass without a `Meta` nor one whose
+    // `Meta` extends the base's is abstract unless it says `abstract = True`
+    // itself.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models
+
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+        ordering = (\"id\",)
+
+
+class Plain(Stamped):
+    pass
+
+
+class Extended(Stamped):
+    class Meta(Stamped.Meta):
+        verbose_name = \"extended\"
+
+
+class StillAbstract(Stamped):
+    class Meta(Stamped.Meta):
+        abstract = True
+
+
+class SaysConcrete(Stamped):
+    class Meta(Stamped.Meta):
+        abstract = False
+
+
+class Leaf(StillAbstract):
+    pass
+",
+        ),
+    ]);
+    assert_eq!(a.models["Plain"].table.name(), Some("shop_plain"));
+    assert_eq!(a.models["Extended"].table.name(), Some("shop_extended"));
+    assert_eq!(
+        a.models["SaysConcrete"].table.name(),
+        Some("shop_saysconcrete")
+    );
+    assert_eq!(a.models["Leaf"].table.name(), Some("shop_leaf"));
+    assert_eq!(a.models["Stamped"].table.name(), None);
+    assert_eq!(a.models["StillAbstract"].table.name(), None);
+}
+
+#[test]
+fn abstract_false_does_not_unlock_a_table_whose_options_are_inherited() {
+    // `abstract = False` makes the model concrete; it says nothing about the
+    // table options a `Meta` brings in from a class this analysis does not
+    // walk, nor about a base that sets `app_label`. Both still refuse.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models
+
+
+class CommonMeta:
+    abstract = True
+
+
+class Labelled(models.Model):
+    class Meta:
+        abstract = True
+        app_label = \"billing\"
+
+
+class Mixed(models.Model):
+    class Meta(CommonMeta):
+        abstract = False
+
+
+class FromMixin(models.Model):
+    class Meta(CommonMeta):
+        ordering = [\"id\"]
+
+
+class Child(Labelled):
+    class Meta(Labelled.Meta):
+        abstract = False
+",
+        ),
+    ]);
+    for name in ["Mixed", "FromMixin", "Child"] {
+        let reason = unresolved_reason(&a, name);
+        assert!(reason.contains("inherited"), "{name}: {reason}");
+    }
+}
+
+#[test]
+fn an_abstract_or_proxy_option_bound_in_a_form_not_read_is_refused_as_unknown() {
+    // Review of #161: these bindings left no declaration, so the option read
+    // as unset and a table was derived for what may be an abstract model.
+    for (label, meta_body) in [
+        ("if", "if ABSTRACT:\n            abstract = True"),
+        (
+            "try",
+            "try:\n            abstract = compute()\n        except Exception:\n            abstract = True",
+        ),
+        ("tuple target", "abstract, ordering = True, [\"id\"]"),
+        ("list target", "[proxy, ordering] = [True, [\"id\"]]"),
+        ("walrus", "(abstract := True)"),
+        ("augmented", "abstract |= ABSTRACT"),
+        ("if with proxy", "if PROXY:\n            proxy = True"),
+    ] {
+        let source = format!(
+            "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {meta_body}\n"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(
+            reason.contains("is bound conditionally or in a form not read")
+                || reason.contains("is assigned more than once"),
+            "{label}: {reason}"
+        );
+    }
+    // A field or a method's local of that name is still not the option.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    if FLAG:\n        abstract = models.BooleanField()\n\n    def save(self):\n        abstract, proxy = True, True\n        (abstract := True)\n\n    class Meta:\n        ordering = [\"id\"]\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+#[test]
+fn proxy_inherited_from_an_abstract_base_meta_refuses_the_table() {
+    // Django resets `abstract` on an abstract base's `Meta` but not `proxy`,
+    // so a subclass with no `Meta`, or with `class Meta(Base.Meta)`, inherits
+    // it.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models
+
+
+class Proxied(models.Model):
+    class Meta:
+        abstract = True
+        proxy = True
+
+
+class NoMeta(Proxied):
+    pass
+
+
+class Extends(Proxied):
+    class Meta(Proxied.Meta):
+        ordering = [\"id\"]
+
+
+class NotProxied(models.Model):
+    class Meta:
+        abstract = True
+        proxy = False
+
+
+class Plain(NotProxied):
+    pass
+
+
+class PlainExtends(NotProxied):
+    class Meta(NotProxied.Meta):
+        ordering = [\"id\"]
+",
+        ),
+    ]);
+    for name in ["NoMeta", "Extends"] {
+        let reason = unresolved_reason(&a, name);
+        assert!(reason.contains("inherited"), "{name}: {reason}");
+    }
+    assert_eq!(a.models["Plain"].table.name(), Some("shop_plain"));
+    assert_eq!(
+        a.models["PlainExtends"].table.name(),
+        Some("shop_plainextends")
+    );
+}
 
 // ── A name rebound inside the calling function (#167) ───────────────
 //

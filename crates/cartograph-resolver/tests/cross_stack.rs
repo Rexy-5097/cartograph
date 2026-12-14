@@ -480,3 +480,178 @@ fn audit_bare_fetch_does_not_create_an_edge_to_fixture_g_post() {
     assert_eq!(fixture.only().status, MatchStatus::NoMatch);
     assert_eq!(fixture.edges, 0);
 }
+
+// ── #166: a request in an object-literal method ─────────────────────
+
+const FASTAPI_ICONS: &str = r#"
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/icons/")
+async def list_icons():
+    return []
+"#;
+
+/// `(source kind, source name, edge line)` for every edge, by line.
+fn sources(fixture: &Fixture) -> Vec<(NodeKind, String, u32)> {
+    let mut out: Vec<_> = fixture
+        .graph
+        .edges()
+        .map(|edge| {
+            let source = fixture.graph.node(edge.source()).unwrap();
+            (
+                source.kind(),
+                source.name().to_owned(),
+                edge.location().line(),
+            )
+        })
+        .collect();
+    out.sort_by_key(|(_, _, line)| *line);
+    out
+}
+
+#[test]
+fn a_request_in_an_object_literal_method_starts_at_that_method() {
+    // The issue's reproduction. Before #166 the first edge started at the
+    // file node `web/store.ts`, which reads as "the module makes this
+    // request".
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+export const store = {
+  fetchIcons: async () => {
+    const r = await axios.get("/icons/");
+    return r.data;
+  },
+};
+export function loadIcons() {
+  return axios.get("/icons/");
+}
+"#,
+        "web/store.ts",
+        FASTAPI_ICONS,
+        "api.py",
+    );
+    assert_eq!(fixture.edges, 2);
+    assert_eq!(
+        sources(&fixture),
+        vec![
+            (NodeKind::Function, "fetchIcons".to_owned(), 4),
+            (NodeKind::Function, "loadIcons".to_owned(), 9),
+        ]
+    );
+}
+
+#[test]
+fn a_zustand_store_request_starts_at_the_store_method() {
+    // InvenTree's pattern: the object is returned by an anonymous callback
+    // passed to `create`.
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+import { create } from "zustand";
+export const useIconState = create<IconState>()((set, get) => ({
+  packs: [],
+  fetchIcons: async () => {
+    await axios.get("/icons/").then((r) => set({ packs: r.data }));
+  },
+}));
+"#,
+        "src/states/IconState.tsx",
+        FASTAPI_ICONS,
+        "api.py",
+    );
+    assert_eq!(
+        sources(&fixture),
+        vec![(NodeKind::Function, "fetchIcons".to_owned(), 6)]
+    );
+}
+
+#[test]
+fn two_object_methods_sharing_a_key_in_one_file_stay_on_the_file() {
+    // A function node is identified by (kind, name, file) (ADR-0011): named,
+    // the two would merge into one `fetchIcons` that could not say which made
+    // which request. Neither is named (#166 review).
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+export const icons = { fetchIcons: () => axios.get("/icons/") };
+export const backup = { fetchIcons: () => axios.get("/icons/") };
+"#,
+        "web/stores.ts",
+        FASTAPI_ICONS,
+        "api.py",
+    );
+    assert_eq!(fixture.edges, 2);
+    assert_eq!(
+        sources(&fixture),
+        vec![
+            (NodeKind::File, "web/stores.ts".to_owned(), 2),
+            (NodeKind::File, "web/stores.ts".to_owned(), 3),
+        ]
+    );
+}
+
+#[test]
+fn a_property_sharing_a_declared_name_is_not_credited_to_that_declaration() {
+    // Review of #166: naming these properties put the requests of `b` and
+    // `h` on the module functions `fetchIcons` and `save`, which do not make
+    // them. They stay on the file; the module function keeps its own.
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+export function fetchIcons() { return axios.get("/api/real"); }
+export const b = { fetchIcons: () => axios.get("/api/b-icons") };
+export function save() { return 1; }
+export const h = { save: () => axios.post("/api/jsx") };
+"#,
+        "web/s.ts",
+        r#"
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/api/real")
+async def real():
+    return []
+
+
+@app.get("/api/b-icons")
+async def b_icons():
+    return []
+
+
+@app.post("/api/jsx")
+async def jsx():
+    return []
+"#,
+        "api.py",
+    );
+    assert_eq!(fixture.edges, 3);
+    assert_eq!(
+        sources(&fixture),
+        vec![
+            (NodeKind::Function, "fetchIcons".to_owned(), 2),
+            (NodeKind::File, "web/s.ts".to_owned(), 3),
+            (NodeKind::File, "web/s.ts".to_owned(), 5),
+        ]
+    );
+}
+
+#[test]
+fn a_request_in_a_computed_key_method_still_starts_at_the_file() {
+    // The key's value is unknown, so no name is given; the behaviour from
+    // before #166 is kept rather than replaced by a guess.
+    let fixture = Fixture::build(
+        r#"import axios from "axios";
+const key = "fetchIcons";
+export const store = { [key]: () => axios.get("/icons/") };
+"#,
+        "web/store.ts",
+        FASTAPI_ICONS,
+        "api.py",
+    );
+    assert_eq!(
+        sources(&fixture),
+        vec![(NodeKind::File, "web/store.ts".to_owned(), 3)]
+    );
+}

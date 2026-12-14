@@ -200,10 +200,11 @@ It never contains source text (RULE 015).
 
 ## Edge construction
 
-- **Source**: a `File` node for the client file. Cartograph does not yet
-  resolve the enclosing function of a call site, so naming one would be a
-  guess; the precise position is the edge's own `location`, which is how the
-  specification writes a client endpoint (`CheckoutButton.tsx:34`).
+- **Source**: the `Function` node of the function the call sits inside, as
+  the parser names it ([client tracing](client-tracing.md)); a `File` node for
+  the client file when no function is named, such as a call at module scope.
+  Either way the precise position is the edge's own `location`, which is how
+  the specification writes a client endpoint (`CheckoutButton.tsx:34`).
 - **Target**: a `Function` node named after the route's handler when M02
   extracted one — the decorated function, read syntactically. Otherwise a
   `Route` node, so the limitation is visible in the graph rather than hidden.

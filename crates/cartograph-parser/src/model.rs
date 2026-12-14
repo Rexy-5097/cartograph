@@ -365,6 +365,16 @@ pub struct Symbol {
     /// T-010).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_span: Option<Span>,
+    /// For a Python variable whose value *is* the literal `True` or `False`
+    /// (parentheses and an annotation looked through), that value. `None` for
+    /// any other value — a name, a call, `not x`, `1`, `"True"` — and for
+    /// TypeScript, where nothing reads it yet.
+    ///
+    /// Recorded because a Django `Meta` option such as `abstract` is decided by
+    /// its value, not by being assigned: `abstract = False` is a concrete
+    /// model, and reading the assignment alone refused its table (issue #161).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_bool: Option<bool>,
 }
 
 /// The callee shape of a call site, as written.

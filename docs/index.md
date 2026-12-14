@@ -1,7 +1,8 @@
 ---
 layout: page
 title: Cartograph
-titleTemplate: Map your codebase. Prove every link.
+titleTemplate: "Codebase Architecture Maps for TypeScript and Python"
+description: "Cartograph maps TypeScript and Python codebases with local static analysis. Trace frontend requests to API handlers and database tables, with source evidence."
 navbar: false
 sidebar: false
 aside: false
