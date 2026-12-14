@@ -155,7 +155,7 @@ export const STATUS_MEANING: Record<RequestDecision["status"], string> = {
   "no-match":
     "No compatible route in the analysed code — none with this path, or none whose method fits. Cartograph drew no edge. The route may live outside the repository, be generated at runtime (for example by a router), or be declared in a way Cartograph does not read.",
   unsupported:
-    "Not compared: the request could not be compared safely — its path is not a fixed pattern, its prefix is unknown, or it names an absolute host (so it may address a third party, not this application). No edge was drawn.",
+    "Refused, so no edge: the request could not be compared safely — its path is not a fixed pattern, its prefix is unknown, or it names an absolute host (so it may address a third party, not this application) — or the route it fits is not known to be served at the address it matched. No edge was drawn.",
   other: "A decision kind this interface does not know. Shown as reported.",
 };
 

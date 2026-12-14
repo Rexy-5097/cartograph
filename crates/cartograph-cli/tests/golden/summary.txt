@@ -13,24 +13,24 @@ OBSERVED — what the source says
 
 RESOLVED — what the resolver determined
   database tables             0   models that resolved to a table name
-  graph                       6   nodes, 6 edges
+  graph                       6   nodes, 5 edges
   cross-language              2   edges whose endpoints are different languages
 
   by relationship
-    http-call                  6
+    http-call                  5
 
   by provenance
-    route-matcher              6   computed
+    route-matcher              5   computed
 
   by confidence (uncalibrated priors)
     0.98                       2
     0.90                       2
-    0.72                       2
+    0.72                       1
 
 REFUSED — what the resolver declined to claim
   ambiguous                   6   rival candidates, no edge produced
-  no match                    6   no candidate route
-  unsupported                 0   outside the supported subset
+  no match                    7   no candidate route
+  unsupported                 0   could not be linked safely
 
 DIAGNOSTICS
   4 diagnostic(s) across 4 file(s); 2 file(s) could not be parsed
@@ -45,5 +45,5 @@ see docs/benchmarks/m08-confidence-policy.md. Refusals are by design.
 
 NEXT
   cartograph trace <symbol>     follow one relationship, hop by hop
-  cartograph match <path>       why each of the 12 refusals happened
+  cartograph match <path>       why each of the 13 refusals happened
   --json                        the machine-readable graph
