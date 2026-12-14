@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — the website can be found by search engines
+
+cartograph.co.in now serves a `sitemap.xml` and a `robots.txt` that points to
+it; both returned 404 before. Every page except the 404 page names its
+canonical URL on the published domain, with matching Open Graph tags, and the
+home page carries `WebSite` structured data and a title and description that
+say what Cartograph is: architecture maps of TypeScript and Python codebases.
+
 ### Fixed — a long pull request keeps one architecture review comment
 
 The review script read only the first 100 comments of a pull request, so on a
