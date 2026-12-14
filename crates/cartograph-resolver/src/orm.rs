@@ -306,6 +306,16 @@ pub struct OrmAnalysis {
     pub models: HashMap<String, OrmModel>,
     /// Model names that more than one class claimed.
     pub ambiguous: Vec<String>,
+    /// Classes that may be models, but whose base is outside the analysed
+    /// tree, so whether they are cannot be read (issue #162).
+    ///
+    /// Each has the shape of a model with a [`TableName::Unresolved`] table
+    /// whose reason names the unread base. They are kept apart from
+    /// [`models`](Self::models) because nothing here is proven: they make no
+    /// name ambiguous, no access resolves to them, and they get no node or
+    /// edge. Listed so that a refusal is visible rather than silent. Sorted
+    /// by file, then line.
+    pub unresolved_candidates: Vec<OrmModel>,
     /// Access sites whose model resolved.
     pub accesses: Vec<OrmAccessSite>,
     /// The same accesses, grouped by file with their dependency context.
@@ -372,7 +382,14 @@ impl OrmAnalysis {
         // not matched against a global map of every model name.
         let index = ModuleIndex::build(files);
 
-        for mut model in discover_project_models(&python, &index) {
+        let discovered = discover_project_models(&python, &index);
+        let recognised: HashSet<(String, String)> = discovered
+            .iter()
+            .map(|m| (m.file.clone(), m.name.clone()))
+            .collect();
+        analysis.unresolved_candidates =
+            discover_unresolved_candidates(&python, &index, &recognised);
+        for mut model in discovered {
             derive_django_default_table(&mut model, &python, &index);
             *seen.entry(model.name.clone()).or_insert(0) += 1;
             analysis.models.insert(model.name.clone(), model);
@@ -1147,6 +1164,429 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
         }
         models.extend(added);
     }
+}
+
+// ── Possible models whose base cannot be read (issue #162) ──────────
+//
+// `class AuditLogEntry(AbstractLogEntry)`, the base from django-auditlog, is a
+// model only if the library's class is one, and the library is not in the
+// analysed tree. Claiming a table would be a guess, but saying nothing hid the
+// class entirely: it was in neither `models` nor `ambiguous`. It is reported
+// as a candidate whose table is unresolved, with the unread base named.
+//
+// Which classes qualify is deliberately narrow. Forms, serializers, filter
+// sets, factories, enums, exceptions and test cases all subclass an imported
+// name, so that alone says nothing. A candidate must also say something only a
+// Django model says: assign a field class from `django.db.models` in its body,
+// or set a `Meta` option only a model's `Meta` takes. A bare `Meta` does not
+// count — forms, serializers, filter sets and factories each have one — and
+// neither does use with `.objects`, which mongoengine documents share. A class
+// inheriting, inside the project, from a candidate is one too: it inherits the
+// fields that made its base one.
+
+/// `Meta` options that only a Django model's `Meta` takes.
+///
+/// `abstract` is absent because `factory_boy` factories take it too, and
+/// `model`, `fields` and `ordering` because forms, serializers, filter sets
+/// and tables declare them.
+const MODEL_ONLY_META_OPTIONS: [&str; 14] = [
+    "db_table",
+    "db_tablespace",
+    "managed",
+    "proxy",
+    "app_label",
+    "indexes",
+    "constraints",
+    "unique_together",
+    "index_together",
+    "default_related_name",
+    "get_latest_by",
+    "order_with_respect_to",
+    "base_manager_name",
+    "default_manager_name",
+];
+
+/// Modules a model field class is imported from by name
+/// (`from django.db.models import ForeignKey`), submodules included.
+const MODEL_FIELD_MODULES: [&str; 4] = [
+    "django.db.models",
+    "django.contrib.gis.db.models",
+    "django.contrib.postgres.fields",
+    "django.contrib.contenttypes.fields",
+];
+
+/// Classes that may be models but inherit from a class outside the analysed
+/// tree, each as an [`OrmModel`] whose table is unresolved with the reason.
+///
+/// `recognised` holds every class already found to be a model, which is never
+/// also a candidate.
+fn discover_unresolved_candidates(
+    python: &[&FileAnalysis],
+    index: &ModuleIndex<'_>,
+    recognised: &HashSet<(String, String)>,
+) -> Vec<OrmModel> {
+    let mut candidates: Vec<OrmModel> = Vec::new();
+    let mut taken: HashSet<(String, String)> = HashSet::new();
+
+    // Classes that speak a model's vocabulary themselves.
+    for file in python {
+        for class in top_level(file) {
+            let key = (file.path.clone(), class.name.clone());
+            if recognised.contains(&key)
+                || taken.contains(&key)
+                || !speaks_model_vocabulary(file, class)
+            {
+                continue;
+            }
+            if let Some(model) = unresolved_candidate(python, index, file, class) {
+                taken.insert(key);
+                candidates.push(model);
+            }
+        }
+    }
+
+    // Classes inheriting, through the project's imports, from a candidate,
+    // repeated until nothing is added. Each base is resolved once.
+    let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    loop {
+        let mut added: Vec<((String, String), OrmModel)> = Vec::new();
+        for (file_index, file) in python.iter().enumerate() {
+            for class in top_level(file) {
+                let key = (file.path.clone(), class.name.clone());
+                if recognised.contains(&key) || taken.contains(&key) {
+                    continue;
+                }
+                let inherits = class.bases.iter().any(|base| {
+                    resolved
+                        .entry((file_index, base.clone()))
+                        .or_insert_with(|| {
+                            crate::handlers::resolve_reference(index, file, base)
+                                .map(|(declared_in, name, _, _)| (declared_in, name))
+                        })
+                        .as_ref()
+                        .is_some_and(|target| taken.contains(target))
+                });
+                if !inherits {
+                    continue;
+                }
+                if let Some(model) = unresolved_candidate(python, index, file, class) {
+                    added.push((key, model));
+                }
+            }
+        }
+        let mut grew = false;
+        for (key, model) in added {
+            if taken.insert(key) {
+                candidates.push(model);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    candidates.sort_by(|a, b| (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line)));
+    candidates
+}
+
+/// The module-level classes of a file.
+fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
+    file.symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
+}
+
+/// A candidate for `class`, when some class it inherits from is outside the
+/// analysed tree.
+fn unresolved_candidate(
+    python: &[&FileAnalysis],
+    index: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    class: &Symbol,
+) -> Option<OrmModel> {
+    // An abstract class never has a table, so listing it says nothing. Its
+    // subclasses are judged on their own evidence.
+    if declares_abstract(file, class) {
+        return None;
+    }
+    let outside = outside_bases(python, index, file, class);
+    let first = outside.first()?;
+    Some(OrmModel {
+        name: class.name.clone(),
+        // What made it a candidate is Django's vocabulary; whether it is a
+        // model at all is what the reason leaves open.
+        flavor: OrmFlavor::Django,
+        base: first.base.clone(),
+        table: TableName::Unresolved {
+            reason: outside_reason(&outside),
+        },
+        file: file.path.clone(),
+        span: class.span,
+    })
+}
+
+/// Whether a class's own `Meta` sets `abstract` to a literal `True`.
+///
+/// Read by value, as `meta_flag_refusal` reads it (#161). Anything else — a
+/// literal `False`, a name, a conditional binding — leaves the class reported.
+fn declares_abstract(file: &FileAnalysis, class: &Symbol) -> bool {
+    metas_of(file, class).any(|meta| {
+        file.symbols.iter().any(|s| {
+            s.kind == SymbolKind::Variable
+                && s.name == "abstract"
+                && s.enclosing.as_deref() == Some("Meta")
+                && s.span.start_line >= meta.span.start_line
+                && s.span.end_line <= meta.span.end_line
+                && s.value_bool == Some(true)
+        })
+    })
+}
+
+/// A base class whose import leaves the project.
+struct OutsideBase {
+    /// The base as written where it is inherited.
+    base: String,
+    /// The module its import names.
+    module: String,
+    /// The project class that inherits it directly — the nearest one to the
+    /// unread base — when that is not the class itself.
+    through: Option<String>,
+}
+
+/// Every base, at any depth through classes in the project, whose import
+/// leaves the project; in the order Python lists them, nearest first.
+///
+/// `object` is not one: it is the absence of a base. A base inside the
+/// project that does not resolve to one class is not followed, and is not
+/// named either, since it is not known to leave the tree.
+fn outside_bases(
+    python: &[&FileAnalysis],
+    index: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    class: &Symbol,
+) -> Vec<OutsideBase> {
+    let mut out: Vec<OutsideBase> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut pending: std::collections::VecDeque<(&FileAnalysis, &Symbol, Option<String>)> =
+        std::collections::VecDeque::from([(file, class, None)]);
+    while let Some((at, current, through)) = pending.pop_front() {
+        for base in current.bases.iter().filter(|b| b.as_str() != "object") {
+            match classify_base(index, at, base) {
+                BaseKind::External => {
+                    let head = base.split('.').next().unwrap_or(base);
+                    let Resolution::Unresolved { module, .. } = index.resolve_python(at, head)
+                    else {
+                        continue;
+                    };
+                    if !out.iter().any(|o| o.base == *base && o.module == module) {
+                        out.push(OutsideBase {
+                            base: base.clone(),
+                            module,
+                            through: through.clone(),
+                        });
+                    }
+                }
+                BaseKind::Unreadable => {
+                    // `import polymorphic.models as poly` then
+                    // `class M(poly.PolymorphicModel)`: a module import, which
+                    // `classify_base` does not follow, of a module the
+                    // project does not contain.
+                    if let Some(module) = outside_module_import(index, at, base)
+                        && !out.iter().any(|o| o.base == *base && o.module == module)
+                    {
+                        out.push(OutsideBase {
+                            base: base.clone(),
+                            module,
+                            through: through.clone(),
+                        });
+                    }
+                }
+                BaseKind::Project(declared_in, name) => {
+                    if !seen.insert((declared_in.clone(), name.clone())) {
+                        continue;
+                    }
+                    let Some(base_file) = python.iter().find(|f| f.path == declared_in) else {
+                        continue;
+                    };
+                    if let Some(base_class) = base_file.symbols.iter().find(|s| {
+                        s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name
+                    }) {
+                        pending.push_back((base_file, base_class, Some(name.clone())));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The module a dotted base's head is bound to by a plain `import`, when that
+/// module is not in the project.
+///
+/// Only an unambiguous binding answers: one `import` statement binding the
+/// head, and neither a `from … import` nor a module-level declaration of the
+/// same name.
+fn outside_module_import(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Option<String> {
+    let (head, _) = base.split_once('.')?;
+    let binds = |import: &cartograph_parser::model::Import| {
+        import.named.is_empty()
+            && match import.namespace_name.as_deref() {
+                Some(alias) => alias == head,
+                None => import.specifier.split('.').next() == Some(head),
+            }
+    };
+    let named_elsewhere = at.imports.iter().any(|import| {
+        import
+            .named
+            .iter()
+            .any(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == head)
+    }) || at
+        .symbols
+        .iter()
+        .any(|s| s.enclosing.is_none() && s.name == head);
+    let mut bindings = at.imports.iter().filter(|import| binds(import));
+    let (Some(import), None, false) = (bindings.next(), bindings.next(), named_elsewhere) else {
+        return None;
+    };
+    index
+        .resolve_python_module(&import.specifier, &at.path)
+        .is_none()
+        .then(|| import.specifier.clone())
+}
+
+/// Why a candidate's table, and whether it is a model, are unknown.
+fn outside_reason(outside: &[OutsideBase]) -> String {
+    let named: Vec<String> = outside
+        .iter()
+        .map(|o| match &o.through {
+            None => format!("`{}` (imported from `{}`)", o.base, o.module),
+            Some(via) => format!(
+                "`{}` (imported from `{}`, inherited through `{via}`)",
+                o.base, o.module
+            ),
+        })
+        .collect();
+    let (subject, verb) = match named.split_last() {
+        Some((only, [])) => (format!("base {only}"), "is"),
+        Some((last, init)) => (format!("bases {} and {last}", init.join(", ")), "are"),
+        None => ("its base".to_owned(), "is"),
+    };
+    format!(
+        "{subject} {verb} not in the analysed tree, so whether the class is a model, and its table, are unknown"
+    )
+}
+
+/// Whether a class says something only a Django model says: a model field
+/// assigned in its body, or a model-only option in its own `Meta`.
+fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
+    let declares_field = file
+        .symbols
+        .iter()
+        .filter(|s| {
+            s.kind == SymbolKind::Variable
+                && s.enclosing.as_deref() == Some(class.name.as_str())
+                && within(s.span, class.span)
+        })
+        .filter_map(|s| s.value_span)
+        .any(|value| {
+            file.calls.iter().any(|call| {
+                (call.span.start_line, call.span.start_column)
+                    == (value.start_line, value.start_column)
+                    && within(call.span, value)
+                    && is_model_field(file, &call.callee)
+            })
+        });
+    declares_field
+        || metas_of(file, class).any(|meta| {
+            file.symbols.iter().any(|s| {
+                s.kind == SymbolKind::Variable
+                    && s.enclosing.as_deref() == Some("Meta")
+                    && s.span.start_line >= meta.span.start_line
+                    && s.span.end_line <= meta.span.end_line
+                    && MODEL_ONLY_META_OPTIONS.contains(&s.name.as_str())
+            })
+        })
+}
+
+/// Whether a call constructs a Django model field: `models.CharField(…)`,
+/// `pg.ArrayField(…)` or `django.db.models.CharField(…)` whose object is bound
+/// to a module of model fields, or `ForeignKey(…)` imported from one.
+///
+/// Judged by the import, not the name: `forms.CharField`,
+/// `serializers.CharField`, mongoengine's `StringField` and mptt's
+/// `TreeForeignKey` are not counted.
+fn is_model_field(file: &FileAnalysis, callee: &Callee) -> bool {
+    let field_class = |name: &str| name.ends_with("Field") || name.ends_with("ForeignKey");
+    match callee {
+        Callee::Member { object, property } => {
+            field_class(property)
+                && object_module(file, object).is_some_and(|module| is_field_module(&module))
+        }
+        Callee::Identifier { name } => file.imports.iter().any(|import| {
+            is_field_module(&import.specifier)
+                && import.named.iter().any(|n| {
+                    n.local.as_deref().unwrap_or(n.imported.as_str()) == name
+                        && field_class(&n.imported)
+                })
+        }),
+    }
+}
+
+/// Whether `module` is one of [`MODEL_FIELD_MODULES`] or inside one.
+fn is_field_module(module: &str) -> bool {
+    MODEL_FIELD_MODULES.iter().any(|fields| {
+        module
+            .strip_prefix(fields)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// The module a dotted callee's object names, through the file's imports:
+/// `models` after `from django.db import models` is `django.db.models`, `pg`
+/// after `from django.contrib.postgres import fields as pg` is
+/// `django.contrib.postgres.fields`, and `django.db.models` after
+/// `import django.db.models` is itself.
+///
+/// `None` unless exactly one import binds the object's first name and no
+/// module-level declaration rebinds it.
+fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
+    let (head, rest) = object.split_first()?;
+    if file
+        .symbols
+        .iter()
+        .any(|s| s.enclosing.is_none() && s.name == *head)
+    {
+        return None;
+    }
+    let mut bound: Vec<String> = Vec::new();
+    for import in &file.imports {
+        for n in &import.named {
+            if n.local.as_deref().unwrap_or(n.imported.as_str()) == head {
+                bound.push(format!("{}.{}", import.specifier, n.imported));
+            }
+        }
+        if import.named.is_empty() {
+            match import.namespace_name.as_deref() {
+                Some(alias) if alias == head => bound.push(import.specifier.clone()),
+                // `import django.db.models` binds `django`.
+                None if import.specifier.split('.').next() == Some(head.as_str()) => {
+                    bound.push(head.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    bound.sort();
+    bound.dedup();
+    let [module] = bound.as_slice() else {
+        return None;
+    };
+    let mut path = module.clone();
+    for part in rest {
+        path.push('.');
+        path.push_str(part);
+    }
+    Some(path)
 }
 
 fn discover_direct_models(file: &FileAnalysis) -> Vec<OrmModel> {

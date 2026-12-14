@@ -4,6 +4,8 @@
 //! empty collection. A resolver that maps every class to a table is worse than
 //! useless, because a wrong table poisons everything downstream.
 
+use std::collections::HashMap;
+
 use cartograph_core::{EdgeKind, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
@@ -3127,4 +3129,403 @@ def render(Order):
         accesses(&files),
         vec![(Some("make".to_owned()), "Order".to_owned())]
     );
+}
+
+// ---- issue #162: a class whose base is outside the analysed tree ----------
+
+/// The possible models a run reported, by name, with the reason each was left
+/// unresolved.
+fn candidates(a: &OrmAnalysis) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = a
+        .unresolved_candidates
+        .iter()
+        .map(|m| match &m.table {
+            TableName::Unresolved { reason } => (m.name.clone(), reason.clone()),
+            other => panic!(
+                "{}: a candidate's table is never resolved, got {other:?}",
+                m.name
+            ),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn candidate_names(a: &OrmAnalysis) -> Vec<String> {
+    candidates(a).into_iter().map(|(name, _)| name).collect()
+}
+
+const AUDIT_MODELS: &str = "from django.db import models
+from auditlog.models import AbstractLogEntry
+
+
+class AuditLogEntry(AbstractLogEntry):
+    note = models.TextField()
+";
+
+const AUDIT_VIEWS: &str = "from rest_framework import generics
+
+from audit.models import AuditLogEntry
+
+
+def list_entries(request):
+    return AuditLogEntry.objects.all()
+
+
+class EntryList(generics.ListAPIView):
+    queryset = AuditLogEntry.objects.all()
+";
+
+#[test]
+fn a_model_whose_base_is_outside_the_tree_is_reported_with_the_base_not_silently_dropped() {
+    // InvenTree `audit/models.py:322`: `AuditLogEntry(AbstractLogEntry)`,
+    // from django-auditlog, was in neither `models` nor `ambiguous`.
+    let files = [
+        ("audit/models.py", AUDIT_MODELS),
+        ("audit/views.py", AUDIT_VIEWS),
+    ];
+    let a = orm(&files);
+    assert!(
+        !a.models.contains_key("AuditLogEntry"),
+        "not proven a model"
+    );
+    assert!(a.ambiguous.is_empty());
+    let [candidate] = a.unresolved_candidates.as_slice() else {
+        panic!("one candidate expected: {:?}", a.unresolved_candidates);
+    };
+    assert_eq!(candidate.name, "AuditLogEntry");
+    assert_eq!(candidate.base, "AbstractLogEntry");
+    assert_eq!(candidate.flavor, OrmFlavor::Django);
+    assert_eq!(candidate.file, "audit/models.py");
+    assert_eq!(candidate.span.start_line, 5);
+    assert_eq!(
+        candidate.table.explain(),
+        "table not resolved: base `AbstractLogEntry` (imported from `auditlog.models`) is not \
+         in the analysed tree, so whether the class is a model, and its table, are unknown"
+    );
+
+    // Its accesses are not ORM accesses: no table, and no model, is known.
+    assert!(a.accesses.is_empty(), "{:?}", a.accesses);
+    let (edges, graph) = graph_of(&files);
+    assert_eq!(edges, 0);
+    assert_eq!(graph.node_count(), 0, "no model or table node is drawn");
+}
+
+#[test]
+fn only_a_class_that_speaks_djangos_model_vocabulary_is_a_candidate() {
+    // Every class below has a base outside the tree, and none says anything
+    // only a Django model says. Reporting them would bury the one that does.
+    let a = orm(&[
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    pass\n",
+        ),
+        (
+            "shop/forms.py",
+            "from django import forms\n\n\nclass OrderForm(forms.Form):\n    name = forms.CharField()\n\n\nclass OrderModelForm(forms.ModelForm):\n    class Meta:\n        model = None\n        fields = ['name']\n",
+        ),
+        (
+            "shop/serializers.py",
+            "from rest_framework import serializers\n\nfrom shop.models import Order\n\n\nclass OrderSerializer(serializers.ModelSerializer):\n    name = serializers.CharField()\n\n    class Meta:\n        model = Order\n        fields = '__all__'\n        read_only_fields = ['id']\n",
+        ),
+        (
+            "shop/filters.py",
+            "import django_filters\n\nfrom shop.models import Order\n\n\nclass OrderFilter(django_filters.FilterSet):\n    class Meta:\n        model = Order\n        fields = ['name']\n",
+        ),
+        (
+            "shop/factories.py",
+            "import factory\n\nfrom shop.models import Order\n\n\nclass OrderFactory(factory.django.DjangoModelFactory):\n    name = factory.Faker('name')\n\n    class Meta:\n        model = Order\n        abstract = True\n        django_get_or_create = ('name',)\n",
+        ),
+        (
+            "shop/types.py",
+            "import enum\nfrom dataclasses import dataclass\nfrom enum import Enum\n\nfrom django.db import models\n\n\nclass Color(Enum):\n    RED = 1\n\n\nclass Size(enum.IntEnum):\n    SMALL = 1\n\n\nclass Kind(models.TextChoices):\n    A = 'a'\n\n\nclass OrderError(Exception):\n    pass\n\n\n@dataclass\nclass Line:\n    qty: int = 0\n\n\nclass Stamped:\n    created = models.DateTimeField()\n\n\nclass Old(object):\n    created = models.DateTimeField()\n",
+        ),
+        (
+            "shop/documents.py",
+            "from mongoengine import Document, StringField\n\n\nclass Note(Document):\n    text = StringField()\n\n\ndef notes():\n    return Note.objects.all()\n",
+        ),
+        (
+            "shop/tests.py",
+            "from django.test import TestCase\n\n\nclass OrderTests(TestCase):\n    fixtures = ['orders']\n\n    def test_list(self):\n        pass\n",
+        ),
+        (
+            "shop/managers.py",
+            "from django.db import models\n\n\nclass OrderManager(models.Manager):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(candidate_names(&a), Vec::<String>::new());
+    assert_eq!(a.models.len(), 1, "only Order is a model");
+}
+
+#[test]
+fn a_class_with_model_fields_or_model_meta_options_and_an_outside_base_is_a_candidate() {
+    let a = orm(&[(
+        "shop/models.py",
+        "from django.db import models
+from django.db.models import ForeignKey, CASCADE
+from django.contrib.postgres.fields import ArrayField
+from django.contrib.sessions.base_session import AbstractBaseSession
+from mptt.models import MPTTModel
+from taggit.models import TaggedItemBase
+import polymorphic.models as poly
+
+
+class Category(MPTTModel):
+    parent = models.ForeignKey('self', null=True, on_delete=models.CASCADE)
+
+
+class Tagged(TaggedItemBase):
+    content_object = ForeignKey('Category', on_delete=CASCADE)
+
+
+class Labels(poly.PolymorphicModel):
+    names = ArrayField(models.CharField(max_length=10))
+
+
+class Session(AbstractBaseSession):
+    account = models.IntegerField()
+
+
+class Unmanaged(MPTTModel):
+    class Meta:
+        managed = False
+
+
+class Proxied(TaggedItemBase):
+    class Meta:
+        proxy = True
+
+
+class Named(TaggedItemBase):
+    class Meta:
+        db_table = \"named\"
+",
+    )]);
+    assert_eq!(
+        candidate_names(&a),
+        [
+            "Category",
+            "Labels",
+            "Named",
+            "Proxied",
+            "Session",
+            "Tagged",
+            "Unmanaged"
+        ]
+    );
+    let reasons: HashMap<String, String> = candidates(&a).into_iter().collect();
+    assert!(
+        reasons["Labels"].contains("`poly.PolymorphicModel` (imported from `polymorphic.models`)"),
+        "{}",
+        reasons["Labels"]
+    );
+    assert!(
+        reasons["Session"].contains(
+            "`AbstractBaseSession` (imported from `django.contrib.sessions.base_session`)"
+        ),
+        "{}",
+        reasons["Session"]
+    );
+    // A declared `db_table` does not make the class a model: the table is
+    // still not claimed while the base is unread.
+    assert!(a.models.is_empty());
+}
+
+#[test]
+fn a_base_left_open_through_project_classes_is_named_with_the_nearest_one() {
+    // Child -> Entry -> LogBase -> AbstractLogEntry: depth two from Child.
+    // The class named is the project class that inherits the unread base
+    // itself, wherever the chain starts.
+    let a = orm(&[
+        (
+            "audit/base.py",
+            "from auditlog.models import AbstractLogEntry\n\n\nclass LogBase(AbstractLogEntry):\n    def describe(self):\n        return ''\n",
+        ),
+        (
+            "audit/models.py",
+            "from django.db import models\n\nfrom audit.base import LogBase\n\n\nclass Entry(LogBase):\n    note = models.TextField()\n\n\nclass Child(Entry):\n    pass\n\n\nclass Unrelated(LogBase):\n    pass\n",
+        ),
+    ]);
+    // `LogBase` and `Unrelated` say nothing a model says; `Child` inherits
+    // `Entry`'s fields, so it is as much a possible model as `Entry` is.
+    let expected = "base `AbstractLogEntry` (imported from `auditlog.models`, inherited through \
+                    `LogBase`) is not in the analysed tree, so whether the class is a model, and \
+                    its table, are unknown";
+    assert_eq!(
+        candidates(&a),
+        [
+            ("Child".to_owned(), expected.to_owned()),
+            ("Entry".to_owned(), expected.to_owned())
+        ]
+    );
+}
+
+#[test]
+fn every_outside_base_is_named() {
+    let a = orm(&[(
+        "audit/models.py",
+        "from django.db import models
+from auditlog.models import AbstractLogEntry
+from history.mixins import Tracked
+
+
+class AuditLogEntry(Tracked, AbstractLogEntry):
+    note = models.TextField()
+",
+    )]);
+    let [(_, reason)] = candidates(&a).try_into().expect("one candidate");
+    assert_eq!(
+        reason,
+        "bases `Tracked` (imported from `history.mixins`) and `AbstractLogEntry` (imported from \
+         `auditlog.models`) are not in the analysed tree, so whether the class is a model, and \
+         its table, are unknown"
+    );
+}
+
+#[test]
+fn a_recognised_model_is_never_also_a_candidate_and_a_candidate_never_makes_a_name_ambiguous() {
+    let files = [
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom history.mixins import Tracked\n\n\nclass Order(Tracked, models.Model):\n    note = models.TextField()\n",
+        ),
+        (
+            "audit/models.py",
+            "from django.db import models\nfrom auditlog.models import AbstractLogEntry\n\n\nclass Order(AbstractLogEntry):\n    note = models.TextField()\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Order\n\n\ndef list_orders(request):\n    return Order.objects.all()\n",
+        ),
+        (
+            "audit/views.py",
+            "from audit.models import Order\n\n\ndef list_entries(request):\n    return Order.objects.all()\n",
+        ),
+    ];
+    let a = orm(&files);
+    assert!(a.ambiguous.is_empty(), "{:?}", a.ambiguous);
+    assert_eq!(a.models["Order"].file, "shop/models.py");
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+    let [candidate] = a.unresolved_candidates.as_slice() else {
+        panic!("{:?}", a.unresolved_candidates);
+    };
+    assert_eq!(candidate.file, "audit/models.py");
+    // Only the shop's view reaches the model; the audit view's access is not
+    // attributed to a model of the same name.
+    let handlers: Vec<Option<&str>> = a.accesses.iter().map(|s| s.handler.as_deref()).collect();
+    assert_eq!(handlers, [Some("list_orders")]);
+}
+
+#[test]
+fn a_base_reached_through_a_plain_module_import_is_named_by_that_module() {
+    let a = orm(&[
+        (
+            "audit/models.py",
+            "import auditlog.models
+import core.base
+from django.db import models
+
+
+class Entry(auditlog.models.AbstractLogEntry):
+    note = models.TextField()
+
+
+class Local(core.base.Plain):
+    note = models.TextField()
+",
+        ),
+        ("core/__init__.py", ""),
+        ("core/base.py", "class Plain:\n    pass\n"),
+    ]);
+    // `core.base` is in the project, and `Plain` is no model and leaves
+    // nothing open, so `Local` is not a candidate.
+    assert_eq!(
+        candidates(&a),
+        [(
+            "Entry".to_owned(),
+            "base `auditlog.models.AbstractLogEntry` (imported from `auditlog.models`) is not in \
+             the analysed tree, so whether the class is a model, and its table, are unknown"
+                .to_owned()
+        )]
+    );
+}
+
+#[test]
+fn an_abstract_class_is_not_reported_but_a_concrete_subclass_with_fields_is() {
+    let a = orm(&[(
+        "audit/models.py",
+        "from django.db import models
+from auditlog.models import AbstractLogEntry
+
+
+class TimestampMixin(AbstractLogEntry):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+
+class Named(AbstractLogEntry):
+    class Meta:
+        abstract = True
+        db_table = \"named\"
+
+
+class Both(TimestampMixin):
+    pass
+
+
+class Entry(TimestampMixin):
+    note = models.TextField()
+
+
+class Undecided(AbstractLogEntry):
+    note = models.TextField()
+
+    class Meta:
+        abstract = False
+
+
+class Unknown(AbstractLogEntry):
+    note = models.TextField()
+
+    class Meta:
+        abstract = FLAG
+",
+    )]);
+    // An abstract class never has a table: `TimestampMixin` and `Named` are
+    // not listed, and `Both` has no evidence of its own. `Entry` declares a
+    // field, and only a literal `True` makes a class abstract.
+    assert_eq!(candidate_names(&a), ["Entry", "Undecided", "Unknown"]);
+    let reasons: HashMap<String, String> = candidates(&a).into_iter().collect();
+    assert!(
+        reasons["Entry"].contains("inherited through `TimestampMixin`"),
+        "{}",
+        reasons["Entry"]
+    );
+}
+
+#[test]
+fn a_field_reached_through_a_module_alias_or_a_full_path_counts_and_mptts_does_not() {
+    let a = orm(&[(
+        "shop/models.py",
+        "import django.db.models
+from django.contrib.postgres import fields as pg
+from mptt.models import MPTTModel, TreeForeignKey
+
+
+class Labels(MPTTModel):
+    names = pg.ArrayField(django.db.models.CharField(max_length=10))
+
+
+class Dotted(MPTTModel):
+    note = django.db.models.TextField()
+
+
+class Tree(MPTTModel):
+    parent = TreeForeignKey('self', null=True)
+",
+    )]);
+    assert_eq!(candidate_names(&a), ["Dotted", "Labels"]);
 }

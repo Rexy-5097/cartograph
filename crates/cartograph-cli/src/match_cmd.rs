@@ -237,7 +237,22 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
                 .collect(),
         })
         .collect();
-    orm_rows.sort_by(|a, b| a.model.cmp(&b.model));
+    // A class that may be a model but whose base is outside the analysed tree
+    // (issue #162) is listed in the shape every unresolved model already has:
+    // no `table`, a `table_evidence` naming the unread base, and no accessor,
+    // since no access is attributed to it. Not counted in `totals`.
+    orm_rows.extend(orm.unresolved_candidates.iter().map(|m| JsonOrm {
+        model: m.name.clone(),
+        table: None,
+        table_evidence: m.table.explain(),
+        flavor: format!("{:?}", m.flavor),
+        base: m.base.clone(),
+        file: m.file.clone(),
+        line: m.span.start_line,
+        accessed_by: Vec::new(),
+    }));
+    // Stable whatever the source: by name, then where it is declared.
+    orm_rows.sort_by(|a, b| (&a.model, &a.file, a.line).cmp(&(&b.model, &b.file, b.line)));
 
     let report = JsonReport {
         schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
@@ -317,7 +332,12 @@ fn render_text(analysis: &Analysis) -> String {
     if !analysis.diagnostics.is_empty() {
         crate::summary_cmd::render_diagnostics(&mut out, analysis);
     }
-    render_totals(&mut out, &totals, analysis.elapsed);
+    render_totals(
+        &mut out,
+        &totals,
+        analysis.orm.unresolved_candidates.len(),
+        analysis.elapsed,
+    );
     out
 }
 
@@ -429,8 +449,14 @@ fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The run's aggregate counts.
-fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration) {
+/// The run's aggregate counts. `candidates` is how many classes may be models
+/// but have a base outside the analysed tree (issue #162).
+fn render_totals(
+    out: &mut String,
+    totals: &Totals,
+    candidates: usize,
+    elapsed: std::time::Duration,
+) {
     let _ = writeln!(out);
     let _ = writeln!(out, "Files              {}", totals.files);
     let _ = writeln!(out, "Backend routes     {}", totals.backend_routes);
@@ -480,6 +506,12 @@ fn render_totals(out: &mut String, totals: &Totals, elapsed: std::time::Duration
             out,
             "                   {} model name(s) claimed by more than one class — no edge",
             totals.orm_ambiguous
+        );
+    }
+    if candidates > 0 {
+        let _ = writeln!(
+            out,
+            "                   {candidates} possible model(s) whose base is outside the analysed tree — no table, no edge"
         );
     }
     if let Some(exclusion) = &totals.excluded_tests {

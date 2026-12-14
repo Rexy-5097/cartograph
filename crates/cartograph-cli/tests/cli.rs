@@ -1952,3 +1952,67 @@ fn match_reports_a_chained_request_at_the_line_of_the_call() {
     assert_eq!(edges[0]["file"], "web/app.ts");
     assert_eq!(edges[0]["line"], 4, "{value}");
 }
+
+/// Issue #162: a class whose base is a third-party abstract model is listed in
+/// `orm` as an unresolved model naming the base, in the shape every
+/// unresolved model has, rather than left out. It is not counted as a model,
+/// and its access draws no edge.
+#[test]
+fn a_model_whose_base_is_outside_the_tree_is_listed_unresolved_in_match_json() {
+    let tree = Fixture::new(
+        "outside-base",
+        &[
+            (
+                "audit/models.py",
+                "from django.db import models\nfrom auditlog.models import AbstractLogEntry\n\n\nclass AuditLogEntry(AbstractLogEntry):\n    note = models.TextField()\n",
+            ),
+            (
+                "audit/views.py",
+                "from audit.models import AuditLogEntry\n\n\ndef list_entries(request):\n    return AuditLogEntry.objects.all()\n",
+            ),
+        ],
+    );
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["orm"],
+        serde_json::json!([{
+            "model": "AuditLogEntry",
+            "table_evidence": "table not resolved: base `AbstractLogEntry` (imported from \
+                `auditlog.models`) is not in the analysed tree, so whether the class is a model, \
+                and its table, are unknown",
+            "flavor": "Django",
+            "base": "AbstractLogEntry",
+            "file": "audit/models.py",
+            "line": 5,
+            "accessed_by": [],
+        }]),
+        "{value:#}"
+    );
+    assert_eq!(value["orm_ambiguous"], serde_json::json!([]));
+    assert_eq!(value["totals"]["orm_models"], 0);
+    assert_eq!(value["totals"]["orm_edges"], 0);
+    let orm_edges = value["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "orm-access" || e["kind"] == "queries")
+        .count();
+    assert_eq!(orm_edges, 0);
+
+    let text = cartograph()
+        .arg("match")
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("1 possible model(s) whose base is outside the analysed tree"),
+        "{text}"
+    );
+}

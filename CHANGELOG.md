@@ -7,6 +7,35 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a model whose base is a third-party abstract model is reported, not dropped
+
+A class whose base comes from a library outside the analysed tree, such as
+`class AuditLogEntry(AbstractLogEntry)` with the base from django-auditlog,
+was in neither `orm` nor `orm_ambiguous`: nothing said it had been seen
+(#162). Whether it is a model cannot be proven from source the analysis does
+not read, so no table is claimed. It is now reported as an unresolved
+candidate, listed in `match --json`'s `orm` in the shape every unresolved
+model has: no `table`, and a `table_evidence` naming each base outside the
+tree and the module it is imported from. A class qualifies only when it also
+says something only a Django model says (a field from `django.db.models`
+assigned in its body, or a model-only `Meta` option such as `db_table`,
+`proxy` or `indexes`), or inherits from such a class in the project; forms,
+serializers, filter sets, factories, enums, exceptions and test cases do not.
+A field counts however its module is bound (`models.CharField`,
+`pg.ArrayField` after `from django.contrib.postgres import fields as pg`,
+`django.db.models.CharField`); mptt's `TreeForeignKey` does not. A class whose
+own `Meta` sets `abstract = True` is not reported, since it never has a table;
+its subclasses are judged on their own evidence. A base reached through
+project classes names the nearest of them.
+A candidate is not counted in `totals.orm_models`, draws no node or edge,
+makes no name ambiguous, and no access resolves to it. On InvenTree `d96174c`
+the complete list of added classes is one, `AuditLogEntry`
+(`src/backend/InvenTree/audit/models.py:322`); totals, graph and matches are
+unchanged.
+
+Public interface: `OrmAnalysis` gains `unresolved_candidates`. The `match`
+JSON gains no field; `SCHEMA_VERSION` is unchanged.
+
 ### Fixed — a chained request is reported at the line of the call
 
 A request written as a formatted chain, `api` on one line and
