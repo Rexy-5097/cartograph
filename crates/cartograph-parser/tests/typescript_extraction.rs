@@ -1675,3 +1675,132 @@ fn a_call_in_a_class_body_is_scoped_to_the_class() {
     );
     assert_eq!(scope(4), Some("add".to_owned()));
 }
+
+// ── Where a request is (#168) ───────────────────────────────────────
+
+/// `(line, column)` of each request in `source`, in source order.
+fn request_positions(source: &str) -> Vec<(String, u32, u32)> {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source("web/app.ts", source)
+        .expect("analyses");
+    analysis
+        .http_calls
+        .iter()
+        .map(|h| (h.callee.clone(), h.span.start_line, h.span.start_column))
+        .collect()
+}
+
+/// #168, and `InvenTree` `src/frontend/src/App.tsx:53`: a request written in
+/// the formatted chain style was reported at the line its expression starts
+/// (`axios`), not the line of the call (`.get(`).
+#[test]
+fn a_chained_request_is_located_at_its_method_name() {
+    let positions = request_positions(
+        r#"import axios from "axios";
+export function load() {
+  return axios
+    .get("/icons/")
+    .then((r) => r.data);
+}
+"#,
+    );
+    assert_eq!(positions, [("axios.get".to_owned(), 4, 6)]);
+}
+
+/// The same rule for every shape a member call takes: the request is where
+/// its method name is. A chain that starts on an earlier line, behind
+/// `await`, through a client object several properties deep, with type
+/// arguments or with optional chaining all report that name's position.
+#[test]
+fn a_member_request_is_located_at_its_method_name_whatever_precedes_it() {
+    let positions = request_positions(
+        r#"import axios from "axios";
+export async function a() {
+  return await axios
+    .post("/a/", {});
+}
+export function b() {
+  return client.api.v2
+    .get("/b/");
+}
+export function c() {
+  return axios.get<Item[]>("/c/");
+}
+export function d() {
+  return axios?.delete("/d/");
+}
+export function e() {
+  return (options?.client ?? client)
+    .get({ url: "/e/" });
+}
+"#,
+    );
+    assert_eq!(
+        positions,
+        [
+            ("axios.post".to_owned(), 4, 6),
+            ("client.api.v2.get".to_owned(), 8, 6),
+            ("axios.get".to_owned(), 11, 16),
+            ("axios.delete".to_owned(), 14, 17),
+            ("get".to_owned(), 18, 6),
+        ]
+    );
+}
+
+/// A call whose callee is a plain name is already where its name is: the
+/// arguments spreading over later lines do not move it, and neither does a
+/// configuration object.
+#[test]
+fn a_named_request_stays_at_its_callee() {
+    let positions = request_positions(
+        r#"import axios from "axios";
+export function a(url: string) {
+  return fetch(
+    "/a/"
+  );
+}
+export function b() {
+  return axios({
+    method: "post",
+    url: "/b/",
+  });
+}
+"#,
+    );
+    assert_eq!(
+        positions,
+        [("fetch".to_owned(), 3, 10), ("axios".to_owned(), 8, 10)]
+    );
+}
+
+/// The URL-builder fact is joined to its request by location, so moving the
+/// request's location without the fact's would silently drop `InvenTree`'s
+/// `apiUrl(ApiEndpoints.…)` resolution — for exactly the chained style.
+#[test]
+fn a_chained_url_builder_fact_stays_joined_to_its_request() {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "src/App.tsx",
+            r"export function end() {
+  api
+    .post(apiUrl(ApiEndpoints.system_internal_trace_end), {})
+    .then(() => {});
+}
+",
+        )
+        .expect("analyses");
+    assert_eq!(analysis.http_calls.len(), 1, "{:?}", analysis.http_calls);
+    let request = &analysis.http_calls[0];
+    assert_eq!(request.span.start_line, 3);
+    let fact_span = analysis
+        .url_facts
+        .iter()
+        .find_map(|fact| match fact {
+            cartograph_parser::model::UrlFact::EnumArgument { span, .. } => Some(*span),
+            _ => None,
+        })
+        .expect("the URL builder is recorded");
+    assert_eq!(fact_span, request.span);
+}

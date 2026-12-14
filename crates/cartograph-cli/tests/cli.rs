@@ -1769,7 +1769,6 @@ fn match_resolves_a_url_helper_detail_call_as_strong() {
         "{stdout}"
     );
 }
-
 /// #165's project: an enum-argument helper call that resolves, beside a
 /// helper call with a parameter, one with a property, and a URL variable.
 const UNFOLLOWED_HELPER_PROJECT: [(&str, &str); 4] = [
@@ -1897,4 +1896,59 @@ fn match_and_normalize_agree_on_a_url_from_an_unfollowed_helper_call() {
             && stdout.contains("url `url` is an expression Cartograph does not interpret"),
         "{stdout}"
     );
+}
+
+/// #168: a request written as a formatted chain is reported at the line of
+/// the call, in `match --json` and on the graph edge alike. Before the fix
+/// both said line 3, where `axios` is.
+#[test]
+fn match_reports_a_chained_request_at_the_line_of_the_call() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(std::env::temp_dir().join(format!(
+        "cartograph-cli-chained-line-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tree.0);
+    for (file, source) in [
+        (
+            "api.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/icons/\")\ndef icons():\n    return []\n",
+        ),
+        (
+            "web/app.ts",
+            "import axios from \"axios\";\nexport function load() {\n  return axios\n    \
+             .get(\"/icons/\")\n    .then((r) => r.data);\n}\n",
+        ),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let matches = value["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 1, "{value}");
+    assert_eq!(matches[0]["client_file"], "web/app.ts");
+    assert_eq!(matches[0]["client_line"], 4, "{value}");
+    assert_eq!(matches[0]["status"], "exact", "{value}");
+    let edges: Vec<_> = value["graph"]["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .filter(|e| e["kind"] == "http-call")
+        .collect();
+    assert_eq!(edges.len(), 1, "{value}");
+    assert_eq!(edges[0]["file"], "web/app.ts");
+    assert_eq!(edges[0]["line"], 4, "{value}");
 }

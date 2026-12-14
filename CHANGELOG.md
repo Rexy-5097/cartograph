@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a chained request is reported at the line of the call
+
+A request written as a formatted chain, `api` on one line and
+`.post(url, …)` on the next, was reported at the line where the expression
+starts rather than the line of the call (#168). A member call's location now
+starts at the method name it invokes, whether the receiver is behind `await`,
+several properties deep (`client.api.v2`), written with type arguments or with
+`?.`; a call to a plain name (`fetch(…)`, `axios({…})`) stays at that name.
+Python follows the same rule. This moves `client_line` in `match --json` and
+the HTTP edge's `line` everywhere it is shown; which calls are observed and how
+they match is unchanged, and `diff` does not count a line move as a change. On
+InvenTree (`d96174c`) 133 of 331 request observations, and 46 of its 75 HTTP
+edges, moved down one line to their call; every match status, edge and
+endpoint is otherwise identical. Comparing a new run with the M08 dataset
+(`benchmarks/compare_edges.py --m08`) therefore lists a chained request's edge
+as moved; the dataset and its calibrated numbers are unchanged, and CI only
+checks the committed files against each other.
+
 ### Added — `--exclude-tests` leaves test code out of `match`, `blast`, `trace` and `diff`
 
 Test code could not be left out of any answer, so on InvenTree most ORM edges
