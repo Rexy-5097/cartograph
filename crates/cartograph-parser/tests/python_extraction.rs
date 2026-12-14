@@ -1176,3 +1176,30 @@ def build():
         ],
     );
 }
+
+// ── Issue #161: a literal boolean value is recorded ──────────────────
+
+#[test]
+fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
+    let analysis = analyze_source(
+        "class Token:\n    class Meta:\n        a = True\n        b = False\n        c = (True)\n        d: bool = False\n        e = f = True\n        g = CONCRETE\n        h = not CONCRETE\n        i = bool(1)\n        j = 1\n        k = \"True\"\n        l = True,\n        m = None\n        n = True if X else False\n",
+    );
+    let value = |name: &str| find(&analysis, name).value_bool;
+    assert_eq!(value("a"), Some(true));
+    assert_eq!(value("b"), Some(false));
+    assert_eq!(value("c"), Some(true), "parentheses are looked through");
+    assert_eq!(value("d"), Some(false), "an annotation is looked through");
+    assert_eq!(
+        value("e"),
+        Some(true),
+        "a chained assignment is looked through"
+    );
+    for name in ["g", "h", "i", "j", "k", "l", "m", "n"] {
+        assert_eq!(value(name), None, "`{name}` is not a literal boolean");
+    }
+    // Additive in the parse JSON: absent when there is no literal boolean.
+    let json = serde_json::to_value(find(&analysis, "g")).unwrap();
+    assert!(json.get("value_bool").is_none(), "{json}");
+    let json = serde_json::to_value(find(&analysis, "b")).unwrap();
+    assert_eq!(json["value_bool"], serde_json::json!(false));
+}

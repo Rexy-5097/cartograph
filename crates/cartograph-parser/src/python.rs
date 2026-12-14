@@ -569,7 +569,15 @@ impl Walker<'_> {
             self.analysis.symbols.last_mut(),
             node.child_by_field_name("right"),
         ) {
-            symbol.value_span = Some(span_of(unwrap_python_value(right)));
+            let value = unwrap_python_value(right);
+            symbol.value_span = Some(span_of(value));
+            // The grammar's own boolean nodes, so `True` cannot be a rebound
+            // name: Python 3 makes both keywords.
+            symbol.value_bool = match value.kind() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
         }
     }
 
@@ -650,6 +658,7 @@ impl Walker<'_> {
             bases,
             span: span_of(node),
             value_span: None,
+            value_bool: None,
         });
     }
 

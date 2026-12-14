@@ -448,13 +448,12 @@ fn derive_django_default_table(
         return; // declared but not a literal: unresolved stays unresolved
     }
     // R7-C4 iteration 2: an abstract model has no table, a proxy model shares
-    // its parent's. The parser records that `abstract`/`proxy` is assigned, not
-    // its boolean value, so its presence refuses the derivation.
+    // its parent's. Only the model's own `Meta` is read: Django resets
+    // `abstract` on an abstract base's `Meta`, so a subclass — with no `Meta`
+    // or one extending the base's — is concrete unless it says otherwise.
     for flag in ["abstract", "proxy"] {
-        if model_declares_attribute(python, model, flag) {
-            model.table = TableName::Unresolved {
-                reason: format!("Meta declares `{flag}`: no table of its own is derived"),
-            };
+        if let Some(refusal) = meta_flag_refusal(python, model, flag) {
+            model.table = TableName::Unresolved { reason: refusal };
             return;
         }
     }
@@ -518,6 +517,32 @@ fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<S
         Some(label) if !label.is_empty() => Ok(label),
         _ => Err("Meta.app_label is not a string literal".to_owned()),
     })
+}
+
+/// Why a boolean `Meta` option (`abstract`, `proxy`) leaves the model without
+/// a table of its own, or `None` when the model's own `Meta` leaves it off.
+///
+/// Decided by the value, not by the assignment (issue #161): only a literal
+/// `True` turns the option on, and a literal `False` — like no assignment —
+/// leaves it off. Anything else (a name, a call, `not x`, `1`) is refused as
+/// unknown, since reading it either way would claim a table, or deny one,
+/// that the source does not settle. So is an option assigned twice: which
+/// assignment Django sees depends on control flow.
+fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> Option<String> {
+    let file = python.iter().find(|f| f.path == model.file)?;
+    let declaration = meta_declaration(file, model, flag)?;
+    if meta_assignments(file, model, flag) > 1 {
+        return Some(format!("Meta.{flag} is assigned more than once"));
+    }
+    match declaration.value_bool {
+        Some(true) => Some(format!(
+            "Meta declares `{flag} = True`: no table of its own is derived"
+        )),
+        Some(false) => None,
+        None => Some(format!(
+            "Meta.{flag} is not a literal `True` or `False`: whether the model has a table of its own is unknown"
+        )),
+    }
 }
 
 /// The string literal an assignment assigns, when the literal is the whole

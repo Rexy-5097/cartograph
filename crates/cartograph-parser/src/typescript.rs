@@ -1092,6 +1092,8 @@ impl Walker<'_> {
             bases: Vec::new(),
             span: span_of(node),
             value_span: None,
+            // Read only from Python `Meta` options so far (issue #161).
+            value_bool: None,
         });
     }
 

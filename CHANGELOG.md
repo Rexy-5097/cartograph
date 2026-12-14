@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a Django model whose Meta says `abstract = False` gets its table
+
+A model whose own `Meta` said `abstract = False` was refused as abstract, so it
+got no table (#161): the check read that `abstract` was assigned, not its
+value. `abstract` and `proxy` are now read by value. Only a literal `True`
+makes a model abstract or a proxy; a literal `False` is the same as not
+assigning it; anything else (a name, a call, `not x`, `1`), or the option
+assigned twice, refuses the table as unknown rather than reading it as either.
+As in Django, only the model's own `Meta` decides: a subclass of an abstract
+model, with no `Meta` or with `class Meta(Base.Meta)`, is concrete unless it
+says `abstract = True` itself. Table options inherited from a base still
+refuse the table as before. The refusal for an abstract model now names the
+value (``Meta declares `abstract = True` ``). On InvenTree `d96174c`, `ApiToken`
+(`users/models.py:92`) now gets `users_apitoken` and its model-to-table edge;
+its 15 access edges were already drawn, and nothing else changes.
+
+Public interface: the parse JSON gains an optional `value_bool` on Python
+variable symbols whose value is a literal `True` or `False`. It is additive;
+the `match --json` shape is unchanged.
+
 ### Fixed — the architecture review runs on pull requests again
 
 Every run of the review workflow had failed at startup since 2026-12-03, so no

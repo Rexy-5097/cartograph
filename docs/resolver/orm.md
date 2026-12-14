@@ -37,7 +37,9 @@ a `__tablename__` is not a model.
 | `db_table`, `app_label`, or an `apps.py` `label`/`name` assigned twice, or not a whole string literal, or holding an escape | **Unresolved** |
 | Django without `db_table` or `Meta.app_label`, app package's `apps.py` states its label or name | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, no `apps.py`, or one that is contradictory, non-literal or names another app | **Unresolved** |
-| Django model whose `Meta` declares `abstract` or `proxy` | **Unresolved** — no table of its own |
+| Django model whose own `Meta` says `abstract = True` or `proxy = True` | **Unresolved** — no table of its own |
+| Django model whose own `Meta` says `abstract = False` or `proxy = False` | as if the option were absent |
+| `abstract` or `proxy` assigned twice, or anything but a literal `True` or `False` | **Unresolved** — not known whether the model has a table |
 | `db_table = settings.TABLE` | **Unresolved** — not a string literal |
 
 An explicit declaration always wins. **No name is ever derived from a class
@@ -47,8 +49,14 @@ would be wrong for every app that sets a label. The label is therefore read
 from the app package's own `apps.py`: the `label` its `AppConfig` subclass
 states, else the last component of its `name`, which must be the package's own
 directory ([BUG-0009](../../agentos/artifacts/bugs/ART-BUG-0009-django-default-tables.md)).
-Anything less certain refuses. The parser records that `abstract` or `proxy`
-is assigned but not its value, so either one's presence refuses the default.
+Anything less certain refuses. `abstract` and `proxy` are read by value
+([#161](https://github.com/Rexy-5097/cartograph/issues/161)): only a literal
+`True` turns one on, a literal `False` is the same as not assigning it, and
+any other value (a name, a call, `not x`, `1`) refuses the table as unknown
+rather than reading it as either. Only the model's own `Meta` is read, as
+Django does: it resets `abstract` on an abstract base's `Meta`, so a subclass
+with no `Meta`, or with `class Meta(Base.Meta)`, is concrete unless it says
+`abstract = True` itself.
 
 A model is recognised by a `models.Model` or SQLAlchemy base, by
 `AbstractUser`/`AbstractBaseUser` imported from `django.contrib.auth.models`,
@@ -192,8 +200,7 @@ Raw SQL mapping is a possible future milestone.
   yields zero models.
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
-  parent package is not used, and `abstract = False` still refuses the table,
-  because the option's value is not recorded.
+  parent package is not used.
 - A base from outside the project (a library mixin) cannot be read. It is
   assumed to set no `app_label` or `db_table`, and the derived table's rule
   names it.
