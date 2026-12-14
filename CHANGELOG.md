@@ -32,6 +32,18 @@ raises this error today, only an injected failure does, so no user has seen
 it; the test keeps the wording right for when one does. A sweep of every
 string literal in the workspace found one more of the kind, in a lint `reason`
 that appears only in the source. It is fixed too.
+### Fixed — doc comments that described behaviour the code does not have
+
+Three doc comments disagreed with the code below them. `ModelInference` and
+`Confidence::MODEL_INFERENCE` described "the calibrated statistical edge
+classifier fitted at M08", but M08 shipped no product change, no classifier
+exists, and no analysis produces that provenance; both now say it is reserved,
+and the rule that no language model may build graph structure is kept. The
+`Confidence` type said no claim could be made "until M08 lands"; it now records
+what M08 found. `add_edge_for_match` said a call's source is always its file,
+because enclosing functions were not resolved; they have been since M07, and
+the doc now describes both cases, as the existing tests pin them. Comments
+only: no code changed.
 
 ### Fixed — M17 analysis and reporting audit
 
