@@ -7,6 +7,232 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — an ignored real-repository test no longer passes without running
+
+The 28 tests that analyse a real checkout are ignored, because their corpora
+are not vendored, and each reads its corpus path from an environment
+variable. When the variable was unset they returned early, so
+`cargo test -- --ignored` reported all 28 `ok` in 0.00 s having checked
+nothing, which a reader could not tell from a real pass. They now fail, naming
+the variable to set, through one shared `cartograph_testkit::required_env`.
+Four of them also passed when the variable named a wrong or an empty
+directory, because they measure rather than assert and their walkers skip what
+they cannot read; each now checks its corpus as a precondition. The documented
+command for the warm-cache baseline named the CLI binary, which has not held
+that test since it moved to `cartograph-pipeline`, so it ran no test at all; it
+now names the crate that does. Default runs are unchanged: these tests stay
+ignored, and CI runs none of them.
+### Fixed — the hint for an abandoned incremental update reads as one sentence
+
+When an incremental Stage C update failed, the error's hint read "the previous
+analysis was left", then 26 spaces, then "untouched": the literal had lost its
+line continuation. It now reads as one sentence. A new test checks the message
+and the hint, including that neither holds a run of spaces. No production path
+raises this error today, only an injected failure does, so no user has seen
+it; the test keeps the wording right for when one does. A sweep of every
+string literal in the workspace found one more of the kind, in a lint `reason`
+that appears only in the source. It is fixed too.
+### Fixed — doc comments that described behaviour the code does not have
+
+Three doc comments disagreed with the code below them. `ModelInference` and
+`Confidence::MODEL_INFERENCE` described "the calibrated statistical edge
+classifier fitted at M08", but M08 shipped no product change, no classifier
+exists, and no analysis produces that provenance; both now say it is reserved,
+and the rule that no language model may build graph structure is kept. The
+`Confidence` type said no claim could be made "until M08 lands"; it now records
+what M08 found. `add_edge_for_match` said a call's source is always its file,
+because enclosing functions were not resolved; they have been since M07, and
+the doc now describes both cases, as the existing tests pin them. Comments
+only: no code changed.
+### Changed — looking up an edge by its id no longer scans every edge
+
+`ArchitectureGraph::edge` scanned all edges, which made its loop callers
+quadratic: `blast`'s text table looks up one edge per reached artefact, and an
+evidence bundle one per edge. Edges are now indexed by id as they are added,
+the way nodes already were. The new `edge_lookup` benchmark measured 1,000
+lookups at 311 µs on a 1,000-edge graph and 26.9 ms on a 50,000-edge graph;
+they now take about 10 µs at every size. The end-to-end gain is smaller,
+because analysis dominates. On a synthetic repository whose table reaches
+20,001 artefacts, `blast` took 5.24 s and now takes 5.04 s, of which analysis
+alone is 4.79 s. Output is byte-identical.
+### Fixed — a call edge drawn to the wrong one of two same-named methods
+
+The client-call trace looked a callee up by name in its file and took the
+first declaration. fastapi/full-stack-fastapi-template (`162344d`) declares
+`createUser` in both `UsersService` and `PrivateService` of its generated
+client. So a call to `PrivateService.createUser` (POST
+`/api/v1/private/users/`) was drawn, as deterministic, to
+`UsersService.createUser` (POST `/api/v1/users/`). Airflow (`9b43d6a`) does
+the same with `waitDagRunUntilFinished` and `getExtraLinks`.
+
+The graph names a function by `(kind, name, file)` (ADR-0011), so two such
+declarations are one node, and no edge can say which was meant. A call to a
+name declared more than once in its file now produces no edge, the same way
+the ORM resolver refuses a model name declared twice. The call is also dropped
+before reachability is worked out, so it no longer makes its caller look as if
+it reaches a request. That was the known limitation "a call to the function
+can appear to reach the method's requests", listed below.
+
+A caller may still share its name. The call site, which the edge cites, says
+which declaration made the call, and such a name is never a callee, so it
+cannot pass reachability on.
+
+A function declared inside another does not make its name ambiguous to a call
+from elsewhere: nothing outside that function can import or reach it. It still
+counts for a call made inside the function that holds it, which may mean it,
+and for every call if it makes calls of its own, since those are credited to
+the name it shares. Review found the first version refusing
+`import { save } from './api'; save()` because `api.ts` also had a `save`
+nested in another function, an edge `main` drew correctly. The edge now cites
+the declaration the call reaches, not the first in the file. No edge on the
+pinned corpus changed with this refinement: every one compared identical.
+### Fixed — a variable holding a call's result was taken for its caller
+
+The client-call trace named the caller of a call by whichever recorded symbol
+spanned its line. In fastapi/full-stack-fastapi-template (`162344d`),
+`const user = await createUser(...)` sits in an anonymous Playwright test
+callback, and the trace drew "`user` calls `createUser`". `user` is what the
+call returns. Airflow's `export const test = base.extend({...})` was named the
+same way.
+
+Requests already take their enclosing function from the parser's scope rule:
+a function, a method, or a top-level `const` bound to a function (T-004), not
+a binding inside a callback (R-07) and not a `let` (S-11). Every call site now
+records that scope too (`CallSite::enclosing`), and the trace uses it. A
+request and the call that makes it can no longer disagree about which
+function they are in.
+
+Measured on the pinned corpus, old binary against new, `Call` edges only (no
+other kind changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| full-stack-fastapi `162344d` | 2 | 0 | 2, both false |
+| Airflow `9b43d6a` | 945 | 928 | 17: 8 cited the other class's declaration; 8 cited the right one in a merged node; 1 true call whose only path to a request ran through one of those |
+| Zulip `0ce8f62` | 120 | 120 | none; the whole output is byte-identical |
+
+The template's other edge, `user calls createUser`, existed only because of
+the first. It also has a defect of its own, which is not fixed here: `user` is
+a variable holding the call's result, and it was taken for the function making
+the call.
+| full-stack-fastapi `162344d` | 2 | 1 | `user calls createUser`, false |
+| Airflow `9b43d6a` | 945 | 943 | `test calls setAllTaskInstanceStates`, false; `DagRunSelect calls useGridRuns`, whose binding holds `forwardRef(...)`'s result |
+| Zulip `0ce8f62` | 120 | 115 | two callers bound with `export let`, which S-11 does not let name a function, and the three calls that reached a request only through them |
+
+The six true calls lost are callers the parser has never named for a request
+either.
+
+The scope of a call in a class body, a field initialiser say, is the class,
+and a class makes no call. The trace now takes a scope as the caller only
+where a callable of that name holds the call; otherwise a method elsewhere in
+the file sharing the class's name was drawn as the caller (found in review).
+The corpus has no such call: the counts above are unchanged by it.
+### Fixed — three gates passed outside a git checkout having checked nothing
+
+QG-001, QG-005 and QG-006 take their file list from `git ls-files` and
+ignored its exit status. Outside a checkout git exits 128 with nothing on
+stdout, so the list was empty and all three passed. Reproduced on a
+`git archive` export of this repository with a Groq-shaped key and a
+prohibited `redis` dependency planted in it: three passes. Made into a
+checkout, the same tree fails QG-005 and QG-006.
+
+A failed listing now fails the gate that asked for it, with git's own
+message and "run the gates from a git checkout". A checkout with nothing
+tracked still passes. Four tests in `test_run_gates.py` cover it.
+
+### Fixed — the secrets gate skipped every TypeScript file and had no Groq pattern
+
+QG-005's definition says it scans every tracked file. It read only files
+whose extension was on a list written before the desktop, the docs site and
+the npm wrapper existed: 128 of 858 tracked files went unread, including all
+77 TypeScript and 27 JavaScript files. It also had no pattern for a Groq key,
+the one credential Cartograph handles (`cartograph-ask`, M16), although the
+Groq tests assemble their fake key at runtime precisely because "QG-005 scans
+tracked files for exactly this shape".
+
+The gate now reads every tracked file and recognises Groq `gsk_` keys and
+GitHub fine-grained `github_pat_` tokens. On this tree it still passes: the
+newly read files hold nothing it looks for. Eleven tests, run by `make gates`
+and CI, prove it finds what it looks for in each file type, including binary
+ones, and stays quiet on a clean tree, a bare prefix and the fixtures' runtime
+form.
+### Fixed — CI never ran the confidence-calibration tests
+
+`ci.yml` says it runs exactly what `make check` and `make gates` run. Since
+M08 (`37288f8`), `make gates` has also run `benchmarks/m08/test_calibration.py`
+and CI has not: the last green run on `main` (`cf354d5`) never mentions it. A
+calibration that swaps the Wilson interval for the normal approximation (the
+mistake `wilson`'s docstring warns against) passed every check CI ran; only
+this suite fails it. It now runs in CI on Linux and Windows, beside the other
+benchmark tests.
+### Fixed — a class declared inside a function was taken for the model of that name
+
+M08's one false positive (FW-12, left unfixed then on purpose): a PostHog
+test declares `class Element: pass` inside a function and constructs it, and
+the ORM resolver drew the access to PostHog's `Element` model. Name resolution
+only sees module-scope declarations, so the nested class left the name looking
+unbound, and an unbound name is allowed through.
+
+Python makes a name bound anywhere in a function local to all of it and to
+the functions nested in it. A `class` or `def` of the model's name declared
+directly in a function containing the access now shadows the model there,
+including over an import. Elsewhere in the file the model still resolves, and
+a class nested in a class body does not count.
+
+Measured on the pinned corpus, old binary against new (`orm-access` edges
+only; nothing else changes):
+
+| Repository | Before | After | Removed |
+|---|---:|---:|---|
+| PostHog `2dd790a` (Python files) | 21,363 | 21,361 | `Element` (FW-12), and `setUp` → `Node`, where `setUp` declares `class Node(AssistantNode)`; both false |
+| Zulip `0ce8f62` | 3,044 | 3,044 | none; output byte-identical |
+| full-stack-fastapi `162344d` | 0 | 0 | none; output byte-identical |
+
+Still not seen: an assignment or a parameter of the model's name inside a
+function, which the parser does not record (`docs/resolver/orm.md`).
+### Fixed — a class-based view's `queryset` links the view to its model (#126)
+
+A Django REST Framework view names its model on the class, often through a
+mixin: `queryset = Company.objects.all()`. Cartograph recorded only calls made
+inside a function, so none of these produced an edge, and a request reaching a
+class-based view stopped at the view instead of continuing to its table.
+InvenTree's API has 149 of these assignments. Corrected, each with a
+regression test:
+
+- **A class whose body assigns `queryset = Model.objects.<method>(…)` accesses
+  that model.** The edge starts at the class, the node a URL conf's
+  `View.as_view()` already resolves to, so the trace runs request → view →
+  model → table. The value must start with the manager call: a chain such as
+  `.select_related(…).all()` counts, and a wrapper such as
+  `only_active(Model.objects.all())` does not. `models.Company.objects` and
+  `common.models.Company.objects` are followed through the module's import.
+- **A class that inherits its `queryset` accesses that model too.** The
+  attribute is found the way Python finds it, in C3 method resolution order.
+  Mixins and bases are followed across files, including dotted bases such as
+  `mixins.CompanyMixin`. The search stops, and nothing is claimed, when a base
+  the analysis cannot read comes first: DRF's `GenericAPIView` assigns
+  `queryset = None`, so `class V(ListAPIView, CompanyMixin)` does not inherit
+  the mixin's queryset. The evidence names the class the queryset is read from.
+- **What cannot be read is refused rather than guessed.** A `queryset`
+  override under an `if` or `try`, or as a method or property, stops the
+  search: the base's queryset is not claimed for it. A value naming two models
+  names neither; one that is an argument of another call, such as a `Prefetch`, does not count. Only module-level classes declared once in their file are
+  read, and the order of each class is computed once.
+- **Python module lookup no longer scans every path in the repository.**
+  Resolving every class base made that scan dominate: Sentry first ran 1.8
+  times slower (436 s against 243 s). Paths are now indexed by their
+  `/`-anchored suffixes once, with the same answers. Sentry runs in 26–44 s
+  against `main`'s 222 s, and Plane in 2.7 s against 8.8 s, warm.
+
+Measured against `main` at `8d0e126`. On InvenTree there are 232 new class
+edges, and 31 of 69 HTTP edges now end at a view that reaches a model (none
+did). On the evaluation's ground-truth sample of 30 views, 25 of 38
+view-to-model links are found (none were) with no wrong link. The 13 not found are
+11 accesses inside methods and 2 querysets of third-party models. Label Studio
+gains 64 edges and Paperless-ngx 18; Plane, Redash and Sentry are unchanged. No
+existing edge changed in any of the six repositories. `serializer_class` and
+`get_queryset()` are not read (see [the ORM notes](docs/resolver/orm.md)).
+
 ### Fixed — M17 analysis and reporting audit
 
 - Track branch commits in CLI builds, report match diagnostics and honour strict
@@ -590,7 +816,8 @@ Known limits that remain, each reproduced by the review:
   `/api`. *(Fixed by the third review's corrections, above.)*
 - A method and a module function of the same name in one file share a node
   (ADR-0011), so a call to the function can appear to reach the method's
-  requests.
+  requests. *(The second half is fixed above: no call edge is drawn to such a
+  name. The two still share a node.)*
 - Rebinding a name through a `for` target or `global` is not seen. *(For a
   TypeScript `for` target in scope at the call, fixed above. Still a limit for
   a Python URL conf or module constant, and for a TypeScript `for (var …)`

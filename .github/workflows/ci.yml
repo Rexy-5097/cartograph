@@ -83,6 +83,11 @@ jobs:
           key: cargo-gates-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-gates-${{ runner.os }}-
 
+      # QG-005 is a scan whose silence means "clean"; these tests prove it
+      # still finds what it looks for.
+      - name: Gate tests
+        run: python3 agentos/tools/scripts/test_run_gates.py -v
+
       - name: Run gates
         run: python3 agentos/tools/scripts/run_gates.py
 
@@ -134,6 +139,14 @@ jobs:
           PYTHON=$(command -v python3 || command -v python)
           "$PYTHON" benchmarks/test_evaluate.py -v
           "$PYTHON" benchmarks/test_adversarial_checks.py -v
+
+      # `make gates` has run these since M08 and CI did not, so a broken
+      # confidence interval or edge labeller could merge with every check green.
+      - name: Confidence-calibration and labelling tests
+        shell: bash
+        run: |
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" benchmarks/m08/test_calibration.py -v
 
   release-build:
     name: release binary · ${{ matrix.os }}

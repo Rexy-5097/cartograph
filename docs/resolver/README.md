@@ -130,7 +130,8 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
 - **ORM: SQLAlchemy and Django only**, and only direct accesses inside a handler —
-  `Model(...)` and `Model.objects.…`. An access made through a service or
+  `Model(...)` and `Model.objects.…` — or a class-based view's `queryset`,
+  its own or inherited. An access made through a service or
   repository layer is not followed; `session.query(Model)` and `select(Model)`
   are not recognised; raw SQL is not linked to models; SQLModel and other ORMs
   are not recognised ([orm.md](orm.md)).

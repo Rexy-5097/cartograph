@@ -493,6 +493,20 @@ impl Walker<'_> {
         false
     }
 
+    /// Is this assignment in a class body, below a compound statement such as
+    /// `if` or `try`, and not inside a function?
+    fn is_conditional_class_attribute(node: Node<'_>) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                "class_definition" => return true,
+                "function_definition" | "lambda" | "module" => return false,
+                _ => current = parent,
+            }
+        }
+        false
+    }
+
     /// Is this definition's immediate parent a class body?
     fn in_class_body(node: Node<'_>) -> bool {
         let mut current = node;
@@ -517,6 +531,17 @@ impl Walker<'_> {
         // Assignments inside a function are still skipped: a local's value
         // depends on control flow this analysis does not model.
         if !self.scope.is_empty() && !Self::is_class_attribute(node) {
+            // One exception: `queryset` assigned under an `if` or `try` in a
+            // class body. Its value is not read, but recording that the class
+            // may set it keeps a base class's queryset from being claimed for
+            // this one (issue #126).
+            if Self::is_conditional_class_attribute(node) {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "identifier" && self.text(left) == "queryset" {
+                        self.push_symbol(SymbolKind::Variable, "queryset", false, Vec::new(), node);
+                    }
+                }
+            }
             return;
         }
         let Some(left) = node.child_by_field_name("left") else {
@@ -661,6 +686,7 @@ impl Walker<'_> {
             is_new: false,
             argument_count,
             span: span_of(node),
+            enclosing: self.scope.last().cloned(),
         });
 
         self.extract_django_route(&callee, arguments, node);
