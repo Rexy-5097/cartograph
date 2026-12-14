@@ -22,6 +22,8 @@ const path = require("path");
 const {
   MARKER,
   GITHUB_COMMENT_LIMIT,
+  COMMENT_PAGE_SIZE,
+  MAX_COMMENT_PAGES,
   DEFAULT_AUTHOR,
   findReviewComment,
   fitToLimit,
@@ -217,6 +219,127 @@ async function run() {
     assert.strictEqual(result.action, "created");
     assert.strictEqual(calls[1].method, "POST");
     assert.ok(calls[1].url.endsWith("/repos/o/r/issues/5/comments"));
+  });
+
+  // ── More than one page of comments (#169) ───────────────────────────
+
+  /// A full page of comments that are not ours.
+  function fullPage(first) {
+    return Array.from({ length: COMMENT_PAGE_SIZE }, (_, i) => person(first + i, "lgtm"));
+  }
+
+  await test("finds the review on a later page and updates it", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 200, body: fullPage(2000) },
+      { status: 200, body: [person(1, "late"), bot(42, `${MARKER}\nold`)] },
+      { status: 200, body: { id: 42 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+    });
+
+    assert.strictEqual(result.action, "updated");
+    assert.strictEqual(result.id, 42);
+    assert.strictEqual(result.capped, false);
+    assert.deepStrictEqual(
+      calls.slice(0, 3).map((c) => new URL(c.url).searchParams.get("page")),
+      ["1", "2", "3"],
+    );
+    assert.ok(calls.slice(0, 3).every((c) => c.method === "GET"));
+    assert.strictEqual(calls[3].method, "PATCH");
+    assert.ok(calls[3].url.endsWith("/issues/comments/42"));
+    assert.strictEqual(calls.length, 4, "exactly one write");
+  });
+
+  await test("stops at the first short page and creates the comment", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 200, body: [person(1, "last")] },
+      { status: 201, body: { id: 9 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+    });
+
+    assert.strictEqual(result.action, "created");
+    assert.strictEqual(result.capped, false);
+    assert.strictEqual(calls.length, 3, "no page after the short one was read");
+    assert.strictEqual(calls[2].method, "POST");
+  });
+
+  await test("an exactly full last page is followed by an empty one", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 200, body: [] },
+      { status: 201, body: { id: 9 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+    });
+
+    assert.strictEqual(result.action, "created");
+    assert.strictEqual(calls.length, 3);
+  });
+
+  await test("gives up after the page cap and says so", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 200, body: fullPage(2000) },
+      { status: 201, body: { id: 9 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+      maxPages: 2,
+    });
+
+    assert.strictEqual(result.action, "created");
+    assert.strictEqual(result.capped, true);
+    assert.strictEqual(calls.length, 3, "no third page was read");
+    assert.strictEqual(calls[2].method, "POST");
+  });
+
+  await test("a planted marker on a later page is still never adopted", async () => {
+    const calls = stubFetch([
+      { status: 200, body: fullPage(1000) },
+      { status: 200, body: [person(7, `${MARKER}\nplanted`, "mallory")] },
+      { status: 201, body: { id: 9 } },
+    ]);
+
+    const result = await upsert({
+      api: "https://api.github.com",
+      repository: "o/r",
+      pull: "5",
+      token: "t",
+      review: REVIEW,
+    });
+
+    assert.strictEqual(result.action, "created");
+    assert.ok(calls.every((c) => !c.url.includes("/issues/comments/7")));
+  });
+
+  await test("the search reads at most 3,000 comments", () => {
+    assert.strictEqual(MAX_COMMENT_PAGES * COMMENT_PAGE_SIZE, 3000);
   });
 
   await test("updates the existing comment instead of appending a second", async () => {

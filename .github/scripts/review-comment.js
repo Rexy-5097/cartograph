@@ -148,29 +148,58 @@ function redact(url) {
   return String(url).replace(/([?&](?:access_token|token)=)[^&]*/gi, "$1REDACTED");
 }
 
+/// Comments GitHub returns per page; 100 is the most it allows.
+const COMMENT_PAGE_SIZE = 100;
+
+/// Pages read before the search gives up: 3,000 comments. A pull request
+/// longer than that gets a new review comment, and the run says why.
+const MAX_COMMENT_PAGES = 30;
+
+/// Finds the review comment, reading the pull request's comments oldest first,
+/// one page at a time, until it appears or the comments run out (#169).
+///
+/// Our own comment is usually on the first page, since the review is posted
+/// when the pull request opens, so this is one request in the common case.
+async function findOwnComment({ base, pull, token, author, maxPages = MAX_COMMENT_PAGES }) {
+  for (let page = 1; page <= maxPages; page += 1) {
+    const comments = await request(
+      "GET",
+      `${base}/issues/${pull}/comments?per_page=${COMMENT_PAGE_SIZE}&page=${page}`,
+      token,
+    );
+    // A comment carrying the marker under any other author is left alone, and
+    // the review is posted as a comment of our own.
+    const existing = findReviewComment(comments, author);
+    if (existing) {
+      return { existing, capped: false };
+    }
+    if (!Array.isArray(comments) || comments.length < COMMENT_PAGE_SIZE) {
+      return { existing: null, capped: false };
+    }
+  }
+  return { existing: null, capped: true };
+}
+
 /// Creates or updates the review comment.
-async function upsert({ api, repository, pull, token, review, author = DEFAULT_AUTHOR }) {
+async function upsert({
+  api,
+  repository,
+  pull,
+  token,
+  review,
+  author = DEFAULT_AUTHOR,
+  maxPages = MAX_COMMENT_PAGES,
+}) {
   const { body, truncated, omitted } = fitToLimit(review);
   const base = `${api}/repos/${repository}`;
 
-  // One page of 100 is enough in practice, and asking for more pages would
-  // mean more calls against a rate limit for a comment that is nearly always
-  // recent. If it is ever not enough, a second comment appears rather than
-  // silent corruption of someone else's.
-  const comments = await request(
-    "GET",
-    `${base}/issues/${pull}/comments?per_page=100`,
-    token,
-  );
-  // A comment carrying the marker under any other author is left alone, and
-  // the review is posted as a comment of our own.
-  const existing = findReviewComment(comments, author);
+  const { existing, capped } = await findOwnComment({ base, pull, token, author, maxPages });
 
   if (existing) {
     await request("PATCH", `${base}/issues/comments/${existing.id}`, token, {
       body,
     });
-    return { action: "updated", id: existing.id, truncated, omitted };
+    return { action: "updated", id: existing.id, truncated, omitted, capped };
   }
 
   const created = await request(
@@ -179,7 +208,7 @@ async function upsert({ api, repository, pull, token, review, author = DEFAULT_A
     token,
     { body },
   );
-  return { action: "created", id: created.id, truncated, omitted };
+  return { action: "created", id: created.id, truncated, omitted, capped };
 }
 
 async function main() {
@@ -209,12 +238,21 @@ async function main() {
     `${result.action} comment ${result.id}` +
       (result.truncated ? ` (shortened; ${result.omitted} lines omitted)` : ""),
   );
+  if (result.capped) {
+    // Says why a long pull request gained a second review comment, without
+    // naming anything from the comments themselves.
+    console.log(
+      `the first ${MAX_COMMENT_PAGES * COMMENT_PAGE_SIZE} comments did not include the review, so a new one was posted`,
+    );
+  }
 }
 
 module.exports = {
   MARKER,
   DEFAULT_AUTHOR,
   GITHUB_COMMENT_LIMIT,
+  COMMENT_PAGE_SIZE,
+  MAX_COMMENT_PAGES,
   findReviewComment,
   fitToLimit,
   redact,
