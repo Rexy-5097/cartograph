@@ -38,7 +38,7 @@ use crate::model::{
     Import, ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
     TemplatePart, UrlFact, UrlObservation,
 };
-use crate::syntax::{has_keyword_child, request_span, span_of};
+use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -331,7 +331,7 @@ impl<'t> ScopeIndex<'t> {
         }
     }
 
-    /// `node.parent()`, without searching down from the root.
+    /// [`parent_of`], without searching down from the root.
     fn parent(&self, node: Node<'_>) -> Option<Node<'t>> {
         self.parents
             .get_or_init(|| {
@@ -893,7 +893,7 @@ fn binds_fetch_library(root: Node<'_>, source: &str) -> bool {
 /// whose parent is. Anything deeper is inside a function, a callback or a
 /// block.
 fn is_top_level_declarator(declarator: Node<'_>) -> bool {
-    let Some(declaration) = declarator.parent() else {
+    let Some(declaration) = parent_of(declarator) else {
         return false;
     };
     // `const` only: a `let` or `var` may be reassigned, and the call then
@@ -907,11 +907,11 @@ fn is_top_level_declarator(declarator: Node<'_>) -> bool {
     if !is_const {
         return false;
     }
-    let Some(mut holder) = declaration.parent() else {
+    let Some(mut holder) = parent_of(declaration) else {
         return false;
     };
     if holder.kind() == "export_statement" {
-        let Some(outer) = holder.parent() else {
+        let Some(outer) = parent_of(holder) else {
             return false;
         };
         holder = outer;
@@ -2825,9 +2825,11 @@ mod tests {
     fn work(source: &str) -> (usize, usize) {
         let mut extractor = TypeScriptExtractor::new().expect("grammars load");
         ANCESTORS_READ.with(|v| v.set(0));
+        crate::syntax::PARENT_LOOKUPS.with(|v| v.set(0));
         let analysis = extractor.extract("chain.ts", TsFlavor::TypeScript, source);
         (
-            ANCESTORS_READ.with(std::cell::Cell::get),
+            ANCESTORS_READ.with(std::cell::Cell::get)
+                + crate::syntax::PARENT_LOOKUPS.with(std::cell::Cell::get),
             analysis.http_calls.len(),
         )
     }
@@ -2904,7 +2906,7 @@ mod tests {
             let index = ScopeIndex::new(tree.root_node());
             let mut stack = vec![tree.root_node()];
             while let Some(node) = stack.pop() {
-                assert_eq!(index.parent(node), node.parent(), "{path:?} {node:?}");
+                assert_eq!(index.parent(node), parent_of(node), "{path:?} {node:?}");
                 checked += 1;
                 let mut cursor = node.walk();
                 stack.extend(node.children(&mut cursor));

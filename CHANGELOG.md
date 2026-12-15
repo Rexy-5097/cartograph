@@ -16,9 +16,13 @@ terms 4 seconds (#214). Each call's scope questions (a `lambda` or
 comprehension that binds its name, whether it runs later, a local that
 shadows `fetch`) climbed every ancestor with a lookup that itself searches down
 from the root. The Python walker now keeps the enclosing definitions, lambdas
-and comprehensions as it descends, and the TypeScript extractor reads each
-node's parent once and remembers what every ancestor binds, so both files
-parse in a quarter of a second. Output is unchanged.
+and comprehensions as it descends, with what each binds, and the TypeScript
+extractor reads each node's parent once and remembers what every ancestor
+binds. The issue's files (up to 500 nested calls, 400 `+` terms) now parse in
+about a quarter of a second, and nested calls or comprehensions thousands deep
+in well under a second. A `+` chain thousands of terms long is still slow,
+for a separate reason. Output is unchanged. Parent lookups now go through one
+counted helper, and clippy rejects a direct `Node::parent` in the parser.
 
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
