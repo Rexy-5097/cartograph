@@ -47,14 +47,19 @@ refuses.
 | `Ambiguous` | a router is mounted in more than one parent |
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
 | `Unresolved` | the included name is not built by a router constructor |
-| `Unresolved` | some `include_router` names a child this analysis cannot identify (a loop variable, a function-local name), and this router is mounted nowhere it can see; the application itself is exempt |
+| `Unresolved` | some `include_router` names a child this analysis cannot identify (a loop variable, a function-local name, a submodule attribute such as `routers.items.router` after `from app import routers`), and this router is mounted nowhere it can see; the application itself is exempt. The refusal is project-wide: one such inclusion refuses every unmounted router |
 | — | the receiver names no router this project declares |
 
-An inclusion is never dropped because one of its names cannot be identified.
-Dropping it left the child looking like a router mounted nowhere, so its routes
-were matched, with a strong edge, at a path the application does not serve
-(#189). A child imported from a package the project does not contain serves no
-route Cartograph observes and refuses nothing.
+An `include_router` call is never dropped because one of its names cannot be
+identified. Dropping it left the child looking like a router mounted nowhere,
+so its routes were matched, with a strong edge, at a path the application does
+not serve (#189). A child imported from a package the project does not contain
+serves no route Cartograph observes and refuses nothing.
+
+This closes the wrong-path class for `include_router` only. A sub-application
+mounted with `app.mount("/api/v1", sub)` is not followed: a router included in
+`sub` is still matched at `sub`'s own path, without the `/api/v1` mount (see
+[What is out of scope](#what-is-out-of-scope)).
 
 An unresolved or ambiguous mount can appear as a candidate for review.
 It cannot produce an edge. For a simple attribute on a settings instance,
@@ -74,7 +79,8 @@ distinct: `@router.post("")` under `/pools` serves `/pools`, and
 ## What is out of scope
 
 Prefixes contributed by a framework at startup through anything other than
-`include_router` — Onyx's `include_router_with_global_prefix_prepended` is a
+`include_router`, including a sub-application mounted with `app.mount()`.
+Onyx's `include_router_with_global_prefix_prepended` is a
 project-local helper, and its global prefix is not composed. Deployment-time
 rewriting, such as a Next.js `rewrites()` mapping `/api/*` onto a backend, is a
 different mechanism again.

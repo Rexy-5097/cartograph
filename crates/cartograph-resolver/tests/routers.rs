@@ -655,3 +655,29 @@ fn only_the_fastapi_module_builds_an_application() {
     );
     assert!(r.known().is_none(), "{r:?}");
 }
+
+/// A child named through a submodule of an imported package
+/// (`from app import routers`, then `routers.items.router`) is not followed:
+/// which object `routers.items` is depends on what the package binds at run
+/// time. The inclusion is kept as an unidentified child, so the router it may
+/// name, and every other router mounted nowhere, refuses rather than being
+/// matched at its own path; a visibly mounted router still composes.
+#[test]
+fn a_child_named_through_a_submodule_attribute_refuses_unmounted_routers() {
+    let files = [
+        ("app/routers/__init__.py", ""),
+        ("app/routers/items.py", ITEMS),
+        ("app/users.py", "router = APIRouter(prefix='/users')\n"),
+        (
+            "app/main.py",
+            "from fastapi import FastAPI\nfrom app import routers, users\napp = FastAPI()\napp.include_router(routers.items.router, prefix='/api')\napp.include_router(users.router, prefix='/v1')\n",
+        ),
+    ];
+    let items = resolution(&files, "app/routers/items.py", "router");
+    assert!(items.known().is_none(), "{items:?}");
+    assert!(items.explain().contains("cannot identify"), "{items:?}");
+    assert_eq!(
+        resolution(&files, "app/users.py", "router").known(),
+        Some("/v1/users")
+    );
+}
