@@ -145,8 +145,9 @@ pub struct FileAnalysis {
     /// String enum and URL wrapper syntax that can be resolved across modules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub url_facts: Vec<UrlFact>,
-    /// Names bound by statements that declare no [`Symbol`]. Python only, and
-    /// only names some call in the file goes through — see [`NameBinding`].
+    /// Names bound by statements that declare no [`Symbol`]: in Python, names
+    /// some call in the file goes through, and in both languages, names that
+    /// shadow a module-level name a request's URL reads — see [`NameBinding`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub name_bindings: Vec<NameBinding>,
     /// Parse problems, capped per file.
@@ -221,6 +222,16 @@ pub enum UrlFact {
 /// call in the same file are recorded: a binding no call goes through cannot
 /// change what a call resolves to, and recording every local would drown the
 /// useful facts (the reason [`SymbolKind::Variable`] is module scope only).
+///
+/// A binding of a name some request's URL reads is recorded too, in Python
+/// and TypeScript, when a module-level variable or an import also binds the
+/// name: there it shadows the module's value, which must not decide the URL
+/// (issue #172). Python also records a `lambda` parameter or comprehension
+/// target for this, credited to the function around it. TypeScript records
+/// only a binding between the request and the module (a parameter, a local
+/// in an enclosing block, a `catch` or loop target, a destructured name),
+/// credited to the innermost declared symbol around it, or to none for a
+/// module-level callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameBinding {
     /// The bound name.
