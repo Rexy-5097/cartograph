@@ -13,9 +13,11 @@ Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django
 models inheriting an abstract model called `Base` lost their tables and
 `queries` edges, and a plain class inheriting a plugin `Base` became a phantom
 model whose name removed a real namesake as ambiguous (#202). `Base` now makes
-a SQLAlchemy model only when what binds it is a declarative base: an import
-from `sqlalchemy`, or a single `declarative_base()`/`automap_base()` result or
-`@as_declarative()` class, in the same file or the one it is imported from.
+a SQLAlchemy model only when every binding of it that runs is a declarative
+base: an import from `sqlalchemy`, a `declarative_base()`/`automap_base()`
+result, `registry(...).generate_base()`, or an `@as_declarative()` class, in
+the same file or traced through the project modules it is imported from.
+Bindings under `if TYPE_CHECKING:` are not counted.
 Separately, a `.pyi` stub beside `models.py` was counted as a second
 declaration of every model it restates, which removed each as ambiguous with
 its table and edges (#199); stubs no longer declare models.

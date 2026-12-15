@@ -34,10 +34,11 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint,
-    Import, IncludedUrlConf, NameBinding, NamedImport, ParseStatus, RouteDeclarationStyle,
-    RouteObservation, RouterDeclaration, RouterInclusion, SourceLanguage, StringFact, Symbol,
-    SymbolKind, TemplatePart, UrlConfInclusion, UrlObservation,
+    CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation,
+    HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport, ParseStatus,
+    RouteDeclarationStyle, RouteObservation, RouterDeclaration, RouterInclusion, SourceLanguage,
+    StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
+    UrlObservation,
 };
 use crate::syntax::{request_span, span_of, text_of};
 
@@ -91,6 +92,8 @@ impl PythonExtractor {
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
             name_bindings: Vec::new(),
+            type_checking_blocks: Vec::new(),
+            chained_calls: Vec::new(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -355,6 +358,7 @@ impl Walker<'_> {
                 self.record_target_field(node, "name");
             }
             "global_statement" => self.record_global(node),
+            "if_statement" => self.record_type_checking_block(node),
             "call" => self.extract_call(node),
             "string" => {
                 if self.concat_depth == 0 {
@@ -956,6 +960,37 @@ impl Walker<'_> {
 
     // ── Calls ────────────────────────────────────────────────────────
 
+    /// Records the body of an `if TYPE_CHECKING:` or
+    /// `if <module>.TYPE_CHECKING:` block. Only that exact condition: under
+    /// `if not TYPE_CHECKING` or `if TYPE_CHECKING and x`, what runs is
+    /// another question.
+    fn record_type_checking_block(&mut self, node: Node<'_>) {
+        let (Some(condition), Some(body)) = (
+            node.child_by_field_name("condition"),
+            node.child_by_field_name("consequence"),
+        ) else {
+            return;
+        };
+        let guarded = match condition.kind() {
+            "identifier" => self.text(condition) == "TYPE_CHECKING",
+            "attribute" => {
+                condition
+                    .child_by_field_name("object")
+                    .is_some_and(|o| o.kind() == "identifier")
+                    && condition
+                        .child_by_field_name("attribute")
+                        .is_some_and(|a| self.text(a) == "TYPE_CHECKING")
+            }
+            _ => false,
+        };
+        if guarded {
+            self.analysis.type_checking_blocks.push(TypeCheckingBlock {
+                guard: self.text(condition),
+                body: span_of(body),
+            });
+        }
+    }
+
     fn extract_call(&mut self, node: Node<'_>) {
         let Some(function) = node.child_by_field_name("function") else {
             return;
@@ -980,6 +1015,23 @@ impl Walker<'_> {
                         node.child_by_field_name("arguments"),
                         node,
                     );
+                }
+            }
+            // `registry(metadata=m).generate_base()`: kept apart from
+            // `calls`, whose callee is always a name or a plain chain, so
+            // that what it produces can be read from its parts (#202).
+            if function.kind() == "attribute" {
+                if let (Some(object), Some(attribute)) = (
+                    function.child_by_field_name("object"),
+                    function.child_by_field_name("attribute"),
+                ) {
+                    if object.kind() == "call" {
+                        self.analysis.chained_calls.push(ChainedCall {
+                            span: span_of(node),
+                            receiver: span_of(object),
+                            property: self.text(attribute),
+                        });
+                    }
                 }
             }
             return; // not reliably identifiable — skip, don't guess

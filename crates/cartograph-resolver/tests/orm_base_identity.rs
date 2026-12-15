@@ -334,3 +334,141 @@ fn issue_199_a_stubbed_subclass_does_not_become_a_model_or_candidate() {
         a.unresolved_candidates
     );
 }
+
+// ── #202 follow-up: the shapes real declarative bases take ─────────────
+
+/// Airflow's `airflow/models/base.py` layout: a `registry`, a checker-only
+/// `Base = Any`, and the real `Base` from `generate_base()` in the `else`.
+const AIRFLOW_BASE: &str = "from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import MetaData
+from sqlalchemy.orm import registry
+
+metadata = MetaData()
+mapper_registry = registry(metadata=metadata)
+
+if TYPE_CHECKING:
+    Base = Any
+else:
+    Base = mapper_registry.generate_base()
+";
+
+#[test]
+fn issue_202_an_airflow_layout_base_is_traced_from_core_and_provider_roots() {
+    let a = orm(&[
+        ("airflow-core/src/airflow/__init__.py", ""),
+        ("airflow-core/src/airflow/models/__init__.py", ""),
+        ("airflow-core/src/airflow/models/base.py", AIRFLOW_BASE),
+        (
+            "airflow-core/src/airflow/models/dagrun.py",
+            "from airflow.models.base import Base\n\nclass DagRun(Base):\n    __tablename__ = \"dag_run\"\n",
+        ),
+        (
+            "providers/edge3/src/airflow/providers/edge3/__init__.py",
+            "",
+        ),
+        (
+            "providers/edge3/src/airflow/providers/edge3/models/__init__.py",
+            "",
+        ),
+        (
+            "providers/edge3/src/airflow/providers/edge3/models/edge_logs.py",
+            "from airflow.models.base import Base\n\nclass EdgeLogsModel(Base):\n    __tablename__ = \"edge_logs\"\n",
+        ),
+    ]);
+    for (model, table) in [("DagRun", "dag_run"), ("EdgeLogsModel", "edge_logs")] {
+        let found = a
+            .models
+            .get(model)
+            .unwrap_or_else(|| panic!("{model}: {:?}", a.models.keys()));
+        assert_eq!(found.flavor, OrmFlavor::SqlAlchemy, "{model}");
+        assert_eq!(found.table.name(), Some(table), "{model}");
+    }
+}
+
+#[test]
+fn issue_202_more_declarative_base_shapes_are_sqlalchemy() {
+    for source in [
+        // `typing.TYPE_CHECKING`, and the factory called directly.
+        "import typing\nfrom sqlalchemy.orm import declarative_base\n\nif typing.TYPE_CHECKING:\n    Base = object\nelse:\n    Base = declarative_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        // `registry(...).generate_base()` with no name in between.
+        "from sqlalchemy.orm import registry\n\nBase = registry().generate_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        // `sqlalchemy.orm.registry(...)` through the module.
+        "import sqlalchemy.orm\n\nreg = sqlalchemy.orm.registry()\nBase = reg.generate_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        // `@<registry>.as_declarative_base()`.
+        "from sqlalchemy.orm import registry\n\nreg = registry()\n\n@reg.as_declarative_base()\nclass Base:\n    pass\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        // An aliased factory.
+        "from sqlalchemy.orm import declarative_base as db_base\n\nBase = db_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        // Bound twice, both times to a declarative base.
+        "from sqlalchemy.orm import declarative_base\n\nBase = declarative_base()\nBase = declarative_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        "from sqlalchemy.orm import declarative_base\n\nif FLAG:\n    Base = declarative_base()\nelse:\n    Base = declarative_base(metadata=None)\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        "try:\n    from sqlalchemy.orm import declarative_base\nexcept ImportError:\n    from sqlalchemy.ext.declarative import declarative_base\n\nBase = declarative_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+    ] {
+        let a = orm(&[("app/models.py", source)]);
+        let order = a
+            .models
+            .get("Order")
+            .unwrap_or_else(|| panic!("{source}\n{:?}", a.models));
+        assert_eq!(order.flavor, OrmFlavor::SqlAlchemy, "{source}");
+        assert_eq!(order.table.name(), Some("orders"), "{source}");
+    }
+}
+
+#[test]
+fn issue_202_a_sqlalchemy_base_re_exported_through_a_project_module_is_traced() {
+    let a = orm(&[
+        ("app/__init__.py", ""),
+        (
+            "app/db5.py",
+            "from sqlalchemy.orm import DeclarativeBase as Base\n",
+        ),
+        (
+            "app/models.py",
+            "from .db5 import Base\n\nclass C(Base):\n    __tablename__ = \"cs\"\n",
+        ),
+    ]);
+    let c = a
+        .models
+        .get("C")
+        .unwrap_or_else(|| panic!("{:?}", a.models));
+    assert_eq!(c.flavor, OrmFlavor::SqlAlchemy);
+    assert_eq!(c.table.name(), Some("cs"));
+}
+
+#[test]
+fn issue_202_lookalike_declarative_shapes_are_still_refused() {
+    for (helper, source) in [
+        // A `registry` that is not SQLAlchemy's.
+        (
+            "",
+            "from pluginlib import registry\n\nreg = registry()\nBase = reg.generate_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+        // `generate_base()` on something that is not a registry.
+        (
+            "",
+            "from sqlalchemy.orm import registry\n\nreg = make()\nBase = reg.generate_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+        // `TYPE_CHECKING` that is not `typing`'s: both bindings count.
+        (
+            "",
+            "from sqlalchemy.orm import declarative_base\nTYPE_CHECKING = True\n\nif TYPE_CHECKING:\n    Base = object\nelse:\n    Base = declarative_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+        // A re-export from somewhere other than `sqlalchemy`.
+        (
+            "from pluginlib import Base\n",
+            "from .helper import Base\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+        // A star import is not followed.
+        (
+            "from sqlalchemy.orm import declarative_base\n\nBase = declarative_base()\n",
+            "from .helper import *\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+    ] {
+        let a = orm(&[
+            ("app/__init__.py", ""),
+            ("app/helper.py", helper),
+            ("app/models.py", source),
+        ]);
+        assert!(!a.models.contains_key("Order"), "{source}\n{:?}", a.models);
+    }
+}

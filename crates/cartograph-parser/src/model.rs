@@ -149,8 +149,54 @@ pub struct FileAnalysis {
     /// only names some call in the file goes through — see [`NameBinding`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub name_bindings: Vec<NameBinding>,
+    /// Python only: `if TYPE_CHECKING:` blocks — see [`TypeCheckingBlock`].
+    ///
+    /// Not serialised, like [`chained_calls`](Self::chained_calls): the
+    /// `parse --json` document's shape is versioned, and these exist for the
+    /// resolver to read, not to be reported. Nothing deserialises an analysis
+    /// to resolve it.
+    #[serde(skip)]
+    pub type_checking_blocks: Vec<TypeCheckingBlock>,
+    /// Python only: calls made on another call's result, which
+    /// [`calls`](Self::calls) leaves out — see [`ChainedCall`].
+    #[serde(skip)]
+    pub chained_calls: Vec<ChainedCall>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The body of an `if TYPE_CHECKING:` (or `if typing.TYPE_CHECKING:`) block.
+///
+/// What is bound there exists only for a type checker: `TYPE_CHECKING` is
+/// `False` when the module runs. Recorded so that a name bound twice, once
+/// for the checker and once for real (`Base = Any` beside
+/// `Base = registry.generate_base()`), can be read as the binding that runs
+/// (#202). Whether the guard really is `typing`'s is for the reader to check
+/// against the file's imports; the guard is kept as written for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeCheckingBlock {
+    /// The condition as written: `TYPE_CHECKING` or `<module>.TYPE_CHECKING`.
+    pub guard: String,
+    /// The block under the `if`; never its `else`.
+    pub body: Span,
+}
+
+/// A call whose callee is an attribute of another call's result:
+/// `registry(metadata=m).generate_base()`.
+///
+/// [`CallSite`] records only callees that are a name or a plain property
+/// chain, so the outer call is otherwise missing; the inner one is in
+/// [`FileAnalysis::calls`] at `receiver`. Recorded so that what such an
+/// expression produces can be decided from its parts, never guessed from
+/// positions (#202).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainedCall {
+    /// The whole outer call.
+    pub span: Span,
+    /// The call whose result is called on.
+    pub receiver: Span,
+    /// The attribute called: `generate_base`.
+    pub property: String,
 }
 
 /// Restricted URL expressions. No JS is executed to collect these.
