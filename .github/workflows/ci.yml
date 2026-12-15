@@ -307,6 +307,9 @@ jobs:
       - name: Test the review-comment upsert
         working-directory: .github/scripts
         run: node review-comment.test.js
+      - name: Test the merge-base lookup
+        working-directory: .github/scripts
+        run: node merge-base.test.js
 
   # MAP's desktop shell (M11). It is a separate cargo workspace on purpose —
   # `tauri` links a system webview, and the jobs above have never needed GUI
