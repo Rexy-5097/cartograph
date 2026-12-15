@@ -27,6 +27,55 @@ candidate check now resolve a base the same way, so a subclass of a project
 model is never reported as a candidate. A star import in the file that uses
 the name is unchanged. InvenTree's output is unchanged.
 
+### Fixed — a `//host/path`, query-only or dot-segment client URL is no longer joined to a local route
+
+A client URL that begins with two slashes, `fetch('//two.example/orders')`,
+names another host, but it was read as the path `/two.example/orders`, and a
+route such as `/{tenant}/orders` took the host as its parameter, so the graph
+had a strong edge to a handler the request never reaches (#176). It is now
+read as a host and refused as `ClientTargetsAbsoluteHost`, like
+`https://two.example/orders`; `///host`, `/\host` and `\\host`, which a browser
+reads the same way, are refused too. A client URL with no path, `''`,
+`'?page=2'` or `'#top'`, resolves against the page that issues it, but it was
+rooted at `/` and joined to the root route (#219). It is now refused as
+`ClientPathNotCanonical`, and the text output of `match` says the URL has no
+path. So is a client URL with a `.` or `..` segment, `'./orders'`,
+`'../orders'` or `'/a/../orders'`, which the client resolves before sending:
+`./orders` was compared as `/./orders`, and `/{tenant}/orders` took `.` as
+its parameter. The `match --json` shape is unchanged: all of these use
+existing refusal reasons.
+
+### Fixed — FastAPI routes are no longer matched at a path their mount does not serve
+
+An `include_router` whose parent or child the resolver could not identify was
+dropped, so the child looked like a router mounted nowhere and its routes were
+matched, with a strong edge, at their unprefixed path (#189). The application
+is now recognised when built in a `create_app()` factory or as
+`fastapi.FastAPI()`, and a child named through `import package.module as
+alias` or a full dotted path composes. An `include_router` that still cannot
+be identified marks the routers it may mount `mount_prefix_unresolved`, and
+they produce no edge. A sub-application mounted with `app.mount()` is still not
+followed. A route decorated on a router imported from another module now gets
+that router's prefix and mounts instead of its bare path (#201).
+
+### Fixed — only the global `fetch` is read as a request
+
+A local function named `fetch` was observed as an HTTP request, so a string
+helper produced a strong edge to a route it never calls (#177). A bare
+`fetch(…)` is now observed only when no binding named `fetch` is in scope at
+the call: not a module-level declaration, a parameter, a local, or an import
+whose local name is `fetch`. Imports are read by the names they bind rather
+than by their text, so `import { fetcher } from './lib/fetch'`,
+`import 'isomorphic-fetch'` and `import createClient from 'openapi-fetch'` no
+longer cost every `fetch` in the file its GET default, which turned a GET
+match into an ambiguity whenever the path also had a POST route (#194).
+`window.fetch(…)`, `globalThis.fetch(…)` and `self.fetch(…)` are observed as
+the same global `fetch`, unless the file binds that receiver itself (#215).
+A `fetch` imported from a Fetch API library (`node-fetch`, `cross-fetch`,
+`undici` and others) is still observed, without the GET default, as before; a
+`fetch` parameter, such as SvelteKit's `load({ fetch })`, is no longer
+observed. InvenTree's `match` result is unchanged.
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one
