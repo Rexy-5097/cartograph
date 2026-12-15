@@ -7,6 +7,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the JSON contract names `version --json` as its one exception
+
+The JSON contract said every document carries `schema_version`, but
+`cartograph version --json` has neither `schema_version` nor `command`, so a
+consumer that validates or dispatches on every `--json` document failed on it
+(#208). The output is unchanged: it describes the binary, not an analysis.
+The contract and the CLI reference now name it as the one exception and list
+its five keys, and a test pins the documented example to the binary.
+
 ### Fixed — the secret scan reads every tracked name, and release checksums verify downloads
 
 QG-005 listed tracked files with plain `git ls-files`, which C-quotes names

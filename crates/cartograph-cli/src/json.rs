@@ -6,7 +6,9 @@
 //! graph without parsing terminal prose — an editor plugin, CI, a future
 //! desktop client — reads this shape, and those consumers cannot be updated in
 //! lockstep with the analyser. So the contract carries [`SCHEMA_VERSION`], and
-//! changing a field's meaning means changing that number.
+//! changing a field's meaning means changing that number. Every `--json`
+//! document carries it except `version`, which describes the binary rather
+//! than an analysis and is serialised bare by `crate::version` (#208).
 //!
 //! # Why the edge shape is what it is
 //!

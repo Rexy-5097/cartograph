@@ -27,7 +27,9 @@ mounts. The [CLI reference](../development/cli.md) explains the fields.
 
 ## Versioning
 
-`schema_version` is present in every document.
+`schema_version` is present in every document but one: `version --json`,
+which describes the binary rather than an analysis. See
+[The `version` document](#the-version-document).
 
 - **Minor** (`1.0` → `1.1`) adds fields or enum members and changes nothing
   already there. A consumer written against an earlier minor can ignore what
@@ -253,6 +255,40 @@ ends here" from "we stopped looking" — never infer completeness from an empty
 whole tree is the start of a longer walk: the paths shown are the first
 `max_paths`, in walk order, and a node may have fewer branches shown than it
 has, so neither `reaches_table: false` nor a short branch is complete.
+
+## The `version` document
+
+`cartograph version --json` is the one exception to this contract. It has no
+`schema_version` and no `command`, and none of the schema files describe it
+(#208). The contract versions the shape of what an analysis found. The
+`version` document holds nothing an analysis produces: it reports which
+binary is running, so it has no analysis shape to version and no command
+whose output it is:
+
+```json
+{
+  "version": "0.1.0",
+  "spec_version": "V3",
+  "milestone": "M17",
+  "commit": "f7bc3fe",
+  "target": "x86_64-pc-windows-msvc"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | The released version of the binary, from Cargo. |
+| `spec_version` | The frozen specification version the domain model implements. |
+| `milestone` | The milestone whose scope the binary implements. |
+| `commit` | The short commit the binary was built from, or `unknown` outside a git checkout. |
+| `target` | The target triple the binary was compiled for. |
+
+These five keys are all it holds, and
+`crates/cartograph-cli/tests/cli.rs` checks this example against the binary.
+A consumer that validates every `--json` document against a schema file, or
+dispatches on `schema_version`, should treat `version` as its own shape.
+`version --json` cannot fail in practice; if it did, the error would be
+reported in the standard error envelope, with `command: "version"`.
 
 ## Stability of the per-stage commands
 

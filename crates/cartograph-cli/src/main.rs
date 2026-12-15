@@ -75,7 +75,9 @@ struct Cli {
     /// Emit a JSON document instead of a human summary.
     ///
     /// stdout carries the JSON and nothing else, including when the command
-    /// fails: an error is reported as a JSON document too.
+    /// fails: an error is reported as a JSON document too. Every document
+    /// carries `schema_version` and `command`, except `version`, which
+    /// describes the binary rather than an analysis.
     #[arg(long, global = true)]
     json: bool,
 
