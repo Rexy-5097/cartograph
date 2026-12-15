@@ -12,7 +12,10 @@ extension and binary ones too, for:
 
 Every tracked name is scanned as it is on disk, including names git would
 otherwise quote (non-ASCII, quotes, tabs, newlines): the list comes from
-`git ls-files -z`. A tracked file the gate cannot read fails the gate rather
+`git ls-files -z -s`. A symlink is scanned as its link text (its content in
+git), not followed. A submodule is not scanned here; its files are its own
+repository's. A file deleted in the working tree and not yet staged is noted
+and skipped. Any other tracked file the gate cannot read fails the gate rather
 than counting as clean.
 
 Also (by review at M00, mechanically later): logging code paths never emit

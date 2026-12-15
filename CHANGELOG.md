@@ -13,7 +13,8 @@ QG-005 listed tracked files with plain `git ls-files`, which C-quotes names
 holding non-ASCII bytes, quotes, backslashes or tabs, so such a file was never
 opened and a token in it passed the gate and CI (#210). The gates now list files
 with `git ls-files -z`, and a tracked file QG-005 cannot read fails the gate
-instead of reading as empty. Separately, the release's `SHA256SUMS` named each
+instead of reading as empty; symlinks are scanned as their link text, and
+submodules and files deleted but not yet staged are skipped. Separately, the release's `SHA256SUMS` named each
 archive under the artifact directory it was downloaded into, so
 `sha256sum -c SHA256SUMS` beside an archive downloaded from the release page
 verified nothing (#213). Each line now names the archive bare, as the release

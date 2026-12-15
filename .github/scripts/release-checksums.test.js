@@ -213,6 +213,8 @@ test("the publish job checks out the script, then downloads, sums and attaches",
   const attach = stepIndex(steps, "softprops/action-gh-release@");
   // checkout empties the workspace, so it must come before the download.
   assert.ok(checkout < download, "checkout must precede the artifact download");
+  assert.ok(steps[checkout].includes("persist-credentials: false"),
+    "the publish job's checkout must not keep the token");
   assert.ok(download < sums && sums < attach, "sums must be written between download and attach");
   assert.ok(steps[attach].includes("artefacts/SHA256SUMS"), "SHA256SUMS is not attached");
   // The command that wrote ./cartograph-<target>/... paths is gone.
