@@ -55,9 +55,11 @@ observations. On the client side, in TypeScript and TSX:
 - axios called as a function, `axios(url, config)`, under any import name;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
-  read, because frontend router tables use it. A request body is never read as
-  one (`axios.post(url, data)`, #173), and a `method` is the object's last
-  effective value, or none when a later spread may replace it (#174).
+  read, because frontend router tables use it. Only a config-first call is
+  read: a positional URL, literal or not, is never replaced by an object's
+  `url` (`axios.post(url, data, config)`, `fetch(url, init)`, #173), and a
+  `method` is the object's last effective value, or none when a later spread
+  or a computed key may replace it (#174).
 
 An Express- or Hono-style registration such as `app.get('/x', handler)` is
 recognised only so that it is **not** mistaken for a client request; it is not

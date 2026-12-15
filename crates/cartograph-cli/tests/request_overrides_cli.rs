@@ -152,3 +152,33 @@ fn a_literal_after_the_spread_is_the_fetch_method() {
         "{report:#}"
     );
 }
+
+/// #173 review: a positional URL wins whatever it is, so a config or init
+/// `url` never decides the edge.
+#[test]
+fn a_config_url_never_overrides_a_dynamic_positional_url() {
+    let tree = Tree::new("dynamic-positional");
+    tree.write(
+        "client.ts",
+        "import axios from 'axios';\n\
+         export const a = (endpoint) => axios.post(endpoint, {x:1}, {url:'/preview'});\n\
+         export const b = (endpoint) => fetch(endpoint, {url:'/preview', method:'POST'});\n\
+         export const c = (endpoint) => axios(endpoint, {url:'/preview'});\n",
+    );
+    tree.write(
+        "app.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n\
+         @app.post('/preview')\ndef preview(): return []\n",
+    );
+    let report = tree.matched();
+    assert_eq!(report["totals"]["client_calls"], 3, "{report:#}");
+    assert_eq!(report["totals"]["edges"], 0, "{report:#}");
+    assert!(
+        report["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .all(|m| m["candidates"].as_array().is_none_or(Vec::is_empty)),
+        "{report:#}"
+    );
+}

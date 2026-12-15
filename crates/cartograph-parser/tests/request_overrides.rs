@@ -118,15 +118,17 @@ fn a_fetch_init_does_not_supply_the_url() {
     assert_eq!(calls, [("fetch".to_owned(), None, literal("/orders"))]);
 }
 
-/// With a dynamic positional URL, the data slot still says nothing; the
-/// config slot (third for post/put/patch, second otherwise) may.
+/// A positional URL is the request's URL whatever it is: no object, data
+/// or config, supplies one, and the method rules are unchanged (#173 review).
 #[test]
-fn with_a_dynamic_url_only_the_config_slot_is_read() {
+fn with_a_dynamic_url_no_object_supplies_the_url() {
     let calls = observed(
         "import axios from 'axios';\n\
          export const a = (u) => axios.post(u, {url:'/preview', method:'GET'});\n\
-         export const b = (u) => axios.post(u, {}, {url:'/orders', method:'GET'});\n\
-         export const c = (u) => axios.delete(u, {url:'/orders/1', method:'GET'});\n",
+         export const b = (u) => axios.post(u, {x:1}, {url:'/preview', method:'GET'});\n\
+         export const c = (u) => axios.delete(u, {url:'/preview', method:'GET'});\n\
+         export const d = (u) => fetch(u, {url:'/preview', method:'POST'});\n\
+         export const e = (u) => axios(u, {url:'/preview'});\n",
     );
     assert_eq!(
         calls,
@@ -139,13 +141,15 @@ fn with_a_dynamic_url_only_the_config_slot_is_read() {
             (
                 "axios.post".to_owned(),
                 Some(HttpMethodHint::Post),
-                literal("/orders")
+                dynamic("u")
             ),
             (
                 "axios.delete".to_owned(),
                 Some(HttpMethodHint::Delete),
-                literal("/orders/1")
+                dynamic("u")
             ),
+            ("fetch".to_owned(), Some(HttpMethodHint::Post), dynamic("u")),
+            ("axios".to_owned(), None, dynamic("u")),
         ]
     );
 }
@@ -318,6 +322,31 @@ fn configuration_objects_use_the_last_effective_method() {
             ),
             // Undecided is refused, not replaced by the callee's verb.
             ("client.post".to_owned(), None, literal("/orders")),
+        ]
+    );
+}
+
+/// A computed key may itself be `method`, wherever it appears; a later
+/// literal still decides it.
+#[test]
+fn a_computed_key_leaves_the_method_undecided() {
+    let calls = observed(
+        "export const a = (m) => client.post({[m]:'GET', url:'/orders'});\n\
+         export const b = (m) => client.post({url:'/orders', method:'PUT', [m]:'GET'});\n\
+         export const c = (m) => client.post({[m]:'GET', method:'PUT', url:'/orders'});\n\
+         export const d = (m) => fetch('/orders', {[m]:'GET'});\n",
+    );
+    assert_eq!(
+        calls,
+        [
+            ("client.post".to_owned(), None, literal("/orders")),
+            ("client.post".to_owned(), None, literal("/orders")),
+            (
+                "client.post".to_owned(),
+                Some(HttpMethodHint::Put),
+                literal("/orders")
+            ),
+            ("fetch".to_owned(), None, literal("/orders")),
         ]
     );
 }

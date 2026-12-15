@@ -1598,9 +1598,13 @@ impl Walker<'_> {
             Callee::Member { property, .. } => Some(property.as_str()),
             Callee::Identifier { .. } => None,
         };
-        let (configs, positional_verb) = self.config_arguments(property, &arg_nodes);
+        let global_fetch = self.is_global_fetch(callee, call_node);
+        let library_fetch = !global_fetch && self.is_library_fetch(callee, call_node);
+        let positional_client =
+            global_fetch || library_fetch || self.is_axios_function(callee, call_node);
+        let configs = self.config_arguments(property, positional_client, &arg_nodes);
         if let Some((url, stated)) = self.request_config(configs) {
-            let method = config_method(positional_verb, stated, property);
+            let method = config_method(stated, property);
             self.analysis.http_calls.push(HttpCallObservation {
                 request_context: axios_context,
                 callee: callee.to_string(),
@@ -1612,8 +1616,6 @@ impl Walker<'_> {
             return;
         }
 
-        let global_fetch = self.is_global_fetch(callee, call_node);
-        let library_fetch = !global_fetch && self.is_library_fetch(callee, call_node);
         let (is_http, method_hint) = match callee {
             // The global `fetch(url, init)`, and axios called as a function:
             // `axios(url, config)` is one of its documented signatures, under
@@ -1629,17 +1631,12 @@ impl Walker<'_> {
                     .get(1)
                     .and_then(|n| self.literal_method_property(*n)),
             ),
-            Callee::Identifier { name }
-                if self.bound_to_http_client(name)
-                    && !is_shadowed(name, call_node, self.source) =>
-            {
-                (
-                    true,
-                    arg_nodes
-                        .get(1)
-                        .and_then(|n| self.literal_method_property(*n)),
-                )
-            }
+            Callee::Identifier { .. } if self.is_axios_function(callee, call_node) => (
+                true,
+                arg_nodes
+                    .get(1)
+                    .and_then(|n| self.literal_method_property(*n)),
+            ),
             Callee::Member { object, property } => {
                 let Some(verb) = HttpMethodHint::from_name(property) else {
                     return;
@@ -1788,11 +1785,11 @@ impl Walker<'_> {
         let property = callee_node
             .child_by_field_name("property")
             .map(|p| self.text(p));
-        let (configs, positional_verb) = self.config_arguments(property.as_deref(), &arg_nodes);
+        let configs = self.config_arguments(property.as_deref(), false, &arg_nodes);
         let Some((url, stated)) = self.request_config(configs) else {
             return;
         };
-        let method = config_method(positional_verb, stated, property.as_deref());
+        let method = config_method(stated, property.as_deref());
         let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: None,
@@ -1843,49 +1840,48 @@ impl Walker<'_> {
         None
     }
 
-    /// The arguments that may be a request configuration object, and the
-    /// method a positional verb call fixes (#173).
+    /// Is this axios called as a function, `axios(url, config)`, by binding
+    /// and not shadowed? Like `fetch(url, init)`, its URL is positional.
+    fn is_axios_function(&self, callee: &Callee, call_node: Node<'_>) -> bool {
+        matches!(callee, Callee::Identifier { name }
+            if self.bound_to_http_client(name) && !is_shadowed(name, call_node, self.source))
+    }
+
+    /// The arguments that may be a request configuration object (#173).
     ///
     /// `axios.post(url, data, config)` sends `data` as the body: a `url` or
     /// `method` key in it is a body field, and reading it as the request's
-    /// produced an exact edge to a route the call never reaches. So:
+    /// produced an exact edge to a route the call never reaches. And a URL
+    /// passed positionally is the request's URL whatever it is: axios merges
+    /// `{method, url}` from the call over the config, and a `fetch` init has
+    /// no `url` at all. So:
     ///
-    /// - A config-first call — `axios({url})`, `client.get({url})`,
-    ///   `__request(OpenAPI, {url})` — is read as before.
-    /// - A positional verb call has one config slot: the third argument of
-    ///   `post`, `put` and `patch` (after the data), the second otherwise.
-    ///   Its method is the verb, since axios merges `{method, url}` from the
-    ///   call over the config.
-    /// - A URL written positionally wins over any config `url` for the same
-    ///   reason, so no object is read at all; `fetch(url, init)` has no URL
-    ///   in its init either.
+    /// - A config-first call — `axios({url})`, `client.get({url})` — is read
+    ///   as before.
+    /// - A call with a positional first argument — a verb call such as
+    ///   `axios.post(url, …)`, `fetch(url, init)` or `axios(url, config)` —
+    ///   reads no object for its URL; the positional forms record it.
+    /// - Any other callee is read as before, unless its first argument is a
+    ///   path literal: `__request(OpenAPI, {url})` passes its client first.
     fn config_arguments<'a, 't>(
         &self,
         property: Option<&str>,
+        positional_client: bool,
         arguments: &'a [Node<'t>],
-    ) -> (&'a [Node<'t>], Option<HttpMethodHint>) {
+    ) -> &'a [Node<'t>] {
         let Some(first) = arguments.first() else {
-            return (arguments, None);
+            return arguments;
         };
         if first.kind() == "object" {
-            return (arguments, None);
+            return arguments;
         }
-        match property.and_then(HttpMethodHint::from_name) {
-            Some(_) if matches!(first.kind(), "string" | "template_string") => (&[], None),
-            Some(verb) => {
-                let slot = if matches!(
-                    verb,
-                    HttpMethodHint::Post | HttpMethodHint::Put | HttpMethodHint::Patch
-                ) {
-                    2
-                } else {
-                    1
-                };
-                (arguments.get(slot..=slot).unwrap_or_default(), Some(verb))
-            }
-            None if self.looks_like_path(*first) => (&[], None),
-            None => (arguments, None),
+        if positional_client
+            || property.and_then(HttpMethodHint::from_name).is_some()
+            || self.looks_like_path(*first)
+        {
+            return &[];
         }
+        arguments
     }
 
     /// The `method` an object literal finally holds, as JavaScript evaluates
@@ -1897,7 +1893,9 @@ impl Walker<'_> {
     /// is [`StatedMethod::Undecided`] rather than the first literal. A later
     /// literal decides it again. A spread with no method stated before it
     /// leaves the method unstated, as it always has; the callers already
-    /// treat a spread as ruling nothing out.
+    /// treat a spread as ruling nothing out. A computed key is different: it
+    /// is written in this object and may itself be `method`, so it leaves the
+    /// method undecided wherever it appears.
     fn effective_method(&self, object: Node<'_>) -> StatedMethod {
         let mut stated = StatedMethod::Absent;
         let mut cursor = object.walk();
@@ -1936,8 +1934,10 @@ impl Walker<'_> {
                         .and_then(|v| HttpMethodHint::from_name(&string_content(v, self.source)))
                         .map_or(StatedMethod::Undecided, StatedMethod::Effective);
                 }
-                // A spread or a computed key: it may replace a stated method.
-                Some(None) | None => {
+                // A computed key may itself be `method`.
+                Some(None) => stated = StatedMethod::Undecided,
+                // A spread may replace a stated method.
+                None => {
                     if stated != StatedMethod::Absent {
                         stated = StatedMethod::Undecided;
                     }
@@ -2131,28 +2131,23 @@ enum StatedMethod {
     Absent,
     /// The last `method` is this literal.
     Effective(HttpMethodHint),
-    /// A `method` is stated, but its final value cannot be read: a
-    /// non-literal, or something later that may replace it.
+    /// A `method` may be stated, but its final value cannot be read: a
+    /// non-literal, a computed key, or a later spread that may replace it.
     Undecided,
 }
 
 /// The method of a configuration-object request.
 ///
-/// A positional verb call's verb is final (#173). Otherwise a literal
-/// `method` property wins, and failing that a callee named for a verb states
-/// the method just as plainly: `client.get({url})` is a GET. Neither is an
-/// inference — both are written down. A stated method that cannot be decided
-/// is refused, not replaced by the callee's verb (#174).
-fn config_method(
-    positional_verb: Option<HttpMethodHint>,
-    stated: StatedMethod,
-    property: Option<&str>,
-) -> Option<HttpMethodHint> {
-    positional_verb.or_else(|| match stated {
+/// A literal `method` property wins, and failing that a callee named for a
+/// verb states the method just as plainly: `client.get({url})` is a GET.
+/// Neither is an inference — both are written down. A stated method that
+/// cannot be decided is refused, not replaced by the callee's verb (#174).
+fn config_method(stated: StatedMethod, property: Option<&str>) -> Option<HttpMethodHint> {
+    match stated {
         StatedMethod::Effective(method) => Some(method),
         StatedMethod::Undecided => None,
         StatedMethod::Absent => property.and_then(HttpMethodHint::from_name),
-    })
+    }
 }
 
 /// The content of a `string` node (fragments and escapes, quotes excluded).
