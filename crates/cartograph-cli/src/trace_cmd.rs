@@ -221,7 +221,7 @@ pub fn run(
     // `--exclude-tests` filters the graph before the walk, so no step leaves
     // from a test file.
     let analysis = tests.analyse(path, pipeline::Options { quiet: as_json })?;
-    let start = resolve_symbol(&analysis, symbol)?;
+    let start = resolve_symbol(&analysis, symbol, "trace")?;
 
     let walk = trace::trace_with(&analysis.graph, start, max_depth, max_paths);
     let steps = render_steps_of(&analysis, &walk.steps);
@@ -269,8 +269,14 @@ pub fn run(
 ///
 /// The lookup itself is [`trace::resolve_symbol`]; what is here is how a
 /// failure is *said*. The graph returns candidate [`NodeId`]s precisely so
-/// that this decision stays in the client.
-pub(crate) fn resolve_symbol(analysis: &Analysis, query: &str) -> Result<NodeId, CliError> {
+/// that this decision stays in the client. `command` is the subcommand that
+/// asked — `trace` or `blast` — so the hint's example is one the user can run
+/// as typed.
+pub(crate) fn resolve_symbol(
+    analysis: &Analysis,
+    query: &str,
+    command: &str,
+) -> Result<NodeId, CliError> {
     let graph = &analysis.graph;
     trace::resolve_symbol(graph, query).map_err(|error| match error {
         SymbolError::NotFound { near } => not_found(
@@ -285,11 +291,51 @@ pub(crate) fn resolve_symbol(analysis: &Analysis, query: &str) -> Result<NodeId,
             format!("`{query}` matches {} symbols", matches.len()),
         )
         .with_candidates(describe_all(graph, &matches))
-        .with_hint(
-            "trace one of them by qualifying the name with its file, for example \
-             `cartograph trace path/to/file.py:name`",
-        ),
+        .with_hint(ambiguity_hint(graph, query, &matches, command)),
     })
+}
+
+/// How to select one of several symbols that share a name.
+///
+/// A file qualifier can only reach a node that has a file, and a table found
+/// through an ORM model has none, so a hint that offered only `file:name`
+/// when a table was listed suggested something that cannot select it (#205).
+/// The kind form is offered for a candidate listed without a file, and only
+/// when the exact example given selects that candidate: a hint is advice the
+/// user will run, so it is checked against the same lookup, never assumed.
+fn ambiguity_hint(
+    graph: &ArchitectureGraph,
+    query: &str,
+    matches: &[NodeId],
+    command: &str,
+) -> String {
+    let (_, name) = trace::split_query(query);
+    let nodes: Vec<&cartograph_core::Node> =
+        matches.iter().filter_map(|id| graph.node(*id)).collect();
+
+    let by_file = nodes.iter().any(|node| node.location().is_some()).then(|| {
+        format!("with its file, for example `cartograph {command} path/to/file.py:{name}`")
+    });
+    let by_kind = nodes
+        .iter()
+        .filter(|node| node.location().is_none())
+        .find_map(|node| {
+            let qualified = format!("{}:{name}", cartograph_core::kind_token(node.kind()));
+            (trace::resolve_symbol(graph, &qualified) == Ok(node.id()))
+                .then(|| format!("with its kind, for example `cartograph {command} {qualified}`"))
+        });
+
+    match (by_file, by_kind) {
+        (Some(file), Some(kind)) => format!(
+            "select one of them by qualifying the name {file}, or, for a symbol listed \
+             without a file, {kind}"
+        ),
+        (Some(file), None) => format!("select one of them by qualifying the name {file}"),
+        (None, Some(kind)) => format!("select one of them by qualifying the name {kind}"),
+        (None, None) => {
+            "no `file:name` or `kind:name` qualifier selects just one of these symbols".to_owned()
+        }
+    }
 }
 
 /// Describes each node, in the order given.

@@ -730,3 +730,33 @@ fn a_depth_past_the_limit_is_refused_rather_than_walked() {
         .expect("the limit itself is accepted");
     assert_eq!(answer.max_depth, limit);
 }
+
+/// #205 and #207 through the MCP lookup, which is the CLI's: a table named
+/// like its class is reached by its kind, and a `.\` file hint selects the
+/// file.
+#[test]
+fn the_tools_select_a_table_by_its_kind_and_a_file_written_with_dot_backslash() {
+    let fixture = Fixture::new("symbol-selection");
+    let repo = fixture.root.join("granted");
+    std::fs::create_dir_all(repo.join("app")).expect("create");
+    std::fs::write(
+        repo.join("app/models.py"),
+        "from django.db import models\n\n\nclass Customer(models.Model):\n    class Meta:\n        db_table = \"Customer\"\n",
+    )
+    .expect("write");
+    let session = session(vec![repo.clone()]);
+
+    assert!(matches!(
+        session.blast(&repo, "Customer").expect_err("ambiguous"),
+        QueryError::NotFound(_)
+    ));
+    let table = session.blast(&repo, "table:Customer").expect("the table");
+    assert_eq!(
+        (table.target.name.as_str(), table.target.file.as_deref()),
+        ("Customer", None)
+    );
+    let class = session
+        .trace(&repo, ".\\app\\models.py:Customer", 10)
+        .expect("the class");
+    assert_eq!(class.from.file.as_deref(), Some("app/models.py"));
+}

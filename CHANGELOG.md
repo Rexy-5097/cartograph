@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — `trace` and `blast` select a table named like its class, and accept a `.\` file qualifier
+
+A table with exactly its model class's name (`db_table = "Customer"` on `class
+Customer`) could not be selected: the bare name is ambiguous, and a
+`file:name` qualifier only reaches nodes that have a file, which such a table
+does not (#205). A qualifier may now also be a node kind's token —
+`table:Customer`, `class:Customer`, `env-var:NAME` — in `trace`, `blast` and
+the MCP tools; the bare name still exits `6`. The ambiguity hint names the
+command that was run and, when a candidate has no file, gives a kind-qualified
+example that is checked to select it. A file qualifier written with a leading
+`.\`, as PowerShell and `cmd` complete paths, now matches the same file as
+`./` and `/` on every platform; the leading `./` was stripped before
+backslashes were normalised (#207).
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base
