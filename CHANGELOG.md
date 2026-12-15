@@ -20,10 +20,12 @@ the star module is in the project and what it exports is known: the names its
 literal `__all__` lists, or, without one, every name not starting with `_`.
 Two star modules binding the name, a star import leaving the project, an
 `__all__` that is not read in full and a name bound more than once are
-refused. Model discovery and the candidate check now resolve a base the same
-way, so a subclass of a project model is never reported as a candidate. A
-star import in the file that uses the name is unchanged. InvenTree's output is
-unchanged.
+refused. `__all__` is read only for names the module declares, so a name a
+star module re-exports and lists in `__all__` is now refused where the ORM's
+old star walk, which ignored `__all__`, followed it. Model discovery and the
+candidate check now resolve a base the same way, so a subclass of a project
+model is never reported as a candidate. A star import in the file that uses
+the name is unchanged. InvenTree's output is unchanged.
 
 ### Fixed — the architecture review runs again
 

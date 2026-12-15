@@ -640,3 +640,56 @@ fn a_star_import_cycle_terminates() {
     );
     assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
 }
+
+#[test]
+fn a_name_a_star_module_re_exports_through_its_dunder_all_is_refused() {
+    // `__all__` is read through the parser's export marks, which cover only
+    // names the module declares. A re-export it lists cannot be told apart
+    // from one it omits, so it is refused rather than claimed (a known limit:
+    // the ORM's old star walk ignored `__all__` and followed it).
+    let r = through_package(
+        "from .a import *\n",
+        &[
+            (
+                "shop/models/a.py",
+                "from .order import Order\n\n__all__ = [\"Order\"]\n",
+            ),
+            ORDER_MODULE,
+        ],
+        "Order",
+    );
+    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+}
+
+#[test]
+fn a_named_import_deep_in_a_star_chain_is_bounded_by_the_re_export_limit() {
+    // The star limit counts every hop from the use, and a named import is
+    // followed only within the first four of them. Three star hops then a
+    // named import resolve; five star hops then a named import do not.
+    let shallow = through_package(
+        "from .s1 import *\n",
+        &[
+            ("shop/models/s1.py", "from .s2 import *\n"),
+            ("shop/models/s2.py", "from .order import Order\n"),
+            ORDER_MODULE,
+        ],
+        "Order",
+    );
+    assert_eq!(
+        shallow.declared_in(),
+        Some("shop/models/order.py"),
+        "{shallow:?}"
+    );
+    let deep = through_package(
+        "from .s1 import *\n",
+        &[
+            ("shop/models/s1.py", "from .s2 import *\n"),
+            ("shop/models/s2.py", "from .s3 import *\n"),
+            ("shop/models/s3.py", "from .s4 import *\n"),
+            ("shop/models/s4.py", "from .order import Order\n"),
+            ORDER_MODULE,
+        ],
+        "Order",
+    );
+    assert!(matches!(deep, Resolution::Unresolved { .. }), "{deep:?}");
+}

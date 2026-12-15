@@ -142,6 +142,11 @@ const MAX_REEXPORT_HOPS: usize = 4;
 /// star-imports a shared base module, is ordinary Django layout; the ORM's own
 /// star-import walk went this deep before it moved here. Cycles end earlier:
 /// a module already searched adds nothing.
+///
+/// The count is of every hop from the name's use, named or star, so a named
+/// import met inside a star chain is still followed only within the first
+/// [`MAX_REEXPORT_HOPS`]: eight is the limit for a chain of star imports
+/// alone.
 const MAX_STAR_HOPS: usize = 8;
 
 impl<'a> ModuleIndex<'a> {
