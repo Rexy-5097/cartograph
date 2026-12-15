@@ -152,14 +152,20 @@ forms bind the constant when every step is provable (#221):
 - the name resolves through [Import resolution](./imports.md) to one
   declaration in one project module, following at most the same four
   re-export hops (`pkg/__init__.py` re-exporting `from .config import API`
-  counts as one); a module that matches no file or two, or two imports of the
-  name that disagree, bind nothing;
+  counts as one); a module that matches no file or two, a module `cfg.py`
+  with a package `cfg/` beside it (Python imports the package, and which file
+  is meant is not decided here), or two imports of the name that disagree,
+  bind nothing;
 - that module assigns the name exactly once, at module level and
   unconditionally, to a value fully known from the module alone (a literal,
   or one built from its other such constants, `API = BASE + "/v1"`), and
   binds it no other way: not again, not by an import or a later star import,
   not as a module-level `for`, tuple or `with` target, and not through
   `global` in a function.
+
+Only a name imported by name is followed. `import pkg.cfg as m` with
+`m.NAME`, or `from pkg import cfg` with `cfg.NAME`, reads an attribute of a
+module object, and stays unknown.
 
 The importing module's own bindings win as they do for its own constants: an
 assignment or definition of the name there refuses it, and a parameter or

@@ -997,7 +997,8 @@ impl<'a> ModuleIndex<'a> {
     ///
     /// Handles the three forms the corpus uses: an absolute dotted path, a
     /// relative path with leading dots, and a package resolved through its
-    /// `__init__.py`. Anything else is unresolved rather than approximated.
+    /// `__init__.py`. Anything else is unresolved rather than approximated,
+    /// and so is a module that has a package of the same name beside it.
     #[must_use]
     pub fn resolve_python_module(&self, specifier: &str, from: &str) -> Option<String> {
         let dots = specifier.len() - specifier.trim_start_matches('.').len();
@@ -1027,6 +1028,28 @@ impl<'a> ModuleIndex<'a> {
             let base = rest.replace('.', "/");
             vec![format!("{base}.py"), format!("{base}/__init__.py")]
         };
+
+        // `cfg.py` beside a `cfg/` package: the two are one module name, and
+        // which one an import gets is decided by the import system (CPython
+        // takes the package), not by the order candidates are tried here.
+        // Taking `cfg.py` read the wrong file's values, so it is refused.
+        let package_dirs: HashSet<&str> = self
+            .by_suffix
+            .get(candidates[1].as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.strip_suffix("/__init__.py"))
+            .collect();
+        let shadowed = self
+            .by_suffix
+            .get(candidates[0].as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.strip_suffix(".py"))
+            .any(|module| package_dirs.contains(module));
+        if shadowed {
+            return None;
+        }
 
         let mut found: Vec<&str> = Vec::new();
         for candidate in &candidates {

@@ -129,7 +129,9 @@ An `export { a as b }` clause exports the name `b`, not `a` (#193). `b` is
 recorded as a symbol of its own, `exported`, with the kind, span and value of
 `a`'s module-scope declaration, which keeps the export status its own
 declaration and other clauses give it; the shared span is how a later stage
-finds the declaration behind the alias. `export { a as default }` marks `a`
+finds the declaration behind the alias. So `parse --json` lists the
+declaration twice, once under each name, and its `symbols` count includes
+the alias. `export { a as default }` marks `a`
 `default-exported`, as `export default a` does. Nothing is recorded for an
 alias of a name the module does not declare (an imported one, say), for an
 alias the module already declares under that name, or for an alias written as

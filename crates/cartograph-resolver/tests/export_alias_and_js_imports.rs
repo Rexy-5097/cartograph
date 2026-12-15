@@ -413,3 +413,46 @@ fn a_python_import_without_the_module_index_binds_nothing() {
     let scope = scope_for_file(&parsed[2], &exported);
     assert_eq!(value_of(&scope, "API"), None);
 }
+
+#[test]
+fn a_python_module_beside_a_package_of_the_same_name_is_refused() {
+    // CPython imports the package `cfg/`, not `cfg.py`; which one runs is not
+    // decided by the order candidates are tried, so neither is taken.
+    let files = [
+        ("pyclient/__init__.py", ""),
+        ("pyclient/cfg.py", "API = \"/api\"\n"),
+        ("pyclient/cfg/__init__.py", "API = \"/v2\"\n"),
+        (
+            "pyclient/use.py",
+            "import requests\nfrom .cfg import API\n\ndef t():\n    return requests.get(f\"{API}/orders\")\n",
+        ),
+    ];
+    assert_eq!(python_urls(&files), vec![None]);
+
+    let parsed = analyze(&files);
+    let modules = ModuleIndex::build(&parsed);
+    assert_eq!(
+        modules.resolve_python_module(".cfg", "pyclient/use.py"),
+        None
+    );
+    assert_eq!(
+        modules.resolve_python_module("pyclient.cfg", "pyclient/use.py"),
+        None
+    );
+    let from = modules.file("pyclient/use.py").expect("analysed");
+    assert!(!modules.resolve_python(from, "API").is_definite());
+
+    // Either alone still resolves.
+    let alone = analyze(&[
+        ("pyclient/__init__.py", ""),
+        ("pyclient/cfg/__init__.py", "API = \"/v2\"\n"),
+        ("pyclient/use.py", files[3].1),
+    ]);
+    let modules = ModuleIndex::build(&alone);
+    assert_eq!(
+        modules
+            .resolve_python_module(".cfg", "pyclient/use.py")
+            .as_deref(),
+        Some("pyclient/cfg/__init__.py")
+    );
+}

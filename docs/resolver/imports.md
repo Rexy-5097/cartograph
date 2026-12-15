@@ -43,6 +43,11 @@ under the declaration's own name: a call to `fetchItems` after `import {
 loadItems as fetchItems }` or `export { loadItems as fetchItems }` is a call to
 `loadItems`, and that is the function a client-wrapper `CALL` edge reaches.
 
+A default import is looked up as a symbol named `default`, which only an
+anonymous `export default` declaration has. So `import load from './m'`
+where `m` writes `export { loadUsers as default }`, or `export default
+loadUsers`, resolves to nothing, and a call to `load` gets no `Call` edge.
+
 A specifier naming emitted JavaScript is tried only when it names no analysed
 file as written, so it never changes where another import resolves. It reaches
 its TypeScript source only when exactly one source exists **and** the
@@ -57,6 +62,7 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 |---|---|
 | `Unresolved` | the module is not one the project contains — a third-party package, an unaliased bare specifier |
 | `Unresolved` | a dotted path matches two files in a monorepo |
+| `Unresolved` | a Python module `cfg.py` has a package `cfg/__init__.py` beside it: Python imports the package, and the two are not told apart here (#221 review) |
 | `Unresolved` | a re-export chain exceeds four hops, or cycles |
 | `Unresolved` | a `.js`, `.jsx`, `.mjs` or `.cjs` specifier whose JavaScript file exists beside its TypeScript source, or that has two TypeScript sources (`.ts` and `.tsx`), or none |
 | `Ambiguous` | two barrel files export the same name |
