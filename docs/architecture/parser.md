@@ -60,8 +60,9 @@ including triple-quoted · f-strings with substitution structure · `+`
 concatenation chains · HTTP-shaped calls (`requests`/`httpx`/`session`/
 `client`/`http`/`aiohttp` verbs, plus any receiver with a path-like argument) ·
 route declarations (verb decorators, `@app.route` and FastAPI's
-`@router.api_route` with `methods=[…]`, the path positional or as `path=` /
-Flask's `rule=`, `path()`/`re_path()` URL-conf entries).
+`@router.api_route` with `methods=[…]`, the path positional or by its own
+keyword — `rule=` for `route`, `path=` for a verb decorator or `api_route` —
+`path()`/`re_path()` URL-conf entries).
 
 Where a route path, URL-conf pattern, router or mount prefix, or request URL
 is read, adjacent literals (`"/api/a/" "b"`) are the one string Python joins
@@ -69,8 +70,10 @@ them into; a piece that is an f-string makes the whole a template with its
 substitutions (#195). An f-string's text parts are the text Python builds:
 a doubled brace is one brace, and a substitution's source loses exactly
 its own outer braces, so `{x:>{10}}` keeps `x:>{10}` (#216). A `methods=`
-list with any element that is not a string literal is unknown as a whole,
-not read for the literals it has (#196).
+list with any element that is not one string literal naming an HTTP method
+is unknown as a whole, not read for the elements it can (#196). A router or
+mount prefix written as an f-string with a substitution is unresolved, never
+read as its text without the substitution.
 
 ### Python-specific decisions
 

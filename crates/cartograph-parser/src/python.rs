@@ -1184,12 +1184,11 @@ impl Walker<'_> {
             let Some(value) = arg.child_by_field_name("value") else {
                 return (None, true);
             };
-            if value.kind() == "string" {
-                return (Some(string_content(value, self.source)), false);
-            }
-            // Adjacent literals are one prefix (#195). A substitution in any
-            // piece is a prefix this analysis cannot read, never its text.
-            if value.kind() == "concatenated_string" {
+            // One literal, or adjacent literals read as one (#195). An
+            // f-string with a substitution is a prefix this analysis cannot
+            // read: its text without the substitution is a different path,
+            // and composing it matched requests to routes served elsewhere.
+            if matches!(value.kind(), "string" | "concatenated_string") {
                 if let UrlObservation::Literal { value } = self.url_observation(value) {
                     return (Some(value), false);
                 }
@@ -1252,7 +1251,7 @@ impl Walker<'_> {
             let mut c = a.walk();
             a.named_children(&mut c)
                 .find(|n| n.kind() != "keyword_argument")
-                .or_else(|| self.path_keyword(a))
+                .or_else(|| self.path_keyword(a, &property))
         }) else {
             return; // no path argument: nothing to observe
         };
@@ -1304,17 +1303,25 @@ impl Walker<'_> {
         });
     }
 
-    /// The value of a `path=` keyword (`FastAPI`'s parameter name) or `rule=`
-    /// (Flask's), when the path is not passed positionally (#196). The value
-    /// is then held to the same evidence rule as a positional path.
-    fn path_keyword<'t>(&self, arguments: Node<'t>) -> Option<Node<'t>> {
+    /// The path passed by keyword, when it is not passed positionally (#196):
+    /// `rule=` for Flask's `route`, `path=` for `FastAPI`'s verb decorators
+    /// and `api_route`. Each is that decorator's own parameter name; the
+    /// other name is a call the framework rejects, and declares nothing. The
+    /// value is then held to the same evidence rule as a positional path.
+    fn path_keyword<'t>(&self, arguments: Node<'t>, property: &str) -> Option<Node<'t>> {
+        let keyword = match property {
+            "route" => "rule",
+            "api_route" => "path",
+            verb if HttpMethodHint::from_name(verb).is_some() => "path",
+            _ => return None,
+        };
         let mut cursor = arguments.walk();
         arguments
             .named_children(&mut cursor)
             .filter(|arg| arg.kind() == "keyword_argument")
             .find(|arg| {
                 arg.child_by_field_name("name")
-                    .is_some_and(|n| matches!(self.text(n).as_str(), "path" | "rule"))
+                    .is_some_and(|n| self.text(n) == keyword)
             })
             .and_then(|arg| arg.child_by_field_name("value"))
     }
@@ -1336,9 +1343,11 @@ impl Walker<'_> {
     /// bare `@app.route("/x")`, but that is framework semantics — inference,
     /// not observation.
     ///
-    /// A list with any element that is not a string literal (`["GET", verb]`,
-    /// `["GET", *EXTRA]`) is unknown as a whole: reading only its literals
-    /// would claim the route serves fewer methods than it may (#196).
+    /// A list with any element that is not a single string literal naming an
+    /// HTTP method (`["GET", verb]`, `["GET", *EXTRA]`, `["GET", "BOGUS"]`,
+    /// `["GET" "POST", "PUT"]`) is unknown as a whole: reading only the
+    /// elements it can would claim the route serves fewer methods than it
+    /// may (#196).
     fn route_decorator_methods(&self, arguments: Option<Node<'_>>) -> Vec<HttpMethodHint> {
         let Some(args) = arguments else {
             return Vec::new();
@@ -1361,20 +1370,26 @@ impl Walker<'_> {
                 return Vec::new(); // a variable: unknown, not guessed
             }
             let mut list_cursor = value.walk();
-            let mut names = Vec::new();
+            let mut methods = Vec::new();
             for element in value.named_children(&mut list_cursor) {
                 if element.kind() == "comment" {
                     continue;
                 }
-                match self.url_observation(element) {
-                    UrlObservation::Literal { value } => names.push(value),
-                    _ => return Vec::new(),
-                }
+                // Adjacent literals in a method list are a joined name
+                // (`"GET" "POST"` is `GETPOST`), almost surely a missing
+                // comma: refused with the rest, not read.
+                let method = match (element.kind(), self.url_observation(element)) {
+                    ("string", UrlObservation::Literal { value }) => {
+                        HttpMethodHint::from_name(&value)
+                    }
+                    _ => None,
+                };
+                let Some(method) = method else {
+                    return Vec::new();
+                };
+                methods.push(method);
             }
-            return names
-                .iter()
-                .filter_map(|name| HttpMethodHint::from_name(name))
-                .collect();
+            return methods;
         }
         Vec::new()
     }

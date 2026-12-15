@@ -66,7 +66,7 @@ On the server side, in Python:
 - FastAPI and Flask decorators with a literal path — `@app.get("/x")`,
   `@router.post(...)`, `@bp.route("/x", methods=[...])`,
   `@router.api_route("/x", methods=[...])`, with the path positional or
-  passed as `path=` (Flask: `rule=`), and written as one literal or as
+  passed as `path=` (Flask's `route`: `rule=`), and written as one literal or as
   adjacent ones (`"/api/a/" "b"`);
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`

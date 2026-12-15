@@ -420,3 +420,120 @@ fn an_f_string_with_only_brace_escapes_is_the_literal_python_builds() {
         .collect();
     assert!(literals.contains(&"/a/{b}\\d"), "{literals:?}");
 }
+
+// ── Review follow-ups ───────────────────────────────────────────────
+
+/// An f-string prefix with a substitution is not its text without the
+/// substitution: `/api/` composed onto `/items` was a route the request
+/// `/api/items` matched, while the real path is `/api/v1/items`.
+#[test]
+fn a_prefix_with_a_substitution_is_unresolved() {
+    let analysis = analyze_source(
+        r#"
+from fastapi import APIRouter
+r1 = APIRouter(prefix=f"/api/{V}")
+r2 = APIRouter(prefix=f"/api/{{v}}")
+app.include_router(r1, prefix=f"/x/{V}")
+app.include_router(r2, prefix=f"/y")
+"#,
+    );
+    let r1 = &analysis.routers[0];
+    assert_eq!(r1.prefix, None);
+    assert!(r1.prefix_unresolved);
+    // Escapes only: a literal, the text Python builds.
+    let r2 = &analysis.routers[1];
+    assert_eq!(r2.prefix.as_deref(), Some("/api/{v}"));
+    assert!(!r2.prefix_unresolved);
+
+    let mount = &analysis.router_inclusions[0];
+    assert_eq!(mount.prefix, None);
+    assert!(mount.prefix_unresolved);
+    let plain = &analysis.router_inclusions[1];
+    assert_eq!(plain.prefix.as_deref(), Some("/y"));
+    assert!(!plain.prefix_unresolved);
+}
+
+/// A route path, a Django mount and an `include()` module written as an
+/// f-string with a substitution are never read as their text.
+#[test]
+fn f_string_paths_mounts_and_modules_are_not_read_as_text() {
+    let analysis = analyze_source(
+        r#"
+from django.urls import include, path
+
+urlpatterns = [
+    path(f"api/{V}/", include("shop.urls")),
+    path("v1/", include(f"shop.{NAME}")),
+]
+
+@router.get(f"/items/{V}")
+def items(): ...
+"#,
+    );
+    assert!(
+        matches!(
+            route_for(&analysis, "items").path,
+            UrlObservation::Template { .. }
+        ),
+        "{:?}",
+        route_for(&analysis, "items").path
+    );
+    let mounted = &analysis.url_inclusions[0];
+    assert_eq!(mounted.prefix, None);
+    assert!(mounted.prefix_unresolved);
+    let module = &analysis.url_inclusions[1];
+    assert!(
+        matches!(module.target, IncludedUrlConf::Other { .. }),
+        "{:?}",
+        module.target
+    );
+}
+
+/// Each keyword is its own decorator's parameter: Flask's `route` takes
+/// `rule`, `FastAPI`'s verbs and `api_route` take `path`.
+#[test]
+fn a_path_keyword_counts_only_under_its_own_decorator() {
+    let analysis = analyze_source(
+        r#"
+@bp.route(path="/x")
+def a(): ...
+
+@app.get(rule="/x")
+def b(): ...
+
+@router.api_route(rule="/x")
+def c(): ...
+
+@app.middleware(path="/x")
+def d(): ...
+"#,
+    );
+    assert!(analysis.routes.is_empty(), "{:#?}", analysis.routes);
+}
+
+#[test]
+fn a_method_list_with_an_unknown_name_or_joined_literals_is_unknown() {
+    let analysis = analyze_source(
+        r#"
+@app.route("/a", methods=["GET", "BOGUS"])
+def a(): ...
+
+@app.route("/b", methods=["GET" "POST", "PUT"])
+def b(): ...
+
+@router.api_route("/c", methods=("GET", f"{M}"))
+def c(): ...
+
+@app.route("/d", methods=["get", "POST"])
+def d(): ...
+"#,
+    );
+    for handler in ["a", "b", "c"] {
+        let route = route_for(&analysis, handler);
+        assert!(route.methods.is_empty(), "{handler}: {:?}", route.methods);
+    }
+    assert_eq!(
+        route_for(&analysis, "d").methods,
+        [HttpMethodHint::Get, HttpMethodHint::Post]
+    );
+}

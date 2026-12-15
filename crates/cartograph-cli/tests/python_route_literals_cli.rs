@@ -172,3 +172,30 @@ fn f_string_braces_are_read_as_python_reads_them() {
     assert!(!text.contains("{{literal}}"), "{text}");
     assert!(text.contains("raw       /api/${x:>{10}}/"), "{text}");
 }
+
+/// A router prefix with a substitution composed as its text alone gave a
+/// false edge: `/api/` + `/items` matched `fetch('/api/items')`, while the
+/// route is served at `/api/v1/items`.
+#[test]
+fn a_router_prefix_with_a_substitution_gives_no_edge() {
+    let tree = Tree::new("fprefix");
+    tree.write(
+        "app.py",
+        r#"from fastapi import APIRouter
+V = "v1"
+r1 = APIRouter(prefix=f"/api/{V}")
+
+@r1.get("/items")
+def items(): ...
+"#,
+    );
+    tree.write(
+        "web/client.ts",
+        "export function a() { return fetch('/api/items'); }\n",
+    );
+
+    let value = tree.json("match");
+    assert_eq!(value["totals"]["edges"], 0, "{}", value["totals"]);
+    assert_eq!(value["totals"]["strong"], 0, "{}", value["totals"]);
+    assert_eq!(value["totals"]["exact"], 0, "{}", value["totals"]);
+}

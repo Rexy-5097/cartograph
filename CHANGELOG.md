@@ -16,10 +16,14 @@ joins them into, in route decorators, Django `path()`/`re_path()`, router and
 mount prefixes and requests, and an f-string piece makes it a template. A
 FastAPI route given as `path="/x"`, or declared with
 `@router.api_route("/x", methods=[...])`, was never recorded (#196); both are
-now routes, and a `methods=` list that is not all literals leaves the methods
-unknown rather than reading only some of them. In an f-string, `{{` and `}}`
+now routes, and a `methods=` list that is not all literal HTTP method names
+leaves the methods unknown rather than reading only some of them. In an f-string, `{{` and `}}`
 stayed doubled and `{x:>{10}}` lost its last brace (#216); the text is now the
-text Python builds, and a substitution keeps its own nested braces.
+text Python builds, and a substitution keeps its own nested braces. Related:
+a router or mount `prefix=` written as an f-string with a substitution
+(`prefix=f"/api/{V}"`) was read as its text without the substitution, so a
+route served at `/api/v1/items` was matched as `/api/items`, a false edge; such
+a prefix is now unresolved.
 
 ### Fixed — the architecture review compares a pull request with its merge base
 
