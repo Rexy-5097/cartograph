@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
+
+The CLI reference and the `--exclude-tests` entry below gave InvenTree
+`d96174c` figures no current build produces: `blast` of `part/models.py:Part`
+falling from 333 dependents to 93, 61 of them in `tests.py`, and `match` from
+2,129 to 894 ORM edges (#209). They now give what this build reports from the
+checkout's root: 323 dependents to 93, 62 of them in `tests.py`, and 2,078 to
+895 ORM edges. The flag's HTTP figures were 75 to 62 edges before this round;
+they are now 42 to 29, because axios bases set at run time are refused (#175).
+The `trace` of `StockDetail` in `pages/stock/StockDetail.tsx`, the symbol with
+the most paths, now has 17 paths, not 18, and a walk over the whole `match`
+graph found no symbol with more. The CLI reference names the commands that
+re-derive every one of these figures. Figures in entries below that
+compare a run before a change with one after it were measured when that change
+was made, and later changes can move them.
+
 ### Fixed — the JSON contract names `version --json` as its one exception
 
 The JSON contract said every document carries `schema_version`, but
@@ -290,7 +306,7 @@ walk and default limit, and the MCP tool refuses a `max_depth` past 500. When
 has `"stop": "excluded-tests"` in `trace --json` instead of `chain-end`, which
 claimed the chain ends in the code; the text already said so (#206). A trace
 document carrying any of these declares schema 1.5; every other document is
-unchanged. On InvenTree no trace is cut: no symbol has more than 18 paths
+unchanged. On InvenTree no trace is cut: no symbol has more than 17 paths
 within the default depth.
 
 ### Fixed — names re-exported by a star import are followed
@@ -459,8 +475,8 @@ elsewhere. Only a document produced with the flag carries those fields, and
 only it declares schema 1.4; without the flag every output is unchanged. The
 rule is a naming convention, so a test named otherwise is still counted:
 Django's `tests.py` is one. On InvenTree `d96174c` the flag takes `match` from
-75 to 62 HTTP edges and from 2,129 to 894 ORM edges, and `blast` of
-`part/models.py:Part` from 333 dependents to 93, 61 of them in `tests.py`
+42 to 29 HTTP edges and from 2,078 to 895 ORM edges, and `blast` of
+`part/models.py:Part` from 323 dependents to 93, 62 of them in `tests.py`
 files the rule does not name.
 
 ### Fixed — a URL nothing determines is refused for what it is
