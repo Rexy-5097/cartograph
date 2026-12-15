@@ -343,6 +343,27 @@ impl CanonicalPath {
         }
         out
     }
+
+    /// Whether a known segment is a dot segment, `.` or `..`.
+    ///
+    /// A client resolves these before it sends the request: `./orders` and
+    /// `../orders` against the issuing page, `/a/../orders` to `/orders`.
+    /// Compared as written, `.` or `..` is a first segment that a parameter
+    /// route such as `/{tenant}/orders` accepts, so a client URL with one is
+    /// refused rather than joined to a route it never reaches. `%2e` is a
+    /// dot to a browser, and `\` a slash, so `%2E%2E` and `..\orders` count.
+    #[must_use]
+    pub fn has_dot_segment(&self) -> bool {
+        self.segments.iter().any(|segment| match segment {
+            Segment::Static { value } => value.split('\\').any(|part| {
+                matches!(
+                    part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                    "." | ".."
+                )
+            }),
+            _ => false,
+        })
+    }
 }
 
 impl fmt::Display for CanonicalPath {

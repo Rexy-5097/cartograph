@@ -102,6 +102,14 @@ resolve against the page that issues them (`?page=2` from `/orders/` requests
 rather than the root path `/`. A route declaration's empty path (Django's
 `path("", …)`) is the router's root and stays `/`.
 
+**A client URL with a dot segment is not resolved.** A client resolves `.` and
+`..` before it sends the request: `./orders` and `../orders` against the page
+that issues them, `/a/../orders` to `/orders`. Compared as written, the dots
+are a segment a parameter route would bind, so a client URL with one
+(including `%2e` for a dot and `\` for a slash, as a browser reads them) is `Unsupported`. Names that
+merely contain dots, `.well-known` or `v1.2`, are ordinary segments. A URL
+naming a host keeps that refusal, and a route declaration is not affected.
+
 **Percent-encoding is preserved, not decoded.** `%2F` is an encoded slash;
 decoding it would invent a segment boundary the source never contained.
 
@@ -121,6 +129,7 @@ not `/orders`. Resolving `BASE` is M05's constant propagation.
 | Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted |
 | Dynamic path (`url`, `'/' + param`) | `Unsupported` | Not interpreted; raw source retained |
 | Client URL with no path (`''`, `?page=2`, `#top`) | `Unsupported` | Not rooted at `/`; query and fragment retained |
+| Client URL with a dot segment (`./orders`, `/a/../orders`) | `Unsupported` | Dots not resolved; segments retained as written |
 
 Building a regex-to-route compiler is out of scope, and a wrong structural
 reading is worse than none. The product prefers **"cannot safely normalise"**

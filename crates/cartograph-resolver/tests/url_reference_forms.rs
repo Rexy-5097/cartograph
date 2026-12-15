@@ -332,3 +332,106 @@ fn an_axios_base_gives_a_query_only_url_its_path() {
     );
     assert_eq!(statics(&client), ["api"]);
 }
+
+// ── Dot segments: resolved by the client before the request is sent ──
+
+#[test]
+fn a_page_relative_dot_url_is_not_bound_to_a_parameter_route() {
+    // `./orders` used to canonicalise to `/./orders` and strong-match
+    // `/{tenant}/orders` with `.` bound to `{tenant}`.
+    let client = literal("./orders");
+    assert_eq!(client.status, NormalizationStatus::Unsupported);
+    assert_refused(
+        &match_client(&client, &backend()),
+        UnsupportedReason::ClientPathNotCanonical,
+        "./orders",
+    );
+}
+
+#[test]
+fn every_dot_segment_spelling_is_refused() {
+    for url in [
+        "./orders",
+        "../orders",
+        "../orders/",
+        "./?x=1",
+        "./",
+        ".",
+        "..",
+        "/./orders",
+        "/a/../orders",
+        "/orders/.",
+        "%2e/orders",
+        "%2E%2E/orders",
+        ".%2e/orders",
+        "..\\orders",
+    ] {
+        let client = literal(url);
+        assert_eq!(client.status, NormalizationStatus::Unsupported, "{url:?}");
+        assert_refused(
+            &match_client(&client, &backend()),
+            UnsupportedReason::ClientPathNotCanonical,
+            url,
+        );
+    }
+}
+
+#[test]
+fn a_templated_dot_segment_is_refused() {
+    let client = template(vec![text("../"), expr("tenant"), text("/orders")]);
+    assert_eq!(client.status, NormalizationStatus::Unsupported);
+    assert_refused(
+        &match_client(&client, &backend()),
+        UnsupportedReason::ClientPathNotCanonical,
+        "../${tenant}/orders",
+    );
+}
+
+#[test]
+fn dot_segments_keep_the_refusal_of_a_host_or_an_unknown_prefix() {
+    assert_refused(
+        &match_client(&literal("https://two.example/./orders"), &backend()),
+        UnsupportedReason::ClientTargetsAbsoluteHost,
+        "https://two.example/./orders",
+    );
+    assert_refused(
+        &match_client(&literal("//two.example/../orders"), &backend()),
+        UnsupportedReason::ClientTargetsAbsoluteHost,
+        "//two.example/../orders",
+    );
+    assert_refused(
+        &match_client(
+            &template(vec![expr("BASE"), text("/../orders")]),
+            &backend(),
+        ),
+        UnsupportedReason::ClientPrefixUnresolved,
+        "${BASE}/../orders",
+    );
+}
+
+#[test]
+fn a_segment_that_only_contains_dots_still_matches() {
+    // `.well-known`, `v1.2` and `...` are names, not dot segments.
+    let routes = RouteIndex::build([
+        declaration(
+            "/.well-known/x",
+            RouteDeclarationStyle::VerbDecorator,
+            "well_known",
+        ),
+        declaration("/v1.2/orders", RouteDeclarationStyle::VerbDecorator, "v12"),
+        declaration("/.../orders", RouteDeclarationStyle::VerbDecorator, "dots"),
+    ]);
+    for url in ["/.well-known/x", "/v1.2/orders", "/.../orders"] {
+        let client = literal(url);
+        assert_eq!(client.status, NormalizationStatus::Exact, "{url}");
+        assert!(match_client(&client, &routes).accepted().is_some(), "{url}");
+    }
+}
+
+#[test]
+fn a_route_declaration_with_a_dot_segment_is_not_refused() {
+    // Only a client resolves dot segments before sending; a declaration is
+    // what its router serves.
+    let route = declaration("/./orders", RouteDeclarationStyle::VerbDecorator, "o");
+    assert_eq!(route.status, NormalizationStatus::Exact);
+}

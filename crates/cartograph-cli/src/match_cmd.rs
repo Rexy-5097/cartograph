@@ -417,12 +417,13 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
-                // A URL with no path also prints as `/`, so say that it has
-                // none: the page that issues it supplies the path (#219).
-                if has_no_path(result) {
+                // A URL with no path also prints as `/`, and one with a dot
+                // segment prints a path the client never requests, so say
+                // which the URL is (#219).
+                if let Some(why) = unresolved_text(result) {
                     let _ = writeln!(
                         out,
-                        "      url `{}` has no path: it resolves against the page that issues it",
+                        "      url `{}` {why}",
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
@@ -458,19 +459,30 @@ fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether a refused client URL was refused for having no path (`''`,
-/// `?page=2`, `#top`) rather than for an expression or an unresolved axios
-/// base, which keep their own explanations.
-fn has_no_path(result: &MatchResult) -> bool {
-    result.unsupported_reason == Some(UnsupportedReason::ClientPathNotCanonical)
-        && !result.client.notes.iter().any(|note| {
+/// Why a client URL refused as `ClientPathNotCanonical` for its own text was
+/// refused: it has no path (`''`, `?page=2`, `#top`), which the issuing page
+/// supplies, or a `.` or `..` segment (`./orders`, `/a/../orders`), which the
+/// client resolves before sending. An expression or an unresolved axios base
+/// keeps its own explanation.
+fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
+    if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
+        || result.client.notes.iter().any(|note| {
             matches!(
                 note,
                 NormalizationNote::DynamicPathNotInterpreted
                     | NormalizationNote::AxiosBaseUnresolved
             )
         })
-        && result.client.provenance.raw_path.split(['?', '#']).next() == Some("")
+    {
+        return None;
+    }
+    if result.client.provenance.raw_path.split(['?', '#']).next() == Some("") {
+        Some("has no path: it resolves against the page that issues it")
+    } else if result.client.path.has_dot_segment() {
+        Some("has a `.` or `..` segment, which Cartograph does not resolve")
+    } else {
+        None
+    }
 }
 
 /// The run's aggregate counts. `candidates` is how many classes may be models

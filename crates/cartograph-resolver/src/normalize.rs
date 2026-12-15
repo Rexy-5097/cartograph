@@ -184,7 +184,9 @@ fn canonicalize(
     match url {
         UrlObservation::Literal { value } => {
             let (path, mut notes) = parse_path(value, syntax);
-            let status = if syntax == ParameterSyntax::Literal && has_no_path(value) {
+            let status = if syntax == ParameterSyntax::Literal
+                && (has_no_path(value) || has_unresolved_dot_segment(&path))
+            {
                 NormalizationStatus::Unsupported
             } else if path.segments.iter().any(Segment::is_variable)
                 && syntax == ParameterSyntax::Literal
@@ -291,7 +293,13 @@ fn canonicalize_template(
     }
 
     notes.dedup();
-    let status = if syntax == ParameterSyntax::Literal && has_no_path(&assembled) {
+    // An unknown prefix keeps its own refusal: what the dots climb out of is
+    // not known either way.
+    let status = if syntax == ParameterSyntax::Literal
+        && (has_no_path(&assembled)
+            || (!notes.contains(&NormalizationNote::TemplatePrefixUnknown)
+                && has_unresolved_dot_segment(&path)))
+    {
         NormalizationStatus::Unsupported
     } else {
         NormalizationStatus::Partial
@@ -316,6 +324,18 @@ fn canonicalize_template(
 /// declaration's empty path is the router's root and is never asked this.
 fn has_no_path(raw: &str) -> bool {
     raw.split(['?', '#']).next() == Some("")
+}
+
+/// Whether a client URL on this service has a `.` or `..` segment that the
+/// client would resolve before sending it.
+///
+/// `./orders` and `../orders` resolve against the page that issues them, and
+/// `/a/../orders` to `/orders`; compared as written, the dots were a segment
+/// that a route such as `/{tenant}/orders` bound to its parameter. They are
+/// refused rather than resolved, as a query-only URL is. A URL naming a host
+/// keeps its own refusal, `ClientTargetsAbsoluteHost`.
+fn has_unresolved_dot_segment(path: &CanonicalPath) -> bool {
+    path.authority.is_none() && path.has_dot_segment()
 }
 
 /// Splits a raw path into its canonical parts.

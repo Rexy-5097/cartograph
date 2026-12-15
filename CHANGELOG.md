@@ -7,7 +7,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed — a `//host/path` or query-only client URL is no longer joined to a local route
+### Fixed — a `//host/path`, query-only or dot-segment client URL is no longer joined to a local route
 
 A client URL that begins with two slashes, `fetch('//two.example/orders')`,
 names another host, but it was read as the path `/two.example/orders`, and a
@@ -19,8 +19,11 @@ reads the same way, are refused too. A client URL with no path, `''`,
 `'?page=2'` or `'#top'`, resolves against the page that issues it, but it was
 rooted at `/` and joined to the root route (#219). It is now refused as
 `ClientPathNotCanonical`, and the text output of `match` says the URL has no
-path. The `match --json` shape is unchanged: both use existing refusal
-reasons.
+path. So is a client URL with a `.` or `..` segment, `'./orders'`,
+`'../orders'` or `'/a/../orders'`, which the client resolves before sending:
+`./orders` was compared as `/./orders`, and `/{tenant}/orders` took `.` as
+its parameter. The `match --json` shape is unchanged: all of these use
+existing refusal reasons.
 
 ### Fixed — the architecture review runs again
 

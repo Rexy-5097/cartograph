@@ -126,3 +126,33 @@ fn a_query_only_url_is_not_joined_to_the_root_route() {
         "{text}"
     );
 }
+
+#[test]
+fn a_dot_relative_url_is_not_joined_to_a_parameter_route() {
+    let tree = Tree::new("dots");
+    tree.write(
+        "repro/client.ts",
+        "export function load(){return fetch('./orders');}\n",
+    );
+    tree.write(
+        "repro/app.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/{tenant}/orders')\ndef tenant_orders(tenant: str): return []\n",
+    );
+
+    let value = tree.match_json();
+    let decision = only_match(&value);
+    assert_eq!(decision["status"], "unsupported", "{decision:#}");
+    assert_eq!(
+        decision["unsupported_reason"], "ClientPathNotCanonical",
+        "{decision:#}"
+    );
+    assert_eq!(value["totals"]["edges"], 0, "{}", value["totals"]);
+
+    let text = tree.match_text();
+    assert!(
+        text.contains(
+            "url `./orders` has a `.` or `..` segment, which Cartograph does not resolve"
+        ),
+        "{text}"
+    );
+}
