@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — request bodies and later overrides no longer decide a request's URL or method
+
+`axios.post('/orders', {url: '/preview', method: 'GET'})` was linked to
+`GET /preview` as an exact match, because any object argument with a `url` key
+was read as the request's configuration, including the POST body (#173). Only
+a config-first call or the config argument of a positional call is now read,
+and a URL written positionally wins over a config `url`, as axios merges it.
+An options object's `method` was also the first literal one, so
+`fetch('/orders', {method: 'POST', ...override})` was an exact `POST` edge
+although the spread replaces it (#174). The last effective `method` now wins,
+and when a later spread, computed key or non-literal value may replace a
+stated method, none is recorded rather than guessed.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base

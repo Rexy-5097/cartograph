@@ -1594,14 +1594,13 @@ impl Walker<'_> {
         // The evidence is the literal URL itself, so this does not depend on
         // recognising a generator, a client library or a callee name.
         let axios_context = self.axios_context(callee, &arg_nodes, call_node);
-        if let Some((url, method)) = self.request_config(&arg_nodes) {
-            // A literal `method` property wins. Failing that, a callee named
-            // for a verb states the method just as plainly: `client.get({url})`
-            // is a GET. Neither is an inference — both are written down.
-            let method = method.or_else(|| match callee {
-                Callee::Member { property, .. } => HttpMethodHint::from_name(property),
-                Callee::Identifier { .. } => None,
-            });
+        let property = match callee {
+            Callee::Member { property, .. } => Some(property.as_str()),
+            Callee::Identifier { .. } => None,
+        };
+        let (configs, positional_verb) = self.config_arguments(property, &arg_nodes);
+        if let Some((url, stated)) = self.request_config(configs) {
+            let method = config_method(positional_verb, stated, property);
             self.analysis.http_calls.push(HttpCallObservation {
                 request_context: axios_context,
                 callee: callee.to_string(),
@@ -1782,14 +1781,19 @@ impl Walker<'_> {
             return;
         };
         let mut cursor = arguments.walk();
-        let arg_nodes: Vec<_> = arguments.named_children(&mut cursor).collect();
-        let Some((url, method)) = self.request_config(&arg_nodes) else {
+        let arg_nodes: Vec<_> = arguments
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let property = callee_node
+            .child_by_field_name("property")
+            .map(|p| self.text(p));
+        let (configs, positional_verb) = self.config_arguments(property.as_deref(), &arg_nodes);
+        let Some((url, stated)) = self.request_config(configs) else {
             return;
         };
-        let callee = callee_node
-            .child_by_field_name("property")
-            .map_or_else(|| "(unnamed)".to_owned(), |p| self.text(p));
-        let method = method.or_else(|| HttpMethodHint::from_name(&callee));
+        let method = config_method(positional_verb, stated, property.as_deref());
+        let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: None,
             callee,
@@ -1814,10 +1818,10 @@ impl Walker<'_> {
     ///
     /// The value must be a literal or template whose text begins a URL path,
     /// which is the same discriminating evidence the positional forms use.
-    fn request_config(
-        &self,
-        arguments: &[Node<'_>],
-    ) -> Option<(UrlObservation, Option<HttpMethodHint>)> {
+    ///
+    /// `arguments` are only those [`Self::config_arguments`] allows: a request
+    /// body is not a configuration object, whatever keys it has (#173).
+    fn request_config(&self, arguments: &[Node<'_>]) -> Option<(UrlObservation, StatedMethod)> {
         for argument in arguments {
             if argument.kind() != "object" {
                 continue;
@@ -1834,13 +1838,113 @@ impl Walker<'_> {
                     parts: template_parts(url_node, self.source),
                 },
             };
-            let method = self
-                .literal_property(*argument, &["method"])
-                .filter(|n| n.kind() == "string")
-                .and_then(|n| HttpMethodHint::from_name(&string_content(n, self.source)));
-            return Some((url, method));
+            return Some((url, self.effective_method(*argument)));
         }
         None
+    }
+
+    /// The arguments that may be a request configuration object, and the
+    /// method a positional verb call fixes (#173).
+    ///
+    /// `axios.post(url, data, config)` sends `data` as the body: a `url` or
+    /// `method` key in it is a body field, and reading it as the request's
+    /// produced an exact edge to a route the call never reaches. So:
+    ///
+    /// - A config-first call — `axios({url})`, `client.get({url})`,
+    ///   `__request(OpenAPI, {url})` — is read as before.
+    /// - A positional verb call has one config slot: the third argument of
+    ///   `post`, `put` and `patch` (after the data), the second otherwise.
+    ///   Its method is the verb, since axios merges `{method, url}` from the
+    ///   call over the config.
+    /// - A URL written positionally wins over any config `url` for the same
+    ///   reason, so no object is read at all; `fetch(url, init)` has no URL
+    ///   in its init either.
+    fn config_arguments<'a, 't>(
+        &self,
+        property: Option<&str>,
+        arguments: &'a [Node<'t>],
+    ) -> (&'a [Node<'t>], Option<HttpMethodHint>) {
+        let Some(first) = arguments.first() else {
+            return (arguments, None);
+        };
+        if first.kind() == "object" {
+            return (arguments, None);
+        }
+        match property.and_then(HttpMethodHint::from_name) {
+            Some(_) if matches!(first.kind(), "string" | "template_string") => (&[], None),
+            Some(verb) => {
+                let slot = if matches!(
+                    verb,
+                    HttpMethodHint::Post | HttpMethodHint::Put | HttpMethodHint::Patch
+                ) {
+                    2
+                } else {
+                    1
+                };
+                (arguments.get(slot..=slot).unwrap_or_default(), Some(verb))
+            }
+            None if self.looks_like_path(*first) => (&[], None),
+            None => (arguments, None),
+        }
+    }
+
+    /// The `method` an object literal finally holds, as JavaScript evaluates
+    /// it: the last property wins (#174).
+    ///
+    /// `{method: 'POST', ...override}` sends whatever `override.method` is,
+    /// and that is not decided here, so a stated method followed by anything
+    /// that may replace it — a spread, a computed key, a non-literal value —
+    /// is [`StatedMethod::Undecided`] rather than the first literal. A later
+    /// literal decides it again. A spread with no method stated before it
+    /// leaves the method unstated, as it always has; the callers already
+    /// treat a spread as ruling nothing out.
+    fn effective_method(&self, object: Node<'_>) -> StatedMethod {
+        let mut stated = StatedMethod::Absent;
+        let mut cursor = object.walk();
+        for member in object.named_children(&mut cursor) {
+            let key = match member.kind() {
+                "pair" => member.child_by_field_name("key"),
+                "method_definition" => member.child_by_field_name("name"),
+                "shorthand_property_identifier" => Some(member),
+                "spread_element" => None,
+                _ => continue,
+            };
+            let names_method = key.map(|k| match k.kind() {
+                "property_identifier" | "shorthand_property_identifier" => {
+                    Some(self.text(k) == "method")
+                }
+                "string" => Some(string_content(k, self.source) == "method"),
+                "computed_property_name" => {
+                    let mut inner = k.walk();
+                    let expression = k.named_children(&mut inner).next();
+                    expression
+                        .filter(|e| e.kind() == "string")
+                        .map(|e| string_content(e, self.source) == "method")
+                }
+                _ => Some(false),
+            });
+            match names_method {
+                // Certainly not `method`.
+                Some(Some(false)) => {}
+                // Certainly `method`: a literal value decides it.
+                Some(Some(true)) => {
+                    let value = (member.kind() == "pair")
+                        .then(|| member.child_by_field_name("value"))
+                        .flatten()
+                        .filter(|v| v.kind() == "string");
+                    stated = value
+                        .and_then(|v| HttpMethodHint::from_name(&string_content(v, self.source)))
+                        .map_or(StatedMethod::Undecided, StatedMethod::Effective);
+                }
+                // A spread or a computed key: it may replace a stated method.
+                Some(None) | None => {
+                    if stated != StatedMethod::Absent {
+                        stated = StatedMethod::Undecided;
+                    }
+                }
+            }
+        }
+        stated
     }
 
     /// The value node of the first of `keys` this object states.
@@ -1951,31 +2055,17 @@ impl Walker<'_> {
         })
     }
 
+    /// The effective literal `method` of an options object, or `None` when
+    /// it states none or one that cannot be decided (#174): unknown stays
+    /// unknown.
     fn literal_method_property(&self, node: Node<'_>) -> Option<HttpMethodHint> {
         if node.kind() != "object" {
             return None;
         }
-        let mut cursor = node.walk();
-        for pair in node.named_children(&mut cursor) {
-            if pair.kind() != "pair" {
-                continue;
-            }
-            let key = pair.child_by_field_name("key")?;
-            let key_text = match key.kind() {
-                "property_identifier" => self.text(key),
-                "string" => string_content(key, self.source),
-                _ => continue,
-            };
-            if key_text != "method" {
-                continue;
-            }
-            let value = pair.child_by_field_name("value")?;
-            if value.kind() == "string" {
-                return HttpMethodHint::from_name(&string_content(value, self.source));
-            }
-            return None; // method present but not a literal: unknown stays unknown
+        match self.effective_method(node) {
+            StatedMethod::Effective(method) => Some(method),
+            StatedMethod::Absent | StatedMethod::Undecided => None,
         }
-        None
     }
 
     // ── Concatenation ────────────────────────────────────────────────
@@ -2033,6 +2123,37 @@ impl Walker<'_> {
 }
 
 // ── Free helpers (no walker state) ──────────────────────────────────
+
+/// What an object literal says about its `method` property (#174).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatedMethod {
+    /// No `method` is stated.
+    Absent,
+    /// The last `method` is this literal.
+    Effective(HttpMethodHint),
+    /// A `method` is stated, but its final value cannot be read: a
+    /// non-literal, or something later that may replace it.
+    Undecided,
+}
+
+/// The method of a configuration-object request.
+///
+/// A positional verb call's verb is final (#173). Otherwise a literal
+/// `method` property wins, and failing that a callee named for a verb states
+/// the method just as plainly: `client.get({url})` is a GET. Neither is an
+/// inference — both are written down. A stated method that cannot be decided
+/// is refused, not replaced by the callee's verb (#174).
+fn config_method(
+    positional_verb: Option<HttpMethodHint>,
+    stated: StatedMethod,
+    property: Option<&str>,
+) -> Option<HttpMethodHint> {
+    positional_verb.or_else(|| match stated {
+        StatedMethod::Effective(method) => Some(method),
+        StatedMethod::Undecided => None,
+        StatedMethod::Absent => property.and_then(HttpMethodHint::from_name),
+    })
+}
 
 /// The content of a `string` node (fragments and escapes, quotes excluded).
 fn string_content(node: Node<'_>, source: &str) -> String {
