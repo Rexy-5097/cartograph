@@ -27,6 +27,49 @@ constant is read across files when the import is unconditional, resolves to
 exactly one project module, and that module binds the name exactly once to a
 known value; a rebound, ambiguous or shadowed name is refused.
 
+### Fixed — deeply nested calls no longer make parsing hang
+
+Parsing a Python file took time that grew with the cube of how deeply calls
+nest in one expression, and so did a TypeScript expression of many `fetch`
+calls joined by `+`: 500 nested Python calls took 31 seconds, 400 `fetch`
+terms 4 seconds (#214). Each call's scope questions (a `lambda` or
+comprehension that binds its name, whether it runs later, a local that
+shadows `fetch`) climbed every ancestor with a lookup that itself searches down
+from the root. The Python walker now keeps the enclosing definitions, lambdas
+and comprehensions as it descends, with what each binds, and the TypeScript
+extractor reads each node's parent once and remembers what every ancestor
+binds. The issue's files (up to 500 nested calls, 400 `+` terms) now parse in
+about a quarter of a second, and nested calls or comprehensions thousands deep
+in well under a second. A `+` chain thousands of terms long is still slow,
+for a separate reason. Output is unchanged. Parent lookups now go through one
+counted helper, and clippy rejects a direct `Node::parent` in the parser.
+
+### Fixed — an axios base that cannot be proven for the call is refused, with the path it wrote
+
+A request on an axios instance imported from another module was matched as if
+the instance had no base, and one on an instance whose `defaults.baseURL` was
+written after creation was matched on the stale base it was created with, both
+as `exact` edges to the wrong route (#175). A base is now used only when it is
+provable: a literal `baseURL`, or none, on an instance created once and bound
+by `const`, which no module unsettles — writes its `defaults` base, replaces,
+destructures or passes on `defaults`, uses its `interceptors`, or passes,
+stores, returns or destructures the instance. Such an instance is now also
+composed where it is imported, through re-exports and namespace imports. Any
+unsettling use, in any module and under any condition, makes the base unknown
+for every request on that instance; so do a request through an alias, a
+receiver imported from a project module that cannot be followed, a `baseURL`
+in the call's own config, and, for requests on the library and on instances
+created without a `baseURL`, unsettling the library itself
+(`axios.defaults.baseURL = …`). A shorthand option such as `{ params }` names
+its key and no longer counts as a base override. A request whose base is
+unknown was shown as `GET /` and refused as `ClientPathNotCanonical` (#218);
+it now keeps its written path behind an unknown prefix
+(`GET /{*}/api/orders`), is refused as `ClientPrefixUnresolved`, and the text
+output of `match` says the axios base was not resolved. On the InvenTree
+evaluation checkout, whose shared `api` instance has its base set at runtime,
+33 `strong` edges, 6 `ambiguous` and 33 `no-match` results become
+`unsupported`.
+
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
 Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django

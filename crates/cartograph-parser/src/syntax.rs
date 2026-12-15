@@ -60,3 +60,24 @@ pub(crate) fn has_keyword_child(node: Node<'_>, keyword: &str) -> bool {
     node.children(&mut cursor)
         .any(|c| !c.is_named() && c.kind() == keyword)
 }
+
+// Counts parent lookups, so the extractors' work-count tests see an ancestor
+// climb if one comes back (issue #214). Nothing outside tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `node.parent()`: the only way the extractors take one, which
+/// `clippy.toml` enforces.
+///
+/// tree-sitter answers it by searching down from the root, so it costs the
+/// node's depth. Climbing every ancestor of every call this way made parsing
+/// cubic in nesting depth (#214). Use it for a bounded number of steps only;
+/// each lookup is counted in tests.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn parent_of(node: Node<'_>) -> Option<Node<'_>> {
+    #[cfg(test)]
+    PARENT_LOOKUPS.with(|v| v.set(v.get() + 1));
+    node.parent()
+}

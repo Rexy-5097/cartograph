@@ -493,17 +493,24 @@ fn one_line(source: &str) -> String {
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was
 /// refused: it has no path (`''`, `?page=2`, `#top`), which the issuing page
 /// supplies, or a `.` or `..` segment (`./orders`, `/a/../orders`), which the
-/// client resolves before sending. An expression or an unresolved axios base
-/// keeps its own explanation.
+/// client resolves before sending. An expression keeps its own explanation.
+///
+/// A URL sent on an axios base that is not known for the call prints behind
+/// an unknown `{*}` prefix, whatever its refusal: say whose, as `normalize`
+/// does with its note (#218).
 fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::AxiosBaseUnresolved)
+    {
+        return Some("is sent on an axios `baseURL` Cartograph did not resolve");
+    }
     if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
-        || result.client.notes.iter().any(|note| {
-            matches!(
-                note,
-                NormalizationNote::DynamicPathNotInterpreted
-                    | NormalizationNote::AxiosBaseUnresolved
-            )
-        })
+        || result
+            .client
+            .notes
+            .contains(&NormalizationNote::DynamicPathNotInterpreted)
     {
         return None;
     }
