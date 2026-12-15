@@ -34,7 +34,7 @@ source text ──► Analyzer ──► FileAnalysis (facts + diagnostics)
 | `Import` | specifier, default/namespace/named (+aliases), type-only, span |
 | `Symbol` | kind (function/class/method/variable/interface/type-alias/enum), name, `is_async`, enclosing symbol, export status, span |
 | `CallSite` | callee (identifier or property chain), `is_new`, argument count, enclosing scope (the rule `HttpCallObservation` uses), span; in Python, `bound_in_expression` when a `lambda` parameter or comprehension target around the call binds the callee's name, and `deferred` when a `lambda` body or generator expression holds the call |
-| `StringFact` | literal (escapes as written) · template (text/expression parts, expression source + span preserved for M05) · concatenation (flattened `+` chain) |
+| `StringFact` | literal (escapes as written, except that an f-string's doubled-brace escapes are one brace, as Python reads them) · template (text/expression parts, expression source + span preserved for M05) · concatenation (flattened `+` chain) |
 | `HttpCallObservation` | callee, method hint (never defaulted), URL as literal/template/dynamic, enclosing scope (function, method, top-level `const` bound to a function, object-literal property bound to a function outside any named scope whose identifier key no other declaration in the file bears, or the class for a class body; none at module scope or in an anonymous function), span |
 | `RouteObservation` | declaration style, declared methods (empty = unstated), path verbatim, handler, span |
 | `Diagnostic` | severity, kind, structural-metadata message, span |
@@ -59,8 +59,18 @@ calls `foo()` / `obj.foo()` / `pkg.mod.fn()` / `ClassName()` · string literals
 including triple-quoted · f-strings with substitution structure · `+`
 concatenation chains · HTTP-shaped calls (`requests`/`httpx`/`session`/
 `client`/`http`/`aiohttp` verbs, plus any receiver with a path-like argument) ·
-route declarations (verb decorators, `@app.route` with `methods=[…]`,
-`path()`/`re_path()` URL-conf entries).
+route declarations (verb decorators, `@app.route` and FastAPI's
+`@router.api_route` with `methods=[…]`, the path positional or as `path=` /
+Flask's `rule=`, `path()`/`re_path()` URL-conf entries).
+
+Where a route path, URL-conf pattern, router or mount prefix, or request URL
+is read, adjacent literals (`"/api/a/" "b"`) are the one string Python joins
+them into; a piece that is an f-string makes the whole a template with its
+substitutions (#195). An f-string's text parts are the text Python builds:
+a doubled brace is one brace, and a substitution's source loses exactly
+its own outer braces, so `{x:>{10}}` keeps `x:>{10}` (#216). A `methods=`
+list with any element that is not a string literal is unknown as a whole,
+not read for the literals it has (#196).
 
 ### Python-specific decisions
 
