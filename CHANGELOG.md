@@ -7,6 +7,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — Python calls to a helper that uses a model are `Call` edges
+
+The graph had no call edge between Python functions, so a view that queried a
+model through a helper stopped at the view: `blast` on the table missed it and
+`trace` from it found no node (#163). A call made in a Python function or
+method to a module-level `def` now becomes a `Call` edge when the helper
+reaches an ORM access within four calls, resolved as the `TypeScript` client
+calls are: through the file's own bindings — a `def` in the same file,
+`from app.helpers import f`, `from .helpers import f`, a re-export, or a module
+bound by `import app.helpers as h` or `from app import helpers` — never by
+name. A call is refused when the name may not mean the helper: shadowed where
+the call is made (the function-local bindings of #167, plus `lambda`
+parameters and comprehension targets, which `parse --json` now marks on the
+call as `bound_in_expression`), declared twice or shared with any other symbol
+in its file (ADR-0011), both declared and imported, decorated, or in a file
+with a star import. A call in a `lambda` body or a generator expression, which
+runs only if the function's caller invokes or iterates it, is marked
+`deferred` and refused. Methods (`self.x()`, `obj.x()`), classes, builtins and
+third-party modules are not followed. This replaces the narrower rule of
+#144, which followed only `return helper()` to a synchronous helper in the
+same module; an async helper is now followed too. On InvenTree it adds
+38 Python `Call` edges and 25 nodes; `blast` reaches 324 dependents of `Part`
+instead of 323, and 27 of `CustomUnit` instead of 12. The edges count toward
+the graph's `edge_count` but not `client_call_edges`, and a `diff` between
+analyses from before and after this change reports them as added.
+
 ### Fixed — a model whose base is a third-party abstract model is reported, not dropped
 
 A class whose base comes from a library outside the analysed tree, such as

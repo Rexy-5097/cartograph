@@ -4,7 +4,8 @@
 //! observations into evidenced edges across the stack: a client call to the
 //! handler that serves it (`HttpCall`), a component to the client function that
 //! issues its request (`Call`), a handler to the model it uses (`OrmAccess`),
-//! and a model to its table (`Queries`).
+//! a Python function to the helper through which it reaches one (`Call`), and
+//! a model to its table (`Queries`).
 //!
 //! # The pipeline
 //!
@@ -14,6 +15,7 @@
 //! Python ────► route declarations ─► served path ──────────────┘
 //! Python ────► model classes ─► table names ─► model uses ─► OrmAccess, Queries
 //! TypeScript ─► component ─► hook ─► client function ─► Call
+//! Python ────► view ─► helper ─► function using a model ─► Call
 //! ```
 //!
 //! - [`canonical`] and [`normalize`] — one observation in, one canonical form
@@ -36,6 +38,9 @@
 //!   for a bounded number of hops.
 //! - [`orm`] — `SQLAlchemy` and Django model classes to their tables, and
 //!   handlers to the models they use.
+//! - [`python_calls`] — a Python function's call to a module-level helper,
+//!   resolved through the file's bindings, kept where the helper reaches an
+//!   ORM access within a bounded number of hops.
 //! - [`access_cache`] and [`dependencies`] — the per-file cache for ORM access
 //!   resolution, keyed on what each resolution actually read.
 //!
@@ -82,11 +87,12 @@
 //!   only so that it is not mistaken for a client request; it is never a route.
 //! - **Confirm a match against an `OpenAPI` specification.** The domain model
 //!   reserves a provenance and a prior for that; nothing here produces either.
-//! - **Follow an ORM access through intermediate layers.** Only direct
-//!   `Model(...)` and `Model.objects.…` accesses inside a handler are resolved.
-//!   A service or repository layer between a handler and a model is not
-//!   followed, `session.query(Model)` and `select(Model)` are not recognised,
-//!   and raw SQL is not linked to models.
+//! - **Follow an ORM access through methods.** Only direct `Model(...)` and
+//!   `Model.objects.…` accesses are resolved, and a handler reaches one in a
+//!   helper only through a call to a module-level function ([`python_calls`]):
+//!   a method on a service or repository object is not followed,
+//!   `session.query(Model)` and `select(Model)` are not recognised, and raw SQL
+//!   is not linked to models.
 //! - **Compose every prefix.** An `include_router` whose child is an attribute
 //!   rather than a name, or a prefix applied by a project-local helper, does not
 //!   compose.
@@ -109,6 +115,7 @@ pub mod imports;
 pub mod matching;
 pub mod normalize;
 pub mod orm;
+pub mod python_calls;
 pub mod routers;
 pub mod symbolic;
 pub mod urlconf;
@@ -142,6 +149,7 @@ pub use orm::{
     OrmFlavor, OrmModel, PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set,
     discover_accesses, discover_accesses_tracked, discover_models,
 };
+pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use symbolic::SymbolicValue;
 pub use urlconf::UrlConfIndex;

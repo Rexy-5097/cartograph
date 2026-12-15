@@ -416,9 +416,24 @@ impl std::fmt::Display for Callee {
 /// worse than an absent one (RULE 009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallSite {
-    /// Top-level Python function returning this unshadowed local call directly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direct_return_from: Option<String>,
+    /// Python only: the callee's name, or the root of its chain, is bound by
+    /// a `lambda` parameter or a comprehension's `for` target around the
+    /// call, so the call reaches that binding and nothing declared elsewhere.
+    ///
+    /// Kept on the call rather than as a [`NameBinding`]: those scopes are
+    /// narrower than a function, and a comprehension's variable does not
+    /// leak into the function around it, so recording it as a local of that
+    /// function would hide accesses written outside the comprehension.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound_in_expression: bool,
+    /// Python only: a `lambda` or generator expression around the call,
+    /// inside its function, holds it, so the call runs only if that is
+    /// invoked or iterated, which the function itself may never do. A
+    /// generator's first iterable and a `lambda`'s parameter defaults run
+    /// where they are written and are not deferred; nor is anything in a
+    /// list, set or dict comprehension, which runs at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.

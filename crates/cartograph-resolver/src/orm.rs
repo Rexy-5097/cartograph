@@ -2299,7 +2299,10 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
 ///
 /// Either way the access is dropped, not refused with a reason: the call is
 /// not an access to any model this analysis knows.
-fn shadows_model(file: &FileAnalysis, model: &str, at: Span) -> bool {
+///
+/// Nothing here is specific to models: [`crate::python_calls`] asks the same
+/// question of a helper's name, so one binding model serves both.
+pub(crate) fn shadows_model(file: &FileAnalysis, model: &str, at: Span) -> bool {
     file.symbols
         .iter()
         .any(|s| s.kind == SymbolKind::Variable && s.name == model)

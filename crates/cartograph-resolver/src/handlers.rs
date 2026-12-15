@@ -348,7 +348,7 @@ fn module_file(
 }
 
 /// Whether an import in `file` binds `name`.
-fn binds_by_import(file: &FileAnalysis, name: &str) -> bool {
+pub(crate) fn binds_by_import(file: &FileAnalysis, name: &str) -> bool {
     file.imports.iter().any(|import| {
         import
             .named

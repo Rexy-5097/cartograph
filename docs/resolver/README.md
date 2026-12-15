@@ -17,6 +17,7 @@ TypeScript ─► HTTP call observations ─► symbolic URL values ─┐
 Python ────► route declarations ─► served path ──────────────┘
 Python ────► model classes ─► table names ─► model uses ─► OrmAccess, Queries
 TypeScript ─► component ─► hook ─► client function ─► Call
+Python ────► view ─► helper ─► function using a model ─► Call
 ```
 
 Every stage is deterministic. No language model participates
@@ -36,6 +37,7 @@ produces no edge.
 | Import resolution | `imports.rs` | [imports.md](imports.md) |
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
 | Client wrapper tracing: `Call` edges | `client_trace.rs` | [client-tracing.md](client-tracing.md) |
+| Python helper calls: `Call` edges to an ORM access | `python_calls.rs` | [python-calls.md](python-calls.md) |
 | Per-file cache for ORM access resolution, keyed on what each resolution read | `access_cache.rs`, `dependencies.rs` | [ADR-0014](../adr/ADR-0014-m10-scope-reconciliation.md) |
 
 ### What the resolver reads
