@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -262,6 +262,109 @@ class CommandLine(unittest.TestCase):
         status, _ = self.run_main(self.write("a.json", run_document()),
                                   "--m08", dataset, "--repository", "posthog")
         self.assertEqual(status, 2)
+
+
+
+class BadInput(unittest.TestCase):
+    """A missing or malformed input exits 2, not 1 ("the runs differ") (#212).
+
+    A caller that trusts the exit status, such as a parity check, would read a
+    mistyped path or a truncated document as two runs that disagree.
+    """
+
+    setUp = CommandLine.setUp
+    write = CommandLine.write
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = C.main(list(argv))
+        return status, out.getvalue(), err.getvalue()
+
+    def write_text(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def assert_bad(self, argv, path, problem):
+        status, out, err = self.run_main(*argv)
+        self.assertEqual(status, 2, out + err)
+        self.assertEqual(out, "")
+        lines = err.strip().splitlines()
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn(path, lines[0])
+        self.assertIn(problem, lines[0])
+
+    def ok(self):
+        return self.write("ok.json", run_document())
+
+    def test_a_missing_right_file(self):
+        missing = os.path.join(self.tmp, "missing.json")
+        self.assert_bad([self.ok(), missing], missing, "cannot read")
+
+    def test_a_missing_left_file(self):
+        missing = os.path.join(self.tmp, "missing.json")
+        self.assert_bad([missing, self.ok()], missing, "cannot read")
+
+    def test_a_file_that_is_not_json(self):
+        bad = self.write_text("bad.json", "not json")
+        self.assert_bad([self.ok(), bad], bad, "not JSON")
+
+    def test_a_truncated_document(self):
+        text = json.dumps(run_document())
+        bad = self.write_text("truncated.json", text[: len(text) // 2])
+        self.assert_bad([bad, self.ok()], bad, "not JSON")
+
+    def test_a_document_without_a_graph(self):
+        bad = self.write("wrongshape.json", {"summary": {}})
+        self.assert_bad([self.ok(), bad], bad, "graph")
+
+    def test_a_document_without_matches(self):
+        document = run_document()
+        del document["matches"]
+        bad = self.write("nomatches.json", document)
+        self.assert_bad([bad, self.ok()], bad, "matches")
+
+    def test_a_json_value_that_is_not_an_object(self):
+        bad = self.write("list.json", [1, 2])
+        self.assert_bad([self.ok(), bad], bad, "graph")
+
+    def test_an_edge_missing_a_field(self):
+        document = run_document()
+        del document["graph"]["edges"][0]["provenance"]
+        bad = self.write("edge.json", document)
+        self.assert_bad([self.ok(), bad], bad, "provenance")
+
+    def test_an_edge_naming_no_node(self):
+        document = run_document()
+        document["graph"]["edges"][0]["target"] = 99
+        bad = self.write("dangling.json", document)
+        self.assert_bad([self.ok(), bad], bad, "99")
+
+    def test_a_missing_dataset(self):
+        missing = os.path.join(self.tmp, "missing-dataset.json")
+        self.assert_bad([self.ok(), "--m08", missing, "--repository", "posthog"],
+                        missing, "cannot read")
+
+    def test_a_dataset_without_records(self):
+        bad = self.write("dataset.json", {"bound_to": {}})
+        self.assert_bad([self.ok(), "--m08", bad, "--repository", "posthog"], bad, "records")
+
+    def test_a_malformed_document_against_the_dataset(self):
+        dataset = self.write("dataset.json", {"records": [
+            {"repository": "posthog", "kind": "call", "at": "x.py:1", "edge": 0,
+             "confidence": 0.9, "provenance": "static-import-resolution"}]})
+        bad = self.write("wrongshape.json", {"summary": {}})
+        self.assert_bad([bad, "--m08", dataset, "--repository", "posthog"], bad, "graph")
+
+    def test_well_formed_inputs_still_compare(self):
+        # The refusals must not swallow a real answer.
+        after = run_document()
+        after["matches"].pop()
+        status, out, err = self.run_main(self.ok(), self.write("b.json", after))
+        self.assertEqual((status, err), (1, ""))
+        self.assertIn("DIFFERENT", out)
 
 
 if __name__ == "__main__":

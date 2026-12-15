@@ -40,6 +40,12 @@ python3 benchmarks/evaluate.py \
     --mirror <corpus-dir> --out benchmarks/results/m07-pass2-evaluation.json
 ```
 
+`run_benchmark.py` records wall time on every platform. Peak memory
+(`performance.peak_rss_bytes`) is read from `/usr/bin/time`: `-l` on macOS,
+GNU `-v` on Linux. Where there is no such `time`, as on Windows, or it cannot
+run, the analyser runs directly and peak memory is `null`, never estimated.
+`--out` may name a file in the working directory.
+
 Regenerating ground truth requires re-running `evaluate.py`: QG-009 binds each
 result set to the digest of the ground truth it was scored against, so an
 edited record fails the gate until the evaluation is redone.

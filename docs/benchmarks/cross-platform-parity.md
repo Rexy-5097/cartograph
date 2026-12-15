@@ -123,7 +123,9 @@ python3 benchmarks/compare_edges.py posthog.json \
 
 Exit status 0 means the run agrees with the M08 dataset edge for edge, numbering
 included; 1 means it does not, and the report lists every difference in path
-order with the first one first. The dataset was labelled with binaries from before #168, which
+order with the first one first; 2 means an input could not be compared (a
+missing file, one that is not JSON, or one without the fields compared), with a
+one-line error naming the file, and nothing is compared. The dataset was labelled with binaries from before #168, which
 reported a chained request (`api` on one line, `.get(…)` on the next) at the
 line where the expression starts; a binary from after it reports the line of the
 call, so such edges appear as removed at one line and added at the next. Build

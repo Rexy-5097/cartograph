@@ -167,5 +167,144 @@ class CorruptedArtifacts(unittest.TestCase):
         self.assertIsNone(s["observed_accuracy"])
 
 
+
+class PinnedCommits(unittest.TestCase):
+    """Check 3 of verify_integrity.py: every repository at its pinned commit.
+
+    A checkout git cannot read verifies nothing, so it must fail the check.
+    Skipping it let a run against no checkouts at all pass (#192).
+    """
+
+    CHECK = "every repository is at its pinned commit"
+    DATASET = os.path.join(os.path.dirname(os.path.dirname(HERE)),
+                           "benchmarks", "m08", "results", "dataset.json")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cartograph integrity ")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+
+    def pinned_check(self, dataset, mirror):
+        import verify_integrity as V
+        return next(c for c in V.run(dataset, [], mirror) if c["check"] == self.CHECK)
+
+    def dataset_pinning(self, commits):
+        """The committed dataset with its pins replaced, written to a temp file."""
+        with open(self.DATASET, encoding="utf-8") as handle:
+            data = json.load(handle)
+        data["bound_to"]["repository_commits"] = commits
+        path = os.path.join(self.tmp, "dataset.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        return path
+
+    def checkout(self, name):
+        """A one-commit git repository under the temp mirror; returns its HEAD."""
+        import subprocess
+        repo = os.path.join(self.tmp, "mirror", name)
+        os.makedirs(repo)
+        with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as handle:
+            handle.write("def f():\n    pass\n")
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                capture_output=True, text=True, check=True).stdout.strip()
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "init")
+        return git("rev-parse", "HEAD")
+
+    def test_a_mirror_with_no_checkouts_fails(self):
+        # The reproduction from #192, against the committed dataset.
+        check = self.pinned_check(self.DATASET, os.path.join(self.tmp, "does-not-exist"))
+        self.assertFalse(check["passed"])
+        with open(self.DATASET, encoding="utf-8") as handle:
+            pinned = json.load(handle)["bound_to"]["repository_commits"]
+        self.assertEqual(sorted(check["detail"]["unreadable"]), sorted(pinned))
+        self.assertEqual(check["detail"]["mismatched"], [])
+
+    def test_a_directory_that_is_not_a_checkout_fails(self):
+        os.makedirs(os.path.join(self.tmp, "mirror", "demo"))
+        check = self.pinned_check(self.dataset_pinning({"demo": "0" * 40}),
+                                  os.path.join(self.tmp, "mirror"))
+        self.assertFalse(check["passed"])
+        self.assertIn("demo", check["detail"]["unreadable"] + [
+            m["repository"] for m in check["detail"]["mismatched"]])
+
+    def test_one_missing_checkout_among_readable_ones_fails(self):
+        head = self.checkout("demo")
+        check = self.pinned_check(self.dataset_pinning({"demo": head, "absent": "0" * 40}),
+                                  os.path.join(self.tmp, "mirror"))
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["unreadable"], ["absent"])
+        self.assertEqual(check["detail"]["mismatched"], [])
+
+    def test_a_checkout_at_the_pinned_commit_passes(self):
+        head = self.checkout("demo")
+        check = self.pinned_check(self.dataset_pinning({"demo": head}),
+                                  os.path.join(self.tmp, "mirror"))
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(check["detail"], {"mismatched": [], "unreadable": []})
+
+    def test_a_checkout_at_another_commit_fails_as_mismatched(self):
+        head = self.checkout("demo")
+        check = self.pinned_check(self.dataset_pinning({"demo": "0" * 40}),
+                                  os.path.join(self.tmp, "mirror"))
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["mismatched"],
+                         [{"repository": "demo", "pinned": "0" * 40, "actual": head}])
+
+    def test_a_dataset_that_pins_nothing_verifies_nothing(self):
+        # Nothing to compare is not a pass: the check cannot detect its attack.
+        check = self.pinned_check(self.dataset_pinning({}), os.path.join(self.tmp, "mirror"))
+        self.assertFalse(check["passed"])
+
+    def test_the_command_exits_non_zero_without_checkouts(self):
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "verify_integrity.py"),
+             "--dataset", self.DATASET, "--mirror", os.path.join(self.tmp, "does-not-exist")],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn(f"[FAIL] {self.CHECK}", proc.stdout)
+
+
+class BareOutFilename(unittest.TestCase):
+    """`--out name.json` with no directory part is written to the working directory (#211)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cartograph out ")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+
+    def run_script(self, script, *args):
+        import subprocess
+        return subprocess.run([sys.executable, os.path.join(HERE, script), *args],
+                              cwd=self.tmp, capture_output=True, text=True, check=False)
+
+    def test_calibrate_writes_a_bare_filename(self):
+        dataset = os.path.join(self.tmp, "dataset.json")
+        with open(dataset, "w", encoding="utf-8") as handle:
+            json.dump({"bound_to": {}, "records": []}, handle)
+        proc = self.run_script("calibrate.py", "--dataset", dataset, "--out", "cal.json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "cal.json")))
+
+    def test_build_dataset_writes_a_bare_filename(self):
+        corpus = os.path.join(self.tmp, "corpus.json")
+        measurement = os.path.join(self.tmp, "measurement.json")
+        with open(corpus, "w", encoding="utf-8") as handle:
+            json.dump({"repositories": []}, handle)
+        with open(measurement, "w", encoding="utf-8") as handle:
+            json.dump({"toolchain": {"cartograph_commit": "x", "cartograph_tree_clean": True}},
+                      handle)
+        proc = self.run_script("build_dataset.py", "--corpus", corpus, "--raw", self.tmp,
+                               "--mirror", self.tmp, "--measurement", measurement,
+                               "--out", "dataset.out.json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "dataset.out.json")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

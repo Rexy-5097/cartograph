@@ -261,5 +261,30 @@ class ScorerExitStatus(TempDirTest):
         self.assertNotIn("detected", check)
 
 
+
+class BareOutFilename(TempDirTest):
+    """`--out evaluation.json`, with no directory part, is written to the working
+    directory. It used to raise from `os.makedirs('')` after all scoring was done,
+    so the whole result was lost (#211)."""
+
+    def test_a_bare_out_filename_is_written(self):
+        mirror = os.path.join(self.tmp, "empty mirror")
+        os.makedirs(mirror, exist_ok=True)
+        proc = subprocess.run(
+            [sys.executable, SCORER,
+             "--ground-truth", self.copies.ground_truth,
+             "--subset", self.copies.subset,
+             "--corpus", self.copies.corpus,
+             "--measurement", ScorerExitStatus.empty_measurement(self),
+             "--mirror", mirror,
+             "--out", "evaluation.json"],
+            cwd=self.tmp, capture_output=True, text=True, check=False,
+        )
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "evaluation.json")), proc.stderr)
+        # Still not a passing run: nothing was measured and there is no checkout.
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

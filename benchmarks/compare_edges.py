@@ -140,6 +140,58 @@ def compare(left, right=None, dataset=None, repository=None):
     return report
 
 
+class BadInput(Exception):
+    """An input that cannot be compared. Exit status 2, never "the runs differ"."""
+
+
+def load(path, keys):
+    """The JSON object at `path`, which must hold every one of `keys`."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except OSError as exc:
+        raise BadInput(f"{path}: cannot read: {exc.strerror or exc}") from exc
+    except ValueError as exc:  # JSONDecodeError, or bytes that are not UTF-8
+        raise BadInput(f"{path}: not JSON: {exc}") from exc
+    missing = [k for k in keys if not isinstance(document, dict) or k not in document]
+    if missing:
+        raise BadInput(f"{path}: no {' or '.join(missing)}: not the document expected")
+    return document
+
+
+def well_formed(path, read):
+    """Runs `read`, the comparison's own reading of a document, up front.
+
+    Every field `compare` uses is read here first, so a document missing one
+    is refused by name before anything is compared, rather than raising
+    halfway and exiting 1, which reads as "the runs differ" (#212).
+    """
+    try:
+        read()
+    except KeyError as exc:
+        raise BadInput(f"{path}: malformed: missing {exc}") from exc
+    except (TypeError, ValueError, AttributeError, IndexError) as exc:
+        raise BadInput(f"{path}: malformed: {exc}") from exc
+
+
+def load_match(path):
+    """A `match --json` document, refused unless every field compared is there."""
+    document = load(path, ("graph", "matches"))
+    well_formed(path, lambda: (
+        edges_of_match(document, M08_CONFIDENCE_PLACES, numbered=True, endpoints=True),
+        calls_of_match(document)))
+    return document
+
+
+def load_dataset(path, repository):
+    """An M08 dataset, refused unless every field compared is there."""
+    dataset = load(path, ("records",))
+    well_formed(path, lambda: (
+        edges_of_m08(dataset, repository, numbered=True),
+        [r["repository"] for r in dataset["records"]]))
+    return dataset
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -152,18 +204,22 @@ def main(argv=None):
     if (args.right is None) == (args.m08 is None) or (args.m08 and not args.repository):
         parser.error("give either a second document, or --m08 with --repository")
 
-    with open(args.left, encoding="utf-8") as handle:
-        left = json.load(handle)
+    try:
+        left = load_match(args.left)
+        if args.m08:
+            dataset = load_dataset(args.m08, args.repository)
+        else:
+            right = load_match(args.right)
+    except BadInput as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if args.m08:
-        with open(args.m08, encoding="utf-8") as handle:
-            dataset = json.load(handle)
         if not any(r["repository"] == args.repository for r in dataset["records"]):
             print(f"the dataset records no edge for {args.repository}", file=sys.stderr)
             return 2
         report = compare(left, dataset=dataset, repository=args.repository)
     else:
-        with open(args.right, encoding="utf-8") as handle:
-            report = compare(left, json.load(handle))
+        report = compare(left, right)
 
     if args.json:
         json.dump(report, sys.stdout, indent=2)
