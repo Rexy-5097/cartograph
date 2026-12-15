@@ -43,7 +43,8 @@ accept GET at runtime, but that is framework semantics — inference, not
 observation. It excludes nothing, so it weakens the claim rather than
 constraining it.
 
-A string passed to an unshadowed fetch with no method option rules out
+A string passed to the global fetch (bare, or as `window.fetch`,
+`globalThis.fetch` or `self.fetch`) with no method option rules out
 a route declared only for a non-GET method. Its method hint remains unknown.
 Dynamic options or a spread cannot prove that a method was omitted.
 

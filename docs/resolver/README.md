@@ -45,7 +45,10 @@ produces no edge.
 The parser ([parser architecture](../architecture/parser.md)) supplies the
 observations. On the client side, in TypeScript and TSX:
 
-- `fetch(...)`;
+- the global `fetch(...)`, also as `window.fetch`, `globalThis.fetch` or
+  `self.fetch`, but not a `fetch` the file declares, receives as a parameter or
+  imports under that name, except from a Fetch API library such as
+  `node-fetch` or `undici` (observed without the GET default);
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
