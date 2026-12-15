@@ -450,9 +450,9 @@ pub enum SymbolKind {
 pub enum ExportStatus {
     /// Not exported.
     NotExported,
-    /// `export …` or listed in an `export { … }` clause.
+    /// `export …` or listed in an `export { … }` clause under its own name.
     Exported,
-    /// `export default …`.
+    /// `export default …`, or `export { name as default }`.
     DefaultExported,
     /// The language has no export statement, so the question does not apply.
     ///
@@ -472,6 +472,11 @@ pub struct Symbol {
     pub kind: SymbolKind,
     /// The declared name. An anonymous `export default` declaration is
     /// recorded as `default`.
+    ///
+    /// `export { a as b }` records `b` as a symbol of its own, exported, with
+    /// the kind, span and value span of `a`'s module-scope declaration: `b`
+    /// is the name importers use, and `a` is the declaration it stands for
+    /// (#193). The shared span is what ties the two together.
     pub name: String,
     /// `async` functions and methods.
     pub is_async: bool,

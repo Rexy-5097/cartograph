@@ -25,7 +25,9 @@
 //!   Other bindings of a name — inside a function, or a tuple, loop or `with`
 //!   target anywhere — are kept as bare [`NameBinding`]s, and only for names
 //!   some call in the file goes through: enough to tell that a call's name no
-//!   longer means an import (issue #167), without recording every local.
+//!   longer means an import (issue #167), without recording every local. A
+//!   module-wide rebinding of a module-level variable is kept too, because
+//!   another module may import that variable (#221).
 //! - **Exports** are [`ExportStatus::NotApplicable`] unless the module declares
 //!   `__all__`, which is Python's genuine export list.
 
@@ -262,6 +264,11 @@ struct Frame<'t> {
 /// A binding of a name a request's URL reads is kept too when a module-level
 /// variable or an import also binds that name: the resolver would otherwise
 /// read the URL with the module's value where the binding shadows it (#172).
+///
+/// So is a binding that rebinds a module-level variable for the whole module
+/// (a module-level `for`, tuple or `with` target, or `global` in a function):
+/// another module that imports the variable reads its value, and that value is
+/// no longer the one assignment the module states (#221).
 fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     if analysis.name_bindings.is_empty() {
         return;
@@ -295,8 +302,17 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
         })
         .chain(url_names.iter().map(String::as_str))
         .collect();
+    let variables: std::collections::HashSet<&str> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.enclosing.is_none() && s.kind == SymbolKind::Variable)
+        .map(|s| s.name.as_str())
+        .collect();
     let mut bindings = std::mem::take(&mut analysis.name_bindings);
-    bindings.retain(|b| roots.contains(b.name.as_str()));
+    bindings.retain(|b| {
+        roots.contains(b.name.as_str())
+            || (b.function.is_none() && b.class.is_none() && variables.contains(b.name.as_str()))
+    });
     analysis.name_bindings = bindings;
 }
 

@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — aliased TypeScript exports and `.js` import specifiers are followed
+
+`export { BASE as API_BASE }` marked the local `BASE` as exported and recorded
+`API_BASE` nowhere, so a URL built from the imported `API_BASE` was refused as
+`ClientPrefixUnresolved` and a call to an aliased client wrapper got no `Call`
+edge (#193). The exported name is now a symbol of its own, bound to the local
+declaration, which is no longer exported under its own name;
+`export { a as default }` is `default-exported`, as `export default a` is; and
+a call through an import or export alias reaches the declaration under its own
+name. Separately, a relative import written with the emitted JavaScript's
+extension, `./config.js` under `node16`/`nodenext` resolution, resolved to
+nothing (#221). It now reaches `config.ts` (`.jsx` → `.tsx`, `.mjs` → `.mts`,
+`.cjs` → `.cts`) when exactly one such source exists and the JavaScript file
+does not; discovery records which JavaScript files exist for this, and both
+other cases are refused. The same issue's Python client, `from .config import
+API` with `API = "/api"` in `config.py`, now resolves too: a module-level
+constant is read across files when the import is unconditional, resolves to
+exactly one project module, and that module binds the name exactly once to a
+known value; a rebound, ambiguous or shadowed name is refused.
+
 ### Fixed — deeply nested calls no longer make parsing hang
 
 Parsing a Python file took time that grew with the cube of how deeply calls

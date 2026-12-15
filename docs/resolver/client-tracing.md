@@ -77,7 +77,11 @@ A request at module scope, or in a function nothing names, also produces a
 
 **Calls that reach such a function become `Call` edges**, with provenance
 `static-import-resolution`. Callees are resolved through
-[import resolution](imports.md), never matched by name.
+[import resolution](imports.md), never matched by name. A call made through an
+alias reaches the declaration under its own name: `fetchItems()` after
+`import { loadItems as fetchItems }`, or through a module that writes
+`export { loadItems as fetchItems }`, is a `Call` edge to `loadItems`, the
+function whose body issues the request (#193).
 
 ## What refuses
 

@@ -135,7 +135,7 @@ pub use dependencies::{
 };
 pub use dynamic::{
     ExportedConstants, ResolvedUrl, collect_exported_constants, resolve_url, scope_for_file,
-    with_resolved_url,
+    scope_for_file_in, with_resolved_url,
 };
 pub use edge::{add_edge_for_match, add_edge_for_match_with};
 pub use evaluator::{Scope, evaluate_expression, evaluate_string_fact};

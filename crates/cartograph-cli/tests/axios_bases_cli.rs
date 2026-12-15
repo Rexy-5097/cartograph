@@ -591,7 +591,6 @@ fn passing_intercepting_or_destructuring_a_local_instance_unsettles_it() {
 #[test]
 fn a_receiver_that_cannot_be_followed_is_refused_unless_it_is_a_package() {
     for client in [
-        "import {api} from './instance.js';\nexport function load(){return api.get('/orders');}\n",
         "import {api} from '@/instance';\nexport function load(){return api.get('/orders');}\n",
         "import * as ns from './missing';\nexport function load(){return ns.api.get('/orders');}\n",
     ] {
@@ -609,6 +608,33 @@ fn a_receiver_that_cannot_be_followed_is_refused_unless_it_is_a_package() {
             "{client}: {decision:?}"
         );
     }
+
+    // A NodeNext `.js` specifier is followed to the TypeScript source when
+    // that is the only candidate (#221), so the instance's own base composes;
+    // with a `.js` file beside it the import is ambiguous and stays refused.
+    let js_client =
+        "import {api} from './instance.js';\nexport function load(){return api.get('/orders');}\n";
+    let instance =
+        "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v1'});\n";
+    let tree = Tree::new("js-specifier");
+    tree.write("instance.ts", instance);
+    tree.write("client.ts", js_client);
+    tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+    let decision = only_match(&tree.matched(), "client.ts");
+    assert_eq!(decision.1, "GET /v1/orders", "{decision:?}");
+    assert_ne!(decision.0, "exact", "{decision:?}");
+
+    let tree = Tree::new("js-specifier-ambiguous");
+    tree.write("instance.ts", instance);
+    tree.write("instance.js", "export const api = null;\n");
+    tree.write("client.ts", js_client);
+    tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+    let decision = only_match(&tree.matched(), "client.ts");
+    assert_eq!(
+        (decision.0.as_str(), decision.2.as_str()),
+        ("unsupported", "ClientPrefixUnresolved"),
+        "{decision:?}"
+    );
 
     let tree = Tree::new("package");
     tree.write(
