@@ -232,6 +232,57 @@ impl MatchResult {
             None
         }
     }
+
+    /// Why this result is [`MatchStatus::Ambiguous`]; `None` for any other
+    /// status.
+    ///
+    /// The rules are those that classified it, in the same order, so the text
+    /// output can state the actual reason rather than call every ambiguous
+    /// result a tie (#220).
+    #[must_use]
+    pub fn ambiguity(&self) -> Option<AmbiguityReason> {
+        if self.status != MatchStatus::Ambiguous {
+            return None;
+        }
+        let best = self.candidates.first()?;
+        if !best.discriminating {
+            return Some(AmbiguityReason::NoDiscriminatingStaticSegment);
+        }
+        if best
+            .reasons
+            .iter()
+            .any(|r| matches!(r, MatchReason::UnknownValueAgainstLiteral(_)))
+        {
+            return Some(AmbiguityReason::UnknownValueAgainstLiteral);
+        }
+        let tied = tied_with_best(&self.client, &self.candidates);
+        if tied > 1 {
+            return Some(AmbiguityReason::Tied(tied));
+        }
+        int_converter_refuses(&self.client, &best.route)
+            .then_some(AmbiguityReason::IntConverterRefusesLiteral)
+    }
+}
+
+/// Why a result is [`MatchStatus::Ambiguous`], from [`MatchResult::ambiguity`].
+///
+/// Only some of these are a tie: the others are a best candidate the evidence
+/// does not establish. Not part of the `--json` payload, which states the
+/// candidates' reasons instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AmbiguityReason {
+    /// The best candidate shares no static segment with the client path, so it
+    /// accepts a whole class of requests.
+    NoDiscriminatingStaticSegment,
+    /// The best candidate needs an unknown client value to equal one of its
+    /// literal segments.
+    UnknownValueAgainstLiteral,
+    /// This many candidates, at least two, tie at the best rank.
+    Tied(usize),
+    /// The best candidate needs an `int` converter to accept a literal with no
+    /// digit in it, and a rival remains.
+    IntConverterRefusesLiteral,
 }
 
 /// Why no edge can be built: the client observation could not be compared,
@@ -385,7 +436,7 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         };
     }
 
-    let mut candidates: Vec<Candidate> = index
+    let candidates: Vec<Candidate> = index
         .candidates_for(client.path.arity())
         .filter_map(|route| assess(client, route))
         .collect();
@@ -394,7 +445,14 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
     // route's own path so ordering cannot depend on index insertion order.
     // Specificity leads because that is what a router dispatches on: whether a
     // route declared its method says nothing about which route serves a path.
-    candidates.sort_by(|a, b| {
+    // Within a tie, a route set aside by its trailing-slash twin follows the
+    // twin, so the twin the client's slash selects is ranked first (#200).
+    let shadowed: Vec<bool> = candidates
+        .iter()
+        .map(|candidate| shadowed_by_slash_twin(client, candidate, &candidates))
+        .collect();
+    let mut ranked: Vec<(bool, Candidate)> = shadowed.into_iter().zip(candidates).collect();
+    ranked.sort_by(|(a_shadowed, a), (b_shadowed, b)| {
         specificity(b.path)
             .cmp(&specificity(a.path))
             .then_with(|| {
@@ -403,8 +461,10 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
                     .partial_cmp(&a.confidence.get())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| a_shadowed.cmp(b_shadowed))
             .then_with(|| a.route.path.to_string().cmp(&b.route.path.to_string()))
     });
+    let candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
 
     // Every candidate needs an `int` converter to accept a literal with no
     // digit in it: the framework serves this path with none of them (see
@@ -422,7 +482,7 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         };
     }
 
-    let status = classify(&candidates);
+    let status = classify(client, &candidates);
     // The route ranked first needs an `int` converter to accept such a
     // literal, and a rival remains. The framework would try the rival, but
     // ranking it is not evidence enough to join the call to it, so the call
@@ -698,7 +758,7 @@ fn confidence_for(path: PathCompatibility, method: MethodCompatibility) -> Confi
 /// not stand alone at its confidence, the answer is ambiguous. Separating two
 /// equally-evidenced routes needs information M04 does not have, and choosing
 /// between them on tie-break order would be arbitrary.
-fn classify(candidates: &[Candidate]) -> MatchStatus {
+fn classify(client: &CanonicalRoute, candidates: &[Candidate]) -> MatchStatus {
     let Some(best) = candidates.first() else {
         return MatchStatus::NoMatch;
     };
@@ -724,14 +784,7 @@ fn classify(candidates: &[Candidate]) -> MatchStatus {
     {
         return MatchStatus::Ambiguous;
     }
-    let tied = candidates
-        .iter()
-        .filter(|c| {
-            specificity(c.path) == specificity(best.path)
-                && (c.confidence.get() - best.confidence.get()).abs() < f32::EPSILON
-        })
-        .count();
-    if tied > 1 {
+    if tied_with_best(client, candidates) > 1 {
         return MatchStatus::Ambiguous;
     }
     if best.path == PathCompatibility::ExactStatic && best.method == MethodCompatibility::Exact {
@@ -739,6 +792,49 @@ fn classify(candidates: &[Candidate]) -> MatchStatus {
     } else {
         MatchStatus::Strong
     }
+}
+
+/// How many candidates tie with the best one: equal specificity and equal
+/// prior, not counting a route set aside by its trailing-slash twin. The best
+/// candidate counts itself, so a lone candidate is `1`.
+fn tied_with_best(client: &CanonicalRoute, candidates: &[Candidate]) -> usize {
+    let Some(best) = candidates.first() else {
+        return 0;
+    };
+    candidates
+        .iter()
+        .filter(|c| {
+            specificity(c.path) == specificity(best.path)
+                && (c.confidence.get() - best.confidence.get()).abs() < f32::EPSILON
+                && !shadowed_by_slash_twin(client, c, candidates)
+        })
+        .count()
+}
+
+/// Whether `candidate` is set aside by its trailing-slash twin (#200): a
+/// candidate declared in the same file, with the same methods and the same
+/// segments, whose trailing slash agrees with the client's where this one's
+/// does not.
+///
+/// Starlette, Django and Flask all dispatch `/api/items/` to a route declared
+/// with the slash and `/api/items` to one declared without it, and stacking
+/// `@router.get("")` on `@router.get("/")` is a common way to serve both. Only
+/// routes that differ by nothing but the slash are separated this way: routes
+/// in other files may belong to other services, and routes that differ in
+/// method or parameter name are different declarations, so they still tie.
+/// The slash never adds a candidate; it only orders two that already exist.
+fn shadowed_by_slash_twin(
+    client: &CanonicalRoute,
+    candidate: &Candidate,
+    candidates: &[Candidate],
+) -> bool {
+    candidate.route.path.trailing_slash != client.path.trailing_slash
+        && candidates.iter().any(|twin| {
+            twin.route.path.trailing_slash == client.path.trailing_slash
+                && twin.route.path.segments == candidate.route.path.segments
+                && twin.route.methods == candidate.route.methods
+                && twin.route.provenance.file == candidate.route.provenance.file
+        })
 }
 
 /// How specifically a path class pins the request, most specific highest.

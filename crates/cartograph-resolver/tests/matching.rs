@@ -1171,3 +1171,209 @@ fn the_int_rule_never_promotes_a_rival() {
         "/files/12/"
     );
 }
+
+// ── Trailing-slash twins (#200) ─────────────────────────────────────
+//
+// FastAPI, Django and Flask dispatch `/api/items/` to a route declared with
+// the slash and `/api/items` to one declared without it, so when a backend
+// declares both forms the client's own slash decides between them. Only
+// routes that differ by nothing but the slash are separated this way.
+
+fn handler(result: &MatchResult) -> Option<&str> {
+    result
+        .accepted()
+        .and_then(|c| c.route.provenance.handler.as_deref())
+}
+
+#[test]
+fn a_trailing_slash_selects_between_routes_that_differ_only_by_it() {
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Get], "no_slash"),
+        ("/api/items/", &[HttpMethodHint::Get], "slash"),
+    ]);
+    let result = go("/api/items", GET, &index);
+    assert_eq!(result.status, MatchStatus::Exact, "{result:?}");
+    assert_eq!(handler(&result), Some("no_slash"));
+    assert_eq!(result.candidates.len(), 2, "the twin stays visible");
+
+    let result = go("/api/items/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Exact, "{result:?}");
+    assert_eq!(handler(&result), Some("slash"));
+    assert_eq!(result.candidates.len(), 2, "the twin stays visible");
+}
+
+/// The decision does not depend on which form was declared first.
+#[test]
+fn a_trailing_slash_decides_whatever_the_declaration_order() {
+    let index = backend(&[
+        ("/api/items/", &[HttpMethodHint::Post], "slash"),
+        ("/api/items", &[HttpMethodHint::Post], "no_slash"),
+    ]);
+    assert_eq!(handler(&go("/api/items", POST, &index)), Some("no_slash"));
+    assert_eq!(handler(&go("/api/items/", POST, &index)), Some("slash"));
+}
+
+#[test]
+fn a_trailing_slash_selects_between_parameter_routes_too() {
+    let index = backend(&[
+        ("/orders/{id}", &[HttpMethodHint::Get], "no_slash"),
+        ("/orders/{id}/", &[HttpMethodHint::Get], "slash"),
+    ]);
+    let result = go("/orders/5/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Strong, "{result:?}");
+    assert_eq!(handler(&result), Some("slash"));
+    let result = templated("/orders/${id}", GET).against(&index);
+    assert_eq!(result.status, MatchStatus::Strong, "{result:?}");
+    assert_eq!(handler(&result), Some("no_slash"));
+}
+
+/// Routes that differ by more than the slash — here their declared methods —
+/// are not separated by it: a client with no declared method stays undecided.
+#[test]
+fn a_trailing_slash_does_not_separate_routes_that_differ_otherwise() {
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Post], "create"),
+        ("/api/items/", &[HttpMethodHint::Get], "list"),
+    ]);
+    let result = go("/api/items/", None, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert!(result.accepted().is_none());
+
+    // Different parameter names are a different declaration, too.
+    let index = backend(&[
+        ("/orders/{id}", &[HttpMethodHint::Get], "by_id"),
+        ("/orders/{pk}/", &[HttpMethodHint::Get], "by_pk"),
+    ]);
+    let result = go("/orders/5/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+}
+
+/// When the client's slash matches none of the tied routes, today's tie
+/// stands; a slash-matching twin removes only its own twin from the tie.
+#[test]
+fn a_trailing_slash_never_breaks_a_tie_it_does_not_match() {
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Get], "first"),
+        ("/api/items", &[HttpMethodHint::Get], "second"),
+        ("/api/items/", &[HttpMethodHint::Get], "slash"),
+    ]);
+    let result = go("/api/items", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 3);
+    let result = go("/api/items/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Exact, "{result:?}");
+    assert_eq!(handler(&result), Some("slash"));
+
+    // Only slash-less routes: the slash-terminated call ties as before.
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Get], "first"),
+        ("/api/items", &[HttpMethodHint::Get], "second"),
+    ]);
+    let result = go("/api/items/", GET, &index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+}
+
+/// The slash only orders candidates that already exist; it never creates
+/// one, and it never licenses an unknown value against a literal.
+#[test]
+fn a_trailing_slash_never_turns_a_refusal_into_an_edge() {
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Get], "no_slash"),
+        ("/api/items/", &[HttpMethodHint::Get], "slash"),
+    ]);
+    assert_eq!(go("/api/other/", GET, &index).status, MatchStatus::NoMatch);
+    assert_eq!(go("/api/items/", POST, &index).status, MatchStatus::NoMatch);
+    let result = templated("/api/${kind}/", GET).against(&index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert!(result.accepted().is_none());
+}
+
+/// Twins declared in different files may belong to different services: the
+/// slash is no evidence about which one a client reaches.
+#[test]
+fn a_trailing_slash_does_not_choose_between_files() {
+    let index = RouteIndex::build(
+        [
+            ("billing/routes.py", "/api/items", "billing"),
+            ("shipping/routes.py", "/api/items/", "shipping"),
+        ]
+        .iter()
+        .map(|(file, path, handler)| {
+            normalize_route_declaration(
+                &RouteObservation {
+                    receiver: None,
+                    style: RouteDeclarationStyle::VerbDecorator,
+                    methods: vec![HttpMethodHint::Get],
+                    path: UrlObservation::Literal {
+                        value: (*path).into(),
+                    },
+                    handler: Some((*handler).to_owned()),
+                    span: span(),
+                },
+                file,
+                SourceLanguage::Python,
+            )
+        }),
+    );
+    for url in ["/api/items", "/api/items/"] {
+        let result = go(url, GET, &index);
+        assert_eq!(result.status, MatchStatus::Ambiguous, "{url}: {result:?}");
+    }
+}
+
+// ── Why a result is ambiguous (#220) ────────────────────────────────
+
+#[test]
+fn an_ambiguous_result_names_its_actual_reason() {
+    use cartograph_resolver::matching::AmbiguityReason;
+
+    // One candidate, reached only through an unknown value: not a tie.
+    let index = backend(&[("/api/orders", &[HttpMethodHint::Get], "list")]);
+    let result = templated("/api/${q}", None).against(&index);
+    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(
+        result.ambiguity(),
+        Some(AmbiguityReason::UnknownValueAgainstLiteral)
+    );
+
+    // A route of variable positions only.
+    let index = backend(&[("/{name}", &[HttpMethodHint::Get], "any")]);
+    assert_eq!(
+        go("/user_id", GET, &index).ambiguity(),
+        Some(AmbiguityReason::NoDiscriminatingStaticSegment)
+    );
+
+    // A real tie counts only the tied candidates, not weaker ones beside them.
+    let index = backend(&[
+        ("/orders/{id}", &[HttpMethodHint::Post], "by_id"),
+        ("/orders/{slug}", &[HttpMethodHint::Post], "by_slug"),
+        ("/orders/<path:rest>", &[HttpMethodHint::Post], "rest"),
+    ]);
+    let result = go("/orders/123", POST, &index);
+    assert_eq!(result.candidates.len(), 3, "{result:?}");
+    assert_eq!(result.ambiguity(), Some(AmbiguityReason::Tied(2)));
+
+    // A route set aside by its trailing-slash twin is not counted.
+    let index = backend(&[
+        ("/api/items", &[HttpMethodHint::Get], "first"),
+        ("/api/items", &[HttpMethodHint::Get], "second"),
+        ("/api/items/", &[HttpMethodHint::Get], "slash"),
+    ]);
+    let result = go("/api/items", GET, &index);
+    assert_eq!(result.ambiguity(), Some(AmbiguityReason::Tied(2)));
+
+    // The `int` converter refusing a literal while a rival remains.
+    let index = backend(&[
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<path:rest>", &[HttpMethodHint::Get], "serve"),
+    ]);
+    assert_eq!(
+        go("/files/report/", GET, &index).ambiguity(),
+        Some(AmbiguityReason::IntConverterRefusesLiteral)
+    );
+
+    // Only an ambiguous result has an ambiguity reason.
+    let index = backend(&[("/api/orders", &[HttpMethodHint::Get], "list")]);
+    assert_eq!(go("/api/orders", GET, &index).ambiguity(), None);
+}
