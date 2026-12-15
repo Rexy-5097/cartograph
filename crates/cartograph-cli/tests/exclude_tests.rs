@@ -450,12 +450,13 @@ fn trace_with_the_flag_takes_no_step_out_of_a_test_path() {
         ],
         &repo,
     );
-    assert_eq!(filtered["schema_version"], "1.4");
+    // 1.5: the stop below is the filter's, and says so (#206).
+    assert_eq!(filtered["schema_version"], "1.5");
     // The call into the route declared in a test path is a production edge;
     // the walk stops at that route, whose own access came from a test path.
     let step = &filtered["result"]["steps"][0];
     assert_eq!(step["to"]["file"], "api/tests/server.py");
-    assert_eq!(step["stop"], "chain-end");
+    assert_eq!(step["stop"], "excluded-tests");
     assert!(step.get("next").is_none());
     assert_eq!(filtered["result"]["reaches_table"], false);
     assert_eq!(filtered["summary"]["excluded_tests"]["edges"], 4);
@@ -641,7 +642,9 @@ fn strict_and_exclude_tests_compose() {
             document["errors"][0]["code"], "partial-analysis",
             "{args:?}"
         );
-        assert_eq!(document["schema_version"], "1.4", "{args:?}");
+        // The trace stops where the filter cut it, which 1.5 records (#206).
+        let version = if args[0] == "trace" { "1.5" } else { "1.4" };
+        assert_eq!(document["schema_version"], version, "{args:?}");
         let excluded = document["totals"]
             .get("excluded_tests")
             .or_else(|| document["summary"].get("excluded_tests"))

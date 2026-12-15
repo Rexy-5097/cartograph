@@ -40,7 +40,7 @@ use cartograph_core::{EdgeKind, NodeId, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::trace::{self, Stop, SymbolError, TraceStep};
 use cartograph_resolver::MatchStatus;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -52,6 +52,13 @@ use crate::pipeline::{self, Analysis};
 /// Re-exported so `--max-depth`'s default and the traversal that honours it
 /// cannot drift apart.
 pub const DEFAULT_MAX_DEPTH: usize = trace::DEFAULT_MAX_DEPTH;
+
+/// How many paths a trace reports before it stops, re-exported for the same
+/// reason as [`DEFAULT_MAX_DEPTH`].
+pub const DEFAULT_MAX_PATHS: usize = trace::DEFAULT_MAX_PATHS;
+
+/// The largest `--max-depth` accepted (#197).
+pub const MAX_DEPTH_LIMIT: usize = trace::MAX_DEPTH_LIMIT;
 
 /// The sentence shown for a stop reason.
 ///
@@ -66,21 +73,66 @@ fn describe_stop(stop: Stop) -> &'static str {
     }
 }
 
-/// The sentence for a stop at `node`.
+/// Why the walk stopped at a node, as the document reports it.
 ///
-/// Under `--exclude-tests` a node in a test path has had every relationship it
-/// is the source of left out, so "no outgoing edge" would state as a fact
-/// about the code what is a choice of the reader's.
-fn describe_stop_at(stop: Stop, node: &JsonNode, excluded: bool) -> &'static str {
-    let in_test_path = node
-        .file
-        .as_deref()
-        .is_some_and(cartograph_pipeline::exclude_tests::is_test);
-    if stop == Stop::ChainEnd && excluded && in_test_path {
-        "chain ends here — this node is in a test path, and --exclude-tests left out \
-         every relationship it is the source of"
-    } else {
-        describe_stop(stop)
+/// The graph's [`Stop`] plus one reason only this client knows. Under
+/// `--exclude-tests` a node in a test path has had every relationship it is
+/// the source of left out, so the graph sees no outgoing edge and says
+/// `chain-end` — "the chain genuinely ends here", which states as a fact
+/// about the code what is a choice of the reader's (#206). The text said so
+/// already; the JSON now says it too, as `excluded-tests`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepStop {
+    /// A reason the graph gave.
+    Graph(Stop),
+    /// `--exclude-tests` left out every relationship this node is the source
+    /// of. The chain may continue in the code. Added in schema 1.5.
+    ExcludedTests,
+}
+
+/// Whether `--exclude-tests` left out any relationship at all, which is what
+/// [`StepStop::at`] needs: when it ran and removed nothing, no node lost an
+/// outgoing edge to it, so every `chain-end` is genuine and must stay one.
+fn cut_by_exclusion(analysis: &Analysis) -> bool {
+    analysis
+        .test_exclusion
+        .as_ref()
+        .is_some_and(|exclusion| exclusion.edges > 0)
+}
+
+impl StepStop {
+    /// The reason at `node`, given whether the filter removed anything.
+    fn at(stop: Stop, node: &JsonNode, excluded: bool) -> Self {
+        let in_test_path = node
+            .file
+            .as_deref()
+            .is_some_and(cartograph_pipeline::exclude_tests::is_test);
+        if stop == Stop::ChainEnd && excluded && in_test_path {
+            Self::ExcludedTests
+        } else {
+            Self::Graph(stop)
+        }
+    }
+
+    /// The sentence shown for it.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Graph(stop) => describe_stop(stop),
+            Self::ExcludedTests => {
+                "chain ends here — this node is in a test path, and --exclude-tests left out \
+                 every relationship it is the source of"
+            }
+        }
+    }
+}
+
+/// The graph's slugs for its own reasons, so the two cannot drift apart.
+impl Serialize for StepStop {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Graph(stop) => stop.serialize(serializer),
+            Self::ExcludedTests => serializer.serialize_str("excluded-tests"),
+        }
     }
 }
 
@@ -96,7 +148,7 @@ struct Step {
     next: Vec<Step>,
     /// Why the walk stopped, when it stopped here.
     #[serde(skip_serializing_if = "Option::is_none")]
-    stop: Option<Stop>,
+    stop: Option<StepStop>,
     /// Refusals recorded in the same file as this node, when the chain broke.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     refusals: Vec<Refusal>,
@@ -135,12 +187,20 @@ struct TraceResult {
     reaches_table: bool,
     /// Why the walk stopped, when it stopped immediately.
     #[serde(skip_serializing_if = "Option::is_none")]
-    stop: Option<Stop>,
+    stop: Option<StepStop>,
     /// Refusals in the same file, when the walk stopped immediately.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     refusals: Vec<Refusal>,
     /// The depth limit that was in force.
     max_depth: usize,
+    /// Whether `--max-paths` cut the walk, so more paths exist than `steps`
+    /// holds. Present, as `true`, only when it did: a document whose walk
+    /// was complete is unchanged. Added in schema 1.5 (#197).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    /// The path limit, present only when it cut the walk. Added in 1.5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_paths: Option<usize>,
 }
 
 /// Traces `symbol` through the graph built from `path`.
@@ -153,6 +213,7 @@ pub fn run(
     path: &std::path::Path,
     symbol: &str,
     max_depth: usize,
+    max_paths: usize,
     as_json: bool,
     strict: bool,
     tests: crate::Tests,
@@ -162,8 +223,10 @@ pub fn run(
     let analysis = tests.analyse(path, pipeline::Options { quiet: as_json })?;
     let start = resolve_symbol(&analysis, symbol)?;
 
-    let walk = trace::trace(&analysis.graph, start, max_depth);
+    let walk = trace::trace_with(&analysis.graph, start, max_depth, max_paths);
     let steps = render_steps_of(&analysis, &walk.steps);
+    let from = node_json(&analysis.graph, start);
+    let excluded = cut_by_exclusion(&analysis);
 
     let refusals = if steps.is_empty() {
         refusals_near(&analysis, start)
@@ -173,12 +236,14 @@ pub fn run(
 
     let result = TraceResult {
         symbol: symbol.to_owned(),
-        from: node_json(&analysis.graph, start),
         reaches_table: reaches_table(&steps),
         steps,
-        stop: walk.stop,
+        stop: walk.stop.map(|stop| StepStop::at(stop, &from, excluded)),
+        from,
         refusals,
-        max_depth,
+        max_depth: walk.max_depth,
+        truncated: walk.truncated,
+        max_paths: walk.truncated.then_some(walk.max_paths),
     };
 
     let complaint = crate::partial_error(strict, analysis.totals.files_failed);
@@ -336,6 +401,7 @@ fn describe_node(node: &cartograph_core::Node) -> String {
 /// not be invented: an edge without real confidence, provenance and evidence
 /// is exactly what RULES 004-006 exist to prevent.
 fn render_steps_of(analysis: &Analysis, steps: &[TraceStep]) -> Vec<Step> {
+    let excluded = cut_by_exclusion(analysis);
     steps
         .iter()
         .filter_map(|step| {
@@ -349,12 +415,15 @@ fn render_steps_of(analysis: &Analysis, steps: &[TraceStep]) -> Vec<Step> {
                 Vec::new()
             };
 
-            analysis.graph.edge(step.edge).map(|edge| Step {
-                edge: json::json_edge(edge),
-                to: node_json(&analysis.graph, step.to),
-                next,
-                stop: step.stop,
-                refusals,
+            analysis.graph.edge(step.edge).map(|edge| {
+                let to = node_json(&analysis.graph, step.to);
+                Step {
+                    edge: json::json_edge(edge),
+                    stop: step.stop.map(|stop| StepStop::at(stop, &to, excluded)),
+                    to,
+                    next,
+                    refusals,
+                }
             })
         })
         .collect()
@@ -387,8 +456,8 @@ fn reaches_table(steps: &[Step]) -> bool {
 }
 
 /// Whether the walk, or any branch of it, stopped at the depth limit.
-fn stopped_at_depth(stop: Option<Stop>, steps: &[Step]) -> bool {
-    matches!(stop, Some(Stop::MaxDepth))
+fn stopped_at_depth(stop: Option<StepStop>, steps: &[Step]) -> bool {
+    matches!(stop, Some(StepStop::Graph(Stop::MaxDepth)))
         || steps
             .iter()
             .any(|step| stopped_at_depth(step.stop, &step.next))
@@ -457,8 +526,14 @@ fn render_json(
     result: &TraceResult,
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
+    // Only a document carrying what 1.5 added declares it, as 1.4 did.
+    let schema_version = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
+        json::SCHEMA_VERSION_TRACE_CUT
+    } else {
+        json::schema_version(analysis.test_exclusion.as_ref())
+    };
     let envelope = Envelope {
-        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
+        schema_version,
         command: "trace",
         repository: &analysis.repository,
         languages: &analysis.languages,
@@ -486,15 +561,19 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 
     let excluded = analysis.test_exclusion.is_some();
     let _ = writeln!(out, "{}", render_node(&result.from));
-    render_steps(&mut out, &result.steps, "", excluded);
+    render_steps(&mut out, &result.steps, "");
 
     if let Some(stop) = result.stop {
+        let _ = writeln!(out, "  ⊘ {}", stop.describe());
+        render_refusals(&mut out, &result.refusals, "  ");
+    }
+    if let Some(max_paths) = result.max_paths {
+        let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "  ⊘ {}",
-            describe_stop_at(stop, &result.from, excluded)
+            "⊘ stopped after {max_paths} paths at --max-paths — more paths exist than are \
+             shown; raise --max-paths to see them"
         );
-        render_refusals(&mut out, &result.refusals, "  ");
     }
 
     let _ = writeln!(out);
@@ -503,6 +582,25 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             out,
             "This path crosses the HTTP boundary and reaches a database table."
         );
+    } else if result.truncated {
+        // Paths past --max-paths were never looked at, so neither "reaches a
+        // table without crossing" nor "does not reach a table" is known. This
+        // is checked before the depth limit: a walk cut by both was not
+        // searched "within --max-depth" at all, only as far as the paths
+        // shown, so the depth sentence alone would overstate it.
+        let _ = writeln!(
+            out,
+            "No path shown crosses the HTTP boundary and reaches a database table, but the"
+        );
+        if stopped_at_depth(result.stop, &result.steps) {
+            let _ = writeln!(
+                out,
+                "walk stopped at --max-paths, and some paths at --max-depth: a path not shown,"
+            );
+            let _ = writeln!(out, "or one continuing past the depth limit, may.");
+        } else {
+            let _ = writeln!(out, "walk stopped at --max-paths: a path not shown may.");
+        }
     } else if stopped_at_depth(result.stop, &result.steps) {
         // The walk was cut short, so "a missing hop was refused" would be
         // untrue: the table may be one hop past the limit (review R-14).
@@ -566,7 +664,7 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 /// `pad` is the column the *node* on this level starts at; the edge that leads
 /// to it is drawn two columns further in, so the arrow always sits under the
 /// node it leaves.
-fn render_steps(out: &mut String, steps: &[Step], pad: &str, excluded: bool) {
+fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
     let branching = steps.len() > 1;
 
     for (index, step) in steps.iter().enumerate() {
@@ -597,18 +695,24 @@ fn render_steps(out: &mut String, steps: &[Step], pad: &str, excluded: bool) {
 
         if let Some(stop) = step.stop {
             // A chain that ends at a table has arrived, not stalled.
-            if !(stop == Stop::ChainEnd && matches!(step.to.kind, NodeKind::Table)) {
-                let _ = writeln!(
-                    out,
-                    "{inner}  ⊘ {}",
-                    describe_stop_at(stop, &step.to, excluded)
-                );
+            if !(stop == StepStop::Graph(Stop::ChainEnd) && matches!(step.to.kind, NodeKind::Table))
+            {
+                let _ = writeln!(out, "{inner}  ⊘ {}", stop.describe());
             }
             render_refusals(out, &step.refusals, &format!("{inner}  "));
         }
 
-        render_steps(out, &step.next, &inner, excluded);
+        render_steps(out, &step.next, &inner);
     }
+}
+
+/// Whether the walk, or any branch of it, stopped because `--exclude-tests`
+/// left out where it would have gone.
+fn stopped_by_exclusion(stop: Option<StepStop>, steps: &[Step]) -> bool {
+    stop == Some(StepStop::ExcludedTests)
+        || steps
+            .iter()
+            .any(|step| stopped_by_exclusion(step.stop, &step.next))
 }
 
 fn render_refusals(out: &mut String, refusals: &[Refusal], pad: &str) {

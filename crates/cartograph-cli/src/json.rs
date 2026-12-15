@@ -41,7 +41,11 @@
 //! result's `excluded_tests` for both trees. Only a document produced with
 //! the flag carries them, and only such a document declares 1.4: every
 //! document produced without it is byte-for-byte what it was, 1.3 included,
-//! because `match`'s is the frozen input to the M07 benchmark.
+//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — a
+//! `trace` result says when it was cut short by something other than the
+//! graph: `truncated` and `max_paths` when `--max-paths` stopped the walk
+//! (#197), and the `stop` value `excluded-tests` where `--exclude-tests` did
+//! (#206). Only a trace document carrying one of them declares 1.5.
 //!
 //! # Compatibility
 //!
@@ -69,6 +73,16 @@ pub const SCHEMA_VERSION: &str = "1.3";
 /// One minor above [`SCHEMA_VERSION`], because such a document carries fields
 /// 1.3 does not define, and a document without them is still exactly 1.3.
 pub const SCHEMA_VERSION_EXCLUDING_TESTS: &str = "1.4";
+
+/// The version a `trace` document declares when its walk was cut short by
+/// something other than the graph: `--max-paths` (#197) or `--exclude-tests`
+/// (#206).
+///
+/// One minor above [`SCHEMA_VERSION_EXCLUDING_TESTS`]: a 1.4 consumer reading
+/// `stop` knows only `chain-end`, `max-depth` and `cycle`, and must not be
+/// told `chain-end` where the walk stopped looking. A trace that neither cut
+/// reached is unchanged and still declares 1.3 or 1.4.
+pub const SCHEMA_VERSION_TRACE_CUT: &str = "1.5";
 
 /// The version a document declares, given whether its analysis left test code
 /// out.

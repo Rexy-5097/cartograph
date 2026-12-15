@@ -110,9 +110,28 @@ enum Command {
         /// Repository to analyse.
         #[arg(long, default_value = ".", value_name = "PATH")]
         path: PathBuf,
-        /// How many hops to follow before stopping.
-        #[arg(long, default_value_t = trace_cmd::DEFAULT_MAX_DEPTH, value_name = "N")]
+        /// How many hops to follow before stopping. At most 500.
+        #[arg(
+            long,
+            default_value_t = trace_cmd::DEFAULT_MAX_DEPTH,
+            value_name = "N",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(0..=trace_cmd::MAX_DEPTH_LIMIT as u64),
+        )]
         max_depth: usize,
+        /// How many paths to report before stopping.
+        ///
+        /// A path is one route from the symbol to where the walk stopped. A
+        /// node reached by two routes is shown on both, so a densely
+        /// connected call graph has far more paths than nodes. When the limit
+        /// cuts the walk, the output says so.
+        #[arg(
+            long,
+            default_value_t = trace_cmd::DEFAULT_MAX_PATHS,
+            value_name = "N",
+            value_parser = at_least_one_path,
+        )]
+        max_paths: usize,
         /// Leave out every relationship whose source is in a test path.
         ///
         /// Test paths are recognised by name alone (the rule `path-test/1`),
@@ -309,11 +328,13 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             symbol,
             path,
             max_depth,
+            max_paths,
             exclude_tests,
         }) => trace_cmd::run(
             path,
             symbol,
             *max_depth,
+            *max_paths,
             cli.json,
             cli.strict,
             Tests::from_flag(*exclude_tests),
@@ -429,6 +450,19 @@ fn init_tracing(verbosity: u8) {
         .init();
 }
 
+/// Parses `--max-paths`: a whole number, at least `1`.
+///
+/// A ranged parser would say `0 is not in 1..18446744073709551615`, which is
+/// true and unhelpful; this says what the flag needs. Still a usage error,
+/// exit `2`, before anything is analysed.
+fn at_least_one_path(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(0) => Err("a trace reports at least 1 path".to_owned()),
+        Ok(paths) => Ok(paths),
+        Err(_) => Err("expected a whole number of paths, at least 1".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -515,6 +549,7 @@ mod tests {
                 path,
                 max_depth,
                 exclude_tests,
+                ..
             }) => {
                 assert_eq!(symbol, "CheckoutButton");
                 assert_eq!(path, PathBuf::from("."));
