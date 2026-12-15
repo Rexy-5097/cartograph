@@ -79,7 +79,7 @@ pub const MAX_DEPTH_LIMIT: usize = 500;
 /// of paths grows as out-degree to the power of depth — 60 functions calling
 /// 8 siblings each gave over a million lines at depth 6 and no answer at the
 /// default depth (#197). A thousand is far above what a real repository
-/// needs — no symbol in the `InvenTree` evaluation has more than 18 paths
+/// needs — no symbol in the `InvenTree` evaluation has more than 17 paths
 /// within the default depth — and a walk cut by it says so through
 /// [`Trace::truncated`].
 pub const DEFAULT_MAX_PATHS: usize = 1000;

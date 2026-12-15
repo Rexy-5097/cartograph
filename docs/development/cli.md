@@ -500,8 +500,14 @@ heuristic, not from `path-test/1`: it also matches `tests.py` and not
 heuristic names is kept and still counted in test_path_http_edges. Because
 `tests.py` is not a test path under `path-test/1`, Django's `tests.py` files
 stay in: on InvenTree `d96174c`, `blast` of `part/models.py:Part` falls from
-333 dependents to 93 with the flag, and 61 of those 93 are in `tests.py`.
+323 dependents to 93 with the flag, and 62 of those 93 are in `tests.py`.
 A broader rule would be a new rule, `path-test/2`, not a change to this one.
+
+These figures re-derive from a clean checkout of InvenTree at `d96174c`. From
+its root, run `cartograph blast part/models.py:Part --json`, with and without
+`--exclude-tests`, and count the entries of `result.reached` and those whose
+`node.file` ends in `tests.py`. A change to what the analysis finds can move
+them; update them with it.
 
 ### What strict mode actually keys on
 
