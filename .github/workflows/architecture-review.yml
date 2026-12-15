@@ -158,8 +158,10 @@ jobs:
       # The "before" side of the review: what the pull request branched from,
       # so the review shows the pull request's own change and not what `main`
       # gained since (#191). The script comes from the trusted checkout above;
-      # it asks the compare API, checks the answer holds together, and fails
-      # the run rather than review against a commit it is unsure of.
+      # it asks the compare API (retrying once on a 5xx or 429), checks the
+      # answer holds together, and fails the run rather than review against a
+      # commit it is unsure of. A base commit older than #191's fix has no
+      # such script, so this step fails until `main` is merged or rebased in.
       - name: Find the merge base
         id: mergebase
         if: steps.pr.outputs.found == 'true'

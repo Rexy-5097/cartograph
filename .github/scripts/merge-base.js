@@ -15,7 +15,12 @@
 // trusts for the pull request itself; nothing from the pull request runs here.
 // The answer is checked for consistency before it is used, and any doubt fails
 // the run: a review against the wrong "before" tree is a confident, wrong
-// review, which is worse than none.
+// review, which is worse than none. That check catches a response that
+// contradicts itself, not one that is consistent and wrong: if the API named
+// the base as the merge base of a diverged pair and reported `ahead`, the
+// review would quietly compare against the base tip, as it did before #191.
+// The compare API is the authority here; the check only guards against
+// misreading it.
 //
 // Dependency-free on purpose, like `review-comment.js`. Node 20 supplies
 // `fetch`.
@@ -80,21 +85,37 @@ function mergeBaseFrom(response, { base, head }) {
   return { sha, status };
 }
 
-/// Asks GitHub for the merge base of `base` and `head`.
-///
-/// The token goes into a header and nowhere else; a failure reports the HTTP
-/// status and GitHub's message, never the request (RULE 015).
-async function findMergeBase({ api, repository, base, head, token }) {
-  const url = compareUrl({ api, repository, base, head });
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${token}`,
-      "user-agent": "cartograph-architecture-review",
-      "x-github-api-version": "2022-11-28",
-    },
-  });
+/// How long to wait before the one retry of a transient failure.
+const RETRY_DELAY_MS = 5000;
+
+/// Whether a failed request is worth one more try: GitHub's own errors (5xx)
+/// and rate limiting (429). Anything else, such as 404 for commits with no
+/// common ancestor, would fail the same way again.
+function isTransient(status) {
+  return status >= 500 || status === 429;
+}
+
+/// One GET of the comparison. Returns the parsed body, or throws an error
+/// whose `transient` flag says whether a retry could help.
+async function requestComparison(url, token) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "user-agent": "cartograph-architecture-review",
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+  } catch {
+    // A network failure. Its message names neither the URL's query nor the
+    // token, but only the fact is reported, to be sure.
+    const error = new Error("GitHub API GET compare failed: the request did not complete");
+    error.transient = true;
+    throw error;
+  }
 
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
@@ -104,13 +125,38 @@ async function findMergeBase({ api, repository, base, head, token }) {
     } catch {
       message = "";
     }
-    throw new Error(
+    const error = new Error(
       `GitHub API GET compare failed: ${response.status}` +
         (message ? ` — ${message}` : ""),
     );
+    error.transient = isTransient(response.status);
+    throw error;
   }
 
-  return mergeBaseFrom(await response.json(), { base, head });
+  return response.json();
+}
+
+/// Asks GitHub for the merge base of `base` and `head`.
+///
+/// A transient failure is retried once after `retryDelayMs`, so one 502 does
+/// not cost a pull request its review until the next push; a second failure,
+/// or any other, fails the run. The token goes into a header and nowhere
+/// else; a failure reports the HTTP status and GitHub's message, never the
+/// request (RULE 015).
+async function findMergeBase({ api, repository, base, head, token, retryDelayMs = RETRY_DELAY_MS }) {
+  const url = compareUrl({ api, repository, base, head });
+  let body;
+  try {
+    body = await requestComparison(url, token);
+  } catch (error) {
+    if (!error.transient) {
+      throw error;
+    }
+    console.error(`${error.message}; retrying once`);
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    body = await requestComparison(url, token);
+  }
+  return mergeBaseFrom(body, { base, head });
 }
 
 async function main() {
@@ -143,6 +189,7 @@ module.exports = {
   COMMIT,
   compareUrl,
   mergeBaseFrom,
+  isTransient,
   findMergeBase,
 };
 

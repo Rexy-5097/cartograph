@@ -15,7 +15,7 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-const { compareUrl, mergeBaseFrom, findMergeBase } = require("./merge-base.js");
+const { compareUrl, mergeBaseFrom, isTransient, findMergeBase } = require("./merge-base.js");
 
 let failures = 0;
 async function test(name, fn) {
@@ -36,6 +36,9 @@ function stubFetch(responses) {
     const next = responses.shift();
     if (!next) {
       throw new Error(`unexpected request: ${options.method} ${url}`);
+    }
+    if (next.networkError) {
+      throw new TypeError("fetch failed");
     }
     return {
       ok: next.status < 400,
@@ -180,6 +183,49 @@ async function run() {
         /404/.test(error.message) &&
         /No common ancestor/.test(error.message) &&
         !error.message.includes("ghs_secret"),
+    );
+  });
+
+  await test("a transient failure is retried once, then the answer is used", async () => {
+    for (const first of [{ status: 502, body: { message: "Server Error" } }, { status: 429, body: {} }, { networkError: true }]) {
+      const calls = stubFetch([first, { status: 200, body: compared("diverged", MERGE) }]);
+      const result = await findMergeBase({ api: API, repository: "o/r", base: TIP, head: HEAD, token: "ghs_secret", retryDelayMs: 0 });
+      assert.strictEqual(result.sha, MERGE, `after ${JSON.stringify(first)}`);
+      assert.strictEqual(calls.length, 2);
+      assert.strictEqual(calls[0].url, calls[1].url, "the retry asks the same question");
+    }
+  });
+
+  await test("a second transient failure fails the run, with no third try", async () => {
+    const calls = stubFetch([
+      { status: 503, body: { message: "Unavailable" } },
+      { status: 502, body: { message: "Bad Gateway" } },
+    ]);
+    await assert.rejects(
+      findMergeBase({ api: API, repository: "o/r", base: TIP, head: HEAD, token: "ghs_secret", retryDelayMs: 0 }),
+      (error) => /502/.test(error.message) && !error.message.includes("ghs_secret"),
+    );
+    assert.strictEqual(calls.length, 2);
+  });
+
+  await test("a failure that would recur is not retried", async () => {
+    for (const status of [401, 403, 404, 422]) {
+      const calls = stubFetch([{ status, body: { message: "no" } }]);
+      await assert.rejects(
+        findMergeBase({ api: API, repository: "o/r", base: TIP, head: HEAD, token: "t", retryDelayMs: 0 }),
+        new RegExp(String(status)),
+      );
+      assert.strictEqual(calls.length, 1, `retried a ${status}`);
+    }
+    assert.ok(isTransient(500) && isTransient(502) && isTransient(429));
+    assert.ok(!isTransient(404) && !isTransient(403));
+  });
+
+  await test("a retried answer is still checked against its status", async () => {
+    stubFetch([{ status: 502, body: {} }, { status: 200, body: compared("ahead", MERGE) }]);
+    await assert.rejects(
+      findMergeBase({ api: API, repository: "o/r", base: TIP, head: HEAD, token: "t", retryDelayMs: 0 }),
+      /does not fit/,
     );
   });
 

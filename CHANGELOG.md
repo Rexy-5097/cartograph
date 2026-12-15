@@ -14,9 +14,13 @@ branch, so on any pull request behind `main` everything `main` gained since
 the branch point was reported as removed by the pull request, and anything
 `main` removed as added (#191). The "before" tree is now the merge base of the
 base commit and the head, from GitHub's compare API, as in GitHub's own "Files
-changed" view. A new script, `.github/scripts/merge-base.js`, asks for it and
-fails the run if the answer does not fit the comparison's status; it runs from
-the trusted base checkout, and the binary is still built from the base commit.
+changed" view. A new script, `.github/scripts/merge-base.js`, asks for it,
+retries once on a server error or rate limit, and fails the run if the answer
+does not fit the comparison's status; it runs from the trusted base checkout,
+and the binary is still built from the base commit. Because the script is read
+from the base commit, a pull request whose base commit predates this change has
+no script to run, and its review fails at "Find the merge base" until `main` is
+merged or rebased into it.
 
 ### Fixed — the architecture review runs again
 
