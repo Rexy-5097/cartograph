@@ -67,7 +67,10 @@ not mean the helper:
 - **It is decorated.** The name is bound to what the decorator returns, which
   is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
 - **A star import** is in the calling or the declaring file: it may rebind
-  any name.
+  any name. A star re-export between them, in the package the helper is
+  imported from (`services/__init__.py: from .orders import *`), is followed
+  under the rules of [import resolution](imports.md) (#190), and refuses the
+  call when it cannot be.
 
 And these are never resolved:
 

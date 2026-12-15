@@ -70,6 +70,14 @@ number of files (`class Order(TimeStamped)` with
 `from core.models import TimeStamped`). It takes that model's ORM. Resolution
 is by import, never by name: a base that merely shares a model's name, an
 ambiguous import and an import that leaves the project make nothing a model.
+A star import is followed under the rules of
+[import resolution](imports.md): in the package the base is imported from
+(`core/models/__init__.py: from .base import *`, #190) and in the model's own
+file (`from core.models.base import *`, #203). One that cannot be followed
+makes nothing a model, and the class is not reported as a candidate either:
+whether a class is a model and whether its base is outside the analysed tree
+are decided by the same resolution, so a subclass of a project model is never
+said to inherit Django's own `models.Model` from outside the tree.
 
 `abstract`, `proxy`, `db_table` and `app_label` count only when assigned inside
 the model's own `Meta`. A field with one of those names is a column.

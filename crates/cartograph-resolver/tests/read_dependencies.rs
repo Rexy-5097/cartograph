@@ -2246,3 +2246,39 @@ fn module_index_cost_on_a_real_repository() {
         "the per-file contribution model must reproduce the oracle on a real repository"
     );
 }
+
+/// A star re-export in a package `__init__.py` (#190): every star module the
+/// search opens can change the answer — the one that declares the name, and
+/// the one that does not but could start to — and an untouched file cannot.
+#[test]
+fn a_star_re_export_records_every_star_module_it_searched() {
+    let files = &[
+        (
+            "shop/views.py",
+            "from shop.models import Order\ndef v():\n    return Order()\n",
+        ),
+        (
+            "shop/models/__init__.py",
+            "from .base import *\nfrom .order import *\n",
+        ),
+        ("shop/models/base.py", "class TimeStamped:\n    pass\n"),
+        ("shop/models/order.py", "class Order:\n    pass\n"),
+        ("shop/unrelated.py", "class Order:\n    pass\n"),
+    ];
+    let (resolution, deps) = resolve_tracked(files, "shop/views.py", "Order");
+    assert_eq!(
+        resolution.declared_in(),
+        Some("shop/models/order.py"),
+        "{resolution:?}"
+    );
+    for read in [
+        "shop/views.py",
+        "shop/models/__init__.py",
+        "shop/models/base.py",
+        "shop/models/order.py",
+    ] {
+        assert!(deps.reads(read), "{read}: {:?}", read_set(&deps));
+    }
+    assert!(!deps.reads("shop/unrelated.py"), "{:?}", read_set(&deps));
+    assert!(deps.consults_path_set());
+}

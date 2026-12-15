@@ -418,3 +418,225 @@ fn a_module_imported_under_a_models_name_conflicts_with_it() {
         "got {resolution:?}"
     );
 }
+
+// ── Star re-exports (#190, #203) ────────────────────────────────────
+
+/// `from shop.models import <name>` in `shop/views.py`, with `shop/models/`
+/// a package whose `__init__.py` is `init`.
+fn through_package(init: &str, extra: &[(&str, &str)], name: &str) -> Resolution {
+    let views = format!("from shop.models import {name}\n");
+    let mut files: Vec<(&str, &str)> = vec![
+        ("shop/models/__init__.py", init),
+        ("shop/views.py", views.as_str()),
+    ];
+    files.extend_from_slice(extra);
+    resolve(&files, "shop/views.py", name)
+}
+
+const ORDER_MODULE: (&str, &str) = (
+    "shop/models/order.py",
+    "from django.db import models\n\nclass Order(models.Model):\n    pass\n",
+);
+
+#[test]
+fn a_star_re_export_in_a_package_init_is_followed() {
+    // #190: the common Django layout `models/__init__.py: from .order import *`.
+    let r = through_package("from .order import *\n", &[ORDER_MODULE], "Order");
+    let Resolution::Declared {
+        file,
+        name,
+        line,
+        route,
+    } = &r
+    else {
+        panic!("expected a declaration, got {r:?}");
+    };
+    assert_eq!(file, "shop/models/order.py");
+    assert_eq!(name, "Order");
+    assert_eq!(*line, 3);
+    assert!(
+        route.contains("`from shop.models import Order`")
+            && route.contains("`from .order import *`"),
+        "the route names every hop: {route}"
+    );
+}
+
+#[test]
+fn a_star_chain_through_two_packages_is_followed() {
+    let r = through_package(
+        "from .sales import *\n",
+        &[
+            ("shop/models/sales/__init__.py", "from .order import *\n"),
+            ("shop/models/sales/order.py", "class Order:\n    pass\n"),
+        ],
+        "Order",
+    );
+    assert_eq!(r.declared_in(), Some("shop/models/sales/order.py"), "{r:?}");
+}
+
+#[test]
+fn a_star_re_export_respects_a_literal_dunder_all() {
+    let listed = through_package(
+        "from .order import *\n",
+        &[(
+            "shop/models/order.py",
+            "__all__ = [\"Order\"]\n\nclass Order:\n    pass\n",
+        )],
+        "Order",
+    );
+    assert_eq!(
+        listed.declared_in(),
+        Some("shop/models/order.py"),
+        "{listed:?}"
+    );
+    // A module whose `__all__` does not list a name it declares: `__all__` is
+    // not read in full, so the name is refused rather than claimed.
+    let omitted = through_package(
+        "from .order import *\n",
+        &[(
+            "shop/models/order.py",
+            "__all__ = [\"Other\"]\n\nclass Other:\n    pass\n\nclass Order:\n    pass\n",
+        )],
+        "Order",
+    );
+    assert!(
+        matches!(omitted, Resolution::Unresolved { .. }),
+        "{omitted:?}"
+    );
+}
+
+#[test]
+fn a_star_re_export_with_a_computed_dunder_all_is_refused() {
+    for order in [
+        "from shop.models.base import __all__ as BASE\n__all__ = BASE + [\"Order\"]\n\nclass Order:\n    pass\n",
+        "__all__ = names()\n\nclass Order:\n    pass\n",
+        "import os\nif os.environ.get(\"X\"):\n    __all__ = [\"Order\"]\n\nclass Order:\n    pass\n",
+    ] {
+        let r = through_package(
+            "from .order import *\n",
+            &[("shop/models/order.py", order)],
+            "Order",
+        );
+        assert!(matches!(r, Resolution::Unresolved { .. }), "{order}: {r:?}");
+    }
+}
+
+#[test]
+fn a_private_name_is_not_bound_by_a_star_import() {
+    let r = through_package(
+        "from .order import *\n",
+        &[("shop/models/order.py", "class _Order:\n    pass\n")],
+        "_Order",
+    );
+    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+}
+
+#[test]
+fn a_name_two_star_modules_declare_is_ambiguous() {
+    let r = through_package(
+        "from .order import *\nfrom .legacy import *\n",
+        &[
+            ORDER_MODULE,
+            ("shop/models/legacy.py", "class Order:\n    pass\n"),
+        ],
+        "Order",
+    );
+    assert!(matches!(r, Resolution::Ambiguous { .. }), "{r:?}");
+}
+
+#[test]
+fn a_star_import_that_leaves_the_project_is_refused() {
+    // `extlib` may bind `Order` too, and which one wins is not known.
+    let r = through_package(
+        "from .order import *\nfrom extlib.models import *\n",
+        &[ORDER_MODULE],
+        "Order",
+    );
+    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+}
+
+#[test]
+fn a_star_module_that_may_rebind_its_own_declaration_is_refused() {
+    // `class Order` then `from .legacy import *`: the star import runs last.
+    let r = through_package(
+        "from .order import *\n",
+        &[
+            (
+                "shop/models/order.py",
+                "class Order:\n    pass\n\nfrom .legacy import *\n",
+            ),
+            ("shop/models/legacy.py", "class Order:\n    pass\n"),
+        ],
+        "Order",
+    );
+    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+}
+
+#[test]
+fn a_star_module_that_imports_the_name_is_followed_to_its_declaration() {
+    let r = through_package(
+        "from .order import *\n",
+        &[
+            ("shop/models/order.py", "from shop.core import Order\n"),
+            ("shop/core.py", "class Order:\n    pass\n"),
+        ],
+        "Order",
+    );
+    assert_eq!(r.declared_in(), Some("shop/core.py"), "{r:?}");
+}
+
+#[test]
+fn a_name_no_star_module_binds_is_still_not_re_exported() {
+    let r = through_package("from .order import *\n", &[ORDER_MODULE], "Invoice");
+    let Resolution::Unresolved { reason, .. } = &r else {
+        panic!("expected a refusal, got {r:?}");
+    };
+    assert!(reason.contains("does not declare or re-export"), "{reason}");
+}
+
+#[test]
+fn a_star_import_in_the_using_file_still_leaves_the_name_unbound() {
+    // The ORM resolver treats this as permissive, and the call resolver
+    // refuses the whole file; following it here would change both.
+    let r = resolve(
+        &[
+            ORDER_MODULE,
+            ("shop/views.py", "from shop.models.order import *\n"),
+        ],
+        "shop/views.py",
+        "Order",
+    );
+    assert_eq!(r, Resolution::NotBound);
+}
+
+#[test]
+fn a_star_import_in_the_using_file_is_followed_on_request() {
+    let analyses = analyze(&[
+        ORDER_MODULE,
+        ("shop/views.py", "from shop.models.order import *\n"),
+    ]);
+    let index = ModuleIndex::build(&analyses);
+    let views = index.file("shop/views.py").expect("analysed");
+    let r = index.resolve_python_star(views, "Order");
+    assert_eq!(r.declared_in(), Some("shop/models/order.py"), "{r:?}");
+    assert_eq!(
+        index.resolve_python_star(views, "Invoice"),
+        Resolution::NotBound
+    );
+}
+
+#[test]
+fn a_star_import_cycle_terminates() {
+    let r = through_package(
+        "from .a import *\n",
+        &[
+            ("shop/models/a.py", "from .b import *\n"),
+            (
+                "shop/models/b.py",
+                "from .a import *\nfrom shop.models import *\n",
+            ),
+        ],
+        "Order",
+    );
+    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+}
