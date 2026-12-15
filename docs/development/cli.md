@@ -269,6 +269,22 @@ Every command reads the same files, found the same way
   `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
   assembly, which holds a copy of each Lambda function), whatever it holds.
 
+A directory below the path given that cannot be listed, such as a database
+volume a container created as another user, is skipped and named in a
+warning on stderr; nothing in it is analysed, and the run goes on and exits
+as it would have (issue #198). The warning shows at the default log level, in
+text and `--json` runs alike; the operating system's reason shows only with
+`-vv`. Because a route, model or caller in it is missing, a `no-match` or a
+missing relationship near it is not a finding, so the result says so too:
+the summary, `match`, `trace` and `blast` list the directory in
+`diagnostics`, with severity `warning` and kind `UnlistableDirectory`, and
+count it in `summary.diagnostics`; `diff` names it in its text and Markdown
+notes for either tree, since everything below it looks removed or added; and
+`--strict` exits `7` on it, as on a file that could not be read. `diff
+--json` reports the after tree's diagnostics only, as it always has, and
+`parse` and `normalize` only the warning and `--strict`. Only the path given
+fails when it cannot be listed: that is `invalid-path`, exit `3`.
+
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
 compiled JavaScript of the same name beside it, sits directly inside it, and
@@ -374,7 +390,7 @@ Not reported:
 | Flag | Meaning |
 |---|---|
 | `--json` | Emit a JSON document instead of a human summary. Valid after the subcommand, or before the path when there is no subcommand: `cartograph --json .`, `cartograph trace --json <symbol>`. |
-| `--strict` | Exit `7` when some files could not be parsed. Off by default. |
+| `--strict` | Exit `7` when some files could not be parsed, or a directory below the path could not be listed. Off by default. |
 | `-v`, `-vv` | Increase log verbosity. Logs always go to stderr. |
 | `-h`, `--help` | Usage. |
 | `-V`, `--version` | Version string. |
@@ -393,11 +409,11 @@ Scripts branch on these. They are a contract; changing one is a breaking change.
 |---:|---|---|
 | `0` | success | The analysis completed. Diagnostics may still have been reported. |
 | `2` | usage | Unknown flag, missing argument, bad value. Also `cartograph` with no arguments. |
-| `3` | input | The path is missing, unreadable, or holds no supported source. |
+| `3` | input | The path given is missing, unreadable, or holds no supported source. A directory below it that cannot be listed is skipped with a warning instead. |
 | `4` | analysis | The analyser failed. A defect or an environment problem, not user error. |
 | `5` | not found | `trace` or `blast` was given a symbol the graph does not contain. |
 | `6` | ambiguous | `trace` or `blast` was given a symbol matching more than one node. Nothing was chosen. |
-| `7` | partial | Some files could not be parsed, and `--strict` asked for that to be a failure. |
+| `7` | partial | Some files could not be parsed, or a directory could not be listed, and `--strict` asked for that to be a failure. |
 
 `1` is deliberately unused. It is what a panicking process produces, so an
 unexpected `1` is always a bug report rather than an ambiguous signal.
@@ -437,7 +453,8 @@ A broader rule would be a new rule, `path-test/2`, not a change to this one.
 ### What strict mode actually keys on
 
 `--strict` fires on `files_failed` — files that could not be read or parsed
-**at all**, such as one that is not valid UTF-8. It does **not** fire on syntax
+**at all**, such as one that is not valid UTF-8 — and on any directory below
+the path that could not be listed, whose files were never read. It does **not** fire on syntax
 errors, because tree-sitter is error-tolerant: a file full of unbalanced braces
 still yields symbols, imports and call sites, and those facts are real.
 

@@ -326,6 +326,12 @@ pub struct Analysis {
     /// [`run`], `Some` from [`run_excluding_tests`], even when nothing matched.
     /// Everything above already describes the filtered analysis.
     pub test_exclusion: Option<TestExclusion>,
+    /// Repository-relative directories below the root that could not be
+    /// listed, sorted (#198). Nothing in them was read, so a route, model or
+    /// caller there is missing from everything above; each is also a
+    /// [`UNLISTABLE_DIRECTORY`] diagnostic, and `--strict` fails on them as
+    /// it does on a file that could not be read.
+    pub unlistable_directories: Vec<String>,
 }
 
 impl Analysis {
@@ -409,6 +415,7 @@ fn analyse(
         root,
         files,
         manifests,
+        unlistable,
         ..
     } = sources;
 
@@ -481,7 +488,8 @@ fn analyse(
         url_evaluations,
         client_call_edges,
     } = resolve(&analyses, Some(state))?;
-    let (languages, diagnostics) = tally_files(&analyses, &mut totals);
+    let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
+    unlistable_diagnostics(&unlistable, &mut diagnostics, &mut totals);
     // After the tally, which counts every observation read, so the filter can
     // take back the ones it leaves out; before `finish_totals`, which then
     // counts the filtered graph exactly as it counts a full one.
@@ -511,6 +519,7 @@ fn analyse(
         manifests,
         elapsed: started.elapsed(),
         test_exclusion,
+        unlistable_directories: unlistable,
     })
 }
 
@@ -877,6 +886,38 @@ fn tally_files(analyses: &[FileAnalysis], totals: &mut Totals) -> (Languages, Ve
     }
 
     (languages, diagnostics)
+}
+
+/// The diagnostic `kind` of a directory below the root that could not be
+/// listed (#198). Not a parser kind: the directory was never opened, so no
+/// file in it reached the parser.
+pub const UNLISTABLE_DIRECTORY: &str = "UnlistableDirectory";
+
+/// One warning diagnostic per directory that could not be listed, after the
+/// parse diagnostics, and counted with them.
+///
+/// The stderr warning `discover` logs is not enough: a `--json` consumer, or
+/// a script that discards stderr, would read `no-match` for a call whose
+/// route sits in such a directory as a finding, when it is only what the
+/// readable part of the tree shows. The diagnostic travels in the document
+/// itself, in the array every success document already has, so no field is
+/// added. Counted in `totals.diagnostics`, which then stays the length of
+/// that array; not in `files_with_diagnostics`, because it is no file.
+fn unlistable_diagnostics(
+    unlistable: &[String],
+    diagnostics: &mut Vec<FileDiagnostic>,
+    totals: &mut Totals,
+) {
+    for directory in unlistable {
+        totals.diagnostics += 1;
+        diagnostics.push(FileDiagnostic {
+            file: directory.clone(),
+            severity: "warning".to_owned(),
+            kind: UNLISTABLE_DIRECTORY.to_owned(),
+            message: "directory could not be listed, so nothing in it was analysed".to_owned(),
+            line: None,
+        });
+    }
 }
 
 /// Graph-shaped totals, computed from the graph rather than from the

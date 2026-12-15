@@ -246,7 +246,11 @@ pub fn run(
         max_paths: walk.truncated.then_some(walk.max_paths),
     };
 
-    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
+    let complaint = crate::partial_error(
+        strict,
+        analysis.totals.files_failed,
+        analysis.unlistable_directories.len(),
+    );
     let text = if as_json {
         render_json(&analysis, &result, complaint.as_ref())?
     } else {

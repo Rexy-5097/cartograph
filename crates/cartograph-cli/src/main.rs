@@ -79,7 +79,8 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Exit non-zero when some files could not be parsed.
+    /// Exit non-zero when some files could not be parsed, or a directory
+    /// below the path could not be listed.
     ///
     /// Off by default: real repositories contain files no parser handles, and
     /// a partial analysis is a normal, reported outcome rather than a failure.
@@ -300,14 +301,30 @@ impl Tests {
 }
 
 /// Keep successful partial results available even when CI asks for exit 7.
-fn partial_error(strict: bool, failed: usize) -> Option<CliError> {
-    (strict && failed > 0).then(|| {
-        CliError::new(
-            error::ErrorCode::PartialAnalysis,
-            format!("{failed} file(s) could not be parsed, and --strict treats that as a failure"),
-        )
-        .with_hint("run `cartograph parse` on the repository to see which files, or drop --strict")
-    })
+///
+/// A directory below the root that could not be listed (#198) counts like a
+/// file that could not be read: whatever it holds is missing from the result,
+/// so a `no-match` there is not a finding, and `--strict` must not pass it.
+fn partial_error(strict: bool, failed: usize, unlistable: usize) -> Option<CliError> {
+    if !strict || failed + unlistable == 0 {
+        return None;
+    }
+    let dirs = if unlistable == 1 {
+        "1 directory".to_owned()
+    } else {
+        format!("{unlistable} directories")
+    };
+    let message = match (failed, unlistable) {
+        (_, 0) => format!("{failed} file(s) could not be parsed"),
+        (0, _) => format!("{dirs} could not be listed"),
+        _ => format!("{failed} file(s) could not be parsed and {dirs} could not be listed"),
+    } + ", and --strict treats that as a failure";
+    let hint = if unlistable == 0 {
+        "run `cartograph parse` on the repository to see which files, or drop --strict"
+    } else {
+        "the warnings on stderr name each directory; grant read access to them, or drop --strict"
+    };
+    Some(CliError::new(error::ErrorCode::PartialAnalysis, message).with_hint(hint))
 }
 
 fn analysis_exit(complaint: Option<&CliError>, json: bool) -> ExitCode {
@@ -446,6 +463,10 @@ fn init_tracing(verbosity: u8) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // Colour only for a terminal. A warning shows at the default level
+        // (an unlistable directory, #198), and a script reading stderr should
+        // get its words, not escape codes.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .fmt_fields(cartograph_pipeline::redaction::Redacting)
         .init();
 }

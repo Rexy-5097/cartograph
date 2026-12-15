@@ -262,12 +262,45 @@ fn skipped_notes(
     const SHOWN: usize = 5;
     let before = &left.repository.skipped_directories;
     let after = &right.repository.skipped_directories;
-    let notes = [("Before", before), ("After", after)]
+    let mut notes: Vec<String> = [("Before", before), ("After", after)]
         .into_iter()
         .filter_map(|(side, skipped)| {
             describe_skipped_with(skipped, &path).map(|line| format!("{side}: {line}."))
         })
         .collect();
+    // A directory that could not be listed (#198) was read in neither sense:
+    // nothing under it is in that tree's graph, so everything there looks
+    // removed, or added, whatever the code did. Named whatever the other tree
+    // holds, because whether it changed there cannot be known.
+    notes.extend(
+        [("Before", left), ("After", right)]
+            .into_iter()
+            .filter(|(_, tree)| !tree.unlistable_directories.is_empty())
+            .map(|(side, tree)| {
+                let dirs = &tree.unlistable_directories;
+                let mut named = dirs
+                    .iter()
+                    .take(SHOWN)
+                    .map(|d| path(d))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if dirs.len() > SHOWN {
+                    let _ = write!(named, ", and {} more", dirs.len() - SHOWN);
+                }
+                format!(
+                    "{side}: {} could not be listed, so nothing in {} was analysed, and \
+                     relationships below {} may be reported as added or removed although \
+                     the code did not change: {named}.",
+                    if dirs.len() == 1 {
+                        "1 directory".to_owned()
+                    } else {
+                        format!("{} directories", dirs.len())
+                    },
+                    if dirs.len() == 1 { "it" } else { "them" },
+                    if dirs.len() == 1 { "it" } else { "them" },
+                )
+            }),
+    );
     let one_side: Vec<String> = before
         .iter()
         .filter(|d| !after.contains(d) && read_under(&right.files, d))
@@ -371,8 +404,11 @@ pub fn run(
 
     let result = diff(&left.graph, &right.graph);
 
-    let complaint =
-        crate::partial_error(strict, left.totals.files_failed + right.totals.files_failed);
+    let complaint = crate::partial_error(
+        strict,
+        left.totals.files_failed + right.totals.files_failed,
+        left.unlistable_directories.len() + right.unlistable_directories.len(),
+    );
     let text = match form {
         Form::Json => render_json(&left, &right, &result, complaint.as_ref())?,
         Form::Text => render_text(&left, &right, &result),

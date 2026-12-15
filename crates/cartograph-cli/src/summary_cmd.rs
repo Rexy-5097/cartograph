@@ -53,7 +53,11 @@ pub fn run(
     // trees contain files no parser handles. It becomes an error only when the
     // caller asked for that with `--strict` — and even then the analysis is
     // still reported in full, because the results found are still results.
-    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
+    let complaint = crate::partial_error(
+        strict,
+        analysis.totals.files_failed,
+        analysis.unlistable_directories.len(),
+    );
     let text = if as_json {
         render_json(&analysis, complaint.as_ref())?
     } else {
