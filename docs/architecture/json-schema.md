@@ -287,6 +287,8 @@ These five keys are all it holds, and
 `crates/cartograph-cli/tests/cli.rs` checks this example against the binary.
 A consumer that validates every `--json` document against a schema file, or
 dispatches on `schema_version`, should treat `version` as its own shape.
+`version --json` cannot fail in practice; if it did, the error would be
+reported in the standard error envelope, with `command: "version"`.
 
 ## Stability of the per-stage commands
 
