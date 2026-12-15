@@ -7,6 +7,30 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — one unlistable directory no longer fails the whole run
+
+A directory inside the repository that could not be listed, such as a
+database volume a container created as another user, failed every command with
+`invalid-path` and exit 3, and nothing was analysed (#198). Such a directory is
+now skipped and named in a warning on stderr, the rest of the tree is
+analysed, and the run exits as it otherwise would. The warning carries no
+operating-system error text; that shows only with `-vv`. Only the path given
+still fails when it cannot be listed. Log lines are no longer coloured when
+stderr is not a terminal.
+
+### Fixed — redaction removes private keys and paths with spaces
+
+`redact()`, which the tracing layer runs over every logged value, left two
+kinds of value that `found_in()` reports as sensitive (#217). A private key
+block went through unchanged, because the key test needs two markers that no
+single word holds; it is now replaced from its `-----BEGIN ` line through its
+`-----END ` line, or to the end of the text when it has none. A machine path
+with a space in a directory name, such as the home directory of an account
+named with a space, was cut at the space and kept the rest; it is now replaced
+in full, and a Unix or macOS home path whose account name holds a space is
+detected. Both functions now read the same spans, so whatever `found_in()`
+reports, `redact()` removes. No current log call passed such a value.
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one

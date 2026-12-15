@@ -27,6 +27,13 @@
 //! proof (issue #123), and so is every one read, because what a directory
 //! holds is not proof either: a stale copy of the project's source in
 //! `build/` meets the rule.
+//!
+//! A directory below the analysis root that cannot be listed — a database
+//! volume a container created as another user, mode `0700` — is skipped
+//! with a warning, and the walk goes on (#198): one directory nobody asked
+//! about must not stop the analysis of everything else. Only the path the
+//! user named fails when it cannot be listed, because then there is nothing
+//! to analyse.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -128,6 +135,12 @@ pub struct Sources {
     /// same walk that found the files. Empty when a single file was named,
     /// because a file has no project structure beneath it.
     pub manifests: ManifestInventory,
+    /// Repository-relative directories below the root that could not be
+    /// listed, sorted. Nothing in them was analysed. [`discover`] logs a
+    /// warning naming each, so a run never reads as covering the whole tree
+    /// without saying otherwise (#198). A build-named directory that cannot
+    /// be listed is not here: [`SKIP_RULE`] skips it, and it is in `skipped`.
+    pub unlistable: Vec<String>,
 }
 
 impl Sources {
@@ -137,6 +150,7 @@ impl Sources {
         self.files.sort();
         self.skipped.sort();
         self.read_build_named.sort();
+        self.unlistable.sort();
         // The walk collects every manifest in one list; the analysed folder's
         // own are the repository's, never a project inside it.
         let (mut root, mut nested): (Vec<String>, Vec<String>) =
@@ -380,10 +394,15 @@ const SUPPORTED: &str = ".ts, .tsx, .mts, .cts, .py, .pyi";
 /// Finds the analysis root, the repository-relative candidate files, and the
 /// build-output directories skipped on the way.
 ///
+/// A directory below `path` that cannot be listed is skipped, recorded in
+/// [`Sources::unlistable`], and named in a warning, one per directory, in
+/// sorted order. The operating system's reason is logged only at debug level
+/// (`-vv`): it is internal detail.
+///
 /// # Errors
 ///
-/// [`ErrorCode::InvalidPath`] when the path does not exist, cannot be read, or
-/// is a file in a language Cartograph does not parse.
+/// [`ErrorCode::InvalidPath`] when the path does not exist, cannot be read
+/// or listed, or is a file in a language Cartograph does not parse.
 pub fn discover(path: &Path) -> Result<Sources, CliError> {
     let shown = display(path);
 
@@ -426,6 +445,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             skipped: Vec::new(),
             read_build_named: Vec::new(),
             manifests: ManifestInventory::default(),
+            unlistable: Vec::new(),
         });
     }
 
@@ -442,9 +462,16 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         skipped: Vec::new(),
         read_build_named: Vec::new(),
         manifests: ManifestInventory::default(),
+        unlistable: Vec::new(),
     };
     walk(path, path, &mut sources)?;
     sources.sort();
+    for directory in &sources.unlistable {
+        tracing::warn!(
+            directory = %directory,
+            "directory cannot be listed, so nothing in it was analysed; skipped"
+        );
+    }
     Ok(sources)
 }
 
@@ -489,23 +516,37 @@ fn display(path: &Path) -> String {
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
-    let entries = std::fs::read_dir(dir).map_err(|error| {
-        CliError::new(
-            ErrorCode::InvalidPath,
-            format!("`{}` cannot be listed", display(dir)),
-        )
-        .with_hint(format!("underlying cause: {error}"))
-    })?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // The path the user named: nothing can be analysed, so it fails.
+        Err(error) if dir == root => {
+            return Err(CliError::new(
+                ErrorCode::InvalidPath,
+                format!("`{}` cannot be listed", display(dir)),
+            )
+            .with_hint(format!("underlying cause: {error}")));
+        }
+        // Any directory below it is skipped and recorded, and the walk goes
+        // on (#198). `discover` names it in a warning once the lists are
+        // sorted; the reason is detail for `-vv`.
+        Err(error) => {
+            if let Ok(rel) = dir.strip_prefix(root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                tracing::debug!(directory = %rel, cause = %error, "directory cannot be listed");
+                out.unlistable.push(rel);
+            }
+            return Ok(());
+        }
+    };
 
     for entry in entries {
         // An entry that cannot be read, or whose type cannot be, is passed
         // over and the walk goes on. A directory that cannot be listed is
-        // different: the `read_dir` above fails, and the recursive call's `?`
-        // carries that failure up, so an unlistable subdirectory fails the
-        // whole walk with `InvalidPath`. Two kinds never do, because the walk
-        // never lists them: an always-skipped directory, which is not entered,
-        // and a build-named one, which `holds_source` cannot list and so
-        // counts as holding no source: it is skipped and reported.
+        // skipped by the recursive call, above, and recorded. Two kinds are
+        // never listed by the walk at all: an always-skipped directory, which
+        // is not entered, and a build-named one, which `holds_source` cannot
+        // list and so counts as holding no source: it is skipped and reported
+        // with the build-named ones.
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -983,9 +1024,9 @@ mod tests {
 
     /// A build-named directory that cannot be listed counts as holding no
     /// source, so it is skipped and reported, and the walk goes on. Any other
-    /// directory that cannot be listed fails the walk. Unix only: it needs
-    /// a mode that denies listing, and the check is skipped when the mode
-    /// does not, as for root.
+    /// directory that cannot be listed is skipped too, and recorded apart
+    /// (#198). Unix only: it needs a mode that denies listing, and the check
+    /// is skipped when the mode does not, as for root.
     #[cfg(unix)]
     #[test]
     fn an_unlistable_build_named_directory_is_skipped_and_reported() {
@@ -1021,8 +1062,8 @@ mod tests {
         let other = Listable(tree.0.join("shop/other"));
         std::fs::create_dir_all(&other.0).expect("directory");
         std::fs::set_permissions(&other.0, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let error = discover(&tree.0).expect_err("any other unlistable directory fails the walk");
-        assert_eq!(error.code, ErrorCode::InvalidPath);
+        let sources = discover(&tree.0).expect("any other unlistable directory is skipped");
+        assert_eq!(sources.unlistable, ["shop/other"]);
     }
 
     /// Dependency and interpreter trees, hidden directories and migrations are
@@ -1299,8 +1340,10 @@ mod tests {
                     "api/pyproject.toml".to_owned(),
                 ],
             },
+            unlistable: vec!["web/pgdata".to_owned(), "data/postgres".to_owned()],
         };
         sources.sort();
+        assert_eq!(sources.unlistable, ["data/postgres", "web/pgdata"]);
         // The walk collects every manifest in one list; sorting separates the
         // analysed folder's own from those of projects inside it.
         assert_eq!(sources.manifests.root_manifests, ["package.json"]);
@@ -1317,5 +1360,96 @@ mod tests {
             sources.read_build_named,
             ["Mid/target", "beta/dist", "zeta/build"]
         );
+    }
+
+    /// Denies listing a directory for as long as it lives, and gives it back
+    /// when dropped, so the tree can be removed even when an assertion fails.
+    /// `None` when the platform lists it anyway (root on Unix, or an `icacls`
+    /// that could not run), and there is nothing to check.
+    struct Unlistable(PathBuf);
+
+    impl Unlistable {
+        fn deny(dir: &Path) -> Option<Self> {
+            let guard = Self(dir.to_path_buf());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).ok()?;
+            }
+            #[cfg(windows)]
+            {
+                let user = std::env::var("USERNAME").ok()?;
+                std::process::Command::new("icacls")
+                    .arg(dir)
+                    .args(["/deny", &format!("{user}:(RX)")])
+                    .output()
+                    .ok()?;
+            }
+            std::fs::read_dir(dir).is_err().then_some(guard)
+        }
+    }
+
+    impl Drop for Unlistable {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+            #[cfg(windows)]
+            if let Ok(user) = std::env::var("USERNAME") {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", &user])
+                    .output();
+            }
+        }
+    }
+
+    /// Issue #198. A directory below the root that cannot be listed — a
+    /// database volume a container created as another user — is skipped and
+    /// recorded, and everything else is still discovered. It is not a
+    /// build-output directory, so it is not in that list.
+    #[test]
+    fn an_unlistable_subdirectory_is_skipped_and_the_walk_goes_on() {
+        let tree = Tree::new(
+            "unlistable-sub",
+            &[
+                "app/views.py",
+                "pgdata/PG_VERSION",
+                "web/deep/locked/a.ts",
+                "web/b.ts",
+            ],
+        );
+        let Some(pgdata) = Unlistable::deny(&tree.0.join("pgdata")) else {
+            return;
+        };
+        let Some(locked) = Unlistable::deny(&tree.0.join("web/deep/locked")) else {
+            return;
+        };
+
+        let sources = discover(&tree.0).expect("an unlistable subdirectory does not fail the walk");
+        assert_eq!(sources.files, ["app/views.py", "web/b.ts"]);
+        assert_eq!(sources.unlistable, ["pgdata", "web/deep/locked"]);
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+        drop((locked, pgdata));
+
+        let sources = discover(&tree.0).expect("discoverable");
+        assert!(sources.unlistable.is_empty(), "{:?}", sources.unlistable);
+        assert_eq!(sources.files.len(), 3, "{:?}", sources.files);
+    }
+
+    /// The refusal that stays: the directory the user named cannot be
+    /// analysed at all when it cannot be listed, so that is still an input
+    /// error rather than an empty analysis.
+    #[test]
+    fn an_unlistable_root_still_fails() {
+        let tree = Tree::new("unlistable-root", &["inner/app.py"]);
+        let root = tree.0.join("inner");
+        let Some(_locked) = Unlistable::deny(&root) else {
+            return;
+        };
+        let error = discover(&root).expect_err("the named directory cannot be listed");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
     }
 }

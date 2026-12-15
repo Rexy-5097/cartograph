@@ -246,6 +246,14 @@ Every command reads the same files, found the same way
   `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
   assembly, which holds a copy of each Lambda function), whatever it holds.
 
+A directory below the path given that cannot be listed, such as a database
+volume a container created as another user, is skipped and named in a
+warning on stderr; nothing in it is analysed, and the run goes on and exits
+as it would have (issue #198). The warning shows at the default log level, in
+text and `--json` runs alike; the operating system's reason shows only with
+`-vv`. No `--json` document lists such a directory. Only the path given fails
+when it cannot be listed: that is `invalid-path`, exit `3`.
+
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
 compiled JavaScript of the same name beside it, sits directly inside it, and
@@ -370,7 +378,7 @@ Scripts branch on these. They are a contract; changing one is a breaking change.
 |---:|---|---|
 | `0` | success | The analysis completed. Diagnostics may still have been reported. |
 | `2` | usage | Unknown flag, missing argument, bad value. Also `cartograph` with no arguments. |
-| `3` | input | The path is missing, unreadable, or holds no supported source. |
+| `3` | input | The path given is missing, unreadable, or holds no supported source. A directory below it that cannot be listed is skipped with a warning instead. |
 | `4` | analysis | The analyser failed. A defect or an environment problem, not user error. |
 | `5` | not found | `trace` or `blast` was given a symbol the graph does not contain. |
 | `6` | ambiguous | `trace` or `blast` was given a symbol matching more than one node. Nothing was chosen. |

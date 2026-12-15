@@ -2019,3 +2019,147 @@ fn a_model_whose_base_is_outside_the_tree_is_listed_unresolved_in_match_json() {
         "{text}"
     );
 }
+
+/// Denies listing a directory while it lives, as `chmod 000` or `icacls
+/// /deny` would; gives it back when dropped. `None` when the platform lists it
+/// anyway, and there is nothing to check.
+struct Unlistable(std::path::PathBuf);
+
+impl Unlistable {
+    fn deny(dir: &std::path::Path) -> Option<Self> {
+        let guard = Self(dir.to_path_buf());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).ok()?;
+        }
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").ok()?;
+            Command::new("icacls")
+                .arg(dir)
+                .args(["/deny", &format!("{user}:(RX)")])
+                .output()
+                .ok()?;
+        }
+        std::fs::read_dir(dir).is_err().then_some(guard)
+    }
+}
+
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(windows)]
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", &user])
+                .output();
+        }
+    }
+}
+
+/// Issue #198, its reproduction. A database volume inside the repository
+/// that cannot be listed is skipped with a warning on stderr, the rest is
+/// analysed, and the run exits 0 — for the summary, `match`, `parse`,
+/// `normalize` and `diff` alike, text and `--json`. `trace` and `blast` get as
+/// far as the graph, which holds no node for a lone function, and so exit 5
+/// rather than 3. The warning names the directory and carries no
+/// operating-system error text.
+#[test]
+fn an_unlistable_subdirectory_is_skipped_with_a_warning() {
+    let tree = Fixture::new(
+        "unlistable-pgdata",
+        &[
+            ("app/views.py", "def f():\n    pass\n"),
+            ("pgdata/PG_VERSION", "16\n"),
+        ],
+    );
+    let Some(_locked) = Unlistable::deny(&tree.0.join("pgdata")) else {
+        return;
+    };
+
+    let runs: [(&[&str], i32); 8] = [
+        (&[], 0),
+        (&["--json"], 0),
+        (&["match"], 0),
+        (&["match", "--json"], 0),
+        (&["parse", "--json"], 0),
+        (&["normalize", "--json"], 0),
+        (&["trace", "f", "--path"], 5),
+        (&["blast", "f", "--path"], 5),
+    ];
+    for (args, code) in runs {
+        let output = cartograph()
+            .args(args)
+            .arg(&tree.0)
+            .output()
+            .expect("binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("WARN") && stderr.contains("pgdata"),
+            "{args:?}: no warning names the directory: {stderr}"
+        );
+        assert!(
+            !stderr.contains("os error"),
+            "{args:?}: the OS error is internal detail: {stderr}"
+        );
+        if args.contains(&"--json") {
+            let value: serde_json::Value =
+                serde_json::from_str(&stdout).expect("stdout is one JSON document");
+            assert!(
+                value["errors"].as_array().is_none_or(Vec::is_empty),
+                "{args:?}: {value:#}"
+            );
+        }
+    }
+
+    let summary = cartograph()
+        .args(["--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let value: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(value["summary"]["files"], 1, "{value:#}");
+
+    let diff = cartograph()
+        .arg("diff")
+        .arg(&tree.0)
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+}
+
+/// The refusal that stays: the path the user gave cannot be listed, so
+/// there is nothing to analyse, and that is the input error it always was.
+#[test]
+fn an_unlistable_root_is_still_an_input_error() {
+    let tree = Fixture::new("unlistable-root", &[("repo/app/views.py", "x = 1\n")]);
+    let repo = tree.0.join("repo");
+    let Some(_locked) = Unlistable::deny(&repo) else {
+        return;
+    };
+    let output = cartograph().arg(&repo).output().expect("binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

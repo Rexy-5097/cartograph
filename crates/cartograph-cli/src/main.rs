@@ -425,6 +425,10 @@ fn init_tracing(verbosity: u8) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // Colour only for a terminal. A warning shows at the default level
+        // (an unlistable directory, #198), and a script reading stderr should
+        // get its words, not escape codes.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .fmt_fields(cartograph_pipeline::redaction::Redacting)
         .init();
 }

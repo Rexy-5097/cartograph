@@ -30,6 +30,7 @@
 //! treated as machine-specific.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// The marker a redacted value is replaced with.
 ///
@@ -62,16 +63,22 @@ impl std::fmt::Display for Sensitive {
 
 /// The first kind of sensitive content in `text`, if any.
 ///
-/// For callers that refuse rather than rewrite.
+/// For callers that refuse rather than rewrite. A machine path is reported
+/// before a secret when the text holds both.
+///
+/// Answered from the same spans [`redact`] replaces, so the two cannot
+/// disagree about what is sensitive (#217): whatever this reports, `redact`
+/// removes.
 #[must_use]
 pub fn found_in(text: &str) -> Option<Sensitive> {
-    if text.split_whitespace().any(is_machine_path) {
+    let spans = spans(text);
+    if spans
+        .iter()
+        .any(|(_, kind)| *kind == Sensitive::MachinePath)
+    {
         return Some(Sensitive::MachinePath);
     }
-    if has_secret(text) {
-        return Some(Sensitive::Secret);
-    }
-    None
+    spans.first().map(|(_, kind)| *kind)
 }
 
 /// Replaces sensitive content in `text`, leaving everything else alone.
@@ -83,43 +90,145 @@ pub fn found_in(text: &str) -> Option<Sensitive> {
 /// is still a secret. Over-redacting a token costs a reader some context;
 /// under-redacting one costs them the guarantee.
 ///
+/// Two kinds of sensitive value span more than one token, and are replaced
+/// by one marker from the first token to the last:
+///
+/// - **A private key block**, from `-----BEGIN ` through the `-----` that
+///   closes its `-----END ` line, across spaces and newlines; to the end of the
+///   text when there is no `-----END `, since a truncated key is still key
+///   material.
+/// - **A machine path with a space in a directory name**, such as a Windows
+///   account named `First Last`. Whitespace never says where a path ends, so a
+///   path reaches across single spaces to a later word, at most
+///   [`MAX_BRIDGED_WORDS`] words on, that holds a separator after its first
+///   character (`Last\project`). A word that *starts* with one begins a path
+///   of its own — a route, `/api/orders` — and is not reached for. A last
+///   directory name with a space and nothing after it (`…\First Last` at the
+///   end of a line) cannot be told from the words that follow a path, and
+///   keeps the part after its space.
+///
 /// Returns [`Cow::Borrowed`] when nothing matched, so the common case
 /// allocates nothing.
 #[must_use]
 pub fn redact(text: &str) -> Cow<'_, str> {
-    if found_in(text).is_none() {
+    let mut found: Vec<Range<usize>> = spans(text).into_iter().map(|(span, _)| span).collect();
+    if found.is_empty() {
         return Cow::Borrowed(text);
     }
 
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-
-    // Rebuilt token by token, preserving the original whitespace between them
-    // so a redacted line still reads as the line it was.
-    while !rest.is_empty() {
-        let lead = rest.len() - rest.trim_start().len();
-        out.push_str(&rest[..lead]);
-        rest = &rest[lead..];
-        if rest.is_empty() {
-            break;
+    // Spans can overlap: a path bridges into a word that is itself a token,
+    // and a key block can hold a token that looks like a credential.
+    found.sort_by_key(|span| span.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for span in found {
+        match merged.last_mut() {
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
         }
-
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..end];
-        if is_machine_path(token) || has_secret(token) {
-            out.push_str(REDACTED);
-        } else {
-            out.push_str(token);
-        }
-        rest = &rest[end..];
     }
 
+    // Everything outside the spans is copied as it was, whitespace included,
+    // so a redacted line still reads as the line it was.
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for span in merged {
+        out.push_str(&text[at..span.start]);
+        out.push_str(REDACTED);
+        at = span.end;
+    }
+    out.push_str(&text[at..]);
     Cow::Owned(out)
+}
+
+/// How many words a machine path reaches across, after a space, for the rest
+/// of a directory name: `Mary Ann Smith\` is two words past `…\Mary`, and the
+/// third holds the separator. A bound rather than "to the next separator in
+/// the line", so a path followed by a sentence that later names a file does
+/// not take the sentence with it.
+pub const MAX_BRIDGED_WORDS: usize = 3;
+
+/// Every sensitive span in `text`, by byte range, each widened to whole
+/// tokens, in no particular order. One definition for [`found_in`] and
+/// [`redact`].
+fn spans(text: &str) -> Vec<(Range<usize>, Sensitive)> {
+    let tokens = tokens(text);
+    let mut found = Vec::new();
+
+    for (index, token) in tokens.iter().enumerate() {
+        let word = &text[token.clone()];
+        if is_machine_path(word) || starts_spaced_home_path(text, &tokens, index) {
+            let last = bridge(text, &tokens, index);
+            found.push((token.start..tokens[last].end, Sensitive::MachinePath));
+        } else if has_token_secret(word) {
+            found.push((token.clone(), Sensitive::Secret));
+        }
+    }
+
+    found.extend(
+        private_key_blocks(text)
+            .into_iter()
+            .map(|span| (span, Sensitive::Secret)),
+    );
+    found
+}
+
+/// The byte ranges of `text`'s runs of non-whitespace: the same tokens
+/// `split_whitespace` gives, with their positions.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (at, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if let Some(from) = start.take() {
+                tokens.push(from..at);
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    if let Some(from) = start {
+        tokens.push(from..text.len());
+    }
+    tokens
+}
+
+/// The separators a machine path uses.
+const SEPARATORS: [char; 2] = ['/', '\\'];
+
+/// The last token the machine path starting at `tokens[first]` reaches,
+/// crossing single spaces into later directory names (see [`redact`]).
+fn bridge(text: &str, tokens: &[Range<usize>], first: usize) -> usize {
+    let mut last = first;
+    'path: loop {
+        for next in last + 1..tokens.len().min(last + 1 + MAX_BRIDGED_WORDS) {
+            // A path holds single spaces; a tab, a newline or two spaces end
+            // it.
+            if &text[tokens[next - 1].end..tokens[next].start] != " " {
+                break 'path;
+            }
+            match text[tokens[next].clone()].find(SEPARATORS) {
+                // A word that starts with a separator begins its own path.
+                Some(0) => break 'path,
+                Some(_) => {
+                    last = next;
+                    continue 'path;
+                }
+                None => {}
+            }
+        }
+        break;
+    }
+    last
 }
 
 /// Whether one whitespace-free token is a machine-specific path.
 fn is_machine_path(token: &str) -> bool {
     has_home_path(token) || has_drive_path(token)
+}
+
+/// The characters an account name under [`has_home_path`] is made of.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "_.-".contains(c)
 }
 
 /// A path inside somebody's home directory: `/Users/<name>/`, `/home/<name>/`.
@@ -130,14 +239,43 @@ fn has_home_path(text: &str) -> bool {
     ["/Users/", "/home/"].iter().any(|prefix| {
         text.match_indices(prefix).any(|(at, _)| {
             let rest = &text[at + prefix.len()..];
-            rest.split_once(['/', '\\']).is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
-            })
+            rest.split_once(SEPARATORS)
+                .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(is_name_char))
         })
     })
+}
+
+/// Whether `tokens[index]` ends in a home path whose account name holds a
+/// space: `/home/Jane` followed by ` Doe/clients`.
+///
+/// [`has_home_path`]'s shape with single spaces allowed inside the name: the
+/// words that follow must be name characters up to one, within
+/// [`MAX_BRIDGED_WORDS`], that holds a separator after at least one of them.
+/// Prose that mentions `/home/` and later a path (`/home/ page links to a/b`)
+/// fails that test at its first word.
+fn starts_spaced_home_path(text: &str, tokens: &[Range<usize>], index: usize) -> bool {
+    let word = &text[tokens[index].clone()];
+    let ends_in_name = ["/Users/", "/home/"].iter().any(|prefix| {
+        word.match_indices(prefix).any(|(at, _)| {
+            let name = &word[at + prefix.len()..];
+            !name.is_empty() && name.chars().all(is_name_char)
+        })
+    });
+    if !ends_in_name {
+        return false;
+    }
+    for next in index + 1..tokens.len().min(index + 1 + MAX_BRIDGED_WORDS) {
+        if &text[tokens[next - 1].end..tokens[next].start] != " " {
+            return false;
+        }
+        let word = &text[tokens[next].clone()];
+        match word.find(SEPARATORS) {
+            Some(at) => return at > 0 && word[..at].chars().all(is_name_char),
+            None if word.chars().all(is_name_char) => {}
+            None => return false,
+        }
+    }
+    false
 }
 
 /// A drive-rooted path: `C:\...` or `C:/...`.
@@ -149,13 +287,61 @@ fn has_drive_path(text: &str) -> bool {
     })
 }
 
-/// A credential-shaped string, in QG-005's vocabulary.
-fn has_secret(text: &str) -> bool {
+/// The opening of a PEM block.
+const PEM_BEGIN: &str = "-----BEGIN ";
+
+/// Every private key block in `text`, widened to whole tokens.
+///
+/// QG-005's test is the whole text holding `-----BEGIN ` and `PRIVATE KEY`
+/// together, and no single token of a PEM header holds both, which is how a
+/// key went through a token-by-token check unchanged (#217). When the text
+/// passes that test, every block that opens in it is a span, from its
+/// `-----BEGIN ` to the `-----` closing its `-----END ` line, or to the end of
+/// the text when it has none. Every block rather than only those labelled
+/// `PRIVATE KEY`: the test does not say which block the key is in, and
+/// removing every opening is what makes the test fail on the result.
+fn private_key_blocks(text: &str) -> Vec<Range<usize>> {
+    const PEM_END: &str = "-----END ";
+    let mut blocks = Vec::new();
+    if !(text.contains(PEM_BEGIN) && text.contains("PRIVATE KEY")) {
+        return blocks;
+    }
+
+    let mut from = 0;
+    while let Some(found) = text[from..].find(PEM_BEGIN) {
+        let begin = from + found;
+        let body = begin + PEM_BEGIN.len();
+        let end = text[body..]
+            .find(PEM_END)
+            .and_then(|at| {
+                let label = body + at + PEM_END.len();
+                text[label..]
+                    .find("-----")
+                    .map(|close| label + close + "-----".len())
+            })
+            .unwrap_or(text.len());
+
+        // Whole tokens: back to the whitespace before the header, on to the
+        // whitespace after the footer.
+        let start = text[..begin]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        let end = text[end..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |at| end + at);
+        blocks.push(start..end);
+        from = end;
+    }
+    blocks
+}
+
+/// A credential-shaped string inside one token, in QG-005's vocabulary. The
+/// private key block, which spans tokens, is [`private_key_blocks`].
+fn has_token_secret(text: &str) -> bool {
     const GITHUB: [&str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
 
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY") {
-        return true;
-    }
     if GITHUB.iter().any(|prefix| {
         text.match_indices(prefix).any(|(at, _)| {
             text[at + prefix.len()..]
