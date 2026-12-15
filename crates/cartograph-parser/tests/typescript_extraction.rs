@@ -520,9 +520,11 @@ fn unsupported_extensions_are_refused_not_guessed() {
 
 #[test]
 fn analysis_round_trips_through_json() {
-    let analysis = analyze("component.tsx");
+    let mut analysis = analyze("component.tsx");
     let json = serde_json::to_string(&analysis).unwrap();
     let back: FileAnalysis = serde_json::from_str(&json).unwrap();
+    // The axios facts are for the resolver and are not serialised (#175).
+    analysis.axios = cartograph_parser::model::AxiosFacts::default();
     assert_eq!(analysis, back);
 }
 
@@ -1803,4 +1805,85 @@ fn a_chained_url_builder_fact_stays_joined_to_its_request() {
         })
         .expect("the URL builder is recorded");
     assert_eq!(fact_span, request.span);
+}
+
+// ── #175: what decides an axios base beyond the file ────────────────
+
+/// The instances a module binds and exports, the bases it may write, and the
+/// binding each request goes through, for the resolver to follow across
+/// modules. A write to another default, or one through a parameter, is not a
+/// base write; a written instance's own requests are unresolved here already.
+#[test]
+fn axios_facts_record_instances_base_writes_and_request_receivers() {
+    use cartograph_parser::model::{AxiosInstance, RequestContext};
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source(
+            "web/http.ts",
+            r"
+import axios from 'axios';
+import { shared } from './shared';
+export const api = axios.create({ baseURL: '/v1' });
+const fixed = axios.create({ baseURL: '/v2' });
+const client = shared;
+export default fixed;
+shared.defaults.baseURL = '/v3';
+fixed.defaults.headers.common['X'] = 'y';
+function rebase(instance: any) { instance.defaults.baseURL = '/v4'; }
+if (flag) { api.defaults.baseURL = '/v5'; }
+axios.defaults.baseURL = '/v6';
+export const a = () => api.get('/orders');
+export const b = () => fixed.get('/orders');
+export const c = () => client.get('/orders');
+export const d = () => axios.get('/orders');
+",
+        )
+        .expect("parse");
+    let facts = &analysis.axios;
+    let instance = |name: &str, alias_of: Option<&str>| AxiosInstance {
+        name: name.to_owned(),
+        alias_of: alias_of.map(str::to_owned),
+    };
+    assert_eq!(
+        facts.instances,
+        [
+            instance("api", None),
+            instance("fixed", None),
+            instance("client", Some("shared")),
+            instance("default", Some("fixed")),
+        ]
+    );
+    let mut writes = facts.base_writes.clone();
+    writes.sort();
+    // A write through `shared` reaches its alias `client` too.
+    assert_eq!(writes, ["api", "client", "shared"]);
+    assert!(facts.writes_library_base);
+    let receivers: Vec<(&str, bool)> = facts
+        .requests
+        .iter()
+        .map(|r| (r.receiver.as_str(), r.library_base))
+        .collect();
+    assert_eq!(
+        receivers,
+        [
+            ("api", false),
+            ("fixed", false),
+            ("client", false),
+            ("axios", true)
+        ]
+    );
+    let contexts: Vec<_> = analysis
+        .http_calls
+        .iter()
+        .map(|c| c.request_context.clone())
+        .collect();
+    assert_eq!(
+        contexts,
+        [
+            Some(RequestContext::AxiosBaseUnresolved),
+            Some(RequestContext::AxiosBase("/v2".to_owned())),
+            None,
+            Some(RequestContext::AxiosBaseUnresolved),
+        ]
+    );
 }

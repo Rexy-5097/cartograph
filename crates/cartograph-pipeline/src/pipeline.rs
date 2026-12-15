@@ -635,6 +635,7 @@ fn collect_routes(
 fn collect_clients(
     analysis: &FileAnalysis,
     modules: &ModuleIndex<'_>,
+    axios: &cartograph_resolver::AxiosBases<'_>,
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
     url_evaluations: &mut Vec<UrlEvaluation>,
@@ -655,9 +656,15 @@ fn collect_clients(
             UrlEvaluation::None => {}
         }
         url_evaluations.push(evaluation);
-        let effective = resolved
+        let mut effective = resolved
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
+        // A base another module may change is not the one the extractor read
+        // in this file (#175).
+        if axios.unresolved(analysis, call) {
+            effective.request_context =
+                Some(cartograph_parser::model::RequestContext::AxiosBaseUnresolved);
+        }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
         if enum_path {
             normalized
@@ -729,6 +736,9 @@ fn resolve(
     // A URL-conf entry names its view by reference; the view is declared
     // elsewhere, and the edge must end at the declaration (T-002).
     let handlers = HandlerIndex::build(analyses, &modules);
+    // An axios base may be decided by another module: an imported instance,
+    // or a write to one's defaults elsewhere (#175).
+    let axios = cartograph_resolver::AxiosBases::build(analyses, &modules);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -741,6 +751,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
+            &axios,
             &scope,
             &mut clients,
             &mut url_evaluations,

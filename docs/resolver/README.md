@@ -163,9 +163,19 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **DRF routers are not modelled.** `router.register(...)`, view sets,
   `@action` and `include(router.urls)` produce no route, so a request served
   only through a router is reported as having no matching route.
-- **Deployment-time URL rewrites are not modelled**, and neither is an axios
-  instance's `baseURL`: a request made on `axios.create({ baseURL })` is read
-  with the path as written.
+- **Deployment-time URL rewrites are not modelled.** An axios `baseURL` is
+  composed only when it is provable for the call: a literal on an instance
+  created once with `axios.create({ baseURL })` in the same module, and never
+  written. A base that is not a literal (`import.meta.env.VITE_API_URL`), a
+  `baseURL` in the call's own config, an instance imported from another
+  module or aliased, a write to its `defaults` (`api.defaults.baseURL = …`,
+  anywhere and under any condition), and a write to the library's
+  `axios.defaults.baseURL`, which reaches requests on the library and on
+  instances created without a `baseURL`, all make the base unknown (#175).
+  Such a request keeps the path it wrote behind an unknown prefix
+  (`GET /{*}/api/orders`) and is refused as `ClientPrefixUnresolved` (#218).
+  A write made through a parameter, or a base an interceptor sets per
+  request, is not seen.
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
 - **A client URL with an absolute host never matches**, even when it addresses

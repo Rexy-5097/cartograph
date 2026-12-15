@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — an axios base that cannot be proven for the call is refused, with the path it wrote
+
+A request on an axios instance imported from another module was matched as if
+the instance had no base, and one on an instance whose `defaults.baseURL` was
+written after creation was matched on the stale base it was created with, both
+as `exact` edges to the wrong route (#175). A base is now used only when it is
+provable for the call: a literal `baseURL` on an instance created once in the
+same module and never written. An imported or aliased instance, any write to
+its `defaults` (in any module, under any condition), and a write to the
+library's `axios.defaults.baseURL` make the base unknown for the calls they
+reach, and so does a `baseURL` in the library call's own config; a shorthand
+option such as `{ params }` names its key and no longer counts as one. Such a
+call, and one whose base is not a literal, was shown as `GET /`
+and refused as `ClientPathNotCanonical` (#218); it now keeps its written path
+behind an unknown prefix (`GET /{*}/api/orders`), is refused as
+`ClientPrefixUnresolved`, and the text output of `match` says the axios base
+was not resolved. On the InvenTree evaluation checkout, whose shared `api`
+instance has its base set at runtime, 33 `strong` edges, 6 `ambiguous` and 33
+`no-match` results become `unsupported`.
+
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
 Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django

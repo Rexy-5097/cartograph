@@ -245,10 +245,12 @@ fn an_axios_base_with_a_network_path_stays_refused() {
         },
         Some(RequestContext::AxiosBase("/api".into())),
     );
-    assert_eq!(client.status, NormalizationStatus::Unsupported);
+    // Axios sends a network-path URL to its own host, not under the base:
+    // it keeps that host, and is refused for it (#218).
+    assert_eq!(client.path.authority.as_deref(), Some("two.example"));
     assert_eq!(
         match_client(&client, &backend()).unsupported_reason,
-        Some(UnsupportedReason::ClientPathNotCanonical)
+        Some(UnsupportedReason::ClientTargetsAbsoluteHost)
     );
 }
 

@@ -287,6 +287,24 @@ impl<'a> ModuleIndex<'a> {
         self.by_path.get(path).copied()
     }
 
+    /// The analysed module a `TypeScript` import specifier in `from` names:
+    /// a relative specifier, or a bare one a build configuration aliases, as
+    /// [`resolve_typescript`](Self::resolve_typescript) follows them. `None`
+    /// for a package or a file that was not analysed.
+    #[must_use]
+    pub fn imported_module(
+        &self,
+        from: &FileAnalysis,
+        specifier: &str,
+    ) -> Option<&'a FileAnalysis> {
+        let specifier = if specifier.starts_with('.') {
+            specifier.to_owned()
+        } else {
+            self.apply_alias(specifier, &from.path)?
+        };
+        self.file(&self.resolve_relative_module(&specifier, &from.path)?)
+    }
+
     /// Resolves a Python name used in `from` to its declaration.
     #[must_use]
     pub fn resolve_python(&self, from: &FileAnalysis, name: &str) -> Resolution {
