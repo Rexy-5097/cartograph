@@ -35,6 +35,12 @@ fn fixtures() -> PathBuf {
         .join("cartograph-parser/tests/fixtures")
 }
 
+/// A tree every file of which parses, so a `diff` over it carries no
+/// `result.parsing` and declares what it did before #179.
+fn clean_tree() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blast")
+}
+
 fn schema() -> Value {
     schema_version_file("1.3")
 }
@@ -227,9 +233,19 @@ fn check_one_of(
     }
 }
 
+/// Validates against the schema file for the version the document declares.
+/// The parser fixtures hold files that cannot be parsed, so a `diff` over
+/// them carries `result.parsing` and declares 1.5 (#179); every other
+/// document here declares 1.3, which the per-version tests below pin.
 fn assert_conforms(label: &str, document: &Value) {
+    let declared = document["schema_version"].as_str().unwrap_or("1.3");
     let mut problems = Vec::new();
-    validate(document, &schema(), label, &mut problems);
+    validate(
+        document,
+        &schema_version_file(declared),
+        label,
+        &mut problems,
+    );
     assert!(
         problems.is_empty(),
         "{label} does not conform to the published schema:\n  {}",
@@ -242,6 +258,8 @@ fn json_of(args: &[&str]) -> Value {
     for arg in args {
         if *arg == "<fixtures>" {
             command.arg(fixtures());
+        } else if *arg == "<clean>" {
+            command.arg(clean_tree());
         } else {
             command.arg(arg);
         }
@@ -296,6 +314,7 @@ fn unsupported_keywords_are_not_silently_ignored() {
     let mut unsupported = Vec::new();
     walk(&schema(), "schema", &mut unsupported);
     walk(&schema_version_file("1.4"), "schema-1.4", &mut unsupported);
+    walk(&schema_version_file("1.5"), "schema-1.5", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -611,13 +630,7 @@ fn documents_with_excluded_tests_conform_to_1_4() {
             "--path",
             "<fixtures>",
         ],
-        vec![
-            "diff",
-            "<fixtures>",
-            "<fixtures>",
-            "--json",
-            "--exclude-tests",
-        ],
+        vec!["diff", "<clean>", "<clean>", "--json", "--exclude-tests"],
         vec!["match", "--json", "--exclude-tests", "<fixtures>"],
     ] {
         let document = json_of(&args);
@@ -640,7 +653,7 @@ fn documents_without_the_flag_still_declare_1_3_and_1_4_only_adds() {
     for args in [
         vec!["trace", "http.ts", "--json", "--path", "<fixtures>"],
         vec!["blast", "http.ts", "--json", "--path", "<fixtures>"],
-        vec!["diff", "<fixtures>", "<fixtures>", "--json"],
+        vec!["diff", "<clean>", "<clean>", "--json"],
     ] {
         let mut document = json_of(&args);
         assert_eq!(document["schema_version"], "1.3", "{args:?}");
@@ -700,4 +713,234 @@ fn the_exclusion_has_one_shape_wherever_it_appears() {
             .any(|r| r == "excluded_tests"),
         "the exclusion is optional: a document without the flag has none"
     );
+}
+
+// ── 1.5: each diff tree's parse problems (#179) ─────────────────────────
+
+/// A diff over trees holding unparsable files declares 1.5 and conforms to
+/// it, with or without `--exclude-tests`, and is not a 1.4 document.
+#[test]
+fn diff_documents_with_parse_problems_conform_to_1_5() {
+    for args in [
+        vec!["diff", "<fixtures>", "<fixtures>", "--json"],
+        vec!["diff", "<fixtures>", "<fixtures>", "--json", "--strict"],
+        vec![
+            "diff",
+            "<fixtures>",
+            "<fixtures>",
+            "--json",
+            "--exclude-tests",
+        ],
+        vec!["diff", "<clean>", "<fixtures>", "--json"],
+        vec!["diff", "<fixtures>", "<clean>", "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.5", "{args:?}");
+        assert_conforms_to("1.5", &format!("{args:?}"), &document);
+        assert!(document["result"]["parsing"].is_object(), "{args:?}");
+
+        // Read as 1.4 it does not conform, and the only thing wrong is the
+        // field 1.5 adds: without it, it is a 1.4 document.
+        let mut as_1_4 = document.clone();
+        as_1_4["schema_version"] = Value::String("1.4".to_owned());
+        let mut problems = Vec::new();
+        validate(
+            &as_1_4,
+            &schema_version_file("1.4"),
+            "as 1.4",
+            &mut problems,
+        );
+        assert!(!problems.is_empty(), "{args:?}: 1.5 validated as 1.4");
+        as_1_4["result"]
+            .as_object_mut()
+            .expect("result")
+            .remove("parsing");
+        assert_conforms_to("1.4", &format!("{args:?} without parsing"), &as_1_4);
+    }
+}
+
+/// A diff whose trees both parse cleanly is the 1.3 document it always was,
+/// and also exactly what 1.5 allows once its version is read as 1.5.
+#[test]
+fn a_clean_diff_still_declares_1_3_and_1_5_only_adds() {
+    for (args, version) in [
+        (vec!["diff", "<clean>", "<clean>", "--json"], "1.3"),
+        (
+            vec!["diff", "<clean>", "<clean>", "--json", "--exclude-tests"],
+            "1.4",
+        ),
+    ] {
+        let mut document = json_of(&args);
+        assert_eq!(document["schema_version"], version, "{args:?}");
+        assert!(document["result"].get("parsing").is_none(), "{args:?}");
+        assert_conforms_to(version, &format!("{args:?}"), &document);
+        document["schema_version"] = Value::String("1.5".to_owned());
+        assert_conforms_to("1.5", &format!("{args:?} read as 1.5"), &document);
+    }
+}
+
+/// Each side of `parsing` carries the envelope's own shapes, so a
+/// diagnostic and a failed-file count mean one thing wherever they appear.
+#[test]
+fn each_side_of_parsing_has_the_envelope_shapes() {
+    let schema = schema_version_file("1.5");
+    let parsing = &schema["properties"]["result"]["oneOf"][2]["properties"]["parsing"];
+    for side in ["before", "after"] {
+        let properties = &parsing["properties"][side]["properties"];
+        assert_eq!(
+            properties["diagnostics"]["items"], schema["properties"]["diagnostics"]["items"],
+            "{side}"
+        );
+        assert_eq!(
+            properties["files_failed"],
+            schema["properties"]["summary"]["properties"]["files_failed"],
+            "{side}"
+        );
+    }
+}
+
+/// 1.5 is 1.4 with its two additions — the trace result's record of where it
+/// stopped looking (#197, #206) and each diff tree's parse problems (#179) —
+/// and nothing else.
+#[test]
+fn schema_1_5_is_1_4_plus_the_trace_cut_and_the_diff_parsing_and_nothing_else() {
+    let mut newer = schema_version_file("1.5");
+    let mut older = schema_version_file("1.4");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+        let trace = &mut document["properties"]["result"]["oneOf"][0];
+        trace.as_object_mut().expect("object").remove("description");
+        trace["properties"]["stop"]
+            .as_object_mut()
+            .expect("object")
+            .remove("description");
+    }
+
+    let trace = &mut newer["properties"]["result"]["oneOf"][0]["properties"];
+    for added in ["truncated", "max_paths"] {
+        trace
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.5 adds the trace result's {added}"));
+    }
+    for path in ["/stop/enum", "/steps/items/properties/stop/enum"] {
+        let values = trace
+            .pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .expect("enum");
+        assert_eq!(values.pop(), Some(Value::from("excluded-tests")), "{path}");
+    }
+
+    let parsing = newer["properties"]["result"]["oneOf"][2]["properties"]
+        .as_object_mut()
+        .expect("object")
+        .remove("parsing")
+        .expect("1.5 adds the diff result's parsing");
+    assert!(
+        !newer["properties"]["result"]["oneOf"][2]["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .any(|r| r == "parsing"),
+        "parsing is optional: a diff of clean trees has none"
+    );
+    assert_eq!(parsing["required"], serde_json::json!(["before", "after"]));
+
+    assert_eq!(newer, older);
+}
+
+// ── 1.5: where a trace stopped looking (#197, #206) ─────────────────────
+
+/// A trace the path limit cut, and one `--exclude-tests` stopped, each
+/// declare 1.5 and conform to it; read as 1.4 their version is wrong.
+#[test]
+fn a_trace_cut_short_declares_1_5_and_conforms() {
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root =
+        Removed(std::env::temp_dir().join(format!("cartograph-schema-1-5-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    let write = |relative: &str, contents: &str| {
+        let path = root.0.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+        std::fs::write(path, contents).expect("write");
+    };
+    write("dense/app/__init__.py", "");
+    write(
+        "dense/app/models.py",
+        "from django.db import models\n\nclass Order(models.Model):\n    pass\n",
+    );
+    write(
+        "dense/app/svc.py",
+        "from .models import Order\n\ndef f0():\n    Order.objects.all()\n    f1()\n    f2()\n\n\
+         def f1():\n    Order.objects.all()\n    f2()\n    f0()\n\n\
+         def f2():\n    Order.objects.all()\n    f0()\n    f1()\n",
+    );
+    write(
+        "testing-tree/testing/models.py",
+        "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        db_table = 'orders'\n",
+    );
+    write(
+        "testing-tree/testing/server.py",
+        "from flask import Flask\nfrom .models import Order\n\napp = Flask(__name__)\n\n\n@app.route('/api/orders', methods=['GET'])\ndef list_orders():\n    return Order.objects.all()\n",
+    );
+    write(
+        "testing-tree/web/client.ts",
+        "export async function loadOrders() {\n  return fetch('/api/orders', { method: 'GET' });\n}\n",
+    );
+    let dense = root.0.join("dense");
+    let testing = root.0.join("testing-tree");
+    let (dense, testing) = (
+        dense.to_str().expect("UTF-8"),
+        testing.to_str().expect("UTF-8"),
+    );
+
+    for (label, args, key) in [
+        (
+            "cut",
+            vec!["trace", "f0", "--json", "--max-paths", "2", "--path", dense],
+            "truncated",
+        ),
+        (
+            "excluded",
+            vec![
+                "trace",
+                "loadOrders",
+                "--json",
+                "--exclude-tests",
+                "--path",
+                testing,
+            ],
+            "excluded-tests",
+        ),
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.5", "{label}");
+        assert!(document["result"].to_string().contains(key), "{label}");
+        assert_conforms_to("1.5", label, &document);
+
+        let mut problems = Vec::new();
+        validate(
+            &document,
+            &schema_version_file("1.4"),
+            "as 1.4",
+            &mut problems,
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("schema_version")),
+            "{label}: a 1.5 document validated as 1.4: {problems:?}"
+        );
+    }
 }

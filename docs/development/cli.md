@@ -71,6 +71,7 @@ cartograph trace CheckoutButton
 cartograph trace --path ../repo CheckoutButton
 cartograph trace 'app/api/orders.py:create_order'    # qualified
 cartograph trace CheckoutButton --max-depth 3
+cartograph trace CheckoutButton --max-paths 5000
 cartograph trace CheckoutButton --json
 cartograph trace CheckoutButton --exclude-tests
 ```
@@ -78,7 +79,8 @@ cartograph trace CheckoutButton --exclude-tests
 | Flag | Default | Meaning |
 |---|---|---|
 | `--path <PATH>` | `.` | Repository to analyse. |
-| `--max-depth <N>` | `10` | Hops to follow before stopping. |
+| `--max-depth <N>` | `10` | Hops to follow before stopping. At most `500`; a larger value exits `2`. |
+| `--max-paths <N>` | `1000` | Paths to report before stopping. At least `1`. |
 | `--exclude-tests` | off | Take no step from a test path. See [Leaving test code out](#leaving-test-code-out). |
 
 **Only symbols in the graph can be traced.** The graph holds the symbols that
@@ -97,9 +99,25 @@ selects nothing.
 read as one chain — `A → B → C` when the graph says `A → B` and `A → C`.
 
 **A break is marked.** Where the chain stops, the output says why: no outgoing
-edge, the depth limit, or a cycle. Where the chain stops in a file that also
-contains refused observations, those are listed and labelled as being in the
-same file rather than attributed to the symbol.
+edge, the depth limit, a cycle, or `--exclude-tests`. Where the chain stops in
+a file that also contains refused observations, those are listed and labelled
+as being in the same file rather than attributed to the symbol.
+
+**The walk is bounded, and says when the bound cut it.** A node reached by two
+routes is shown on both, so the number of paths — routes from the symbol to
+where the walk stopped — grows with every branch: a module of 60 functions
+that each call 8 others gave over a million lines at `--max-depth 6`, and no
+answer within a minute at the default (#197). The walk
+reports the first `--max-paths` of them, in the same order a full walk would,
+and when more exist the text ends with `stopped after 1000 paths at
+--max-paths` and `--json` adds `"truncated": true` and `"max_paths"` to the
+result, declaring schema `1.5`. A walk with no more paths than the limit is
+unchanged. `--max-depth` is capped at `500`: the walk keeps its own stack, but
+every renderer of its tree nests once per hop, and a value past the cap exits
+`2` rather than risking a crash. The MCP `trace` tool uses the same walk and
+the same default path limit, reports a cut walk with the same two keys, and
+refuses a `max_depth` past `500`; the desktop trace uses the same walk and
+limits too.
 
 ### `cartograph blast <symbol>`
 
@@ -169,6 +187,18 @@ the other tree analysed, so a directory present in one tree only, such as an
 untracked `dist/` beside a fresh worktree, was read in neither and gets no
 warning. The warning names five directories and counts the rest.
 
+A file either tree could not parse is reported for that tree in every form,
+because whatever it holds is missing from that side of the comparison. The
+text and Markdown forms name each tree's unparsed files, five at most, with
+the rest counted, and when nothing differs they call the comparison
+incomplete rather than saying the trees agree. A file with only a
+recoverable diagnostic was still read, so it is neither named nor counted
+there. The `--json` document's `summary` and `diagnostics` are the
+after tree's; `result.parsing` carries both trees' `files_failed` and
+`diagnostics`, labelled `before` and `after`, whenever either tree has a parse
+problem, and such a document declares schema `1.5`. With `--strict`, the
+partial-analysis error counts each tree apart.
+
 ### `cartograph parse <path>`
 
 Extracted syntactic facts and parse diagnostics. Observations only.
@@ -216,8 +246,12 @@ folder named `testing` or `e2e` is treated as test code.
 
 Only the source decides. A route declared in a test path (rare) still receives
 the production calls that match it; only the relationships leaving it go, so a
-`trace` through it stops there and says the stop is the flag's. Declarations
-are counted as read: files, symbols, routes and ORM models are not filtered.
+`trace` through it stops there and says the stop is the flag's: the text says
+so in words, and `--json` gives that step `"stop": "excluded-tests"` rather
+than `chain-end`, which would claim the chain ends in the code (#206). When the
+flag left nothing out, no chain was cut and such a stop stays `chain-end`.
+Declarations are counted as read: files, symbols, routes and ORM models are not
+filtered.
 Every other count describes what is shown.
 
 **What the output says.** The text forms add one line, `Tests excluded`,
@@ -227,7 +261,8 @@ with the number of relationships and artefacts left out and the rule's name.
 trees' counts. Each holds `rule`, `edges`, `http_call_edges`,
 `client_call_edges`, `orm_edges`, `nodes` and `client_calls`. A document
 carrying them declares schema `1.4`; one produced without the flag is
-unchanged and still declares `1.3`. See the
+unchanged and still declares `1.3`. A `trace` document with a stop of
+`excluded-tests` declares `1.5`. See the
 [JSON contract](../architecture/json-schema.md#versioning).
 
 `diff --exclude-tests` filters both trees with the same rule, so the
@@ -253,6 +288,22 @@ Every command reads the same files, found the same way
 - never inside a hidden directory, `node_modules`, `__pycache__`,
   `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
   assembly, which holds a copy of each Lambda function), whatever it holds.
+
+A directory below the path given that cannot be listed, such as a database
+volume a container created as another user, is skipped and named in a
+warning on stderr; nothing in it is analysed, and the run goes on and exits
+as it would have (issue #198). The warning shows at the default log level, in
+text and `--json` runs alike; the operating system's reason shows only with
+`-vv`. Because a route, model or caller in it is missing, a `no-match` or a
+missing relationship near it is not a finding, so the result says so too:
+the summary, `match`, `trace` and `blast` list the directory in
+`diagnostics`, with severity `warning` and kind `UnlistableDirectory`, and
+count it in `summary.diagnostics`; `diff` names it in its text and Markdown
+notes for either tree, since everything below it looks removed or added; and
+`--strict` exits `7` on it, as on a file that could not be read. `diff
+--json` reports the after tree's diagnostics only, as it always has, and
+`parse` and `normalize` only the warning and `--strict`. Only the path given
+fails when it cannot be listed: that is `invalid-path`, exit `3`.
 
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
@@ -359,7 +410,7 @@ Not reported:
 | Flag | Meaning |
 |---|---|
 | `--json` | Emit a JSON document instead of a human summary. Valid after the subcommand, or before the path when there is no subcommand: `cartograph --json .`, `cartograph trace --json <symbol>`. |
-| `--strict` | Exit `7` when some files could not be parsed. Off by default. |
+| `--strict` | Exit `7` when some files could not be parsed, or a directory below the path could not be listed. Off by default. |
 | `-v`, `-vv` | Increase log verbosity. Logs always go to stderr. |
 | `-h`, `--help` | Usage. |
 | `-V`, `--version` | Version string. |
@@ -378,11 +429,11 @@ Scripts branch on these. They are a contract; changing one is a breaking change.
 |---:|---|---|
 | `0` | success | The analysis completed. Diagnostics may still have been reported. |
 | `2` | usage | Unknown flag, missing argument, bad value. Also `cartograph` with no arguments. |
-| `3` | input | The path is missing, unreadable, or holds no supported source. |
+| `3` | input | The path given is missing, unreadable, or holds no supported source. A directory below it that cannot be listed is skipped with a warning instead. |
 | `4` | analysis | The analyser failed. A defect or an environment problem, not user error. |
 | `5` | not found | `trace` or `blast` was given a symbol the graph does not contain. |
 | `6` | ambiguous | `trace` or `blast` was given a symbol matching more than one node. Nothing was chosen. |
-| `7` | partial | Some files could not be parsed, and `--strict` asked for that to be a failure. |
+| `7` | partial | Some files could not be parsed, or a directory could not be listed, and `--strict` asked for that to be a failure. |
 
 `1` is deliberately unused. It is what a panicking process produces, so an
 unexpected `1` is always a bug report rather than an ambiguous signal.
@@ -422,7 +473,8 @@ A broader rule would be a new rule, `path-test/2`, not a change to this one.
 ### What strict mode actually keys on
 
 `--strict` fires on `files_failed` — files that could not be read or parsed
-**at all**, such as one that is not valid UTF-8. It does **not** fire on syntax
+**at all**, such as one that is not valid UTF-8 — and on any directory below
+the path that could not be listed, whose files were never read. It does **not** fire on syntax
 errors, because tree-sitter is error-tolerant: a file full of unbalanced braces
 still yields symbols, imports and call sites, and those facts are real.
 

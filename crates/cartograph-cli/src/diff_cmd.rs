@@ -23,12 +23,22 @@
 //! survived.
 //!
 //! The envelope's languages, summary and diagnostics are the after tree's
-//! too; the before tree's are not reported. One of its facts is, in
-//! `result.skipped`: which directories its discovery skipped, beside the after
-//! tree's. Discovery decides by what a directory holds (issue #123), so a
-//! build-named directory can be read in one tree and skipped in the other,
-//! and every relationship below it then looks added or removed although no
-//! code changed. The text and Markdown forms warn whenever that happens.
+//! too; the before tree's are not reported there. Two of its facts are
+//! reported in `result`, beside the after tree's. `result.skipped` holds
+//! which directories each tree's discovery skipped. Discovery decides by what
+//! a directory holds (issue #123), so a build-named directory can be read in
+//! one tree and skipped in the other, and every relationship below it then
+//! looks added or removed although no code changed. The text and Markdown
+//! forms warn whenever that happens.
+//!
+//! `result.parsing` holds each tree's parse problems, present whenever either
+//! tree has one (issue #179). A file one tree could not parse is missing from
+//! that side of the comparison, so an empty diff over it is not evidence that
+//! nothing changed; folding the before tree's failures into the envelope's
+//! after-tree counts would mislabel them, and leaving them out hid them. The
+//! text and Markdown forms name each tree's unparsed files and, when nothing
+//! differs, call the comparison incomplete rather than saying the trees
+//! agree; `--strict` counts each tree apart in its error.
 //!
 //! # Without test code
 //!
@@ -49,13 +59,14 @@
 use std::path::Path;
 
 use cartograph_core::Provenance;
+use cartograph_parser::model::ParseStatus;
 use serde::Serialize;
 
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
 use cartograph_pipeline::discovery::describe_skipped_with;
-use cartograph_pipeline::error::{CliError, ExitCode};
+use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::exclude_tests::TestExclusion;
-use cartograph_pipeline::pipeline::{self, Analysis};
+use cartograph_pipeline::pipeline::{self, Analysis, FileDiagnostic};
 
 use crate::json::{self, Envelope, Summary};
 
@@ -142,6 +153,121 @@ pub struct DiffJson {
     /// holding the same shape, so one key means one thing in the document.
     #[serde(rename = "excluded_tests", skip_serializing_if = "Option::is_none")]
     pub excluded_tests: Option<ExcludedJson>,
+    /// Each tree's parse problems. Absent unless either tree has one, so a
+    /// comparison of two clean trees is the document it always was. Added
+    /// in 1.5 (issue #179).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<ParsingJson>,
+}
+
+/// Each tree's parse problems.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsingJson {
+    /// The earlier tree's, reported nowhere else in the document.
+    pub before: TreeParsingJson,
+    /// The later tree's, the same as the envelope's `summary.files_failed`
+    /// and `diagnostics`.
+    pub after: TreeParsingJson,
+}
+
+/// One tree's parse problems, in the envelope's own vocabulary: the count
+/// `summary.files_failed` carries and the list `diagnostics` carries.
+#[derive(Debug, Clone, Serialize)]
+pub struct TreeParsingJson {
+    /// Files that could not be parsed at all. Whatever they hold is missing
+    /// from this side of the comparison.
+    pub files_failed: usize,
+    /// Every parse problem, recoverable or not, in file order.
+    pub diagnostics: Vec<FileDiagnostic>,
+}
+
+/// Both trees' parse problems, when either has one.
+fn parsing(left: &Analysis, right: &Analysis) -> Option<ParsingJson> {
+    let has_problems = |a: &Analysis| a.totals.files_failed > 0 || !a.diagnostics.is_empty();
+    let side = |a: &Analysis| TreeParsingJson {
+        files_failed: a.totals.files_failed,
+        diagnostics: a.diagnostics.clone(),
+    };
+    (has_problems(left) || has_problems(right)).then(|| ParsingJson {
+        before: side(left),
+        after: side(right),
+    })
+}
+
+/// The `--strict` failure, with each tree's count apart: the sum alone sent a
+/// reader looking in the after tree for a file only the before tree held.
+fn partial_error(strict: bool, left: &Analysis, right: &Analysis) -> Option<CliError> {
+    let before = left.totals.files_failed;
+    let after = right.totals.files_failed;
+    let unlistable = left.unlistable_directories.len() + right.unlistable_directories.len();
+    if unlistable > 0 {
+        // A directory neither tree could list is reported the way every other
+        // command reports it (#198); the per-tree split below is for files.
+        return crate::partial_error(strict, before + after, unlistable);
+    }
+    (strict && before + after > 0).then(|| {
+        CliError::new(
+            ErrorCode::PartialAnalysis,
+            format!(
+                "{} file(s) could not be parsed ({before} in the before tree, {after} in the \
+                 after tree), and --strict treats that as a failure",
+                before + after
+            ),
+        )
+        .with_hint(
+            "the report names each tree's unparsed files, `result.parsing` in --json; run \
+             `cartograph parse` on a tree to see every diagnostic, or drop --strict",
+        )
+    })
+}
+
+/// Whether either tree has a file it could not parse at all. An empty diff
+/// over such a tree cannot say the trees agree, only that nothing differed in
+/// what both sides read. A recoverable diagnostic does not count: its file is
+/// still in the graph.
+fn incomplete(left: &Analysis, right: &Analysis) -> bool {
+    left.totals.files_failed > 0 || right.totals.files_failed > 0
+}
+
+/// Each tree's unparsed files, for the text and Markdown forms: one line per
+/// tree that has any. Only files that failed outright are named; a
+/// recoverable diagnostic left the file in the graph. Each path is written by
+/// `path`, so Markdown can put it in a code span.
+fn parse_notes(left: &Analysis, right: &Analysis, path: impl Fn(&str) -> String) -> Vec<String> {
+    use std::fmt::Write as _;
+
+    const SHOWN: usize = 5;
+    [("Before", left), ("After", right)]
+        .into_iter()
+        .filter_map(|(side, analysis)| {
+            let failed: Vec<&str> = analysis
+                .read_files
+                .iter()
+                .filter(|file| file.status == ParseStatus::Failed)
+                .map(|file| file.path.as_str())
+                .collect();
+            if failed.is_empty() {
+                return None;
+            }
+            let mut named = failed
+                .iter()
+                .take(SHOWN)
+                .map(|file| path(file))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if failed.len() > SHOWN {
+                let _ = write!(named, ", and {} more", failed.len() - SHOWN);
+            }
+            let one = failed.len() == 1;
+            Some(format!(
+                "{side}: {} file{} could not be parsed, so whatever {} is missing from \
+                 this comparison: {named}.",
+                failed.len(),
+                if one { "" } else { "s" },
+                if one { "it holds" } else { "they hold" },
+            ))
+        })
+        .collect()
 }
 
 /// What `--exclude-tests` left out of each tree.
@@ -206,6 +332,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
             after: right.repository.skipped_directories.clone(),
         },
         excluded_tests: excluded(left, right),
+        parsing: parsing(left, right),
     }
 }
 
@@ -262,12 +389,45 @@ fn skipped_notes(
     const SHOWN: usize = 5;
     let before = &left.repository.skipped_directories;
     let after = &right.repository.skipped_directories;
-    let notes = [("Before", before), ("After", after)]
+    let mut notes: Vec<String> = [("Before", before), ("After", after)]
         .into_iter()
         .filter_map(|(side, skipped)| {
             describe_skipped_with(skipped, &path).map(|line| format!("{side}: {line}."))
         })
         .collect();
+    // A directory that could not be listed (#198) was read in neither sense:
+    // nothing under it is in that tree's graph, so everything there looks
+    // removed, or added, whatever the code did. Named whatever the other tree
+    // holds, because whether it changed there cannot be known.
+    notes.extend(
+        [("Before", left), ("After", right)]
+            .into_iter()
+            .filter(|(_, tree)| !tree.unlistable_directories.is_empty())
+            .map(|(side, tree)| {
+                let dirs = &tree.unlistable_directories;
+                let mut named = dirs
+                    .iter()
+                    .take(SHOWN)
+                    .map(|d| path(d))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if dirs.len() > SHOWN {
+                    let _ = write!(named, ", and {} more", dirs.len() - SHOWN);
+                }
+                format!(
+                    "{side}: {} could not be listed, so nothing in {} was analysed, and \
+                     relationships below {} may be reported as added or removed although \
+                     the code did not change: {named}.",
+                    if dirs.len() == 1 {
+                        "1 directory".to_owned()
+                    } else {
+                        format!("{} directories", dirs.len())
+                    },
+                    if dirs.len() == 1 { "it" } else { "them" },
+                    if dirs.len() == 1 { "it" } else { "them" },
+                )
+            }),
+    );
     let one_side: Vec<String> = before
         .iter()
         .filter(|d| !after.contains(d) && read_under(&right.files, d))
@@ -343,7 +503,8 @@ fn code(path: &str) -> String {
 pub enum Form {
     /// The human form, for a terminal.
     Text,
-    /// The machine form, against schema 1.3.
+    /// The machine form, against schema 1.3, or the later minor whose
+    /// fields the document carries.
     Json,
     /// The architecture review, as Markdown for a pull request comment.
     Markdown,
@@ -371,8 +532,7 @@ pub fn run(
 
     let result = diff(&left.graph, &right.graph);
 
-    let complaint =
-        crate::partial_error(strict, left.totals.files_failed + right.totals.files_failed);
+    let complaint = partial_error(strict, &left, &right);
     let text = match form {
         Form::Json => render_json(&left, &right, &result, complaint.as_ref())?,
         Form::Text => render_text(&left, &right, &result),
@@ -394,8 +554,15 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let section = payload(left, right, result);
+    // A document carrying `parsing` declares the version that defines it;
+    // every other document is exactly what it was before #179.
+    let schema_version = if section.parsing.is_some() {
+        json::SCHEMA_VERSION_DIFF_PARSING
+    } else {
+        json::schema_version(right.test_exclusion.as_ref())
+    };
     let envelope = Envelope {
-        schema_version: json::schema_version(right.test_exclusion.as_ref()),
+        schema_version,
         command: "diff",
         repository: &right.repository,
         languages: &right.languages,
@@ -434,15 +601,26 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
     if let Some(warning) = warning {
         let _ = writeln!(out, "Warning: {warning}");
     }
+    for note in parse_notes(left, right, str::to_owned) {
+        let _ = writeln!(out, "{note}");
+    }
     if let Some(note) = exclusion_note(left, right, str::to_owned) {
         let _ = writeln!(out, "{note}");
     }
 
     if result.is_empty() {
-        let _ = writeln!(
-            out,
-            "\nNo architectural difference: the two trees assert the same relationships."
-        );
+        if incomplete(left, right) {
+            let _ = writeln!(
+                out,
+                "\nNo architectural difference was found, but the comparison is incomplete: \
+                 the unparsed files named above are missing from it."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "\nNo architectural difference: the two trees assert the same relationships."
+            );
+        }
         let _ = writeln!(out, "{} relationships unchanged.", result.unchanged);
         return out;
     }
@@ -600,6 +778,7 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
     let notes: Vec<String> = notes
         .into_iter()
         .chain(warning.map(|w| format!("**Warning:** {w}")))
+        .chain(parse_notes(left, right, code))
         .chain(exclusion_note(left, right, code))
         .collect();
     if !notes.is_empty() {
@@ -608,12 +787,22 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
     }
 
     if result.is_empty() {
-        let _ = writeln!(
-            out,
-            "**No architectural change.** The relationships between artefacts are \
-             the same on both sides; {} were compared.",
-            result.unchanged
-        );
+        if incomplete(left, right) {
+            let _ = writeln!(
+                out,
+                "**No architectural change found, but the comparison is incomplete.** \
+                 The unparsed files named above are missing from it; {} relationships \
+                 were compared.",
+                result.unchanged
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "**No architectural change.** The relationships between artefacts are \
+                 the same on both sides; {} were compared.",
+                result.unchanged
+            );
+        }
         let _ = writeln!(out);
         let _ = writeln!(out, "{FOOTNOTE}");
         return out;

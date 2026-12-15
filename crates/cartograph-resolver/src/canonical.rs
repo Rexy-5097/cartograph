@@ -298,7 +298,8 @@ pub struct CanonicalPath {
     /// The scheme of an absolute URL, if one was present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
-    /// The authority (host and optional port) of an absolute URL.
+    /// The authority (host and optional port) of an absolute URL, or of a
+    /// network-path reference (`//host/path`), which has no scheme.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     /// The query string, without the `?`.
@@ -342,12 +343,37 @@ impl CanonicalPath {
         }
         out
     }
+
+    /// Whether a known segment is a dot segment, `.` or `..`.
+    ///
+    /// A client resolves these before it sends the request: `./orders` and
+    /// `../orders` against the issuing page, `/a/../orders` to `/orders`.
+    /// Compared as written, `.` or `..` is a first segment that a parameter
+    /// route such as `/{tenant}/orders` accepts, so a client URL with one is
+    /// refused rather than joined to a route it never reaches. `%2e` is a
+    /// dot to a browser, and `\` a slash, so `%2E%2E` and `..\orders` count.
+    #[must_use]
+    pub fn has_dot_segment(&self) -> bool {
+        self.segments.iter().any(|segment| match segment {
+            Segment::Static { value } => value.split('\\').any(|part| {
+                matches!(
+                    part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                    "." | ".."
+                )
+            }),
+            _ => false,
+        })
+    }
 }
 
 impl fmt::Display for CanonicalPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let (Some(scheme), Some(authority)) = (&self.scheme, &self.authority) {
-            write!(f, "{scheme}://{authority}")?;
+        match (&self.scheme, &self.authority) {
+            (Some(scheme), Some(authority)) => write!(f, "{scheme}://{authority}")?,
+            // A network-path reference: the host is named, the scheme is the
+            // issuing page's.
+            (None, Some(authority)) => write!(f, "//{authority}")?,
+            _ => {}
         }
         if self.segments.is_empty() {
             f.write_str("/")?;

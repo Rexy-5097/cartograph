@@ -45,7 +45,10 @@ produces no edge.
 The parser ([parser architecture](../architecture/parser.md)) supplies the
 observations. On the client side, in TypeScript and TSX:
 
-- `fetch(...)`;
+- the global `fetch(...)`, also as `window.fetch`, `globalThis.fetch` or
+  `self.fetch`, but not a `fetch` the file declares, receives as a parameter or
+  imports under that name, except from a Fetch API library such as
+  `node-fetch` or `undici` (observed without the GET default);
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
@@ -140,9 +143,11 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
   match. A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
-- **Prefix composition follows named routers only.** An
-  `include_router(items.router)` attribute, or a prefix applied by a
-  project-local helper, does not compose.
+- **Prefix composition follows named routers only.** An `include_router`
+  whose parent or child is not a name Cartograph can follow does not compose,
+  and every router it may mount is refused rather than matched at its own
+  path ([routers.md](routers.md)). A prefix applied by a project-local helper
+  does not compose.
 - **A URL-conf handler is followed to its declaration, not further.**
   `path("orders/", views.list_orders)` ends at `list_orders` in `views.py`,
   and `OrderView.as_view()` at the class ([urlconf.md](urlconf.md)). The
