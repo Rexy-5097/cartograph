@@ -113,7 +113,7 @@ struct ResolvedCall {
 /// Resolution is memoised per (file, name): a large frontend re-imports the
 /// same handful of modules thousands of times.
 fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<ResolvedCall> {
-    let mut memo: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut memo: HashMap<(String, String), Option<(String, String)>> = HashMap::new();
     let mut resolved = Vec::new();
 
     for file in files {
@@ -139,32 +139,36 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             if !made_by_origin {
                 continue;
             }
+            // `invoked` is `None` for a plain call: what it reaches is the
+            // declaration the name resolves to, under that declaration's own
+            // name. `import { loadItems as fetchItems }` and `export {
+            // loadItems as fetchItems }` both call `loadItems` (#193).
             let (root, invoked) = match &call.callee {
-                Callee::Identifier { name } => (name.clone(), name.clone()),
+                Callee::Identifier { name } => (name.clone(), None),
                 Callee::Member { object, property } => {
                     let Some(first) = object.first() else {
                         continue;
                     };
-                    (first.clone(), property.clone())
+                    (first.clone(), Some(property.clone()))
                 }
             };
-            let declared_in = memo
+            let declared = memo
                 .entry((file.path.clone(), root.clone()))
                 .or_insert_with(|| match modules.resolve_typescript(file, &root) {
-                    Resolution::Declared { file: at, .. } => Some(at),
-                    Resolution::Local { .. } => Some(file.path.clone()),
+                    Resolution::Declared { file: at, name, .. } => Some((at, name)),
+                    Resolution::Local { .. } => Some((file.path.clone(), root.clone())),
                     // Unresolved, ambiguous or unbound: none of those names a
                     // declaration, and guessing which was meant is the defect
                     // this module exists to avoid.
                     _ => None,
                 })
                 .clone();
-            let Some(declaring_file) = declared_in else {
+            let Some((declaring_file, declared_name)) = declared else {
                 continue;
             };
 
             let from = (file.path.clone(), origin.clone());
-            let to = (declaring_file, invoked);
+            let to = (declaring_file, invoked.unwrap_or(declared_name));
             if from == to {
                 continue; // recursion is not a relationship worth an edge
             }

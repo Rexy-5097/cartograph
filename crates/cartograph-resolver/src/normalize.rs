@@ -101,24 +101,12 @@ pub fn normalize_client_call(
         Some(RequestContext::AxiosBase(base)) => {
             composed = match axios_url(base, &observation.url) {
                 Some(url) => url,
-                None => {
-                    return unsupported(
-                        provenance,
-                        methods,
-                        NormalizationNote::AxiosBaseUnresolved,
-                        observation.span,
-                    );
-                }
+                None => return on_unresolved_base(&observation.url, methods, provenance),
             };
             &composed
         }
         Some(RequestContext::AxiosBaseUnresolved) => {
-            return unsupported(
-                provenance,
-                methods,
-                NormalizationNote::AxiosBaseUnresolved,
-                observation.span,
-            );
+            return on_unresolved_base(&observation.url, methods, provenance);
         }
         _ => &observation.url,
     };
@@ -135,6 +123,40 @@ pub fn normalize_client_call(
     ) {
         route.notes.push(NormalizationNote::AxiosBaseComposed);
     }
+    route
+}
+
+/// A request whose axios base is not known, or does not compose with what
+/// the call wrote, keeps the path it wrote behind an unknown prefix (#218).
+///
+/// The path was written; only what precedes it is unknown. So it reads as
+/// `${baseURL}/api/orders` would — `/{*}/api/orders`, partial — and is refused
+/// for its unknown prefix, as `normalize` and `match` both say. Emptying it
+/// printed `GET /`, a path the code never wrote, and named the wrong refusal.
+/// A URL that is itself not canonical (an expression, no path, a dot
+/// segment), names its own host, or already starts unknown keeps its own
+/// reading: no prefix is added to it.
+fn on_unresolved_base(
+    url: &UrlObservation,
+    methods: Methods,
+    provenance: RouteProvenance,
+) -> CanonicalRoute {
+    let mut route = canonicalize(url, methods, provenance, ParameterSyntax::Literal);
+    if route.status != NormalizationStatus::Unsupported
+        && route.path.authority.is_none()
+        && !route
+            .notes
+            .contains(&NormalizationNote::TemplatePrefixUnknown)
+    {
+        route.path.segments.insert(
+            0,
+            Segment::Dynamic {
+                source: "baseURL".to_owned(),
+            },
+        );
+        route.status = NormalizationStatus::Partial;
+    }
+    route.notes.push(NormalizationNote::AxiosBaseUnresolved);
     route
 }
 
