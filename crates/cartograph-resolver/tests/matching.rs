@@ -1377,3 +1377,86 @@ fn an_ambiguous_result_names_its_actual_reason() {
     let index = backend(&[("/api/orders", &[HttpMethodHint::Get], "list")]);
     assert_eq!(go("/api/orders", GET, &index).ambiguity(), None);
 }
+
+/// `ambiguity()` restates the rules `match_client` classified by, so the two
+/// must not drift: every ambiguous result names a reason, every other none.
+/// The routes and calls are those of the matching tests above.
+#[test]
+fn every_ambiguous_result_names_a_reason_and_no_other_does() {
+    use cartograph_resolver::matching::AmbiguityReason;
+
+    let index = backend(&[
+        ("/orders/{id}", &[HttpMethodHint::Post], "by_id"),
+        ("/orders/{slug}", &[HttpMethodHint::Post], "by_slug"),
+        ("/orders/latest", &[], "latest"),
+        ("/orders/<path:rest>", &[HttpMethodHint::Post], "rest"),
+        ("/{name}", &[HttpMethodHint::Get], "any"),
+        ("/{path...}", &[], "catch_all"),
+        ("/api/orders", &[HttpMethodHint::Get], "list"),
+        ("/api/items", &[HttpMethodHint::Get], "first"),
+        ("/api/items", &[HttpMethodHint::Get], "second"),
+        ("/api/items/", &[HttpMethodHint::Get], "slash"),
+        ("/api/token/", &[HttpMethodHint::Post], "token"),
+        ("/api/{kind}/", &[HttpMethodHint::Post], "kind"),
+        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
+        ("/files/<path:rest>", &[HttpMethodHint::Get], "serve"),
+        ("/", &[HttpMethodHint::Get], "root"),
+    ]);
+    let literals = [
+        "/orders/123",
+        "/orders/latest",
+        "/orders/a/b",
+        "/user_id",
+        "/api/orders",
+        "/api/items",
+        "/api/items/",
+        "/api/token/",
+        "/api/other/",
+        "/files/report/",
+        "/files/12/",
+        "/",
+        "/nowhere/at/all",
+    ];
+    let templates = [
+        "/api/${q}",
+        "/api/${x}/",
+        "/orders/${id}",
+        "/files/${id}/",
+        "/${a}/${b}",
+    ];
+    let mut results = Vec::new();
+    for method in [GET, POST, None] {
+        for url in literals {
+            results.push((url, go(url, method, &index)));
+        }
+        for url in templates {
+            results.push((url, templated(url, method).against(&index)));
+        }
+    }
+
+    let mut seen = Vec::new();
+    for (url, result) in &results {
+        match result.ambiguity() {
+            Some(reason) => {
+                assert_eq!(result.status, MatchStatus::Ambiguous, "{url}: {result:?}");
+                if let AmbiguityReason::Tied(n) = reason {
+                    assert!(n >= 2 && n <= result.candidates.len(), "{url}: {n}");
+                }
+                seen.push(std::mem::discriminant(&reason));
+            }
+            None => assert_ne!(result.status, MatchStatus::Ambiguous, "{url}: {result:?}"),
+        }
+    }
+    // Every reason is exercised, so none can drift unobserved.
+    for reason in [
+        AmbiguityReason::NoDiscriminatingStaticSegment,
+        AmbiguityReason::UnknownValueAgainstLiteral,
+        AmbiguityReason::Tied(2),
+        AmbiguityReason::IntConverterRefusesLiteral,
+    ] {
+        assert!(
+            seen.contains(&std::mem::discriminant(&reason)),
+            "{reason:?} never occurred"
+        );
+    }
+}
