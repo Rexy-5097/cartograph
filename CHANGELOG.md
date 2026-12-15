@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — benchmark scripts fail unreadable checkouts, run off macOS and refuse bad input
+
+The M08 integrity check "every repository is at its pinned commit" skipped any
+checkout git could not read, so a run against a missing or wrong `--mirror`
+passed it and exited 0 (#192); an unreadable checkout now fails the check and is
+listed under `unreadable`, and so does a dataset that pins no repository.
+`run_benchmark.py` launched `/usr/bin/time -l` everywhere, which does not exist
+on Windows and is not GNU `time`'s flag on Linux (#211); it now uses `-l` on
+macOS and `-v` on Linux, and elsewhere, or when that `time` cannot run, runs
+the analyser directly and records peak memory as `null`. A bare `--out`
+filename no longer crashes it, `evaluate.py`, `build_dataset.py`,
+`calibrate.py` or `recall.py` after the work is done. `compare_edges.py` exits
+2 with a one-line error naming the file, as documented, on a missing file, one
+that is not JSON, or one without the fields it compares, instead of exiting 1
+("the runs differ") with a traceback (#212). No committed result changes.
+
 ### Fixed — a local binding no longer lets a module URL constant decide a request
 
 A request whose URL read a name that a parameter or local of the enclosing

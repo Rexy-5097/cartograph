@@ -305,7 +305,9 @@ def main():
             "should be quoted as such."
         ),
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    # A bare filename has no directory part to create (#211).
+    if os.path.dirname(args.out):
+        os.makedirs(os.path.dirname(args.out), exist_ok=True)
     json.dump(document, open(args.out, "w", encoding="utf-8"), indent=2, sort_keys=True)
     print(f"wrote {args.out}")
     return 0

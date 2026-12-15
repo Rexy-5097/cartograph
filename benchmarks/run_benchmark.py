@@ -92,27 +92,52 @@ def capture_normalize(binary, target, raw_dir, name):
     }
 
 
-def measure(binary, target):
+# How each platform's `/usr/bin/time` reports peak resident set size: its
+# flags, a pattern whose group is the figure, and that figure's unit in bytes.
+# Only formats whose unit is known are listed: FreeBSD's `time -l` prints the
+# same line as macOS's in kilobytes, not bytes.
+PEAK_RSS_TIMERS = {
+    # BSD time on macOS: "  3145728  maximum resident set size", in bytes.
+    "Darwin": (["/usr/bin/time", "-l"], r"(\d+)\s+maximum resident set size", 1),
+    # GNU time: "Maximum resident set size (kbytes): 2048". It has no `-l`.
+    "Linux": (["/usr/bin/time", "-v"], r"Maximum resident set size \(kbytes\):\s*(\d+)", 1024),
+}
+
+
+def measure(binary, target, system=None):
     """Runs one analysis, returning its output, wall time and peak RSS.
 
-    `/usr/bin/time -l` reports peak resident set size on macOS; on a platform
-    where it does not, memory is recorded as null rather than guessed.
+    Peak resident set size is read from `/usr/bin/time` where its format is
+    known (PEAK_RSS_TIMERS). Anywhere else - Windows has no `/usr/bin/time` -
+    or when that `time` cannot run or does not take the flag, the binary runs
+    directly and memory is recorded as null rather than guessed. Wall time is
+    measured either way.
     """
+    command = [binary, "match", "--json", target]
+    timer = PEAK_RSS_TIMERS.get(system or platform.system())
+    if timer is not None and os.path.exists(timer[0][0]):
+        prefix, pattern, unit = timer
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(prefix + command, capture_output=True, text=True, check=False)
+        except OSError:
+            proc = None
+        elapsed = time.monotonic() - started
+        if proc is not None:
+            match = re.search(pattern, proc.stderr)
+            if match:
+                # `time` reports the child's usage even when the analysis
+                # fails, so a failure here is the analysis's own.
+                return proc, elapsed, int(match.group(1)) * unit
+            if proc.returncode == 0:
+                return proc, elapsed, None
+        # `time` could not run, or failed without reporting usage (a flag it
+        # does not take): whether the analysis ever ran is unknown, so run it
+        # again without `time` and let that run be the result.
+
     started = time.monotonic()
-    proc = subprocess.run(
-        ["/usr/bin/time", "-l", binary, "match", "--json", target],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    elapsed = time.monotonic() - started
-
-    peak = None
-    match = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
-    if match:
-        peak = int(match.group(1))
-
-    return proc, elapsed, peak
+    proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    return proc, time.monotonic() - started, None
 
 
 def analyse(entry, args, metadata):
@@ -225,6 +250,13 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
+    # Checked before anything runs: a missing binary otherwise surfaced as a
+    # traceback from `version`, or, under GNU time, as a failed run that
+    # `measure` would then repeat without it.
+    if not os.path.isfile(args.binary):
+        print(f"run_benchmark.py: --binary {args.binary}: no such file", file=sys.stderr)
+        return 2
+
     with open(args.corpus, encoding="utf-8") as handle:
         corpus = json.load(handle)
 
@@ -243,7 +275,9 @@ def main():
         "toolchain": metadata,
         "repositories": results,
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    # A bare filename has no directory part to create (#211).
+    if os.path.dirname(args.out):
+        os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(output, handle, indent=2, sort_keys=True)
     print(f"wrote {args.out}", file=sys.stderr)

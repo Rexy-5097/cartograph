@@ -54,15 +54,23 @@ def run(dataset_path, calibrations, mirror):
         out.append(check(f"{label} unchanged", now == bound[key],
                          {"recorded": bound[key][:16], "now": now[:16]}))
 
-    # 3 — evaluation run against a different revision.
-    mismatched = []
-    for name, commit in bound["repository_commits"].items():
-        head = subprocess.run(["git", "-C", os.path.join(mirror, name), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=False).stdout.strip()
-        if head and head != commit:
+    # 3 — evaluation run against a different revision. A checkout git cannot
+    # read (missing, not a repository, the wrong --mirror) verifies nothing, so
+    # it fails the check by name; skipped, a run against no checkouts at all
+    # passed (#192). So does a dataset that pins no repository.
+    pinned = bound["repository_commits"]
+    mismatched, unreadable = [], []
+    for name, commit in pinned.items():
+        proc = subprocess.run(["git", "-C", os.path.join(mirror, name), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=False)
+        head = proc.stdout.strip()
+        if proc.returncode != 0 or not head:
+            unreadable.append(name)
+        elif head != commit:
             mismatched.append({"repository": name, "pinned": commit, "actual": head})
-    out.append(check("every repository is at its pinned commit", not mismatched,
-                     {"mismatched": mismatched}))
+    out.append(check("every repository is at its pinned commit",
+                     pinned and not mismatched and not unreadable,
+                     {"mismatched": mismatched, "unreadable": unreadable}))
 
     # 4 — the records themselves edited: deleted, relabelled, moved between
     # splits, or given a different confidence. The input digests cannot see
