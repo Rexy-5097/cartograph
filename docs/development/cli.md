@@ -69,7 +69,8 @@ and reporting each hop with its confidence, provenance, evidence and location.
 ```bash
 cartograph trace CheckoutButton
 cartograph trace --path ../repo CheckoutButton
-cartograph trace 'app/api/orders.py:create_order'    # qualified
+cartograph trace 'app/api/orders.py:create_order'    # qualified by file
+cartograph trace 'table:Customer'                    # qualified by kind
 cartograph trace CheckoutButton --max-depth 3
 cartograph trace CheckoutButton --max-paths 5000
 cartograph trace CheckoutButton --json
@@ -92,7 +93,32 @@ resolver connected to nothing is not in it, and naming one exits `5`; run
 listed and the command exits `6`. Qualify the name with its file to pick one —
 `file.py:name`. The file part matches whole path segments from the right, so
 `orders.py` and `api/orders.py` both select `app/api/orders.py`, and `ders.py`
-selects nothing.
+selects nothing. It may be written with `/` or `\` and with a leading `./` or
+`.\` — `.\api\orders.py:create_order`, as PowerShell and `cmd` complete
+it, selects the same file as `api/orders.py:create_order` on every platform
+(#207).
+
+Some symbols have no file: a table found through an ORM model is named by its
+model, not by a line of SQL. Qualify those with their kind instead —
+`kind:name`, where the kind is the token `--json` reports for the node
+(`table`, `class`, `function`, `route`, `env-var`, `external-service`, …). A
+table named exactly like its model class (`db_table = "Customer"` on `class
+Customer`) is `table:Customer`, and the class is `models.py:Customer` or
+`class:Customer` (#205). A qualifier is read both ways at once, so in the rare
+repository with an extensionless file named like a kind — `scripts/table` —
+`table:Customer` can name two symbols; they are both listed, exit `6`, rather
+than one reading being preferred. Kind tokens are lowercase and exact;
+`Table:Customer` is read as a file and the not-found hint says so. The
+ambiguity hint suggests the kind form whenever a listed candidate has no file,
+and only an example that selects it; the MCP `trace` and `blast` tools add the
+same advice to their ambiguity message.
+
+A kind qualifier ends at the first colon and a file qualifier at the last, so
+a name that contains a colon itself — a route such as `GET /users/:id` or
+`GET /users/<int:uid>` — is selected as `route:GET /users/:id`. Such a name
+cannot be qualified by file, because the file part would end at the name's own
+colon; neither the bare name nor `file:name` reaches it, and the hint does not
+offer the file form for it.
 
 **A fork is labelled as a fork.** A node with two outgoing edges prints
 `branch 1 of 2` and `branch 2 of 2`, because printing them in sequence would

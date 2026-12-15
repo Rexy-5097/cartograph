@@ -23,6 +23,102 @@ filename no longer crashes it, `evaluate.py`, `build_dataset.py`,
 that is not JSON, or one without the fields it compares, instead of exiting 1
 ("the runs differ") with a traceback (#212). No committed result changes.
 
+### Fixed — a local binding no longer lets a module URL constant decide a request
+
+A request whose URL read a name that a parameter or local of the enclosing
+function also binds was resolved with the module-level constant of that name:
+`const BASE = '/public'` inside a function, beside a module-level
+`BASE = '/admin'`, linked the function's `` fetch(`${BASE}/orders`) `` to the
+`/admin/orders` handler, in TypeScript and Python alike (#172). The parsers now
+record a binding that shadows a module constant or an imported name a request's
+URL reads (a parameter, a local in an enclosing function or block, a `catch`,
+loop, `with` or comprehension target, a `match` capture, a `using` declaration,
+a destructured name, a `lambda` parameter, `global`), and the resolver leaves the name unresolved in that
+binding's scope, so the request is refused rather than resolved with either
+value. Requests the binding does not reach still use the constant.
+
+### Fixed — a helper imported in several functions keeps its Python call edges
+
+A Python call was refused whenever any other function in the same file
+imported the same name locally, even when the calling function, or module
+scope, bound it to the very same helper, so views that each imported a helper
+locally, or one view's redundant local import beside a module-level one, lost
+every `Call` edge and vanished from `blast` (#204). An import in another
+function now refuses the call only when the call sees no import of its own, or
+the imports bind the name to different targets. Resolving those calls also no
+longer scans the whole file for each call: each file's symbols, bindings and
+imports are indexed once, so a module with tens of thousands of functions
+costs time in proportion to its size, not its square (#222). Edges are
+otherwise unchanged.
+
+### Fixed — `trace` and `blast` select a table named like its class, and accept a `.\` file qualifier
+
+A table with exactly its model class's name (`db_table = "Customer"` on `class
+Customer`) could not be selected: the bare name is ambiguous, and a
+`file:name` qualifier only reaches nodes that have a file, which such a table
+does not (#205). A qualifier may now also be a node kind's token —
+`table:Customer`, `class:Customer`, `env-var:NAME` — in `trace`, `blast` and
+the MCP tools; the bare name still exits `6`. The ambiguity hint names the
+command that was run and, when a candidate has no file, gives a kind-qualified
+example that is checked to select it; the MCP tools give the same advice. A
+kind qualifier ends at the first colon, so a route whose name contains one is
+`route:GET /users/:id`, and a kind written in the wrong case (`Table:`) is
+explained in the not-found hint. A file qualifier written with a leading
+`.\`, as PowerShell and `cmd` complete paths, now matches the same file as
+`./` and `/` on every platform; the leading `./` was stripped before
+backslashes were normalised (#207).
+
+### Fixed — a trailing slash chooses between routes that differ only by it
+
+A backend that declared a route in both slash forms — `@router.get("")`
+stacked on `@router.get("/")`, a common way to avoid FastAPI's redirect — made
+every call to it `Ambiguous`, because the matcher ranked `/api/items` and
+`/api/items/` equally whichever form the client sent (#200). As FastAPI, Django
+and Flask do, the route whose trailing slash agrees with the client's is now
+chosen, when the two are declared in the same file with the same methods and
+the same segments; routes that differ in anything else still tie, and the
+slash never adds a candidate. The text output of `match` also states why a
+result is ambiguous: it said "N equally plausible routes" for every one,
+counting every candidate, so a single candidate reached through an unknown
+value read "1 equally plausible routes" (#220). It now counts only the tied
+routes, and names missing evidence when that is the reason. The `--json`
+output is unchanged.
+
+### Fixed — Python route paths and request URLs are read as Python writes them
+
+A route path or request URL split over adjacent literals (`"/api/a/" "b"`) was
+recorded as an expression Cartograph does not interpret, so the route matched
+nothing and the request was refused (#195); it is now the one string Python
+joins them into, in route decorators, Django `path()`/`re_path()`, router and
+mount prefixes and requests, and an f-string piece makes it a template. A
+FastAPI route given as `path="/x"`, or declared with
+`@router.api_route("/x", methods=[...])`, was never recorded (#196); both are
+now routes, and a `methods=` list that is not all literal HTTP method names
+leaves the methods unknown rather than reading only some of them. In an f-string, `{{` and `}}`
+stayed doubled and `{x:>{10}}` lost its last brace (#216); the text is now the
+text Python builds, and a substitution keeps its own nested braces. Related:
+a router or mount `prefix=` written as an f-string with a substitution
+(`prefix=f"/api/{V}"`) was read as its text without the substitution, so a
+route served at `/api/v1/items` was matched as `/api/items`, a false edge; such
+a prefix is now unresolved.
+
+### Fixed — request bodies and later overrides no longer decide a request's URL or method
+
+`axios.post('/orders', {url: '/preview', method: 'GET'})` was linked to
+`GET /preview` as an exact match, because any object argument with a `url` key
+was read as the request's configuration, including the POST body (#173). Only
+a config-first call such as `axios(config)` or `client.get({url})` now has its
+URL read from an object; a URL passed positionally, literal or not, is the
+request's URL in `axios.post(url, data, config)`, `axios(url, config)` and
+`fetch(url, init)`, as axios merges it and as a fetch init has no URL.
+An options object's `method` was also the first literal one, so
+`fetch('/orders', {method: 'POST', ...override})` was an exact `POST` edge
+although the spread replaces it (#174). The last effective `method` now wins,
+and when a later spread or non-literal value, or a computed key anywhere, may
+replace it, none is recorded rather than guessed. This refusal also applies to
+verb-named calls: `client.post({url, method: 'POST', ...opts})` now records no
+method instead of `POST`.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base
