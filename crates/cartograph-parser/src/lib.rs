@@ -188,6 +188,8 @@ fn failed_analysis(
         url_inclusions: Vec::new(),
         url_facts: Vec::new(),
         name_bindings: Vec::new(),
+        type_checking_blocks: Vec::new(),
+        chained_calls: Vec::new(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

@@ -17,12 +17,51 @@ ORM base is the evidence; a name that looks like a model is not.
 
 | Framework | Recognised bases |
 |---|---|
-| SQLAlchemy | `Base`, `DeclarativeBase`, `db.Model`, `Model` |
+| SQLAlchemy | `DeclarativeBase`, `db.Model`, `Model`, and `Base` when it is shown to be a declarative base (below) |
 | Django | `models.Model` |
 
 Only module-scope classes are considered; a model defined inside a function is
 not a module's schema. `class OrderBase` is not `Base`, and `class Plain` with
 a `__tablename__` is not a model.
+
+**`Base` is read by what it is, not by its name** (#202). It is the usual name
+for `declarative_base()`'s result, but just as natural for a Django abstract
+model or a plugin class, and reading it by spelling made Django models
+SQLAlchemy ones without a table, or made a plain class a phantom model that
+removed a real namesake as ambiguous. A base written `Base` makes a class a
+SQLAlchemy model only when every binding of `Base` that runs is a declarative
+base, and there is at least one. A binding inside `if TYPE_CHECKING:` (or
+`if typing.TYPE_CHECKING:`, the guard imported from `typing` or
+`typing_extensions`) does not run and is not counted, so the `else` binding
+decides. What is traced:
+
+| Binding of `Base` | Read as |
+|---|---|
+| `from sqlalchemy.orm import DeclarativeBase as Base`, or any import from a `sqlalchemy` module | declarative base |
+| `Base = declarative_base()` or `automap_base()`, the function imported from `sqlalchemy`, under an alias too (`declarative_base as db_base`), or called through a `sqlalchemy` module (`orm.declarative_base()`) | declarative base |
+| `Base = reg.generate_base()` where `reg = registry(...)` at module level, or `Base = registry(...).generate_base()`, `registry` imported from `sqlalchemy` (`sqlalchemy.orm.registry(...)` too) | declarative base |
+| a class decorated `@as_declarative()` or `@reg.as_declarative_base()` | declarative base |
+| `from app.db import Base`, followed to what binds `Base` in that project module, including a re-export from `sqlalchemy` (`app/db.py: from sqlalchemy.orm import DeclarativeBase as Base`), through any number of modules | whatever that binding is |
+| bound more than once (`if`/`else`, `try`/`except`, assigned twice), every binding a declarative base | declarative base |
+| `class Base(DeclarativeBase)` or `class Base(models.Model)` | a model by its own base; subclasses take its ORM (below) |
+
+What is not, and makes nothing a model: a `Base` bound by nothing; imported
+from outside the project and outside `sqlalchemy`; bound only by a star
+import; assigned any other value (`object`, a call to a project function, even
+one called `declarative_base`, or `generate_base()` on something not shown to
+be a `registry`); both declared and imported in one file, since which runs last
+is not recorded; bound more than once when any binding is not a declarative
+base; guarded by a `TYPE_CHECKING` that is not `typing`'s, or by any other
+condition (`if not TYPE_CHECKING:`). Only the spelling `Base` is traced: a
+declarative base under another name, such as `SqlBase = declarative_base()`,
+was not recognised before and is not now.
+
+**A `.pyi` stub declares no model** (#199). A stub restates a module's types
+for a checker; nothing in it runs. Counting its classes made
+`class Order(models.Model): ...` in `models.pyi` a second `Order` beside the
+one in `models.py`, and the real model was removed as ambiguous with its table
+and every edge. An import never resolves to a stub either
+([incremental engine](../development/incremental-engine.md)).
 
 ## Table-name resolution
 
