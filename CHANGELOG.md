@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — Python route paths and request URLs are read as Python writes them
+
+A route path or request URL split over adjacent literals (`"/api/a/" "b"`) was
+recorded as an expression Cartograph does not interpret, so the route matched
+nothing and the request was refused (#195); it is now the one string Python
+joins them into, in route decorators, Django `path()`/`re_path()`, router and
+mount prefixes and requests, and an f-string piece makes it a template. A
+FastAPI route given as `path="/x"`, or declared with
+`@router.api_route("/x", methods=[...])`, was never recorded (#196); both are
+now routes, and a `methods=` list that is not all literal HTTP method names
+leaves the methods unknown rather than reading only some of them. In an f-string, `{{` and `}}`
+stayed doubled and `{x:>{10}}` lost its last brace (#216); the text is now the
+text Python builds, and a substitution keeps its own nested braces. Related:
+a router or mount `prefix=` written as an f-string with a substitution
+(`prefix=f"/api/{V}"`) was read as its text without the substitution, so a
+route served at `/api/v1/items` was matched as `/api/items`, a false edge; such
+a prefix is now unresolved.
+
 ### Fixed — request bodies and later overrides no longer decide a request's URL or method
 
 `axios.post('/orders', {url: '/preview', method: 'GET'})` was linked to
