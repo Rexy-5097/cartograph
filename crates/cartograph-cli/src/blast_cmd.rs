@@ -15,9 +15,9 @@
 //! # Symbol, never handle
 //!
 //! The target is named the way `trace` names it — a bare symbol, or
-//! `file:name` to disambiguate — and symbol resolution is *shared with*
-//! `trace` rather than reimplemented, so the two commands cannot drift about
-//! what a name means.
+//! `file:name` or `kind:name` to disambiguate — and symbol resolution is
+//! *shared with* `trace` rather than reimplemented, so the two commands cannot
+//! drift about what a name means.
 //!
 //! `NodeId` is deliberately not a command-line input. It is graph-local and
 //! restarts every analysis (ADR-0011), so accepting one would invite callers
@@ -99,7 +99,7 @@ pub fn run(
     // `--exclude-tests` filters the graph before the query, so a test file is
     // neither a dependent nor a step on a dependent's route.
     let analysis = tests.analyse(path, pipeline::Options { quiet: as_json })?;
-    let target = trace_cmd::resolve_symbol(&analysis, symbol)?;
+    let target = trace_cmd::resolve_symbol(&analysis, symbol, "blast")?;
 
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);

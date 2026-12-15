@@ -141,10 +141,32 @@ route with no declared method (0.98 × 0.8) lost to a parameter route with one
 (0.90), and Flask's `GET /orders/latest` was joined to `/orders/<order_id>`.
 A tie means equal specificity *and* equal prior.
 
+**A trailing slash separates routes that differ only by it.** When two
+candidates are declared in the same file with the same methods and the same
+segments, and only one of them ends in `/` as the client's URL does, the other
+is set aside: it is ranked after its twin and does not count toward a tie.
+FastAPI, Django and Flask all dispatch `/api/items/` to the route declared with
+the slash and `/api/items` to the one without it, and stacking
+`@router.get("")` on `@router.get("/")` is a common way to serve both; before
+2026-12-15 every call to such an endpoint was `Ambiguous` (#200). Routes in
+other files may belong to other services, and routes that differ in method or
+parameter name are different declarations, so those still tie. The slash only
+orders candidates that already exist: it never adds one, and a lone route whose
+slash differs from the client's still matches as before.
+
 **Ambiguity produces no edge.** Several plausible routes is an unanswered
 question, and an edge is an answer; choosing arbitrarily would make every
 downstream confidence number inherit a guess. The candidate set is retained so
 a human — or a later milestone with more evidence — can decide.
+
+The text output of `match` states why a result is `Ambiguous` (#220). Only a
+tie reads "N equally plausible routes", and N counts the tied routes alone;
+when weaker candidates are listed beside them it adds "of M candidates".
+Otherwise it says there is no discriminating evidence (an unknown client value
+would have to equal a literal route segment, or the best route shares no static
+segment with the call), or that the best route's `int` converter does not
+accept the literal while a rival route remains. The `--json` output is
+unchanged: each candidate's `reasons` already carries this.
 
 Clients are refused outright when:
 
