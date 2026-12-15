@@ -417,6 +417,15 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
+                // A URL with no path also prints as `/`, so say that it has
+                // none: the page that issues it supplies the path (#219).
+                if has_no_path(result) {
+                    let _ = writeln!(
+                        out,
+                        "      url `{}` has no path: it resolves against the page that issues it",
+                        one_line(&result.client.provenance.raw_path)
+                    );
+                }
                 // The client was compared; the route it fits is what is in
                 // doubt, so name it.
                 if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
@@ -447,6 +456,21 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
 /// Source text on one line: a call written across lines is still one URL.
 fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a refused client URL was refused for having no path (`''`,
+/// `?page=2`, `#top`) rather than for an expression or an unresolved axios
+/// base, which keep their own explanations.
+fn has_no_path(result: &MatchResult) -> bool {
+    result.unsupported_reason == Some(UnsupportedReason::ClientPathNotCanonical)
+        && !result.client.notes.iter().any(|note| {
+            matches!(
+                note,
+                NormalizationNote::DynamicPathNotInterpreted
+                    | NormalizationNote::AxiosBaseUnresolved
+            )
+        })
+        && result.client.provenance.raw_path.split(['?', '#']).next() == Some("")
 }
 
 /// The run's aggregate counts. `candidates` is how many classes may be models

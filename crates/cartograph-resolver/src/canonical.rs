@@ -298,7 +298,8 @@ pub struct CanonicalPath {
     /// The scheme of an absolute URL, if one was present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
-    /// The authority (host and optional port) of an absolute URL.
+    /// The authority (host and optional port) of an absolute URL, or of a
+    /// network-path reference (`//host/path`), which has no scheme.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     /// The query string, without the `?`.
@@ -346,8 +347,12 @@ impl CanonicalPath {
 
 impl fmt::Display for CanonicalPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let (Some(scheme), Some(authority)) = (&self.scheme, &self.authority) {
-            write!(f, "{scheme}://{authority}")?;
+        match (&self.scheme, &self.authority) {
+            (Some(scheme), Some(authority)) => write!(f, "{scheme}://{authority}")?,
+            // A network-path reference: the host is named, the scheme is the
+            // issuing page's.
+            (None, Some(authority)) => write!(f, "//{authority}")?,
+            _ => {}
         }
         if self.segments.is_empty() {
             f.write_str("/")?;

@@ -88,6 +88,20 @@ fragment `f`. The scheme is lowercased; the authority is not otherwise
 rewritten. Query and fragment are metadata and **never become segments** —
 query parameter names are not path parameters.
 
+**A client URL that begins with two slashes names a host.** `//two.example/orders`
+is a network-path reference: from `https://app.example/` it requests
+`https://two.example/orders`. It yields authority `two.example`, no scheme, and
+segment `orders`, and renders as `//two.example/orders`. A browser resolving
+against an http(s) page reads `\` as `/` and skips any run of them, so
+`///host/x`, `/\host/x` and `\\host/x` name a host too. A route declaration is a
+path its router serves, so there leading slashes stay repeated slashes.
+
+**A client URL with no path is page-relative.** `''`, `?page=2` and `#top`
+resolve against the page that issues them (`?page=2` from `/orders/` requests
+`/orders/?page=2`), which the source does not say, so they are `Unsupported`
+rather than the root path `/`. A route declaration's empty path (Django's
+`path("", …)`) is the router's root and stays `/`.
+
 **Percent-encoding is preserved, not decoded.** `%2F` is an encoded slash;
 decoding it would invent a segment boundary the source never contained.
 
@@ -106,6 +120,7 @@ not `/orders`. Resolving `BASE` is M05's constant propagation.
 |---|---|---|
 | Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted |
 | Dynamic path (`url`, `'/' + param`) | `Unsupported` | Not interpreted; raw source retained |
+| Client URL with no path (`''`, `?page=2`, `#top`) | `Unsupported` | Not rooted at `/`; query and fragment retained |
 
 Building a regex-to-route compiler is out of scope, and a wrong structural
 reading is worse than none. The product prefers **"cannot safely normalise"**
