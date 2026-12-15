@@ -921,3 +921,58 @@ fn a_recoverable_diagnostic_is_reported_in_json_but_names_no_unparsed_file() {
     let (text, _, _) = pair.run(&[]);
     assert!(!text.contains("could not be parsed"), "{text}");
 }
+
+/// An empty diff over a tree with an unparsed file is not a verdict that the
+/// trees agree: the headline says the comparison is incomplete instead of
+/// "the two trees assert the same relationships", in both human forms.
+#[test]
+fn an_empty_diff_with_an_unparsed_file_is_called_incomplete() {
+    for side in ["before", "after"] {
+        let pair = with_unreadable_file(&format!("{side}-unparsed-headline"), &[side]);
+        let (text, stderr, code) = pair.run(&[]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            text.contains(
+                "No architectural difference was found, but the comparison is incomplete"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("assert the same relationships"), "{text}");
+
+        let (markdown, stderr, code) = pair.run(&["--markdown"]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            markdown
+                .contains("**No architectural change found, but the comparison is incomplete.**"),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("are the same on both sides"),
+            "{markdown}"
+        );
+    }
+}
+
+/// A recoverable diagnostic left its file in the graph, so it does not
+/// qualify the headline: the unqualified verdict stays for it and for clean
+/// trees.
+#[test]
+fn an_empty_diff_without_an_unparsed_file_keeps_the_plain_headline() {
+    let pair = with_unreadable_file("recoverable-headline", &[]);
+    pair.write("before", "partial.py", "def broken(:\n    pass\n");
+    pair.write("after", "partial.py", "def broken(:\n    pass\n");
+    let (text, stderr, code) = pair.run(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        text.contains("No architectural difference: the two trees assert the same relationships."),
+        "{text}"
+    );
+    assert!(!text.contains("incomplete"), "{text}");
+
+    let (markdown, _, _) = pair.run(&["--markdown"]);
+    assert!(
+        markdown.contains("**No architectural change.**"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("incomplete"), "{markdown}");
+}

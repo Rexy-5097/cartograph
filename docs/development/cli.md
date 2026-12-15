@@ -164,7 +164,10 @@ warning. The warning names five directories and counts the rest.
 A file either tree could not parse is reported for that tree in every form,
 because whatever it holds is missing from that side of the comparison. The
 text and Markdown forms name each tree's unparsed files, five at most, with
-the rest counted. The `--json` document's `summary` and `diagnostics` are the
+the rest counted, and when nothing differs they call the comparison
+incomplete rather than saying the trees agree. A file with only a
+recoverable diagnostic was still read, so it is neither named nor counted
+there. The `--json` document's `summary` and `diagnostics` are the
 after tree's; `result.parsing` carries both trees' `files_failed` and
 `diagnostics`, labelled `before` and `after`, whenever either tree has a parse
 problem, and such a document declares schema `1.5`. With `--strict`, the

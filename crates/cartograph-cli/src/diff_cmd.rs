@@ -36,8 +36,9 @@
 //! that side of the comparison, so an empty diff over it is not evidence that
 //! nothing changed; folding the before tree's failures into the envelope's
 //! after-tree counts would mislabel them, and leaving them out hid them. The
-//! text and Markdown forms name each tree's unparsed files, and `--strict`
-//! counts each tree apart in its error.
+//! text and Markdown forms name each tree's unparsed files and, when nothing
+//! differs, call the comparison incomplete rather than saying the trees
+//! agree; `--strict` counts each tree apart in its error.
 //!
 //! # Without test code
 //!
@@ -212,6 +213,14 @@ fn partial_error(strict: bool, left: &Analysis, right: &Analysis) -> Option<CliE
              `cartograph parse` on a tree to see every diagnostic, or drop --strict",
         )
     })
+}
+
+/// Whether either tree has a file it could not parse at all. An empty diff
+/// over such a tree cannot say the trees agree, only that nothing differed in
+/// what both sides read. A recoverable diagnostic does not count: its file is
+/// still in the graph.
+fn incomplete(left: &Analysis, right: &Analysis) -> bool {
+    left.totals.files_failed > 0 || right.totals.files_failed > 0
 }
 
 /// Each tree's unparsed files, for the text and Markdown forms: one line per
@@ -561,10 +570,18 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
     }
 
     if result.is_empty() {
-        let _ = writeln!(
-            out,
-            "\nNo architectural difference: the two trees assert the same relationships."
-        );
+        if incomplete(left, right) {
+            let _ = writeln!(
+                out,
+                "\nNo architectural difference was found, but the comparison is incomplete: \
+                 the unparsed files named above are missing from it."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "\nNo architectural difference: the two trees assert the same relationships."
+            );
+        }
         let _ = writeln!(out, "{} relationships unchanged.", result.unchanged);
         return out;
     }
@@ -731,12 +748,22 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
     }
 
     if result.is_empty() {
-        let _ = writeln!(
-            out,
-            "**No architectural change.** The relationships between artefacts are \
-             the same on both sides; {} were compared.",
-            result.unchanged
-        );
+        if incomplete(left, right) {
+            let _ = writeln!(
+                out,
+                "**No architectural change found, but the comparison is incomplete.** \
+                 The unparsed files named above are missing from it; {} relationships \
+                 were compared.",
+                result.unchanged
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "**No architectural change.** The relationships between artefacts are \
+                 the same on both sides; {} were compared.",
+                result.unchanged
+            );
+        }
         let _ = writeln!(out);
         let _ = writeln!(out, "{FOOTNOTE}");
         return out;

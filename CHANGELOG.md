@@ -16,8 +16,9 @@ exited 7 with an error whose document named no file (#179). The `diff` result
 now carries `parsing`, each tree's failed-file count and diagnostics labelled
 `before` and `after`, whenever either tree has a parse problem; such a
 document declares schema 1.5, and one over two clean trees is unchanged. The
-text and Markdown forms name each tree's unparsed files, and the `--strict`
-error counts each tree apart.
+text and Markdown forms name each tree's files that could not be parsed at
+all, and an empty diff over such a tree is called incomplete rather than a
+match; the `--strict` error counts each tree apart.
 
 ### Fixed — the architecture review runs again
 
