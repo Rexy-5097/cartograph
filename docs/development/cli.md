@@ -71,6 +71,7 @@ cartograph trace CheckoutButton
 cartograph trace --path ../repo CheckoutButton
 cartograph trace 'app/api/orders.py:create_order'    # qualified
 cartograph trace CheckoutButton --max-depth 3
+cartograph trace CheckoutButton --max-paths 5000
 cartograph trace CheckoutButton --json
 cartograph trace CheckoutButton --exclude-tests
 ```
@@ -78,7 +79,8 @@ cartograph trace CheckoutButton --exclude-tests
 | Flag | Default | Meaning |
 |---|---|---|
 | `--path <PATH>` | `.` | Repository to analyse. |
-| `--max-depth <N>` | `10` | Hops to follow before stopping. |
+| `--max-depth <N>` | `10` | Hops to follow before stopping. At most `500`; a larger value exits `2`. |
+| `--max-paths <N>` | `1000` | Paths to report before stopping. At least `1`. |
 | `--exclude-tests` | off | Take no step from a test path. See [Leaving test code out](#leaving-test-code-out). |
 
 **Only symbols in the graph can be traced.** The graph holds the symbols that
@@ -97,9 +99,25 @@ selects nothing.
 read as one chain — `A → B → C` when the graph says `A → B` and `A → C`.
 
 **A break is marked.** Where the chain stops, the output says why: no outgoing
-edge, the depth limit, or a cycle. Where the chain stops in a file that also
-contains refused observations, those are listed and labelled as being in the
-same file rather than attributed to the symbol.
+edge, the depth limit, a cycle, or `--exclude-tests`. Where the chain stops in
+a file that also contains refused observations, those are listed and labelled
+as being in the same file rather than attributed to the symbol.
+
+**The walk is bounded, and says when the bound cut it.** A node reached by two
+routes is shown on both, so the number of paths — routes from the symbol to
+where the walk stopped — grows with every branch: a module of 60 functions
+that each call 8 others gave over a million lines at `--max-depth 6`, and no
+answer within a minute at the default (#197). The walk
+reports the first `--max-paths` of them, in the same order a full walk would,
+and when more exist the text ends with `stopped after 1000 paths at
+--max-paths` and `--json` adds `"truncated": true` and `"max_paths"` to the
+result, declaring schema `1.5`. A walk with no more paths than the limit is
+unchanged. `--max-depth` is capped at `500`: the walk keeps its own stack, but
+every renderer of its tree nests once per hop, and a value past the cap exits
+`2` rather than risking a crash. The MCP `trace` tool uses the same walk and
+the same default path limit, reports a cut walk with the same two keys, and
+refuses a `max_depth` past `500`; the desktop trace uses the same walk and
+limits too.
 
 ### `cartograph blast <symbol>`
 
@@ -208,7 +226,9 @@ folder named `testing` or `e2e` is treated as test code.
 
 Only the source decides. A route declared in a test path (rare) still receives
 the production calls that match it; only the relationships leaving it go, so a
-`trace` through it stops there and says the stop is the flag's. Declarations
+`trace` through it stops there and says the stop is the flag's: the text says
+so in words, and `--json` gives that step `"stop": "excluded-tests"` rather
+than `chain-end`, which would claim the chain ends in the code (#206). Declarations
 are counted as read: files, symbols, routes and ORM models are not filtered.
 Every other count describes what is shown.
 
@@ -219,7 +239,8 @@ with the number of relationships and artefacts left out and the rule's name.
 trees' counts. Each holds `rule`, `edges`, `http_call_edges`,
 `client_call_edges`, `orm_edges`, `nodes` and `client_calls`. A document
 carrying them declares schema `1.4`; one produced without the flag is
-unchanged and still declares `1.3`. See the
+unchanged and still declares `1.3`. A `trace` document with a stop of
+`excluded-tests` declares `1.5`. See the
 [JSON contract](../architecture/json-schema.md#versioning).
 
 `diff --exclude-tests` filters both trees with the same rule, so the

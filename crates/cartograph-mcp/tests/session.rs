@@ -646,3 +646,87 @@ fn a_diff_uses_the_cache_and_still_sees_an_edit() {
     assert!(edited.removed > 0, "the removed model access is reported");
     assert_eq!(session.last_analysis(&before).expect("analysed").parsed, 0);
 }
+
+// ── trace's bounds (#197) ───────────────────────────────────────────
+
+/// The issue's dense module, three functions shy of it: each function
+/// queries a model and calls every other. The server is long-lived, so the
+/// walk must end, and must say it was cut.
+#[test]
+fn a_dense_trace_is_cut_at_the_path_limit_and_says_so() {
+    use std::fmt::Write as _;
+
+    let fixture = Fixture::new("dense-trace");
+    let repo = fixture.root.join("dense");
+    std::fs::create_dir_all(repo.join("app")).expect("create");
+    std::fs::write(repo.join("app/__init__.py"), "").expect("write");
+    std::fs::write(
+        repo.join("app/models.py"),
+        "from django.db import models\n\nclass Order(models.Model):\n    pass\n",
+    )
+    .expect("write");
+    let mut svc = String::from("from .models import Order\n\n");
+    for i in 0..12 {
+        let _ = writeln!(svc, "def f{i}():\n    Order.objects.all()");
+        for j in (0..12).filter(|j| *j != i) {
+            let _ = writeln!(svc, "    f{j}()");
+        }
+        svc.push('\n');
+    }
+    std::fs::write(repo.join("app/svc.py"), svc).expect("write");
+    let session = session(vec![repo.clone()]);
+
+    let answer = session.trace(&repo, "f0", 10).expect("traces");
+    assert!(answer.truncated);
+    assert_eq!(
+        answer.max_paths,
+        Some(cartograph_graph::trace::DEFAULT_MAX_PATHS)
+    );
+
+    // A walk that was not cut carries neither key, as before.
+    let small = fixture.repo("small");
+    let session = self::session(vec![small.clone()]);
+    let answer = session.trace(&small, "list_orders", 10).expect("traces");
+    assert!(!answer.truncated);
+    let text = serde_json::to_string(&answer).expect("serialises");
+    assert!(
+        !text.contains("truncated") && !text.contains("max_paths"),
+        "{text}"
+    );
+}
+
+/// A depth past the limit is refused, through the session and the tool,
+/// before any analysis; the limit itself is accepted.
+#[test]
+fn a_depth_past_the_limit_is_refused_rather_than_walked() {
+    let fixture = Fixture::new("deep-trace");
+    let repo = fixture.repo("granted");
+    let session = session(vec![repo.clone()]);
+    let limit = cartograph_graph::trace::MAX_DEPTH_LIMIT;
+
+    let error = session
+        .trace(&repo, "list_orders", limit + 1)
+        .expect_err("refused");
+    assert!(matches!(error, QueryError::Invalid(_)));
+    assert!(refusal(&error).contains(&limit.to_string()));
+
+    let error = dispatch(
+        &session,
+        "trace",
+        &call(
+            "trace",
+            &serde_json::json!({
+                "tree": repo.to_str().expect("UTF-8"),
+                "symbol": "list_orders",
+                "max_depth": 100_000,
+            }),
+        ),
+    )
+    .expect_err("refused");
+    assert!(matches!(error, QueryError::Invalid(_)));
+
+    let answer = session
+        .trace(&repo, "list_orders", limit)
+        .expect("the limit itself is accepted");
+    assert_eq!(answer.max_depth, limit);
+}

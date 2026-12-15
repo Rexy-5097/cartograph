@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — `trace` is bounded, and says where it stopped looking
+
+`trace` reported every path from the symbol, so a densely connected call
+graph — 60 functions that each call 8 others — produced no answer within a
+minute, and a long chain with a large `--max-depth` overflowed the stack and
+crashed (#197). The walk now keeps its own stack and stops after
+`--max-paths` paths (default 1000), in the order a full walk would report
+them; when that cuts it, the text says so and `--json` adds
+`"truncated": true` and `max_paths`. `--max-depth` accepts at most 500, and a
+larger value exits `2`. The MCP `trace` tool and the desktop use the same
+walk and default limit, and the MCP tool refuses a `max_depth` past 500. Under
+`--exclude-tests`, a step whose node is in a test path now has
+`"stop": "excluded-tests"` in `trace --json` instead of `chain-end`, which
+claimed the chain ends in the code; the text already said so (#206). A trace
+document carrying any of these declares schema 1.5; every other document is
+unchanged. On InvenTree no trace is cut: no symbol has more than 18 paths
+within the default depth.
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one

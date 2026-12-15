@@ -173,7 +173,9 @@ impl ServerHandler for CartographServer {
                         "max_depth": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "How deep to walk. Defaults to 10.",
+                            "maximum": cartograph_graph::trace::MAX_DEPTH_LIMIT,
+                            "description": "How deep to walk. Defaults to 10, at most 500. \
+                                At most 1000 paths are reported; `truncated` says when more exist.",
                         },
                     }),
                     &["tree", "symbol"],
