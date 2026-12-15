@@ -17,12 +17,35 @@ ORM base is the evidence; a name that looks like a model is not.
 
 | Framework | Recognised bases |
 |---|---|
-| SQLAlchemy | `Base`, `DeclarativeBase`, `db.Model`, `Model` |
+| SQLAlchemy | `DeclarativeBase`, `db.Model`, `Model`, and `Base` when it is shown to be a declarative base (below) |
 | Django | `models.Model` |
 
 Only module-scope classes are considered; a model defined inside a function is
 not a module's schema. `class OrderBase` is not `Base`, and `class Plain` with
 a `__tablename__` is not a model.
+
+**`Base` is read by what it is, not by its name** (#202). It is the usual name
+for `declarative_base()`'s result, but just as natural for a Django abstract
+model or a plugin class, and reading it by spelling made Django models
+SQLAlchemy ones without a table, or made a plain class a phantom model that
+removed a real namesake as ambiguous. A base written `Base` makes a class a
+SQLAlchemy model only when what binds it is a declarative base: imported from
+a `sqlalchemy` module (`from sqlalchemy.orm import DeclarativeBase as Base`),
+or declared once at module scope as the result of `declarative_base()` or
+`automap_base()`, or as a class decorated `@as_declarative()`, the function or
+decorator imported from `sqlalchemy`. That declaration may be in the same file
+or in another file the class imports `Base` from. A `class Base(DeclarativeBase)`
+or `class Base(models.Model)` is a model by its own base, and its subclasses
+take its ORM as any subclass of a model does (below). A `Base` bound by
+nothing, imported from outside the project and outside `sqlalchemy`, assigned
+some other value, or declared twice makes nothing a model.
+
+**A `.pyi` stub declares no model** (#199). A stub restates a module's types
+for a checker; nothing in it runs. Counting its classes made
+`class Order(models.Model): ...` in `models.pyi` a second `Order` beside the
+one in `models.py`, and the real model was removed as ambiguous with its table
+and every edge. An import never resolves to a stub either
+([incremental engine](../development/incremental-engine.md)).
 
 ## Table-name resolution
 

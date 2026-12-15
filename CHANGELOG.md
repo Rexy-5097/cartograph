@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a base named `Base` is read by what it is, and stubs declare no models
+
+Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django
+models inheriting an abstract model called `Base` lost their tables and
+`queries` edges, and a plain class inheriting a plugin `Base` became a phantom
+model whose name removed a real namesake as ambiguous (#202). `Base` now makes
+a SQLAlchemy model only when what binds it is a declarative base: an import
+from `sqlalchemy`, or a single `declarative_base()`/`automap_base()` result or
+`@as_declarative()` class, in the same file or the one it is imported from.
+Separately, a `.pyi` stub beside `models.py` was counted as a second
+declaration of every model it restates, which removed each as ambiguous with
+its table and edges (#199); stubs no longer declare models.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base
