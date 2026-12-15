@@ -591,6 +591,20 @@ fn hoisted_var<'t>(body: Node<'t>, name: &str, source: &str) -> Option<Node<'t>>
                 return Some(binding);
             }
         }
+        // `for (var x of xs)` declares no `variable_declaration` node: the
+        // `var` is the loop head's `kind` (#172 review).
+        if current.kind() == "for_in_statement"
+            && current
+                .child_by_field_name("kind")
+                .is_some_and(|kind| kind.kind() == "var")
+        {
+            if let Some(binding) = current
+                .child_by_field_name("left")
+                .and_then(|left| binding_of(left, name, source))
+            {
+                return Some(binding);
+            }
+        }
         if is_function_like(current.kind()) && current != body {
             continue;
         }
@@ -614,6 +628,19 @@ fn declaration_of<'t>(container: Node<'t>, name: &str, source: &str) -> Option<N
         .into_iter()
         .find_map(|statement| match statement.kind() {
             "lexical_declaration" | "variable_declaration" => binding_of(statement, name, source),
+            // `using x = …` and `await using x = …`, which the grammar reads
+            // as an assignment with a leading `using` (#172 review).
+            "expression_statement" => {
+                let mut expression = statement.named_child(0)?;
+                if expression.kind() == "await_expression" {
+                    expression = expression.named_child(0)?;
+                }
+                (expression.kind() == "assignment_expression"
+                    && has_keyword_child(expression, "using"))
+                .then(|| expression.child_by_field_name("left"))
+                .flatten()
+                .and_then(|left| binding_of(left, name, source))
+            }
             "function_declaration" | "class_declaration" | "generator_function_declaration" => {
                 statement
                     .child_by_field_name("name")

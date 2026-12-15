@@ -409,6 +409,7 @@ impl Walker<'_> {
                 self.record_target_field(node, "name");
             }
             "global_statement" => self.record_global(node),
+            "case_clause" => self.record_case_captures(node),
             "call" => self.extract_call(node),
             "string" => {
                 if self.concat_depth == 0 {
@@ -703,6 +704,53 @@ impl Walker<'_> {
                     stack.extend(node.named_children(&mut cursor));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// The names a `case` pattern captures: `case BASE:`, `case [BASE, *_]:`,
+    /// `case {"b": BASE}:`, `case Point(x=BASE):`, `case _ as BASE:`,
+    /// `case A | BASE:`, `case [*rest]:` (#172 review).
+    ///
+    /// A bare name is a capture; a dotted one (`case Consts.BASE:`) is a value
+    /// compared against, the class of a class pattern is looked up, and the
+    /// wildcard `_` binds nothing.
+    fn record_case_captures(&mut self, clause: Node<'_>) {
+        let owner = self.binding_owner(clause);
+        let mut cursor = clause.walk();
+        let mut stack: Vec<Node<'_>> = clause
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "case_pattern")
+            .collect();
+        let mut captures = Vec::new();
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "dotted_name" => {
+                    let is_class = node.parent().is_some_and(|p| p.kind() == "class_pattern");
+                    if !is_class && node.named_child_count() == 1 {
+                        captures.extend(node.named_child(0));
+                    }
+                }
+                "as_pattern" | "splat_pattern" => {
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            captures.push(child);
+                        } else {
+                            stack.push(child);
+                        }
+                    }
+                }
+                _ => {
+                    let mut cursor = node.walk();
+                    stack.extend(node.named_children(&mut cursor));
+                }
+            }
+        }
+        for capture in captures {
+            let name = self.text(capture);
+            if name != "_" {
+                self.push_binding(name, &owner, capture);
             }
         }
     }

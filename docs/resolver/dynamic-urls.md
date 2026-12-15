@@ -109,10 +109,13 @@ the request reads the function's `BASE`, and resolving it with the module's
 would link it to `/admin/orders`. Any other binding of a name a request's URL
 reads hides the constant (or an imported value) from the requests in that
 binding's scope: a parameter (also of a method, an arrow function or a Python
-`lambda`), a `const`, `let`, `var`, function or class declared in an enclosing
-function or block, a local assignment, a `catch` or `except … as` binding, a
-`for`, `with … as` or comprehension target, a destructured name, `:=`, `+=`,
-or an assignment after `global`. The scope is the function or method the
+`lambda`), a `const`, `let`, `var`, `using`, function or class declared in an
+enclosing function or block (a `var` in a loop head binds for the whole
+function), a local assignment, a `catch` or `except … as` binding, a `for`,
+`with … as` or comprehension target, a `match` capture (`case BASE:`,
+`case [BASE, *_]:`, `case _ as BASE:`; not a dotted value such as
+`case Consts.BASE:`, nor `_`), a destructured name, `:=`, `+=`, or an
+assignment after `global`. The scope is the function or method the
 binding belongs to, functions nested in it included; a class body, but not the
 methods and classes nested in it, which do not see its attributes; or, for a
 binding outside any function or class (a module-level `for` target or tuple

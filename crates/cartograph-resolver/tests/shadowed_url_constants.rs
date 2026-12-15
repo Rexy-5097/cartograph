@@ -526,3 +526,120 @@ export function load() {
     )]);
     assert_not_resolved_with_module_value("local function", &read[0]);
 }
+
+#[test]
+fn a_var_in_a_loop_head_binds_for_the_whole_function() {
+    // `var` is function-scoped: the request after the loop reads the loop's
+    // `BASE`. A `let` or `const` head stays inside the loop.
+    for (label, body) in [
+        (
+            "for-of var",
+            "export function load() {
+  for (var BASE of ['/public']) {}
+  return fetch(`${BASE}/orders`);
+}",
+        ),
+        (
+            "for-in var",
+            "export function load(o) {
+  for (var BASE in o) {}
+  return fetch(`${BASE}/orders`);
+}",
+        ),
+        (
+            "labeled loop",
+            "export function load() {
+  outer: for (var BASE of ['/public']) { break outer; }
+  return fetch(`${BASE}/orders`);
+}",
+        ),
+    ] {
+        let client = format!("const BASE = '/admin';\n{body}\n");
+        let read = outcomes(&[("web/client.ts", &client)]);
+        assert_eq!(read.len(), 1, "{label}: one request");
+        assert_not_resolved_with_module_value(label, &read[0]);
+    }
+    let read = outcomes(&[(
+        "web/client.ts",
+        "const BASE = '/admin';
+export function load() {
+  for (let BASE of ['/public']) {}
+  for (const BASE of ['/public']) {}
+  return fetch(`${BASE}/orders`);
+}
+",
+    )]);
+    assert_eq!(read[0].1.as_deref(), Some("/admin/orders"), "{read:?}");
+}
+
+#[test]
+fn a_using_declaration_shadows_the_constant() {
+    for (label, body) in [
+        (
+            "using",
+            "export function load() {
+  using BASE = open();
+  return fetch(`${BASE}/orders`);
+}",
+        ),
+        (
+            "await using",
+            "export async function load() {
+  await using BASE = open();
+  return fetch(`${BASE}/orders`);
+}",
+        ),
+    ] {
+        let client = format!("const BASE = '/admin';\n{body}\n");
+        let read = outcomes(&[("web/client.ts", &client)]);
+        assert_eq!(read.len(), 1, "{label}: one request");
+        assert_not_resolved_with_module_value(label, &read[0]);
+    }
+}
+
+#[test]
+fn a_match_capture_pattern_shadows_the_constant() {
+    for pattern in [
+        "BASE",
+        "{'b': BASE}",
+        "[BASE, *_]",
+        "Point(x=BASE)",
+        "Point(BASE)",
+        "_ as BASE",
+        "A.B | BASE",
+        "[*BASE]",
+        "{**BASE}",
+    ] {
+        let client = format!(
+            "import requests
+BASE = '/admin'
+def load(x):
+    match x:
+        case {pattern}:
+            return requests.get(f'{{BASE}}/orders')
+"
+        );
+        let read = outcomes(&[("svc/client.py", &client)]);
+        assert_eq!(read.len(), 1, "case {pattern}: one request");
+        assert_not_resolved_with_module_value(&format!("case {pattern}"), &read[0]);
+    }
+    // A dotted value pattern is compared against, the class of a class
+    // pattern is looked up, and `_` binds nothing.
+    for pattern in ["Consts.BASE", "_", "BASE.x", "BASE()"] {
+        let client = format!(
+            "import requests
+BASE = '/admin'
+def load(x):
+    match x:
+        case {pattern}:
+            return requests.get(f'{{BASE}}/orders')
+"
+        );
+        let read = outcomes(&[("svc/client.py", &client)]);
+        assert_eq!(
+            read[0].1.as_deref(),
+            Some("/admin/orders"),
+            "case {pattern}: {read:?}"
+        );
+    }
+}

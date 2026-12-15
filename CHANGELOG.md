@@ -16,8 +16,8 @@ function also binds was resolved with the module-level constant of that name:
 `/admin/orders` handler, in TypeScript and Python alike (#172). The parsers now
 record a binding that shadows a module constant or an imported name a request's
 URL reads (a parameter, a local in an enclosing function or block, a `catch`,
-loop, `with` or comprehension target, a destructured name, a `lambda`
-parameter, `global`), and the resolver leaves the name unresolved in that
+loop, `with` or comprehension target, a `match` capture, a `using` declaration,
+a destructured name, a `lambda` parameter, `global`), and the resolver leaves the name unresolved in that
 binding's scope, so the request is refused rather than resolved with either
 value. Requests the binding does not reach still use the constant.
 
