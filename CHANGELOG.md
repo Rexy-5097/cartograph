@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — only the global `fetch` is read as a request
+
+A local function named `fetch` was observed as an HTTP request, so a string
+helper produced a strong edge to a route it never calls (#177). A bare
+`fetch(…)` is now observed only when no binding named `fetch` is in scope at
+the call: not a module-level declaration, a parameter, a local, or an import
+whose local name is `fetch`. Imports are read by the names they bind rather
+than by their text, so `import { fetcher } from './lib/fetch'`,
+`import 'isomorphic-fetch'` and `import createClient from 'openapi-fetch'` no
+longer cost every `fetch` in the file its GET default, which turned a GET
+match into an ambiguity whenever the path also had a POST route (#194).
+`window.fetch(…)`, `globalThis.fetch(…)` and `self.fetch(…)` are observed as
+the same global `fetch`, unless the file binds that receiver itself (#215).
+A call to a `fetch` the file imports under that name, such as `node-fetch`, is
+no longer observed. InvenTree's `match` result is unchanged.
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one

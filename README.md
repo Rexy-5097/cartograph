@@ -179,7 +179,7 @@ Cartograph works in three steps. None of them uses AI.
 
 | Layer | Supported |
 |---|---|
-| **Frontend** | TypeScript and TSX: `fetch`, `axios` (under any import name), clients named `client` / `http` / `api`, and generated OpenAPI clients |
+| **Frontend** | TypeScript and TSX: the global `fetch` (also as `window.fetch` / `globalThis.fetch`), `axios` (under any import name), clients named `client` / `http` / `api`, and generated OpenAPI clients |
 | **Backend** | Python: FastAPI routes (including router prefixes), Flask routes, and Django URL configs (including `include(...)`) |
 | **Database** | SQLAlchemy and Django ORM models, linked to their tables |
 

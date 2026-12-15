@@ -12,7 +12,9 @@
 //!   immediately-invoked expressions are skipped: an unreliable fact is worse
 //!   than an absent one.
 //! - **HTTP-looking calls** are observed (never resolved) when they match:
-//!   `fetch(url, …)`; `<obj>.<verb>(url, …)` where `<verb>` is an HTTP method
+//!   the global `fetch(url, …)` — also spelled `window.fetch`,
+//!   `globalThis.fetch` or `self.fetch`, and never a `fetch` the file binds
+//!   itself (#177, #194, #215); `<obj>.<verb>(url, …)` where `<verb>` is an HTTP method
 //!   name and either `<obj>` is one of `axios`/`client`/`http`/`api`, or
 //!   `<obj>` is bound by an import to the default or namespace export of
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
@@ -48,6 +50,11 @@ const HTTP_CLIENT_OBJECTS: [&str; 4] = ["axios", "client", "http", "api"];
 /// bound to one of these by an import is a known client whatever its local name:
 /// `import Axios from 'axios'` makes `Axios.get(…)` a request.
 const HTTP_CLIENT_MODULES: [&str; 1] = ["axios"];
+
+/// The names of the global object whose `fetch` property is the global Fetch
+/// API (#215): `window.fetch(…)` is the same function as a bare `fetch(…)`.
+/// Only while the name itself is not rebound in the file.
+const GLOBAL_OBJECTS: [&str; 3] = ["window", "globalThis", "self"];
 
 /// Which of the two grammars this extractor should use.
 ///
@@ -141,20 +148,11 @@ impl TypeScriptExtractor {
             deferred_exports: Vec::new(),
             declared_names: declared_names(root, source),
             axios_bases: std::collections::HashMap::new(),
-            local_fetch: declares(root, "fetch", source) || {
-                let mut cursor = root.walk();
-                root.named_children(&mut cursor).any(|n| {
-                    matches!(
-                        n.kind(),
-                        "import_statement" | "export_statement" | "ambient_declaration"
-                    ) && (n.kind() == "import_statement"
-                        && n.utf8_text(source.as_bytes())
-                            .unwrap_or_default()
-                            .split(|c: char| !c.is_alphanumeric() && c != '_')
-                            .any(|part| part == "fetch")
-                        || declares(n, "fetch", source))
-                })
-            },
+            local_fetch: module_binds(root, "fetch", source),
+            bound_global_objects: GLOBAL_OBJECTS
+                .into_iter()
+                .filter(|name| module_binds(root, name, source))
+                .collect(),
         };
         walker.index_clients(root);
         walker.walk(root);
@@ -192,7 +190,12 @@ impl ExportContext {
 }
 
 struct Walker<'a> {
+    /// Whether the module scope binds `fetch` (see [`module_binds`]): then a
+    /// bare `fetch(…)` anywhere in the file is not the global Fetch API.
     local_fetch: bool,
+    /// The [`GLOBAL_OBJECTS`] the module scope rebinds, so that
+    /// `<name>.fetch(…)` is not the global Fetch API.
+    bound_global_objects: Vec<&'static str>,
     axios_bases: std::collections::HashMap<String, Option<String>>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
@@ -560,6 +563,74 @@ fn declares(container: Node<'_>, name: &str, source: &str) -> bool {
                 statement
                     .child_by_field_name("name")
                     .is_some_and(|n| n.utf8_text(source.as_bytes()).unwrap_or_default() == name)
+            }
+            _ => false,
+        })
+}
+
+/// Whether the module scope of `root` binds `name`: a top-level declaration,
+/// an exported one, or an import whose *local* name it is.
+///
+/// Used to tell a global (`fetch`, `window`, …) from a file's own binding of
+/// the same name. Bindings inside functions and blocks are
+/// [`is_shadowed`]'s job, call by call.
+fn module_binds(root: Node<'_>, name: &str, source: &str) -> bool {
+    if declares(root, name, source) {
+        return true;
+    }
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .any(|statement| match statement.kind() {
+            "export_statement" | "ambient_declaration" => declares(statement, name, source),
+            "import_statement" | "import_alias" => import_binds(statement, name, source),
+            _ => false,
+        })
+}
+
+/// Whether an import binds `name` in this file.
+///
+/// By the bound local name only, never by the import's text: the module
+/// specifier of `import { fetcher } from './lib/fetch'` or
+/// `import 'isomorphic-fetch'` names no binding, and reading it as one cost
+/// every bare `fetch` in the file its GET default (#194). What binds:
+/// the default (`import fetch from …`), a namespace (`* as fetch`), a named
+/// import's alias or, without one, its name (`{ fetch }`,
+/// `{ request as fetch }` — but not `{ fetch as fetchJson }`), and
+/// TypeScript's `import fetch = require(…)` / `import fetch = A.b`.
+fn import_binds(statement: Node<'_>, name: &str, source: &str) -> bool {
+    let is_name = |node: Node<'_>| {
+        node.kind() == "identifier" && node.utf8_text(source.as_bytes()).unwrap_or_default() == name
+    };
+    let first_named_is_name = |node: Node<'_>| node.named_child(0).is_some_and(is_name);
+    if statement.kind() == "import_alias" {
+        return first_named_is_name(statement);
+    }
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .any(|part| match part.kind() {
+            "import_require_clause" => first_named_is_name(part),
+            "import_clause" => {
+                let mut cursor = part.walk();
+                part.named_children(&mut cursor)
+                    .any(|binding| match binding.kind() {
+                        "identifier" => is_name(binding),
+                        "namespace_import" => {
+                            let mut cursor = binding.walk();
+                            binding.named_children(&mut cursor).any(is_name)
+                        }
+                        "named_imports" => {
+                            let mut cursor = binding.walk();
+                            binding.named_children(&mut cursor).any(|specifier| {
+                                specifier.kind() == "import_specifier"
+                                    && specifier
+                                        .child_by_field_name("alias")
+                                        .or_else(|| specifier.child_by_field_name("name"))
+                                        .is_some_and(is_name)
+                            })
+                        }
+                        _ => false,
+                    })
             }
             _ => false,
         })
@@ -1421,17 +1492,24 @@ impl Walker<'_> {
             return;
         }
 
+        let global_fetch = self.is_global_fetch(callee, call_node);
         let (is_http, method_hint) = match callee {
-            // `fetch(url, init)`, and axios called as a function:
+            // The global `fetch(url, init)`, and axios called as a function:
             // `axios(url, config)` is one of its documented signatures, under
             // whatever name it was imported (T-006). The method is the
             // literal `method` of the second argument, or not stated.
             // By binding only: a local function or parameter that happens to
-            // be called `axios` is not the library (review R-11).
+            // be called `axios` is not the library (review R-11), and one
+            // called `fetch` is not the Fetch API (#177).
+            _ if global_fetch => (
+                true,
+                arg_nodes
+                    .get(1)
+                    .and_then(|n| self.literal_method_property(*n)),
+            ),
             Callee::Identifier { name }
-                if name == "fetch"
-                    || (self.bound_to_http_client(name)
-                        && !is_shadowed(name, call_node, self.source)) =>
+                if self.bound_to_http_client(name)
+                    && !is_shadowed(name, call_node, self.source) =>
             {
                 (
                     true,
@@ -1498,14 +1576,12 @@ impl Walker<'_> {
             },
         };
 
-        let request_context = (matches!(callee, Callee::Identifier { name } if name == "fetch")
+        let request_context = (global_fetch
             && matches!(first.kind(), "string" | "template_string")
             && !call_node.has_error()
             && (arg_nodes.len() == 1
-                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1])))
-            && !is_shadowed("fetch", call_node, self.source)
-            && !self.local_fetch)
-            .then_some(crate::model::RequestContext::FetchWithoutMethod);
+                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1]))))
+        .then_some(crate::model::RequestContext::FetchWithoutMethod);
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: request_context.or(axios_context),
             callee: callee.to_string(),
@@ -1664,6 +1740,33 @@ impl Walker<'_> {
             }
         }
         None
+    }
+
+    /// Is this callee the global Fetch API?
+    ///
+    /// A bare `fetch` is, unless a binding named `fetch` is in scope at the
+    /// call: one at module level (a declaration, or an import whose local
+    /// name is `fetch`) or one between the call and the module (a parameter,
+    /// a local, a nested function). A shadowed `fetch` is whatever the file
+    /// made it — a string helper in #177 — and observing it as a request
+    /// produced an edge to a route it never calls.
+    ///
+    /// `window.fetch`, `globalThis.fetch` and `self.fetch` name the same
+    /// global (#215), whatever a local `fetch` is, unless the receiver itself
+    /// is rebound: `const self = this` makes `self.fetch` a method call.
+    fn is_global_fetch(&self, callee: &Callee, call_node: Node<'_>) -> bool {
+        match callee {
+            Callee::Identifier { name } => {
+                name == "fetch" && !self.local_fetch && !is_shadowed(name, call_node, self.source)
+            }
+            Callee::Member { object, property } => {
+                property == "fetch"
+                    && object.len() == 1
+                    && GLOBAL_OBJECTS.contains(&object[0].as_str())
+                    && !self.bound_global_objects.contains(&object[0].as_str())
+                    && !is_shadowed(&object[0], call_node, self.source)
+            }
+        }
     }
 
     /// Is `name` bound, by an import earlier in this file, to the default or

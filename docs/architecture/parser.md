@@ -108,9 +108,21 @@ type aliases · enums · module-scope `const`/`let`/`var` · export forms
 (inline, `export {…}` clauses, `export default` incl. anonymous expressions) ·
 call sites `foo()` / `a.b.c()` / `new Foo()` · string literals · template
 literals with substitution structure · `+` concatenation chains · HTTP-shaped
-calls (`fetch`, `axios.*`, known client verbs, any receiver bound by an
+calls (the global `fetch`, `axios.*`, known client verbs, any receiver bound by an
 import to axios's default or namespace export — `import Axios from 'axios'` —
 whatever its local name, path-like heuristic).
+
+`fetch(…)` is observed only when it is the global Fetch API. A binding named
+`fetch` in scope at the call shadows it, and the call is not observed: a
+module-level function, variable or class, a parameter, a local, or an import
+whose *local* name is `fetch` (`import fetch from 'node-fetch'`,
+`{ request as fetch }`, `* as fetch`, `import fetch = require(…)`) (#177).
+An import is read by the names it binds, never by its text, so
+`import { fetcher } from './lib/fetch'`, `import 'isomorphic-fetch'` and
+`{ fetch as fetchJson }` shadow nothing (#194). `window.fetch(…)`,
+`globalThis.fetch(…)` and `self.fetch(…)` are the same global and are observed
+like `fetch(…)`, unless the file binds `window`, `globalThis` or `self` itself
+(#215).
 
 ## Error tolerance
 
