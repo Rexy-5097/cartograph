@@ -311,6 +311,11 @@ jobs:
       - name: Test the merge-base lookup
         working-directory: .github/scripts
         run: node merge-base.test.js
+      # The release's SHA256SUMS, over a simulated release layout (#213). No
+      # tag, release or dispatch is involved.
+      - name: Test the release checksums
+        working-directory: .github/scripts
+        run: node release-checksums.test.js
 
   # MAP's desktop shell (M11). It is a separate cargo workspace on purpose —
   # `tauri` links a system webview, and the jobs above have never needed GUI

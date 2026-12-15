@@ -71,21 +71,51 @@ def source_files(root, suffix):
     return found
 
 
-def tracked_files():
-    """The git-tracked files, repository-relative.
+def git_ls_files(*args):
+    """NUL-separated records from `git ls-files -z <args>`, as bytes.
 
     Raises when git cannot list them, so the gate that asked fails. Outside a
     checkout git exits non-zero with nothing on stdout, and reading that as an
     empty list let QG-001, QG-005 and QG-006 pass having checked nothing.
+
+    Always `-z`, read as bytes. Plain `git ls-files` C-quotes any name holding
+    a non-ASCII byte, a double quote, a backslash, a tab or a newline
+    (`café.txt` becomes `"caf\\303\\251.txt"`) under git's default
+    `core.quotepath`; joined to the root, that path does not exist, so QG-005
+    never read the file and a token in it passed (#210). `-z` turns quoting
+    off.
     """
-    r = run(["git", "ls-files"])
+    r = subprocess.run(["git", "ls-files", "-z", *args], cwd=ROOT, capture_output=True,
+                       timeout=1200)
     if r.returncode != 0:
-        detail = (r.stderr.strip().splitlines() or ["no message"])[0]
+        stderr = r.stderr.decode("utf-8", errors="replace")
+        detail = (stderr.strip().splitlines() or ["no message"])[0]
         raise RuntimeError(
             f"`git ls-files` exited {r.returncode} ({detail}); "
             "run the gates from a git checkout"
         )
-    return [line for line in r.stdout.splitlines() if line]
+    return [rec for rec in r.stdout.split(b"\0") if rec]
+
+
+def tracked_entries():
+    """(mode, path) for every tracked path, repository-relative.
+
+    The mode says what kind of content git holds: `160000` is a submodule
+    (a commit of another repository), `120000` a symlink (its link text),
+    anything else a file. Paths are decoded as the file system's own names
+    (`os.fsdecode`), not the console's code page, so they open as listed. An
+    unmerged path is listed once per stage; it is kept once.
+    """
+    entries = {}
+    for rec in git_ls_files("-s"):
+        meta, _, name = rec.partition(b"\t")
+        entries.setdefault(os.fsdecode(name), meta.split(b" ", 1)[0].decode("ascii"))
+    return [(mode, path) for path, mode in entries.items()]
+
+
+def tracked_files():
+    """The git-tracked paths, repository-relative."""
+    return [path for _, path in tracked_entries()]
 
 
 @gate("QG-001", "Repository integrity")
@@ -154,15 +184,47 @@ ALLOWED_PATH_HINTS = ("dev/", "External/", "user/", "username/", "example", "<",
 @gate("QG-005", "Security & secrets")
 def qg005():
     problems = []
-    for f in tracked_files():
+    # Deleted in the working tree and not yet staged: there is nothing on disk
+    # to read, and git knows it. Noted, not failed, so a deletion in progress
+    # does not read as an unreadable file.
+    deleted = {os.fsdecode(rec) for rec in git_ls_files("-d")}
+    skipped = []
+    for mode, f in tracked_entries():
         base = os.path.basename(f)
         if base == ".env" or base.endswith((".pem", ".key", ".p12")) or base == "credentials.json":
             problems.append(f"credential-shaped file tracked: {f}")
+        # A submodule's path holds another repository, whose files are its
+        # own to scan; this repository tracks only the commit id.
+        if mode == "160000":
+            continue
+        if f in deleted:
+            skipped.append(f)
+            continue
         # Every tracked file, as the definition says. An extension allowlist
         # went stale as the desktop, the docs site and the npm wrapper arrived,
         # and left 128 tracked TypeScript, JavaScript, Vue, HTML and CSS files
         # unread.
-        text = read_text(os.path.join(ROOT, f))
+        #
+        # Read strictly: `read_text` returns "" for a file it cannot open,
+        # which is right for a gate probing optional files and wrong here,
+        # where empty means clean. A tracked file this gate cannot read is a
+        # file it has not checked, so the gate fails (#210).
+        #
+        # A symlink's content in git is its link text, so that is what is
+        # scanned; following it would fail on a link to a directory or a
+        # dangling one, and scan its target twice. Where git checked the link
+        # out as a plain file (`core.symlinks=false`) the file holds the text.
+        path = os.path.join(ROOT, f)
+        try:
+            if mode == "120000" and os.path.islink(path):
+                data = os.fsencode(os.readlink(path))
+            else:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+        except OSError as e:
+            problems.append(f"cannot read tracked file {f}: {e.strerror or e}")
+            continue
+        text = data.decode("utf-8", errors="ignore")
         for pat, label in SECRET_PATTERNS:
             if pat.search(text):
                 problems.append(f"{label} pattern in {f}")
@@ -172,6 +234,10 @@ def qg005():
             frag = m.group(0).replace("\\", "/")
             if not any(h in frag for h in ALLOWED_PATH_HINTS):
                 problems.append(f"machine-specific path `{m.group(0)}` in {f}")
+    if skipped:
+        shown = ", ".join(skipped[:5]) + (", ..." if len(skipped) > 5 else "")
+        print(f"       · {len(skipped)} tracked file(s) deleted in the working tree, "
+              f"not scanned: {shown}")
     return problems
 
 
