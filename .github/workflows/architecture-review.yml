@@ -174,7 +174,6 @@ jobs:
           ref: ${{ steps.pr.outputs.base }}
           persist-credentials: false
           path: trees/base
-          persist-credentials: false
 
       # The head is fetched, not checked out -- see the note at the top. The
       # token is used to download and nothing else; it is never written into

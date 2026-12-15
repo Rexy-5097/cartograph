@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the architecture review runs again
+
+The move to `workflow_run` (#160) left `persist-credentials` set twice in one
+checkout step of `architecture-review.yml`. GitHub rejects a workflow file with
+a repeated key, so the review has not run on any pull request since; each push
+to `main` recorded a failed run with no jobs. The repeated line is removed; every
+workflow file was checked with a YAML parser that refuses repeated keys.
+
 ### Added — Python calls to a helper that uses a model are `Call` edges
 
 The graph had no call edge between Python functions, so a view that queried a
