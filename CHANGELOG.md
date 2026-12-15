@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — `diff` reports parse failures in the before tree
+
+A file the before tree could not parse was reported nowhere: the JSON
+document's `summary.files_failed` and `diagnostics` are the after tree's, so
+`diff` printed an empty comparison and `files_failed: 0`, and `--strict`
+exited 7 with an error whose document named no file (#179). The `diff` result
+now carries `parsing`, each tree's failed-file count and diagnostics labelled
+`before` and `after`, whenever either tree has a parse problem; such a
+document declares schema 1.5, and one over two clean trees is unchanged. The
+text and Markdown forms name each tree's files that could not be parsed at
+all, and an empty diff over such a tree is called incomplete rather than a
+match; the `--strict` error counts each tree apart.
+
 ### Fixed — one unlistable directory no longer fails the whole run
 
 A directory inside the repository that could not be listed, such as a

@@ -7,7 +7,8 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
-**A `trace` cut short by `--max-paths` or `--exclude-tests`:**
+**A `trace` cut short by `--max-paths` or `--exclude-tests`, or a `diff` with a
+parse problem in either tree:**
 [`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
 · **Version:** `1.5`. See [Versioning](#versioning).
 
@@ -82,6 +83,30 @@ could not leave its start for that reason. Before 1.5 such a step said
 `chain-end`, which claims the chain ends in the code. As with 1.4, **only a
 trace document that carries one of these declares `1.5`**; every other
 document is byte-for-byte what it was and declares `1.3` or `1.4`.
+
+`1.5` also adds each tree's parse problems to the `diff` result, as `parsing`
+(#179). The envelope's `summary.files_failed` and `diagnostics` describe the
+after tree, so a file the before tree could not parse was reported nowhere.
+`parsing` is present whenever either tree has a parse problem, and a `diff`
+document declares `1.5` only when it carries it; a diff of two clean trees still
+declares `1.3`, or `1.4` with `--exclude-tests`. `1.5` keeps `1.4`'s optional
+`excluded_tests`.
+
+```jsonc
+"parsing": {
+  "before": {
+    "files_failed": 1,         // files this tree could not parse at all
+    "diagnostics": [           // the envelope's diagnostics shape
+      { "file": "broken.py", "severity": "error", "kind": "NotUtf8",
+        "message": "file is not valid UTF-8" }
+    ]
+  },
+  "after": { "files_failed": 0, "diagnostics": [] }  // as the envelope's
+}
+```
+
+A file a tree could not parse is missing from that side of the comparison,
+so an empty diff is not evidence that nothing changed in it.
 
 ## Shape
 
