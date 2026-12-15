@@ -686,11 +686,10 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
     }
     // `from netbox.models.features import *` then `class M(ChangeLoggingMixin)`:
     // the name is bound by the star import to whichever module declares it.
-    if let Some(star) = star_imported_base(index, at, base) {
-        return match star {
-            Some((declared_in, name)) => BaseKind::Project(declared_in, name),
-            None => BaseKind::Unreadable,
-        };
+    match star_imported_base(index, at, base) {
+        StarBase::Class(declared_in, name) => return BaseKind::Project(declared_in, name),
+        StarBase::Unreadable => return BaseKind::Unreadable,
+        StarBase::NotStarImported => {}
     }
     let head = base.split('.').next().unwrap_or(base);
     match index.resolve_python(at, head) {
@@ -703,25 +702,30 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
     }
 }
 
+/// What a base bound only by a star import is.
+enum StarBase {
+    /// Not a bare name left unbound by the file's own declarations and named
+    /// imports: the question does not arise.
+    NotStarImported,
+    /// Exactly one class in the project.
+    Class(String, String),
+    /// Anything else: a star import leaving the project, two modules
+    /// declaring it, an `__all__` not read, a variable. It must not be
+    /// ignored, or another star module's class would win (third review, U-07).
+    Unreadable,
+}
+
 /// The class a base bound only by a star import in `at` is, through
 /// [`ModuleIndex::resolve_python_star`].
-///
-/// `None` when the base is not a bare name left unbound by `at`'s own
-/// declarations and named imports: the question does not arise. `Some(None)`
-/// when the star imports do not bind it to exactly one class in the project
-/// — a star import leaving the project, two modules declaring it, an
-/// `__all__` not read, a variable — which must not be ignored, or another
-/// star module's class would win (third review, U-07).
-fn star_imported_base(
-    index: &ModuleIndex<'_>,
-    at: &FileAnalysis,
-    base: &str,
-) -> Option<Option<(String, String)>> {
-    if base.contains('.') || !matches!(index.resolve_python(at, base), Resolution::NotBound) {
-        return None;
+fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> StarBase {
+    if base.contains('.')
+        || base == "object"
+        || !matches!(index.resolve_python(at, base), Resolution::NotBound)
+    {
+        return StarBase::NotStarImported;
     }
     let Resolution::Declared { file, name, .. } = index.resolve_python_star(at, base) else {
-        return Some(None);
+        return StarBase::Unreadable;
     };
     let is_class = index.file(&file).is_some_and(|declaring| {
         declaring
@@ -729,7 +733,11 @@ fn star_imported_base(
             .iter()
             .any(|s| s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name)
     });
-    Some(is_class.then_some((file, name)))
+    if is_class {
+        StarBase::Class(file, name)
+    } else {
+        StarBase::Unreadable
+    }
 }
 
 /// The project class a base written in `at` resolves to: by its import, or
@@ -748,7 +756,10 @@ fn project_base(
 ) -> Option<(String, String)> {
     crate::handlers::resolve_reference(index, at, base)
         .map(|(declared_in, name, _, _)| (declared_in, name))
-        .or_else(|| star_imported_base(index, at, base).flatten())
+        .or_else(|| match star_imported_base(index, at, base) {
+            StarBase::Class(declared_in, name) => Some((declared_in, name)),
+            StarBase::NotStarImported | StarBase::Unreadable => None,
+        })
 }
 
 /// Bases of a model whose import leaves the project, other than Django's own
