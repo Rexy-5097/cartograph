@@ -2268,3 +2268,90 @@ fn an_unlistable_directory_is_reported_in_the_document_and_fails_strict() {
         .expect("binary runs");
     assert_eq!(output.status.code(), Some(7));
 }
+
+// ── `version --json` is the one document outside the envelope (#208) ──
+
+/// The section of a Markdown document that starts at the line `heading` and
+/// runs to the next heading or horizontal rule.
+fn markdown_section<'a>(text: &'a str, heading: &str) -> Option<&'a str> {
+    let start = text.find(&format!("\n{heading}\n"))? + 1;
+    let body = &text[start + heading.len()..];
+    let end = body
+        .find("\n#")
+        .into_iter()
+        .chain(body.find("\n---"))
+        .min()
+        .unwrap_or(body.len());
+    Some(&text[start..start + heading.len() + end])
+}
+
+fn repository_file(relative: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn version_json_is_the_documented_exception_to_the_envelope() {
+    // The owner's decision on #208: `version --json` describes the binary,
+    // not an analysis, so it carries no `schema_version` or `command`, and
+    // the JSON contract names it as the one exception. This pins the binary
+    // and both documents to the same shape, so neither can drift alone.
+    let output = cartograph()
+        .args(["version", "--json"])
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success());
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout is valid JSON");
+    let emitted: std::collections::BTreeSet<&str> = value
+        .as_object()
+        .expect("a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: std::collections::BTreeSet<&str> =
+        ["version", "spec_version", "milestone", "commit", "target"]
+            .into_iter()
+            .collect();
+    assert_eq!(emitted, expected, "{value:#}");
+    assert!(value.get("schema_version").is_none(), "{value:#}");
+    assert!(value.get("command").is_none(), "{value:#}");
+
+    let contract = repository_file("docs/architecture/json-schema.md");
+    assert!(
+        !contract.contains("`schema_version` is present in every document."),
+        "the contract still claims every document carries `schema_version`"
+    );
+    let section = markdown_section(&contract, "## The `version` document")
+        .expect("the JSON contract has a section for the `version` document");
+    assert!(section.contains("schema_version"), "{section}");
+    let example = section
+        .split("```json\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("the section shows the document");
+    let documented: serde_json::Value =
+        serde_json::from_str(example).expect("the documented example is JSON");
+    let documented: std::collections::BTreeSet<&str> = documented
+        .as_object()
+        .expect("a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        documented, emitted,
+        "the contract's `version` example and the binary disagree"
+    );
+
+    let reference = repository_file("docs/development/cli.md");
+    let section = markdown_section(&reference, "### `cartograph version`")
+        .expect("the CLI reference documents `cartograph version`");
+    assert!(
+        section.contains("--json") && section.contains("schema_version"),
+        "the CLI reference does not describe `version --json`: {section}"
+    );
+}

@@ -21,6 +21,13 @@ use serde::Serialize;
 pub const MILESTONE: &str = "M17";
 
 /// Release identity, in the shape `version --json` promises.
+///
+/// Deliberately not wrapped in the `schema_version`/`command` envelope every
+/// analysis document carries (#208). The output contract versions the shape
+/// of what an analysis found; this holds nothing an analysis produces, only
+/// which binary is running, so there is no analysis shape to version. The
+/// JSON contract (`docs/architecture/json-schema.md`) names it as the one
+/// exception, and `tests/cli.rs` pins these keys to the example there.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct VersionInfo {
     /// The released version of the binary, from Cargo.

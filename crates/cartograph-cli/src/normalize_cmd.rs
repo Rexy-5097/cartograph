@@ -41,8 +41,8 @@ struct Totals {
 
 /// The `--json` payload.
 ///
-/// `schema_version` and `command` are the envelope every `--json` document
-/// carries; the body is consumed unchanged by the frozen M07/M08 benchmark
+/// `schema_version` and `command` are the envelope every analysis `--json`
+/// document carries; the body is consumed unchanged by the frozen M07/M08 benchmark
 /// harness, so it is extended rather than reshaped.
 #[derive(Debug, Serialize)]
 struct JsonReport {

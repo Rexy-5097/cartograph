@@ -302,6 +302,13 @@ Release identity: version, specification version, milestone, the commit the
 binary was built from, and its target triple. One `key value` pair per line, so
 `grep` and `cut` work without a parser.
 
+`version --json` prints the same five facts as one object with the keys
+`version`, `spec_version`, `milestone`, `commit` and `target`, and nothing
+else. It is the one `--json` document with no `schema_version` and no
+`command`: it describes the binary, not an analysis, so the versioned output
+contract does not cover it. See
+[the JSON contract](../architecture/json-schema.md#the-version-document).
+
 ---
 
 ## What is analysed
