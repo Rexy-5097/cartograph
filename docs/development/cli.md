@@ -131,11 +131,19 @@ Compares two checked-out trees and reports what changed architecturally:
 relationships added, removed and changed, and how many were unchanged.
 
 ```bash
-git worktree add --detach ../before main    # main's tree, beside this one
+# the commit this branch started from, beside this one
+git worktree add --detach ../before "$(git merge-base main HEAD)"
 cartograph diff ../before .
 cartograph diff ../before . --json
 cartograph diff ../before . --markdown
 ```
+
+To review a branch, compare it with its **merge base**, as above, not with
+`main`'s tip. Once `main` has moved on, its tip carries work the branch never
+saw, and a diff against it reports that work as removed by the branch. The
+pull-request review workflow does the same: it builds the binary from the
+pull request's base commit but analyses the merge base of base and head as the
+"before" tree, as GitHub's "Files changed" view does (#191).
 
 | Flag | Meaning |
 |---|---|

@@ -34,6 +34,13 @@
 #     this repository. `cargo build` runs `crates/cartograph-cli/build.rs`, and
 #     that is the only build script in the workspace; building from the head
 #     would execute a contributor's code.
+#   * The tree analysed as "before" is the **merge base** of that base commit
+#     and the head, not the base commit itself (#191). Once `main` has moved
+#     on, its tip carries other pull requests' work, and diffing the head
+#     against it would credit this pull request with removing all of it.
+#     GitHub's compare API names the merge base; it is an ancestor of the base
+#     commit, so it is this repository's history too. It is checked out as
+#     data, outside the workspace, and never built.
 #   * The head arrives **as an archive, not a checkout**, unpacked into a
 #     directory outside the cargo workspace. It arrives with no `.git`, no
 #     remote and no stored credential, so "the head is data" is true of the
@@ -148,6 +155,21 @@ jobs:
         with:
           node-version: "20"
 
+      # The "before" side of the review: what the pull request branched from,
+      # so the review shows the pull request's own change and not what `main`
+      # gained since (#191). The script comes from the trusted checkout above;
+      # it asks the compare API, checks the answer holds together, and fails
+      # the run rather than review against a commit it is unsure of.
+      - name: Find the merge base
+        id: mergebase
+        if: steps.pr.outputs.found == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          BASE_SHA: ${{ steps.pr.outputs.base }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: node .github/scripts/merge-base.js
+
       - name: Install pinned Rust toolchain
         if: steps.pr.outputs.found == 'true'
         run: rustup show
@@ -166,12 +188,13 @@ jobs:
         run: cargo build --release -p cartograph-cli
 
       # 2. The two trees to compare, both outside the cargo workspace so that
-      #    nothing here can be drawn into a build.
+      #    nothing here can be drawn into a build. The base tree is the merge
+      #    base found above, not the base commit that was built.
       - name: Check out the base tree to analyse
         if: steps.pr.outputs.found == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.pr.outputs.base }}
+          ref: ${{ steps.mergebase.outputs.sha }}
           persist-credentials: false
           path: trees/base
 
