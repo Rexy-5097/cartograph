@@ -190,3 +190,20 @@ fn a_dot_backslash_file_qualifier_selects_the_file() {
         }
     }
 }
+
+#[test]
+fn a_kind_written_in_another_case_is_explained() {
+    let tree = customer("miscased");
+    for command in ["trace", "blast"] {
+        let output = tree.run(&[command, "Table:Customer"]);
+        assert_eq!(output.status.code(), Some(NOT_FOUND));
+        let text = stderr(&output);
+        assert!(
+            text.contains("Kind tokens are lowercase: `table:Customer`"),
+            "{command}: {text}"
+        );
+    }
+    // A qualifier that is no kind in any case says nothing about kinds.
+    let text = stderr(&tree.run(&["blast", "tables:Customer"]));
+    assert!(!text.contains("Kind tokens"), "{text}");
+}

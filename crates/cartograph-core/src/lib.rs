@@ -38,7 +38,9 @@ pub use edge::{Edge, EdgeKind};
 pub use error::CoreError;
 pub use evidence::Evidence;
 pub use id::{CommitId, EdgeId, NodeId};
-pub use identity::{NodeIdentity, identity_of, identity_parts, kind_token};
+pub use identity::{
+    NODE_KINDS, NodeIdentity, identity_of, identity_parts, kind_from_token, kind_token,
+};
 pub use location::SourceLocation;
 pub use node::{Node, NodeKind};
 pub use provenance::Provenance;

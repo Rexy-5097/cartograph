@@ -760,3 +760,32 @@ fn the_tools_select_a_table_by_its_kind_and_a_file_written_with_dot_backslash() 
         .expect("the class");
     assert_eq!(class.from.file.as_deref(), Some("app/models.py"));
 }
+
+/// The MCP ambiguity and not-found messages say how to qualify, as the CLI's
+/// hints do.
+#[test]
+fn the_tools_say_how_to_select_an_ambiguous_symbol() {
+    let fixture = Fixture::new("symbol-advice");
+    let repo = fixture.root.join("granted");
+    std::fs::create_dir_all(repo.join("app")).expect("create");
+    std::fs::write(
+        repo.join("app/models.py"),
+        "from django.db import models\n\n\nclass Customer(models.Model):\n    class Meta:\n        db_table = \"Customer\"\n",
+    )
+    .expect("write");
+    let session = session(vec![repo.clone()]);
+
+    let blast = refusal(&session.blast(&repo, "Customer").expect_err("ambiguous"));
+    let trace = refusal(&session.trace(&repo, "Customer", 10).expect_err("ambiguous"));
+    for message in [&blast, &trace] {
+        assert!(message.contains("`file:name`"), "{message}");
+        assert!(message.contains("`table:Customer`"), "{message}");
+    }
+
+    let miscased = refusal(
+        &session
+            .blast(&repo, "Table:Customer")
+            .expect_err("not found"),
+    );
+    assert!(miscased.contains("kind tokens are lowercase"), "{miscased}");
+}

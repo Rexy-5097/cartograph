@@ -107,8 +107,18 @@ Customer`) is `table:Customer`, and the class is `models.py:Customer` or
 `class:Customer` (#205). A qualifier is read both ways at once, so in the rare
 repository with an extensionless file named like a kind — `scripts/table` —
 `table:Customer` can name two symbols; they are both listed, exit `6`, rather
-than one reading being preferred. The ambiguity hint suggests the kind form
-whenever a listed candidate has no file, and only an example that selects it.
+than one reading being preferred. Kind tokens are lowercase and exact;
+`Table:Customer` is read as a file and the not-found hint says so. The
+ambiguity hint suggests the kind form whenever a listed candidate has no file,
+and only an example that selects it; the MCP `trace` and `blast` tools add the
+same advice to their ambiguity message.
+
+A kind qualifier ends at the first colon and a file qualifier at the last, so
+a name that contains a colon itself — a route such as `GET /users/:id` or
+`GET /users/<int:uid>` — is selected as `route:GET /users/:id`. Such a name
+cannot be qualified by file, because the file part would end at the name's own
+colon; neither the bare name nor `file:name` reaches it, and the hint does not
+offer the file form for it.
 
 **A fork is labelled as a fork.** A node with two outgoing edges prints
 `branch 1 of 2` and `branch 2 of 2`, because printing them in sequence would

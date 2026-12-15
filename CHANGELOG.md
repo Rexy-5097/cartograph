@@ -16,7 +16,10 @@ does not (#205). A qualifier may now also be a node kind's token —
 `table:Customer`, `class:Customer`, `env-var:NAME` — in `trace`, `blast` and
 the MCP tools; the bare name still exits `6`. The ambiguity hint names the
 command that was run and, when a candidate has no file, gives a kind-qualified
-example that is checked to select it. A file qualifier written with a leading
+example that is checked to select it; the MCP tools give the same advice. A
+kind qualifier ends at the first colon, so a route whose name contains one is
+`route:GET /users/:id`, and a kind written in the wrong case (`Table:`) is
+explained in the not-found hint. A file qualifier written with a leading
 `.\`, as PowerShell and `cmd` complete paths, now matches the same file as
 `./` and `/` on every platform; the leading `./` was stripped before
 backslashes were normalised (#207).

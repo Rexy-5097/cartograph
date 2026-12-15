@@ -300,9 +300,9 @@ pub(crate) fn resolve_symbol(
 /// A file qualifier can only reach a node that has a file, and a table found
 /// through an ORM model has none, so a hint that offered only `file:name`
 /// when a table was listed suggested something that cannot select it (#205).
-/// The kind form is offered for a candidate listed without a file, and only
-/// when the exact example given selects that candidate: a hint is advice the
-/// user will run, so it is checked against the same lookup, never assumed.
+/// Which forms can work is [`trace::qualifiers`]' decision, shared with the
+/// MCP server; the kind example it returns is checked against the lookup, so
+/// the hint never offers a query that would not select its candidate.
 fn ambiguity_hint(
     graph: &ArchitectureGraph,
     query: &str,
@@ -310,20 +310,14 @@ fn ambiguity_hint(
     command: &str,
 ) -> String {
     let (_, name) = trace::split_query(query);
-    let nodes: Vec<&cartograph_core::Node> =
-        matches.iter().filter_map(|id| graph.node(*id)).collect();
+    let offered = trace::qualifiers(graph, matches);
 
-    let by_file = nodes.iter().any(|node| node.location().is_some()).then(|| {
+    let by_file = offered.by_file.then(|| {
         format!("with its file, for example `cartograph {command} path/to/file.py:{name}`")
     });
-    let by_kind = nodes
-        .iter()
-        .filter(|node| node.location().is_none())
-        .find_map(|node| {
-            let qualified = format!("{}:{name}", cartograph_core::kind_token(node.kind()));
-            (trace::resolve_symbol(graph, &qualified) == Ok(node.id()))
-                .then(|| format!("with its kind, for example `cartograph {command} {qualified}`"))
-        });
+    let by_kind = offered
+        .by_kind
+        .map(|qualified| format!("with its kind, for example `cartograph {command} {qualified}`"));
 
     match (by_file, by_kind) {
         (Some(file), Some(kind)) => format!(
@@ -383,6 +377,14 @@ fn not_found(
             "one of the above may be the symbol you meant".to_owned(),
         )
     };
+    // `Table:Customer` was read as a file qualifier and matched no file.
+    if let Some(token) = trace::miscased_kind(query) {
+        let (_, name) = trace::split_query(query);
+        let _ = write!(
+            hint,
+            ". Kind tokens are lowercase: `{token}:{name}` qualifies the name by its kind"
+        );
+    }
     if let Some(line) = discovery::describe_skipped(skipped) {
         let _ = write!(hint, ". Skipped: {line}");
     }
