@@ -7,7 +7,7 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{
     ModuleIndex, Resolution, Scope, add_client_call_edges, collect_exported_constants,
-    evaluate_expression, scope_for_file, scope_for_file_in,
+    evaluate_expression, resolve_url, scope_for_file, scope_for_file_in,
 };
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
@@ -266,4 +266,150 @@ fn a_call_through_a_js_specifier_reaches_the_wrapper() {
         ),
     ]);
     assert_eq!(edges, vec![("Page".to_owned(), "loadItems".to_owned())]);
+}
+
+// ── #221: Python constants imported from another module ─────────────
+
+/// The URL each request in the last file resolves to, through its imports.
+fn python_urls(files: &[(&str, &str)]) -> Vec<Option<String>> {
+    let parsed = analyze(files);
+    let exported = collect_exported_constants(&parsed);
+    let modules = ModuleIndex::build(&parsed);
+    let client = parsed.last().expect("a client file");
+    let scope = scope_for_file_in(client, &exported, &modules);
+    client
+        .http_calls
+        .iter()
+        .map(|call| resolve_url(call, client, &scope).and_then(|r| r.value.as_literal()))
+        .collect()
+}
+
+const CALLS: &str = "import requests\nfrom .config import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n";
+
+#[test]
+fn issue_221_a_python_constant_imported_from_a_sibling_module_resolves() {
+    let urls = python_urls(&[
+        ("pyclient/__init__.py", ""),
+        ("pyclient/config.py", "API = \"/api\"\n"),
+        ("pyclient/calls.py", CALLS),
+    ]);
+    assert_eq!(urls, vec![Some("/api/orders".to_owned())]);
+}
+
+#[test]
+fn an_absolute_aliased_python_import_resolves() {
+    let urls = python_urls(&[
+        ("pyclient/__init__.py", ""),
+        (
+            "pyclient/config.py",
+            "BASE = \"/api\"\nAPI = BASE + \"/v1\"\n",
+        ),
+        (
+            "pyclient/calls.py",
+            "import requests\nfrom pyclient.config import API as ROOT\n\ndef a():\n    return requests.get(f\"{ROOT}/orders\")\n",
+        ),
+    ]);
+    assert_eq!(urls, vec![Some("/api/v1/orders".to_owned())]);
+}
+
+#[test]
+fn a_python_constant_re_exported_by_a_package_resolves() {
+    let urls = python_urls(&[
+        ("pyclient/__init__.py", "from .config import API\n"),
+        ("pyclient/config.py", "API = \"/api\"\n"),
+        (
+            "app/calls.py",
+            "import requests\nfrom pyclient import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        ),
+    ]);
+    assert_eq!(urls, vec![Some("/api/orders".to_owned())]);
+}
+
+#[test]
+fn a_python_constant_the_source_module_rebinds_is_refused() {
+    for config in [
+        "API = \"/api\"\nAPI = \"/v2\"\n",
+        "API = \"/api\"\nfor API in [\"/v2\"]:\n    pass\n",
+        "API = \"/api\"\nAPI, OTHER = \"/v2\", \"/x\"\n",
+        "API = \"/api\"\ndef switch():\n    global API\n    API = \"/v2\"\n",
+        "API = \"/api\"\nAPI += \"/v2\"\n",
+        "import os\nif os.environ.get(\"X\"):\n    API = \"/api\"\n",
+        "API = \"/api\"\nfrom .other import *\n",
+        "import os\nAPI = os.environ[\"API\"]\n",
+    ] {
+        let urls = python_urls(&[
+            ("pyclient/__init__.py", ""),
+            ("pyclient/other.py", "API = \"/x\"\n"),
+            ("pyclient/config.py", config),
+            ("pyclient/calls.py", CALLS),
+        ]);
+        assert_ne!(urls, vec![Some("/api/orders".to_owned())], "{config}");
+        assert_ne!(urls, vec![Some("/v2/orders".to_owned())], "{config}");
+    }
+}
+
+#[test]
+fn a_python_import_matching_two_modules_is_refused() {
+    let urls = python_urls(&[
+        ("a/config.py", "API = \"/api\"\n"),
+        ("b/config.py", "API = \"/v2\"\n"),
+        (
+            "client/calls.py",
+            "import requests\nfrom config import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        ),
+    ]);
+    assert_eq!(urls, vec![None]);
+}
+
+#[test]
+fn a_python_import_of_an_unknown_module_is_refused() {
+    let urls = python_urls(&[("pyclient/__init__.py", ""), ("pyclient/calls.py", CALLS)]);
+    assert_eq!(urls, vec![None]);
+}
+
+#[test]
+fn a_local_binding_shadows_an_imported_python_constant() {
+    let urls = python_urls(&[
+        ("pyclient/__init__.py", ""),
+        ("pyclient/config.py", "API = \"/api\"\n"),
+        (
+            "pyclient/calls.py",
+            "import requests\nfrom .config import API\n\ndef a(API):\n    return requests.get(f\"{API}/orders\")\n\ndef b():\n    API = \"/v2\"\n    return requests.get(f\"{API}/orders\")\n\ndef c():\n    return requests.get(f\"{API}/orders\")\n",
+        ),
+    ]);
+    assert_eq!(urls, vec![None, None, Some("/api/orders".to_owned())]);
+}
+
+#[test]
+fn the_importing_module_rebinding_the_name_is_refused() {
+    for calls in [
+        "import requests\nfrom .config import API\nAPI = \"/v2\"\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        "import requests\nfrom .config import API\nfrom .other import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        "import requests\nfrom .config import API\nfrom .other import *\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        "import requests\ntry:\n    from .config import API\nexcept ImportError:\n    pass\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+        "import requests\n\ndef a():\n    from .config import API\n    return requests.get(f\"{API}/orders\")\n",
+    ] {
+        let urls = python_urls(&[
+            ("pyclient/__init__.py", ""),
+            ("pyclient/config.py", "API = \"/api\"\n"),
+            ("pyclient/other.py", "API = \"/x\"\n"),
+            ("pyclient/calls.py", calls),
+        ]);
+        assert_ne!(urls, vec![Some("/api/orders".to_owned())], "{calls}");
+        assert_ne!(urls, vec![Some("/x/orders".to_owned())], "{calls}");
+    }
+}
+
+#[test]
+fn a_python_import_without_the_module_index_binds_nothing() {
+    // `scope_for_file` has no module index, so it cannot resolve a Python
+    // module and leaves the constant unknown, as before.
+    let parsed = analyze(&[
+        ("pyclient/__init__.py", ""),
+        ("pyclient/config.py", "API = \"/api\"\n"),
+        ("pyclient/calls.py", CALLS),
+    ]);
+    let exported = collect_exported_constants(&parsed);
+    let scope = scope_for_file(&parsed[2], &exported);
+    assert_eq!(value_of(&scope, "API"), None);
 }

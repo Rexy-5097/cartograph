@@ -21,8 +21,11 @@ extension, `./config.js` under `node16`/`nodenext` resolution, resolved to
 nothing (#221). It now reaches `config.ts` (`.jsx` → `.tsx`, `.mjs` → `.mts`,
 `.cjs` → `.cts`) when exactly one such source exists and the JavaScript file
 does not; discovery records which JavaScript files exist for this, and both
-other cases are refused. Python cross-file constants remain unsupported, and
-the documentation now says so.
+other cases are refused. The same issue's Python client, `from .config import
+API` with `API = "/api"` in `config.py`, now resolves too: a module-level
+constant is read across files when the import is unconditional, resolves to
+exactly one project module, and that module binds the name exactly once to a
+known value; a rebound, ambiguous or shadowed name is refused.
 
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 

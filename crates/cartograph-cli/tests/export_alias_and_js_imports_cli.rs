@@ -238,3 +238,53 @@ fn issue_221_a_js_specifier_with_two_typescript_sources_is_refused() {
     assert_eq!(found[0].2, "unsupported", "{found:#?}");
     assert_eq!(found[0].1, "GET /{*}/orders", "{found:#?}");
 }
+
+#[test]
+fn issue_221_the_full_reproduction_resolves_both_requests() {
+    // The issue's tree: the TypeScript client imports `./config.js`, and the
+    // Python client imports `API` from its sibling `config.py`.
+    let tree = tree_221("221-full", "./config.js");
+    tree.write("pyclient/__init__.py", "");
+    tree.write("pyclient/config.py", "API = \"/api\"\n");
+    tree.write(
+        "pyclient/calls.py",
+        "import requests\nfrom .config import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+    );
+    let value = tree.match_json();
+    assert_eq!(
+        decisions(&value),
+        vec![
+            (
+                "pyclient/calls.py".to_owned(),
+                "GET /api/orders".to_owned(),
+                "exact".to_owned(),
+                Some("GET /api/orders".to_owned())
+            ),
+            (
+                "web/client.ts".to_owned(),
+                "GET /api/orders".to_owned(),
+                "exact".to_owned(),
+                Some("GET /api/orders".to_owned())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn issue_221_a_python_constant_the_module_rebinds_stays_unresolved() {
+    let tree = Tree::new("221-py-rebound");
+    tree.write("server/app.py", BACKEND_221);
+    tree.write("pyclient/__init__.py", "");
+    tree.write(
+        "pyclient/config.py",
+        "API = \"/api\"\nfor API in [\"/v2\"]:\n    pass\n",
+    );
+    tree.write(
+        "pyclient/calls.py",
+        "import requests\nfrom .config import API\n\ndef a():\n    return requests.get(f\"{API}/orders\")\n",
+    );
+    let value = tree.match_json();
+    let found = decisions(&value);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].2, "unsupported", "{found:#?}");
+}

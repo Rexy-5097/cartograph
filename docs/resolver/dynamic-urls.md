@@ -143,10 +143,28 @@ as `API_BASE` and not as `BASE` (#193). A specifier naming emitted JavaScript,
 exists and the JavaScript file does not (#221). A barrel that re-exports a
 constant (`export { API } from './config'`) is not followed for its value.
 
-Cross-file constants are TypeScript only. A Python module declares no exports
-(its symbols are `not-applicable`), so `from .config import API` binds nothing
-here and a URL built from it stays `ClientPrefixUnresolved`; only a constant
-the requesting module itself assigns is read (#221).
+A Python module declares no exports: any module-level name can be imported by
+name. `from .config import API`, `from pkg.config import API` and their `as`
+forms bind the constant when every step is provable (#221):
+
+- the import is written at module level, outside any `if`, `try` or `with`,
+  and the importing module has no star import;
+- the name resolves through [Import resolution](./imports.md) to one
+  declaration in one project module, following at most the same four
+  re-export hops (`pkg/__init__.py` re-exporting `from .config import API`
+  counts as one); a module that matches no file or two, or two imports of the
+  name that disagree, bind nothing;
+- that module assigns the name exactly once, at module level and
+  unconditionally, to a value fully known from the module alone (a literal,
+  or one built from its other such constants, `API = BASE + "/v1"`), and
+  binds it no other way: not again, not by an import or a later star import,
+  not as a module-level `for`, tuple or `with` target, and not through
+  `global` in a function.
+
+The importing module's own bindings win as they do for its own constants: an
+assignment or definition of the name there refuses it, and a parameter or
+local of that name hides it in the function that binds it (#172). Anything
+else stays unknown, and a URL built from it stays `ClientPrefixUnresolved`.
 
 ## URL helpers over string enums
 
