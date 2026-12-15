@@ -17,9 +17,9 @@ crashed (#197). The walk now keeps its own stack and stops after
 them; when that cuts it, the text says so and `--json` adds
 `"truncated": true` and `max_paths`. `--max-depth` accepts at most 500, and a
 larger value exits `2`. The MCP `trace` tool and the desktop use the same
-walk and default limit, and the MCP tool refuses a `max_depth` past 500. Under
-`--exclude-tests`, a step whose node is in a test path now has
-`"stop": "excluded-tests"` in `trace --json` instead of `chain-end`, which
+walk and default limit, and the MCP tool refuses a `max_depth` past 500. When
+`--exclude-tests` left something out, a step whose node is in a test path now
+has `"stop": "excluded-tests"` in `trace --json` instead of `chain-end`, which
 claimed the chain ends in the code; the text already said so (#206). A trace
 document carrying any of these declares schema 1.5; every other document is
 unchanged. On InvenTree no trace is cut: no symbol has more than 18 paths

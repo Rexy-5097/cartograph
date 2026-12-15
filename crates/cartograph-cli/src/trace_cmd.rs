@@ -90,8 +90,18 @@ enum StepStop {
     ExcludedTests,
 }
 
+/// Whether `--exclude-tests` left out any relationship at all, which is what
+/// [`StepStop::at`] needs: when it ran and removed nothing, no node lost an
+/// outgoing edge to it, so every `chain-end` is genuine and must stay one.
+fn cut_by_exclusion(analysis: &Analysis) -> bool {
+    analysis
+        .test_exclusion
+        .as_ref()
+        .is_some_and(|exclusion| exclusion.edges > 0)
+}
+
 impl StepStop {
-    /// The reason at `node`, given whether the filter ran.
+    /// The reason at `node`, given whether the filter removed anything.
     fn at(stop: Stop, node: &JsonNode, excluded: bool) -> Self {
         let in_test_path = node
             .file
@@ -216,7 +226,7 @@ pub fn run(
     let walk = trace::trace_with(&analysis.graph, start, max_depth, max_paths);
     let steps = render_steps_of(&analysis, &walk.steps);
     let from = node_json(&analysis.graph, start);
-    let excluded = analysis.test_exclusion.is_some();
+    let excluded = cut_by_exclusion(&analysis);
 
     let refusals = if steps.is_empty() {
         refusals_near(&analysis, start)
@@ -391,7 +401,7 @@ fn describe_node(node: &cartograph_core::Node) -> String {
 /// not be invented: an edge without real confidence, provenance and evidence
 /// is exactly what RULES 004-006 exist to prevent.
 fn render_steps_of(analysis: &Analysis, steps: &[TraceStep]) -> Vec<Step> {
-    let excluded = analysis.test_exclusion.is_some();
+    let excluded = cut_by_exclusion(analysis);
     steps
         .iter()
         .filter_map(|step| {
@@ -572,6 +582,25 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             out,
             "This path crosses the HTTP boundary and reaches a database table."
         );
+    } else if result.truncated {
+        // Paths past --max-paths were never looked at, so neither "reaches a
+        // table without crossing" nor "does not reach a table" is known. This
+        // is checked before the depth limit: a walk cut by both was not
+        // searched "within --max-depth" at all, only as far as the paths
+        // shown, so the depth sentence alone would overstate it.
+        let _ = writeln!(
+            out,
+            "No path shown crosses the HTTP boundary and reaches a database table, but the"
+        );
+        if stopped_at_depth(result.stop, &result.steps) {
+            let _ = writeln!(
+                out,
+                "walk stopped at --max-paths, and some paths at --max-depth: a path not shown,"
+            );
+            let _ = writeln!(out, "or one continuing past the depth limit, may.");
+        } else {
+            let _ = writeln!(out, "walk stopped at --max-paths: a path not shown may.");
+        }
     } else if stopped_at_depth(result.stop, &result.steps) {
         // The walk was cut short, so "a missing hop was refused" would be
         // untrue: the table may be one hop past the limit (review R-14).
@@ -583,14 +612,6 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             out,
             "database table, but the walk stopped at the limit: a path may continue past it."
         );
-    } else if result.truncated {
-        // Paths past --max-paths were never looked at, so neither "reaches a
-        // table without crossing" nor "does not reach a table" is known.
-        let _ = writeln!(
-            out,
-            "No path shown crosses the HTTP boundary and reaches a database table, but the"
-        );
-        let _ = writeln!(out, "walk stopped at --max-paths: a path not shown may.");
     } else if result.reaches_table {
         let _ = writeln!(
             out,

@@ -228,8 +228,10 @@ Only the source decides. A route declared in a test path (rare) still receives
 the production calls that match it; only the relationships leaving it go, so a
 `trace` through it stops there and says the stop is the flag's: the text says
 so in words, and `--json` gives that step `"stop": "excluded-tests"` rather
-than `chain-end`, which would claim the chain ends in the code (#206). Declarations
-are counted as read: files, symbols, routes and ORM models are not filtered.
+than `chain-end`, which would claim the chain ends in the code (#206). When the
+flag left nothing out, no chain was cut and such a stop stays `chain-end`.
+Declarations are counted as read: files, symbols, routes and ORM models are not
+filtered.
 Every other count describes what is shown.
 
 **What the output says.** The text forms add one line, `Tests excluded`,

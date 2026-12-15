@@ -129,7 +129,7 @@ enum Command {
             long,
             default_value_t = trace_cmd::DEFAULT_MAX_PATHS,
             value_name = "N",
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+            value_parser = at_least_one_path,
         )]
         max_paths: usize,
         /// Leave out every relationship whose source is in a test path.
@@ -448,6 +448,19 @@ fn init_tracing(verbosity: u8) {
         .with_writer(std::io::stderr)
         .fmt_fields(cartograph_pipeline::redaction::Redacting)
         .init();
+}
+
+/// Parses `--max-paths`: a whole number, at least `1`.
+///
+/// A ranged parser would say `0 is not in 1..18446744073709551615`, which is
+/// true and unhelpful; this says what the flag needs. Still a usage error,
+/// exit `2`, before anything is analysed.
+fn at_least_one_path(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(0) => Err("a trace reports at least 1 path".to_owned()),
+        Ok(paths) => Ok(paths),
+        Err(_) => Err("expected a whole number of paths, at least 1".to_owned()),
+    }
 }
 
 #[cfg(test)]

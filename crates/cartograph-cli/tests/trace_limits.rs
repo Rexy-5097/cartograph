@@ -309,3 +309,77 @@ fn a_genuine_chain_end_under_exclude_tests_is_still_chain_end() {
     assert_eq!(step["to"]["name"], "health");
     assert_eq!(step["stop"], "chain-end");
 }
+
+// ── review follow-ups ───────────────────────────────────────────────
+
+/// A walk cut by both limits was searched only as far as the paths shown, so
+/// its closing sentence names the path limit and not "within --max-depth"
+/// alone, which would claim the depth was searched in full.
+#[test]
+fn a_walk_cut_by_both_limits_names_the_path_limit_in_its_verdict() {
+    let scratch = generated("both-limits", 60, 8);
+
+    let (text, stderr, code) = run(&["trace", "f0"], &scratch.root);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        text.contains("stopped at --max-depth — the chain may continue"),
+        "the depth limit bites too"
+    );
+    let verdict = &text[text.len().saturating_sub(600)..];
+    assert!(
+        verdict.contains("walk stopped at --max-paths, and some paths at --max-depth"),
+        "{verdict}"
+    );
+    assert!(!verdict.contains("No path within --max-depth"), "{verdict}");
+}
+
+/// A walk cut only by the depth limit keeps the sentence it had.
+#[test]
+fn a_walk_cut_only_by_depth_keeps_the_depth_verdict() {
+    let scratch = generated("depth-only", 60, 8);
+
+    let (text, stderr, code) = run(&["trace", "f0", "--max-depth", "1"], &scratch.root);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(text.contains("No path within --max-depth"), "{text}");
+    assert!(!text.contains("--max-paths"), "{text}");
+}
+
+#[test]
+fn a_limit_of_zero_paths_says_what_the_flag_needs() {
+    let scratch = generated("zero-paths-message", 3, 1);
+    for value in ["0", "many"] {
+        let (_, stderr, code) = run(&["trace", "f0", "--max-paths", value], &scratch.root);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("at least 1"), "{stderr}");
+        assert!(!stderr.contains("18446744073709551615"), "{stderr}");
+    }
+}
+
+/// `--exclude-tests` that left nothing out cut nothing: a node in a test path
+/// with nothing leaving it has genuinely ended, and the document stays 1.4.
+#[test]
+fn a_test_path_chain_end_is_genuine_when_the_filter_removed_nothing() {
+    let scratch = Scratch::new("excluded-nothing");
+    scratch.write(
+        "testing/server.py",
+        "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/api/ping', methods=['GET'])\ndef ping():\n    return 'ok'\n",
+    );
+    scratch.write(
+        "web/client.ts",
+        "export async function pingServer() {\n  return fetch('/api/ping', { method: 'GET' });\n}\n",
+    );
+
+    let document = json(
+        &["trace", "pingServer", "--exclude-tests", "--json"],
+        &scratch.root,
+    );
+    assert_eq!(document["summary"]["excluded_tests"]["edges"], 0);
+    assert_eq!(document["schema_version"], "1.4");
+    let step = &document["result"]["steps"][0];
+    assert_eq!(step["to"]["name"], "ping");
+    assert_eq!(step["stop"], "chain-end");
+
+    let (text, _, code) = run(&["trace", "pingServer", "--exclude-tests"], &scratch.root);
+    assert_eq!(code, 0);
+    assert!(!text.contains("this node is in a test path"), "{text}");
+}
