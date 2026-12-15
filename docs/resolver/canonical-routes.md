@@ -80,7 +80,8 @@ which is inference and belongs to a later milestone with evidence attached.
 **Trailing slashes** are preserved, not collapsed. `/orders` and `/orders/`
 produce different canonical paths, and `shape()` renders the difference.
 Frameworks disagree about whether they are one route; M04 decides, and M03 must
-not destroy the evidence needed to decide.
+not destroy the evidence needed to decide. M04 uses it to choose between two
+routes that differ only by the slash ([matching](matching.md)).
 
 **URLs are decomposed.** `https://example.com/api/orders?x=1#f` yields scheme
 `https`, authority `example.com`, segments `api`/`orders`, query `x=1`,

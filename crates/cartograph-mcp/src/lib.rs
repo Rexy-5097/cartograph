@@ -234,13 +234,15 @@ impl Session {
 
         let start = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
             trace::SymbolError::NotFound { near } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}",
-                describe_candidates(graph, &near, "; near matches: ")
+                "no symbol named `{symbol}` is in the graph{}{}",
+                describe_candidates(graph, &near, "; near matches: "),
+                miscased_kind_note(symbol)
             )),
             trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}",
+                "`{symbol}` matches {} symbols{}{}",
                 matches.len(),
-                describe_candidates(graph, &matches, ": ")
+                describe_candidates(graph, &matches, ": "),
+                qualifier_advice(graph, &matches)
             )),
         })?;
 
@@ -268,13 +270,15 @@ impl Session {
         let graph = &analysis.graph;
 
         let target = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
-            trace::SymbolError::NotFound { .. } => {
-                QueryError::NotFound(format!("no symbol named `{symbol}` is in the graph"))
-            }
+            trace::SymbolError::NotFound { .. } => QueryError::NotFound(format!(
+                "no symbol named `{symbol}` is in the graph{}",
+                miscased_kind_note(symbol)
+            )),
             trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}",
+                "`{symbol}` matches {} symbols{}{}",
                 matches.len(),
-                describe_candidates(graph, &matches, ": ")
+                describe_candidates(graph, &matches, ": "),
+                qualifier_advice(graph, &matches)
             )),
         })?;
 
@@ -473,6 +477,39 @@ fn describe_candidates(
         String::new()
     };
     format!("{prefix}{}{more}", described.join(", "))
+}
+
+/// How to select one of several symbols that share a name, as a sentence
+/// appended to the ambiguity message.
+///
+/// Which forms can work is [`cartograph_graph::trace::qualifiers`]' decision,
+/// the same the CLI's hint uses: the file form only when it can reach a
+/// candidate, and a `kind:name` example only when it selects one (#205).
+fn qualifier_advice(
+    graph: &cartograph_graph::ArchitectureGraph,
+    matches: &[cartograph_core::NodeId],
+) -> String {
+    let offered = cartograph_graph::trace::qualifiers(graph, matches);
+    match (offered.by_file, offered.by_kind) {
+        (true, Some(kind)) => format!(
+            ". Select one as `file:name`, or, for a symbol listed without a file, as \
+             `kind:name`, for example `{kind}`"
+        ),
+        (true, None) => ". Select one as `file:name`".to_owned(),
+        (false, Some(kind)) => format!(". Select one as `kind:name`, for example `{kind}`"),
+        (false, None) => {
+            ". No `file:name` or `kind:name` qualifier selects just one of them".to_owned()
+        }
+    }
+}
+
+/// A note for a not-found query whose qualifier is a kind token in the wrong
+/// case (`Table:Customer`), or nothing.
+fn miscased_kind_note(symbol: &str) -> String {
+    cartograph_graph::trace::miscased_kind(symbol).map_or_else(String::new, |token| {
+        let (_, name) = cartograph_graph::trace::split_query(symbol);
+        format!("; kind tokens are lowercase: `{token}:{name}` qualifies the name by its kind")
+    })
 }
 
 const fn stop_token(stop: cartograph_graph::trace::Stop) -> &'static str {

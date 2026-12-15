@@ -43,7 +43,9 @@
 
 use std::collections::HashSet;
 
-use cartograph_core::{EdgeId, Node, NodeId, SourceLocation};
+use cartograph_core::{
+    EdgeId, NODE_KINDS, Node, NodeId, SourceLocation, kind_from_token, kind_token,
+};
 use serde::Serialize;
 
 use crate::ArchitectureGraph;
@@ -157,8 +159,25 @@ pub enum SymbolError {
 /// Finds the single node a query names.
 ///
 /// A bare name matches on the node's name. A query containing `:` is read as
-/// `file:name` — `orders.py:create_order` — which is how a user disambiguates
-/// without needing to know node ids.
+/// `qualifier:name`, which is how a user disambiguates without needing to know
+/// node ids. The qualifier is either a file — `orders.py:create_order`, see
+/// [`path_matches`] — or a node kind's stable token, [`kind_token`] —
+/// `table:Customer`.
+///
+/// # Why a kind qualifier exists
+///
+/// Some nodes have no file: a table found through an ORM model is named by the
+/// model, not by a position in a `.sql` file. When such a table has exactly
+/// its class's name (`db_table = "Customer"` on `class Customer`), the bare
+/// name names both and a file qualifier can only ever reach the class, so
+/// nothing selected the table (#205). The kind reaches it.
+///
+/// # Why a qualifier is read both ways
+///
+/// A file can be named like a kind token — an extensionless `scripts/table`.
+/// Rather than decide which reading the user meant, a node satisfies the
+/// qualifier if *either* reading fits it; if that names two nodes the query is
+/// [`SymbolError::Ambiguous`] and both are offered, exactly as for a bare name.
 ///
 /// # Errors
 ///
@@ -172,9 +191,12 @@ pub fn resolve_symbol(graph: &ArchitectureGraph, query: &str) -> Result<NodeId, 
         .filter(|node| node.name() == name)
         .filter(|node| match file_hint {
             None => true,
-            Some(hint) => node
-                .location()
-                .is_some_and(|location| path_matches(location.file(), hint)),
+            Some(hint) => {
+                kind_token(node.kind()) == hint
+                    || node
+                        .location()
+                        .is_some_and(|location| path_matches(location.file(), hint))
+            }
         })
         .collect();
 
@@ -204,13 +226,28 @@ pub fn resolve_symbol(graph: &ArchitectureGraph, query: &str) -> Result<NodeId, 
     }
 }
 
-/// Splits `file:name` into its parts, or reports the whole query as a name.
+/// Splits `qualifier:name` into its parts, or reports the whole query as a
+/// name.
+///
+/// A kind qualifier ends at the *first* colon and a file qualifier at the
+/// *last*. A name may itself contain colons — a route written
+/// `GET /users/:id` or `GET /users/<int:uid>` — and a kind token never does,
+/// so `route:GET /users/:id` can only mean the route. A repository-relative
+/// path may contain a colon where a name usually does not, so a file
+/// qualifier keeps the last-colon reading; the cost is that a name with a
+/// colon cannot be qualified by file, only by kind.
 ///
 /// Public because a client rendering a not-found message needs the same
 /// reading of the query that produced the failure, and re-splitting it by hand
 /// is how the two drift apart.
 #[must_use]
 pub fn split_query(query: &str) -> (Option<&str>, &str) {
+    if let Some((kind, name)) = query.split_once(':')
+        && !name.is_empty()
+        && kind_from_token(kind).is_some()
+    {
+        return (Some(kind), name);
+    }
     match query.rsplit_once(':') {
         Some((file, name)) if !file.is_empty() && !name.is_empty() => (Some(file), name),
         _ => (None, query),
@@ -221,14 +258,67 @@ pub fn split_query(query: &str) -> (Option<&str>, &str) {
 ///
 /// Suffix matching on path segments: `orders.py` matches `app/api/orders.py`,
 /// and `api/orders.py` matches it too, but `ders.py` does not.
+///
+/// Separators are normalised *before* a leading `./` is stripped. In the
+/// other order a `.\` prefix — what `PowerShell` and `cmd` tab-completion
+/// write — survives the strip as `./`, and the hint matches nothing (#207).
 #[must_use]
 pub fn path_matches(file: &str, hint: &str) -> bool {
-    let hint = hint.trim_start_matches("./").replace('\\', "/");
+    let hint = hint.replace('\\', "/");
+    let hint = hint.trim_start_matches("./");
     if file == hint {
         return true;
     }
-    file.strip_suffix(hint.as_str())
+    file.strip_suffix(hint)
         .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+}
+
+/// Which qualified forms can select one of several symbols that share a name.
+///
+/// Advice a client gives after [`SymbolError::Ambiguous`]. Lookup logic rather
+/// than wording — each client phrases it its own way — and here so that every
+/// client offers only a form this module would accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qualifiers {
+    /// Whether `file:name` can select a candidate: one has a file, and the
+    /// name has no colon of its own for the file qualifier to end at.
+    pub by_file: bool,
+    /// A `kind:name` query that selects exactly one candidate, checked
+    /// against [`resolve_symbol`] rather than assumed. When `by_file` holds,
+    /// only candidates without a file are considered — the file form already
+    /// reaches the others — so this is `None` when none needs it.
+    pub by_kind: Option<String>,
+}
+
+/// The qualified forms that can select one of `matches` — see [`Qualifiers`].
+#[must_use]
+pub fn qualifiers(graph: &ArchitectureGraph, matches: &[NodeId]) -> Qualifiers {
+    let nodes: Vec<&Node> = matches.iter().filter_map(|id| graph.node(*id)).collect();
+    let by_file = nodes
+        .iter()
+        .any(|node| node.location().is_some() && !node.name().contains(':'));
+    let by_kind = nodes
+        .iter()
+        .filter(|node| !by_file || node.location().is_none())
+        .find_map(|node| {
+            let query = format!("{}:{}", kind_token(node.kind()), node.name());
+            (resolve_symbol(graph, &query) == Ok(node.id())).then_some(query)
+        });
+    Qualifiers { by_file, by_kind }
+}
+
+/// The kind token a query's qualifier spells in the wrong case, if it does.
+///
+/// `Table:Customer` is read as a file qualifier, because kind tokens are
+/// exact, and finds nothing. A client says why rather than leaving the user to
+/// guess.
+#[must_use]
+pub fn miscased_kind(query: &str) -> Option<&'static str> {
+    let (qualifier, _) = query.split_once(':')?;
+    NODE_KINDS
+        .into_iter()
+        .map(kind_token)
+        .find(|token| *token != qualifier && token.eq_ignore_ascii_case(qualifier))
 }
 
 /// Nodes whose names are near `name`, in graph order.
@@ -967,5 +1057,262 @@ mod tests {
         }
         assert_eq!(last.stop, Some(Stop::MaxDepth));
         assert!(!result.truncated);
+    }
+
+    // ── selecting a node with no file (#205) and Windows hints (#207) ───
+
+    /// A table named exactly like its model class, as `db_table = "Customer"`
+    /// on `class Customer` gives.
+    fn table_and_class_of_one_name() -> (ArchitectureGraph, NodeId, NodeId) {
+        let mut graph = ArchitectureGraph::new();
+        let class = graph
+            .node_for(
+                NodeKind::Class,
+                "Customer",
+                Some(SourceLocation::new("app/models.py", 4).expect("location")),
+            )
+            .expect("node");
+        let table = graph
+            .node_for(NodeKind::Table, "Customer", None)
+            .expect("node");
+        (graph, class, table)
+    }
+
+    #[test]
+    fn a_bare_name_shared_by_a_table_and_its_class_stays_ambiguous() {
+        let (graph, class, table) = table_and_class_of_one_name();
+        match resolve_symbol(&graph, "Customer") {
+            Err(SymbolError::Ambiguous { matches }) => {
+                assert_eq!(matches.len(), 2);
+                assert!(matches.contains(&class) && matches.contains(&table));
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_kind_qualifier_selects_a_node_that_has_no_file() {
+        let (graph, class, table) = table_and_class_of_one_name();
+        assert_eq!(resolve_symbol(&graph, "table:Customer"), Ok(table));
+        assert_eq!(resolve_symbol(&graph, "class:Customer"), Ok(class));
+        // The file form still selects the class, and only the class.
+        assert_eq!(resolve_symbol(&graph, "models.py:Customer"), Ok(class));
+    }
+
+    #[test]
+    fn a_kind_qualifier_uses_the_stable_kind_token() {
+        let mut graph = ArchitectureGraph::new();
+        let var = graph
+            .node_for(NodeKind::EnvVar, "DATABASE_URL", None)
+            .expect("node");
+        graph
+            .node_for(
+                NodeKind::Variable,
+                "DATABASE_URL",
+                Some(SourceLocation::new("settings.py", 1).expect("location")),
+            )
+            .expect("node");
+        assert_eq!(resolve_symbol(&graph, "env-var:DATABASE_URL"), Ok(var));
+        // Not the human label, and not another casing: a qualifier that is
+        // not a kind token is a file hint, and no file matches it.
+        for query in [
+            "env var:DATABASE_URL",
+            "Env-Var:DATABASE_URL",
+            "envvar:DATABASE_URL",
+        ] {
+            assert!(
+                matches!(
+                    resolve_symbol(&graph, query),
+                    Err(SymbolError::NotFound { .. })
+                ),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_qualifier_that_names_two_nodes_is_still_refused() {
+        let mut graph = ArchitectureGraph::new();
+        for file in ["a.py", "b.py"] {
+            graph
+                .node_for(
+                    NodeKind::Class,
+                    "User",
+                    Some(SourceLocation::new(file, 1).expect("location")),
+                )
+                .expect("node");
+        }
+        assert!(matches!(
+            resolve_symbol(&graph, "class:User"),
+            Err(SymbolError::Ambiguous { matches }) if matches.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_qualifier_that_is_both_a_kind_and_a_file_is_refused_not_chosen() {
+        // A file literally named `table` makes `table:Customer` name two
+        // nodes. Neither reading wins: both are offered.
+        let (mut graph, _, table) = table_and_class_of_one_name();
+        let in_file = graph
+            .node_for(
+                NodeKind::Function,
+                "Customer",
+                Some(SourceLocation::new("scripts/table", 1).expect("location")),
+            )
+            .expect("node");
+        match resolve_symbol(&graph, "table:Customer") {
+            Err(SymbolError::Ambiguous { matches }) => {
+                assert_eq!(matches.len(), 2);
+                assert!(matches.contains(&table) && matches.contains(&in_file));
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_hint_written_the_windows_way_matches() {
+        for hint in [
+            ".\\api\\models.py",
+            "./api/models.py",
+            "api\\models.py",
+            ".\\api/models.py",
+            "./api\\models.py",
+            ".\\.\\api\\models.py",
+            ".\\models.py",
+        ] {
+            assert!(path_matches("api/models.py", hint), "{hint}");
+        }
+        // Normalising the separators must not loosen segment matching.
+        assert!(!path_matches("api/models.py", ".\\els.py"));
+        assert!(!path_matches("api/models.py", ".\\i\\models.py"));
+    }
+
+    #[test]
+    fn a_dot_backslash_qualified_symbol_resolves() {
+        let mut graph = ArchitectureGraph::new();
+        let order = graph
+            .node_for(
+                NodeKind::Class,
+                "Order",
+                Some(SourceLocation::new("api/models.py", 4).expect("location")),
+            )
+            .expect("node");
+        assert_eq!(resolve_symbol(&graph, ".\\api\\models.py:Order"), Ok(order));
+    }
+
+    // ── names that contain `:`, and what a hint may offer ─────────────
+
+    fn routes_with_colons() -> (ArchitectureGraph, NodeId, NodeId) {
+        let mut graph = ArchitectureGraph::new();
+        let express = graph
+            .node_for(
+                NodeKind::Route,
+                "GET /users/:id",
+                Some(SourceLocation::new("server/routes.ts", 3).expect("location")),
+            )
+            .expect("node");
+        let flask = graph
+            .node_for(NodeKind::Route, "GET /users/<int:uid>", None)
+            .expect("node");
+        (graph, express, flask)
+    }
+
+    #[test]
+    fn a_kind_qualifier_splits_at_the_first_colon() {
+        assert_eq!(
+            split_query("route:GET /users/:id"),
+            (Some("route"), "GET /users/:id")
+        );
+        assert_eq!(
+            split_query("route:GET /users/<int:uid>"),
+            (Some("route"), "GET /users/<int:uid>")
+        );
+        // A file qualifier still ends at the last colon.
+        assert_eq!(
+            split_query("app/orders.py:create_order"),
+            (Some("app/orders.py"), "create_order")
+        );
+        assert_eq!(split_query("table:Customer"), (Some("table"), "Customer"));
+        // Not a kind token, so not a kind qualifier.
+        assert_eq!(split_query("Route:a:b"), (Some("Route:a"), "b"));
+        assert_eq!(split_query("route:"), (None, "route:"));
+    }
+
+    #[test]
+    fn a_route_whose_name_contains_a_colon_is_selected_by_its_kind() {
+        let (graph, express, flask) = routes_with_colons();
+        assert_eq!(resolve_symbol(&graph, "route:GET /users/:id"), Ok(express));
+        assert_eq!(
+            resolve_symbol(&graph, "route:GET /users/<int:uid>"),
+            Ok(flask)
+        );
+    }
+
+    #[test]
+    fn qualifiers_offer_the_file_form_only_when_it_can_reach_a_candidate() {
+        let (graph, class, table) = table_and_class_of_one_name();
+        assert_eq!(
+            qualifiers(&graph, &[class, table]),
+            Qualifiers {
+                by_file: true,
+                by_kind: Some("table:Customer".to_owned()),
+            }
+        );
+
+        let mut two_classes = ArchitectureGraph::new();
+        let ids: Vec<NodeId> = ["a.py", "b.py"]
+            .into_iter()
+            .map(|file| {
+                two_classes
+                    .node_for(
+                        NodeKind::Class,
+                        "User",
+                        Some(SourceLocation::new(file, 1).expect("location")),
+                    )
+                    .expect("node")
+            })
+            .collect();
+        // `class:User` names both, so no kind example is offered.
+        assert_eq!(
+            qualifiers(&two_classes, &ids),
+            Qualifiers {
+                by_file: true,
+                by_kind: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_name_with_a_colon_is_never_offered_the_file_form() {
+        // Both routes are named alike here, and one has a file, but the file
+        // form ends at the name's own colon and cannot select it.
+        let mut graph = ArchitectureGraph::new();
+        let route = graph
+            .node_for(
+                NodeKind::Route,
+                "GET /a:b",
+                Some(SourceLocation::new("r.ts", 1).expect("location")),
+            )
+            .expect("node");
+        let function = graph
+            .node_for(
+                NodeKind::Function,
+                "GET /a:b",
+                Some(SourceLocation::new("r.ts", 2).expect("location")),
+            )
+            .expect("node");
+        let offered = qualifiers(&graph, &[route, function]);
+        assert!(!offered.by_file);
+        let example = offered.by_kind.expect("a kind example");
+        assert_eq!(resolve_symbol(&graph, &example), Ok(route));
+    }
+
+    #[test]
+    fn a_kind_written_in_another_case_is_recognised_as_a_mistake() {
+        assert_eq!(miscased_kind("Table:Customer"), Some("table"));
+        assert_eq!(miscased_kind("ENV-VAR:HOME"), Some("env-var"));
+        assert_eq!(miscased_kind("table:Customer"), None);
+        assert_eq!(miscased_kind("models.py:Customer"), None);
+        assert_eq!(miscased_kind("Customer"), None);
     }
 }

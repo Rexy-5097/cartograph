@@ -1286,8 +1286,14 @@ impl Walker<'_> {
             let Some(value) = arg.child_by_field_name("value") else {
                 return (None, true);
             };
-            if value.kind() == "string" {
-                return (Some(string_content(value, self.source)), false);
+            // One literal, or adjacent literals read as one (#195). An
+            // f-string with a substitution is a prefix this analysis cannot
+            // read: its text without the substitution is a different path,
+            // and composing it matched requests to routes served elsewhere.
+            if matches!(value.kind(), "string" | "concatenated_string") {
+                if let UrlObservation::Literal { value } = self.url_observation(value) {
+                    return (Some(value), false);
+                }
             }
             return (None, true);
         }
@@ -1326,7 +1332,8 @@ impl Walker<'_> {
 
     // ── Routes ───────────────────────────────────────────────────────
 
-    /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`.
+    /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`,
+    /// `@router.api_route("/x", methods=[…])`.
     fn extract_route_decorator(&mut self, decorator: Node<'_>, decorated: Node<'_>) {
         let mut cursor = decorator.walk();
         let Some(call) = decorator.named_children(&mut cursor).next() else {
@@ -1346,8 +1353,9 @@ impl Walker<'_> {
             let mut c = a.walk();
             a.named_children(&mut c)
                 .find(|n| n.kind() != "keyword_argument")
+                .or_else(|| self.path_keyword(a, &property))
         }) else {
-            return; // no positional path argument: nothing to observe
+            return; // no path argument: nothing to observe
         };
 
         // `@app.get`, `@router.post`, `@bp.route`, … — a single receiver whose
@@ -1369,8 +1377,9 @@ impl Walker<'_> {
             return;
         }
 
-        let (style, methods) = if property == "route" {
-            // Methods live in a `methods=[…]` keyword argument.
+        let (style, methods) = if property == "route" || property == "api_route" {
+            // Methods live in a `methods=[…]` keyword argument. FastAPI's
+            // `api_route` is its counterpart of Flask's `route` (#196).
             (
                 RouteDeclarationStyle::RouteDecorator,
                 self.route_decorator_methods(arguments),
@@ -1396,6 +1405,29 @@ impl Walker<'_> {
         });
     }
 
+    /// The path passed by keyword, when it is not passed positionally (#196):
+    /// `rule=` for Flask's `route`, `path=` for `FastAPI`'s verb decorators
+    /// and `api_route`. Each is that decorator's own parameter name; the
+    /// other name is a call the framework rejects, and declares nothing. The
+    /// value is then held to the same evidence rule as a positional path.
+    fn path_keyword<'t>(&self, arguments: Node<'t>, property: &str) -> Option<Node<'t>> {
+        let keyword = match property {
+            "route" => "rule",
+            "api_route" => "path",
+            verb if HttpMethodHint::from_name(verb).is_some() => "path",
+            _ => return None,
+        };
+        let mut cursor = arguments.walk();
+        arguments
+            .named_children(&mut cursor)
+            .filter(|arg| arg.kind() == "keyword_argument")
+            .find(|arg| {
+                arg.child_by_field_name("name")
+                    .is_some_and(|n| self.text(n) == keyword)
+            })
+            .and_then(|arg| arg.child_by_field_name("value"))
+    }
+
     /// Is this argument a string literal that looks like a URL path?
     ///
     /// Deliberately narrow: a leading slash. A decorator argument that is a
@@ -1405,13 +1437,19 @@ impl Walker<'_> {
         if !matches!(node.kind(), "string" | "concatenated_string") {
             return false;
         }
-        string_content(node, self.source).starts_with('/')
+        literal_text(node, self.source).starts_with('/')
     }
 
     /// `methods=["GET", "POST"]` → the declared methods. Absent or non-literal
     /// stays empty: the source did not say (RULE 009). Flask implies GET for a
     /// bare `@app.route("/x")`, but that is framework semantics — inference,
     /// not observation.
+    ///
+    /// A list with any element that is not a single string literal naming an
+    /// HTTP method (`["GET", verb]`, `["GET", *EXTRA]`, `["GET", "BOGUS"]`,
+    /// `["GET" "POST", "PUT"]`) is unknown as a whole: reading only the
+    /// elements it can would claim the route serves fewer methods than it
+    /// may (#196).
     fn route_decorator_methods(&self, arguments: Option<Node<'_>>) -> Vec<HttpMethodHint> {
         let Some(args) = arguments else {
             return Vec::new();
@@ -1434,11 +1472,26 @@ impl Walker<'_> {
                 return Vec::new(); // a variable: unknown, not guessed
             }
             let mut list_cursor = value.walk();
-            return value
-                .named_children(&mut list_cursor)
-                .filter(|n| n.kind() == "string")
-                .filter_map(|n| HttpMethodHint::from_name(&string_content(n, self.source)))
-                .collect();
+            let mut methods = Vec::new();
+            for element in value.named_children(&mut list_cursor) {
+                if element.kind() == "comment" {
+                    continue;
+                }
+                // Adjacent literals in a method list are a joined name
+                // (`"GET" "POST"` is `GETPOST`), almost surely a missing
+                // comma: refused with the rest, not read.
+                let method = match (element.kind(), self.url_observation(element)) {
+                    ("string", UrlObservation::Literal { value }) => {
+                        HttpMethodHint::from_name(&value)
+                    }
+                    _ => None,
+                };
+                let Some(method) = method else {
+                    return Vec::new();
+                };
+                methods.push(method);
+            }
+            return methods;
         }
         Vec::new()
     }
@@ -1558,7 +1611,7 @@ impl Walker<'_> {
             "tuple" => first.named_child(0).unwrap_or(first),
             _ => first,
         };
-        let module = (first.kind() == "string").then_some(first);
+        let module = matches!(first.kind(), "string" | "concatenated_string").then_some(first);
         Some(match (module, first.kind()) {
             (Some(m), _) => match self.url_observation(m) {
                 UrlObservation::Literal { value } => IncludedUrlConf::Module { specifier: value },
@@ -1734,7 +1787,7 @@ impl Walker<'_> {
 
     fn looks_like_path(&self, node: Node<'_>) -> bool {
         let head = match node.kind() {
-            "string" => match self.url_observation(node) {
+            "string" | "concatenated_string" => match self.url_observation(node) {
                 UrlObservation::Literal { value } => value,
                 UrlObservation::Template { parts } => match parts.first() {
                     Some(TemplatePart::Text { value }) => value.clone(),
@@ -1749,7 +1802,7 @@ impl Walker<'_> {
 
     /// A plain string literal containing no `/`: `"chat_ids"`, `""`.
     fn is_bare_word_literal(&self, node: Node<'_>) -> bool {
-        node.kind() == "string"
+        matches!(node.kind(), "string" | "concatenated_string")
             && matches!(
                 self.url_observation(node),
                 UrlObservation::Literal { value } if !value.contains('/')
@@ -1757,9 +1810,13 @@ impl Walker<'_> {
     }
 
     /// A string node as a URL/path observation; anything else stays dynamic.
+    ///
+    /// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
+    /// `/api/a/b`, and a piece that is an f-string makes the whole a template
+    /// with that piece's substitutions, as one f-string would.
     fn url_observation(&self, node: Node<'_>) -> UrlObservation {
         match node.kind() {
-            "string" => {
+            "string" | "concatenated_string" => {
                 let parts = template_parts(node, self.source);
                 if parts
                     .iter()
@@ -1768,7 +1825,7 @@ impl Walker<'_> {
                     UrlObservation::Template { parts }
                 } else {
                     UrlObservation::Literal {
-                        value: string_content(node, self.source),
+                        value: literal_text(node, self.source),
                     }
                 }
             }
@@ -1917,17 +1974,64 @@ fn anchored_literal_prefix(pattern: &str) -> Option<String> {
     (!regex).then(|| rest.to_owned())
 }
 
+/// The text of a string literal, or of adjacent literals (`"/api/" "x/"`),
+/// which Python joins into one string at compile time (#195). Substitutions
+/// contribute nothing, as in [`string_content`].
+fn literal_text(node: Node<'_>, source: &str) -> String {
+    if node.kind() != "concatenated_string" {
+        return string_content(node, source);
+    }
+    let mut out = String::new();
+    let mut cursor = node.walk();
+    for piece in node.named_children(&mut cursor) {
+        if piece.kind() == "string" {
+            out.push_str(&string_content(piece, source));
+        }
+    }
+    out
+}
+
 /// The content of a `string` node: fragments and escapes, quotes and prefix
 /// excluded. Substitutions contribute nothing (see [`template_parts`]).
+///
+/// Escape sequences stay as written, but an f-string's `{{` and `}}` are
+/// one brace each: that is f-string syntax, not an escape, and the value
+/// Python builds — the path `FastAPI` serves for `f"/items/{{item_id}}"` is
+/// `/items/{item_id}` — has the single brace (#216).
 fn string_content(node: Node<'_>, source: &str) -> String {
     let mut out = String::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if matches!(child.kind(), "string_content" | "escape_sequence") {
-            out.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+        match child.kind() {
+            "string_content" => push_content(child, source, &mut out),
+            "escape_sequence" => {
+                out.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+            }
+            _ => {}
         }
     }
     out
+}
+
+/// Appends a `string_content` node's text with each f-string brace escape
+/// (`{{`, `}}`) reduced to its brace. The grammar marks those only inside an
+/// f-string, so a plain string's `{{` is copied as the two braces it is.
+fn push_content(content: Node<'_>, source: &str, out: &mut String) {
+    let mut at = content.start_byte();
+    let mut cursor = content.walk();
+    for child in content.children(&mut cursor) {
+        if child.kind() == "escape_interpolation" {
+            out.push_str(source.get(at..child.start_byte()).unwrap_or_default());
+            // `{{` → `{`, `}}` → `}`.
+            out.push_str(
+                source
+                    .get(child.start_byte()..=child.start_byte())
+                    .unwrap_or_default(),
+            );
+            at = child.end_byte();
+        }
+    }
+    out.push_str(source.get(at..content.end_byte()).unwrap_or_default());
 }
 
 /// A string node's parts. An f-string yields interleaved text and expressions;
@@ -1936,19 +2040,42 @@ fn string_content(node: Node<'_>, source: &str) -> String {
 /// Expressions are preserved as source text with their span — never evaluated.
 /// `f"/orders/{order_id}"` stays `/orders/` + `order_id`, and turning that into
 /// a concrete path is M05's problem, not M02's.
+///
+/// Adjacent literals (`"/api/" f"{v}/"`) are one string to Python, so a
+/// `concatenated_string` yields one sequence of parts, text runs joined
+/// across the pieces (#195).
 fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
     let mut parts: Vec<TemplatePart> = Vec::new();
+    if node.kind() == "concatenated_string" {
+        let mut cursor = node.walk();
+        for piece in node.named_children(&mut cursor) {
+            if piece.kind() == "string" {
+                push_template_parts(piece, source, &mut parts);
+            }
+        }
+    } else {
+        push_template_parts(node, source, &mut parts);
+    }
+    parts
+}
+
+/// Appends one `string` node's parts to `parts`, joining its leading text to
+/// a text part already there.
+fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePart>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
             "string_content" | "escape_sequence" => {
-                let text = child.utf8_text(source.as_bytes()).unwrap_or_default();
-                if let Some(TemplatePart::Text { value }) = parts.last_mut() {
-                    value.push_str(text);
+                let mut text = String::new();
+                if child.kind() == "string_content" {
+                    push_content(child, source, &mut text);
                 } else {
-                    parts.push(TemplatePart::Text {
-                        value: text.to_owned(),
-                    });
+                    text.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+                }
+                if let Some(TemplatePart::Text { value }) = parts.last_mut() {
+                    value.push_str(&text);
+                } else {
+                    parts.push(TemplatePart::Text { value: text });
                 }
             }
             "interpolation" => {
@@ -1960,12 +2087,14 @@ fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
                     // rather than the bare name (ninth review, AA-01
                     // neighbour; tenth review, AB-01). Anything besides the
                     // braces and the expression is such a change.
+                    //
+                    // Exactly one brace comes off each side: a nested format
+                    // spec ends in its own `}`, and `x:>{10}` must keep it
+                    // (#216).
                     let text = if named.len() > 1 || child.child_count() > 3 {
                         let whole = text_of(child, source);
-                        whole
-                            .trim_start_matches('{')
-                            .trim_end_matches('}')
-                            .to_owned()
+                        let inner = whole.strip_prefix('{').unwrap_or(&whole);
+                        inner.strip_suffix('}').unwrap_or(inner).to_owned()
                     } else {
                         text_of(*expr, source)
                     };
@@ -1978,7 +2107,6 @@ fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
             _ => {}
         }
     }
-    parts
 }
 
 fn is_plus_operator(node: Node<'_>, source: &str) -> bool {
