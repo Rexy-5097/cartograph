@@ -253,6 +253,13 @@ fn has_home_path(text: &str) -> bool {
 /// [`MAX_BRIDGED_WORDS`], that holds a separator after at least one of them.
 /// Prose that mentions `/home/` and later a path (`/home/ page links to a/b`)
 /// fails that test at its first word.
+///
+/// Name characters alone cannot tell `Jane Doe/clients` from words that only
+/// look like one, so a route under `/home` followed by plain words and then
+/// a slash (`/home/dashboard and retry/loop`) is reported too, and a bundle
+/// refuses evidence in that shape. Refusing is the side to err on; evidence
+/// is a method and a path, where the next token is a method, an arrow or a
+/// quote, and that ends the test.
 fn starts_spaced_home_path(text: &str, tokens: &[Range<usize>], index: usize) -> bool {
     let word = &text[tokens[index].clone()];
     let ends_in_name = ["/Users/", "/home/"].iter().any(|prefix| {

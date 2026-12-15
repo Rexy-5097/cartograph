@@ -104,7 +104,11 @@ pub fn run(
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
 
-    let complaint = crate::partial_error(strict, analysis.totals.files_failed);
+    let complaint = crate::partial_error(
+        strict,
+        analysis.totals.files_failed,
+        analysis.unlistable_directories.len(),
+    );
     let text = if as_json {
         render_json(&analysis, target, &radius, complaint.as_ref())?
     } else {

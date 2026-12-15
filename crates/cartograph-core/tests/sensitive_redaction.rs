@@ -177,3 +177,21 @@ fn a_machine_path_and_a_key_in_one_text_are_both_redacted() {
     let out = assert_fully_redacted(&text);
     assert_eq!(out, format!("{REDACTED} held {REDACTED}"));
 }
+
+#[test]
+fn route_evidence_under_home_or_users_is_not_a_path() {
+    // Review of #217: evidence is what a bundle refuses on, and it is a
+    // method and a path, or that pair twice. A route under `/home` or
+    // `/Users` is not an account directory, and the spaced-name test must not
+    // reach past it into the next pair.
+    for safe in [
+        "GET /home/dashboard",
+        "POST /home/{id}/settings",
+        "GET /Users/{id}/orders",
+        "GET /home/feed -> GET /home/feed",
+        "fetch(\"/home/dashboard\") at web/home.ts",
+    ] {
+        assert_eq!(found_in(safe), None, "false positive on {safe}");
+        assert_eq!(redact(safe), safe);
+    }
+}

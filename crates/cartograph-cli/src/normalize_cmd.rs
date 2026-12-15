@@ -65,7 +65,12 @@ struct JsonReport {
 pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
     let sources = discovery::discover(path)?;
     let repository = crate::pipeline::Repository::describe(path, &sources);
-    let discovery::Sources { root, files, .. } = sources;
+    let discovery::Sources {
+        root,
+        files,
+        unlistable,
+        ..
+    } = sources;
     let mut analyzer = Analyzer::new().map_err(|error| {
         CliError::new(
             ErrorCode::AnalysisFailed,
@@ -115,7 +120,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         }
     }
 
-    let complaint = crate::partial_error(strict, failed);
+    let complaint = crate::partial_error(strict, failed, unlistable.len());
     let code = crate::analysis_exit(complaint.as_ref(), json);
     if json {
         let report = JsonReport {

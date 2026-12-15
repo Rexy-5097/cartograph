@@ -1364,8 +1364,10 @@ mod tests {
 
     /// Denies listing a directory for as long as it lives, and gives it back
     /// when dropped, so the tree can be removed even when an assertion fails.
-    /// `None` when the platform lists it anyway (root on Unix, or an `icacls`
-    /// that could not run), and there is nothing to check.
+    /// `None` when the platform lists it anyway (root on Unix, or no
+    /// `USERNAME` or `icacls` on Windows), and there is nothing to check;
+    /// that is said on stderr, so a run that checked nothing (`--nocapture`)
+    /// cannot pass for one that did.
     struct Unlistable(PathBuf);
 
     impl Unlistable {
@@ -1374,18 +1376,23 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).ok()?;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000));
             }
             #[cfg(windows)]
-            {
-                let user = std::env::var("USERNAME").ok()?;
-                std::process::Command::new("icacls")
+            if let Ok(user) = std::env::var("USERNAME") {
+                let _ = std::process::Command::new("icacls")
                     .arg(dir)
                     .args(["/deny", &format!("{user}:(RX)")])
-                    .output()
-                    .ok()?;
+                    .output();
             }
-            std::fs::read_dir(dir).is_err().then_some(guard)
+            if std::fs::read_dir(dir).is_ok() {
+                eprintln!(
+                    "skipped: `{}` is still listable here (root, or no icacls), so nothing was checked",
+                    dir.display()
+                );
+                return None;
+            }
+            Some(guard)
         }
     }
 

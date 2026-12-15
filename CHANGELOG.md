@@ -14,9 +14,12 @@ database volume a container created as another user, failed every command with
 `invalid-path` and exit 3, and nothing was analysed (#198). Such a directory is
 now skipped and named in a warning on stderr, the rest of the tree is
 analysed, and the run exits as it otherwise would. The warning carries no
-operating-system error text; that shows only with `-vv`. Only the path given
-still fails when it cannot be listed. Log lines are no longer coloured when
-stderr is not a terminal.
+operating-system error text; that shows only with `-vv`. So that a call whose
+route is in such a directory does not read as a finding, the directory is
+also a `warning` diagnostic of kind `UnlistableDirectory` in the summary,
+`match`, `trace` and `blast` documents, `diff` names it, and `--strict`
+exits 7 on it. Only the path given still fails when it cannot be listed. Log
+lines are no longer coloured when stderr is not a terminal.
 
 ### Fixed — redaction removes private keys and paths with spaces
 

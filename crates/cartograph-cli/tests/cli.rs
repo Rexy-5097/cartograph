@@ -2022,7 +2022,9 @@ fn a_model_whose_base_is_outside_the_tree_is_listed_unresolved_in_match_json() {
 
 /// Denies listing a directory while it lives, as `chmod 000` or `icacls
 /// /deny` would; gives it back when dropped. `None` when the platform lists it
-/// anyway, and there is nothing to check.
+/// anyway, and there is nothing to check: root on Unix, or no `USERNAME` or
+/// `icacls` on Windows. That is said on stderr, so a run that checked nothing
+/// (`--nocapture`) cannot pass for one that did.
 struct Unlistable(std::path::PathBuf);
 
 impl Unlistable {
@@ -2031,18 +2033,23 @@ impl Unlistable {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).ok()?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000));
         }
         #[cfg(windows)]
-        {
-            let user = std::env::var("USERNAME").ok()?;
-            Command::new("icacls")
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = Command::new("icacls")
                 .arg(dir)
                 .args(["/deny", &format!("{user}:(RX)")])
-                .output()
-                .ok()?;
+                .output();
         }
-        std::fs::read_dir(dir).is_err().then_some(guard)
+        if std::fs::read_dir(dir).is_ok() {
+            eprintln!(
+                "skipped: `{}` is still listable here (root, or no icacls), so nothing was checked",
+                dir.display()
+            );
+            return None;
+        }
+        Some(guard)
     }
 }
 
@@ -2162,4 +2169,102 @@ fn an_unlistable_root_is_still_an_input_error() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Review of #198: a route in a directory that cannot be listed is missing,
+/// so the call to it reads `no-match`. That must not pass for a finding in
+/// the document itself, since a `--json` consumer may never see stderr: the
+/// directory is a warning diagnostic in `match --json` and the summary,
+/// counted in `summary.diagnostics`; `--strict` fails on it as on a file that
+/// could not be read; and `diff` against the listable tree says why its
+/// relationship looks removed.
+#[test]
+fn an_unlistable_directory_is_reported_in_the_document_and_fails_strict() {
+    let route = "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/orders\")\ndef orders():\n    return []\n";
+    let call = "export async function f() {\n  return fetch(\"/orders\");\n}\n";
+    let files = [("api/secret/main.py", route), ("web/c.ts", call)];
+    let open = Fixture::new("unlistable-route-open", &files);
+    let tree = Fixture::new("unlistable-route", &files);
+    let run = |args: &[&str], path: &std::path::Path| {
+        let output = cartograph()
+            .args(args)
+            .arg(path)
+            .output()
+            .expect("binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), stdout)
+    };
+    let json = |text: &str| -> serde_json::Value {
+        serde_json::from_str(text).expect("stdout is one JSON document")
+    };
+
+    // Listable, the call matches: the fixture is what the review used.
+    let (_, stdout) = run(&["match", "--json"], &tree.0);
+    assert_eq!(json(&stdout)["totals"]["strong"], 1, "{stdout}");
+
+    let Some(_locked) = Unlistable::deny(&tree.0.join("api/secret")) else {
+        return;
+    };
+    let expected = serde_json::json!([{
+        "file": "api/secret",
+        "severity": "warning",
+        "kind": "UnlistableDirectory",
+        "message": "directory could not be listed, so nothing in it was analysed",
+    }]);
+
+    let (code, stdout) = run(&["match", "--json"], &tree.0);
+    assert_eq!(code, Some(0), "{stdout}");
+    let value = json(&stdout);
+    assert_eq!(value["totals"]["no_match"], 1, "{value:#}");
+    assert_eq!(value["diagnostics"], expected, "{value:#}");
+
+    let (code, stdout) = run(&["--json"], &tree.0);
+    assert_eq!(code, Some(0), "{stdout}");
+    let value = json(&stdout);
+    assert_eq!(value["diagnostics"], expected, "{value:#}");
+    assert_eq!(value["summary"]["diagnostics"], 1, "{value:#}");
+
+    let (_, stdout) = run(&["match"], &tree.0);
+    assert!(
+        stdout.contains("api/secret  directory could not be listed"),
+        "{stdout}"
+    );
+
+    for args in [
+        &["match", "--json", "--strict"][..],
+        &["--json", "--strict"],
+        &["parse", "--json", "--strict"],
+        &["normalize", "--json", "--strict"],
+    ] {
+        let (code, stdout) = run(args, &tree.0);
+        assert_eq!(code, Some(7), "{args:?}: {stdout}");
+        let value = json(&stdout);
+        assert_eq!(value["errors"][0]["code"], "partial-analysis", "{value:#}");
+        assert_eq!(
+            value["errors"][0]["message"],
+            "1 directory could not be listed, and --strict treats that as a failure",
+            "{value:#}"
+        );
+    }
+
+    let output = cartograph()
+        .arg("diff")
+        .arg(&open.0)
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("1 removed"), "{stdout}");
+    assert!(
+        stdout.contains("After: 1 directory could not be listed") && stdout.contains("api/secret."),
+        "{stdout}"
+    );
+    let output = cartograph()
+        .args(["diff", "--strict"])
+        .arg(&open.0)
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    assert_eq!(output.status.code(), Some(7));
 }
