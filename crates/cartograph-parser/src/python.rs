@@ -147,13 +147,20 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
             None => return false,
         },
     };
-    let binds = |target: Node<'_>| {
+    expression_binding(call, root, source).is_some()
+}
+
+/// The identifier by which a `lambda` parameter or a comprehension target
+/// around `at`, inside its nearest `def` or `class`, binds `root`; see
+/// [`bound_in_expression`].
+fn expression_binding<'t>(at: Node<'t>, root: &str, source: &str) -> Option<Node<'t>> {
+    let binds = |target: Node<'t>| {
         let mut stack = vec![target];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "identifier" => {
                     if text_of(node, source) == root {
-                        return true;
+                        return Some(node);
                     }
                 }
                 // A parameter's default value binds nothing.
@@ -165,15 +172,15 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
                 }
             }
         }
-        false
+        None
     };
-    let mut current = call.parent();
+    let mut current = at.parent();
     while let Some(node) = current {
         match node.kind() {
-            "function_definition" | "class_definition" | "module" => return false,
+            "function_definition" | "class_definition" | "module" => return None,
             "lambda" => {
-                if node.child_by_field_name("parameters").is_some_and(binds) {
-                    return true;
+                if let Some(binding) = node.child_by_field_name("parameters").and_then(binds) {
+                    return Some(binding);
                 }
             }
             "list_comprehension"
@@ -185,18 +192,18 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
                     .named_children(&mut cursor)
                     .filter(|n| n.kind() == "for_in_clause")
                     .collect();
-                if clauses
+                if let Some(binding) = clauses
                     .into_iter()
-                    .any(|clause| clause.child_by_field_name("left").is_some_and(binds))
+                    .find_map(|clause| clause.child_by_field_name("left").and_then(binds))
                 {
-                    return true;
+                    return Some(binding);
                 }
             }
             _ => {}
         }
         current = node.parent();
     }
-    false
+    None
 }
 
 /// Whether a `lambda` body or a generator expression around `call`, inside
@@ -235,10 +242,34 @@ fn deferred(call: Node<'_>) -> bool {
 
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
+///
+/// A binding of a name a request's URL reads is kept too when a module-level
+/// variable or an import also binds that name: the resolver would otherwise
+/// read the URL with the module's value where the binding shadows it (#172).
 fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     if analysis.name_bindings.is_empty() {
         return;
     }
+    let module_names: std::collections::HashSet<&str> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.enclosing.is_none() && s.kind == SymbolKind::Variable)
+        .map(|s| s.name.as_str())
+        .chain(analysis.imports.iter().flat_map(|import| {
+            import.namespace_name.iter().map(String::as_str).chain(
+                import
+                    .named
+                    .iter()
+                    .map(|n| n.local.as_deref().unwrap_or(n.imported.as_str())),
+            )
+        }))
+        .collect();
+    let url_names: std::collections::HashSet<String> = analysis
+        .http_calls
+        .iter()
+        .flat_map(|call| url_identifiers(&call.url))
+        .filter(|name| module_names.contains(name.as_str()))
+        .collect();
     let roots: std::collections::HashSet<&str> = analysis
         .calls
         .iter()
@@ -246,10 +277,33 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
             Callee::Identifier { name } => Some(name.as_str()),
             Callee::Member { object, .. } => object.first().map(String::as_str),
         })
+        .chain(url_names.iter().map(String::as_str))
         .collect();
     let mut bindings = std::mem::take(&mut analysis.name_bindings);
     bindings.retain(|b| roots.contains(b.name.as_str()));
     analysis.name_bindings = bindings;
+}
+
+/// The identifier-like words in a request URL's expressions: every name the
+/// resolver could read as a constant there.
+fn url_identifiers(url: &UrlObservation) -> Vec<String> {
+    let sources: Vec<&str> = match url {
+        UrlObservation::Literal { .. } => Vec::new(),
+        UrlObservation::Template { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                TemplatePart::Expression { source, .. } => Some(source.as_str()),
+                TemplatePart::Text { .. } => None,
+            })
+            .collect(),
+        UrlObservation::Dynamic { source } => vec![source.as_str()],
+    };
+    sources
+        .into_iter()
+        .flat_map(|source| source.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Where a name binding is visible from.
@@ -1583,6 +1637,7 @@ impl Walker<'_> {
         if known_client && self.is_bare_word_literal(first) {
             return;
         }
+        self.record_expression_bindings(first);
 
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: None,
@@ -1599,6 +1654,34 @@ impl Walker<'_> {
                     .and_then(|callee| callee.child_by_field_name("attribute")),
             ),
         });
+    }
+
+    /// Records a `lambda` parameter or comprehension target that binds a name
+    /// the URL reads (#172). Assignments, parameters and the other statement
+    /// targets are recorded where they are written; these two are not, since
+    /// a call's own name in them is [`bound_in_expression`]'s question.
+    fn record_expression_bindings(&mut self, url: Node<'_>) {
+        let mut stack = vec![url];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" {
+                let name = self.text(node);
+                if let Some(binding) = expression_binding(node, &name, self.source) {
+                    let span = span_of(binding);
+                    if !self
+                        .analysis
+                        .name_bindings
+                        .iter()
+                        .any(|b| b.name == name && b.span == span)
+                    {
+                        let owner = self.binding_owner(binding);
+                        self.push_binding(name, &owner, binding);
+                    }
+                }
+                continue;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
     }
 
     fn looks_like_path(&self, node: Node<'_>) -> bool {

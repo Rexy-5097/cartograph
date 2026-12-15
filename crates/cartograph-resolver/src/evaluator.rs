@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    ConcatPart, FileAnalysis, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
+    ConcatPart, FileAnalysis, SourceLanguage, Span, StringFact, Symbol, SymbolKind, TemplatePart,
 };
 
 use crate::symbolic::SymbolicValue;
@@ -55,7 +55,8 @@ pub struct Scope {
     declared: HashSet<String>,
     /// Names a Python import rebinds inside a function or class body, with
     /// the body's lines: a read there sees the import, not the module
-    /// constant (seventh review, Y-06).
+    /// constant (seventh review, Y-06). Names a local binding shadows, with
+    /// the lines of its scope, likewise (#172; see `local_shadows`).
     shadows: Vec<(String, u32, u32)>,
 }
 
@@ -220,6 +221,7 @@ impl Scope {
                 bind(name);
             }
         }
+        shadows.extend(local_shadows(file));
         let mut scope = Self::collect(
             &file.symbols,
             &file.strings,
@@ -232,8 +234,9 @@ impl Scope {
         scope
     }
 
-    /// This scope as seen from `line`: a name a function-local import rebinds
-    /// in the body containing `line` is unknown there.
+    /// This scope as seen from `line`: a name a function-local import or
+    /// another local binding rebinds in the body containing `line` is unknown
+    /// there.
     #[must_use]
     pub fn at_line(&self, line: u32) -> std::borrow::Cow<'_, Self> {
         let hidden: Vec<&str> = self
@@ -352,6 +355,90 @@ impl Scope {
             self.bindings.entry(name).or_insert(value);
         }
     }
+}
+
+/// Names a binding other than the module's own hides, with the lines it
+/// hides them in (#172).
+///
+/// A parameter, a local, a `catch` or loop target or a destructured name of
+/// the same name as a module constant is what a request in its scope reads:
+/// `const BASE = '/public'` in a function means the function's
+/// `` fetch(`${BASE}/x`) `` is not the module's `BASE`. The parser records
+/// such a binding ([`cartograph_parser::model::NameBinding`]) when a request's
+/// URL reads the name, credited to the function or class it belongs to, and
+/// the name is hidden in that symbol's lines; the local's own value is not
+/// read, so the URL is left unresolved there rather than resolved with either
+/// value. A binding credited to no symbol (a module-level `for` target,
+/// `global`, a module-level callback's parameter) may be what any request in
+/// the file sees, so it hides the name everywhere. A function, class or
+/// attribute declared inside a function or class hides its name there too. A
+/// class body's binding hides the name in the class body but not in the
+/// functions and classes nested in it, which do not see class attributes.
+fn local_shadows(file: &FileAnalysis) -> Vec<(String, u32, u32)> {
+    let contains = |outer: Span, inner: Span| {
+        (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+            && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+    };
+    // The lines of the innermost symbol of that name around the binding, or
+    // the whole file when there is none.
+    let regions = |owner: Option<&str>, at: Span| -> Vec<(u32, u32)> {
+        let Some(symbol) = owner.and_then(|owner| {
+            file.symbols
+                .iter()
+                .filter(|s| s.name == owner && contains(s.span, at))
+                .min_by_key(|s| s.span.end_line - s.span.start_line)
+        }) else {
+            return vec![(1, u32::MAX)];
+        };
+        let (start, end) = (symbol.span.start_line, symbol.span.end_line);
+        if symbol.kind != SymbolKind::Class {
+            return vec![(start, end)];
+        }
+        let mut nested: Vec<(u32, u32)> = file
+            .symbols
+            .iter()
+            .filter(|s| {
+                !std::ptr::eq(*s, symbol)
+                    && matches!(
+                        s.kind,
+                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                    )
+                    && contains(symbol.span, s.span)
+            })
+            .map(|s| (s.span.start_line, s.span.end_line))
+            .collect();
+        nested.sort_unstable();
+        let mut lines = Vec::new();
+        let mut from = start;
+        for (first, last) in nested {
+            if first > from {
+                lines.push((from, first - 1));
+            }
+            from = from.max(last.saturating_add(1));
+        }
+        if from <= end {
+            lines.push((from, end));
+        }
+        lines
+    };
+    let bindings = file.name_bindings.iter().flat_map(|b| {
+        regions(b.function.as_deref().or(b.class.as_deref()), b.span)
+            .into_iter()
+            .map(|(start, end)| (b.name.clone(), start, end))
+    });
+    // A declaration inside a function or class: a local `def` or `function`,
+    // a class attribute.
+    let declarations = file
+        .symbols
+        .iter()
+        .filter(|s| !matches!(s.kind, SymbolKind::Interface | SymbolKind::TypeAlias))
+        .filter_map(|s| Some((s, regions(Some(s.enclosing.as_deref()?), s.span))))
+        .flat_map(|(s, lines)| {
+            lines
+                .into_iter()
+                .map(|(start, end)| (s.name.clone(), start, end))
+        });
+    bindings.chain(declarations).collect()
 }
 
 /// The expression source texts in a string fact, joined.

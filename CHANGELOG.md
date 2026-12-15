@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a local binding no longer lets a module URL constant decide a request
+
+A request whose URL read a name that a parameter or local of the enclosing
+function also binds was resolved with the module-level constant of that name:
+`const BASE = '/public'` inside a function, beside a module-level
+`BASE = '/admin'`, linked the function's `` fetch(`${BASE}/orders`) `` to the
+`/admin/orders` handler, in TypeScript and Python alike (#172). The parsers now
+record a binding that shadows a module constant or an imported name a request's
+URL reads (a parameter, a local in an enclosing function or block, a `catch`,
+loop, `with` or comprehension target, a destructured name, a `lambda`
+parameter, `global`), and the resolver leaves the name unresolved in that
+binding's scope, so the request is refused rather than resolved with either
+value. Requests the binding does not reach still use the constant.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base

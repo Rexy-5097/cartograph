@@ -57,7 +57,8 @@ expressions by approximating the rest would produce URLs that look right and
 are not.
 
 Only **module-scope** constants bind: a local's value depends on control flow
-this analysis does not model. Constant chains resolve transitively through a
+this analysis does not model, and a local of the same name hides the constant
+(below). Constant chains resolve transitively through a
 depth limit, so a cycle terminates as `Unknown`.
 
 A constant binds only when it is a top-level TypeScript `const` or a Python
@@ -92,15 +93,36 @@ conservative).
 A name the file declares at module level is never taken from an import. A
 read that names the constant between its import and its assignment refuses
 the constant for every use, including requests made after the module loads.
-Bindings by a tuple assignment, a `for` target, `with … as`, `:=`, `global`
-or `nonlocal` (including an import under them) and `+=` are not seen, so they do not
-refuse the constant. A function-local assignment or parameter of the same
-name is read as the constant (the lookup ignores scope); a function-local
-import is not. The parser
-records each variable's value span, with parentheses, `as` and `satisfies`
-looked through, and the string must cover it exactly: `'/api' as const`
-binds, while `isProd ? PROD : '/api'`, `base ?? '/api'` and
+The parser records each variable's value span, with parentheses, `as` and
+`satisfies` looked through, and the string must cover it exactly:
+`'/api' as const` binds, while `isProd ? PROD : '/api'`, `base ?? '/api'` and
 `'/api'.replace(…)` contain a string and do not.
+
+**A local binding shadows the constant (#172).** In
+
+```ts
+const BASE = '/admin';
+export function load() { const BASE = '/public'; return fetch(`${BASE}/orders`); }
+```
+
+the request reads the function's `BASE`, and resolving it with the module's
+would link it to `/admin/orders`. Any other binding of a name a request's URL
+reads hides the constant (or an imported value) from the requests in that
+binding's scope: a parameter (also of a method, an arrow function or a Python
+`lambda`), a `const`, `let`, `var`, function or class declared in an enclosing
+function or block, a local assignment, a `catch` or `except … as` binding, a
+`for`, `with … as` or comprehension target, a destructured name, `:=`, `+=`,
+or an assignment after `global`. The scope is the function or method the
+binding belongs to, functions nested in it included; a class body, but not the
+methods and classes nested in it, which do not see its attributes; or, for a
+binding outside any function or class (a module-level `for` target or tuple
+assignment, `global`, a module-level callback's parameter), the whole file.
+The local's own value is not read, so such a request is left unresolved rather
+than resolved with either value. In TypeScript only a binding in scope at the
+request counts: a `const` in a block the request is not in leaves the constant
+in force. A module-level rebinding is seen only by requests whose URL names
+the constant itself; another constant built from it, and a file importing it,
+still read the assigned value.
 
 ## Cross-file constants
 
