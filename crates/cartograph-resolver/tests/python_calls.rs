@@ -398,3 +398,144 @@ fn a_helper_behind_an_undecidable_star_import_is_not_followed() {
         assert!(edges.is_empty(), "{init}: {edges:?}");
     }
 }
+
+// ── A helper imported in several functions (#204) ───────────────────
+
+/// A module that declares a second, unrelated `load_orders` that also queries
+/// the model, so a call wrongly resolved to it would show as an edge.
+const OTHER: &str = r"
+from app.models import Order
+
+def load_orders():
+    return Order.objects.none()
+
+def thing():
+    return Order.objects.none()
+";
+
+#[test]
+fn a_helper_imported_locally_in_each_of_two_functions_is_followed_from_both() {
+    // #204 case 1, and the same with other import forms that bind the same
+    // target in each function.
+    for views in [
+        "def orders_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n\n\ndef other_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+        "def orders_view(request):\n    from .helpers import load_orders\n    return load_orders()\n\n\ndef other_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+        "def orders_view(request):\n    import app.helpers as h\n    return h.load_orders()\n\n\ndef other_view(request):\n    import app.helpers as h\n    return h.load_orders()\n",
+        "def orders_view(request):\n    from app import helpers\n    return helpers.load_orders()\n\n\ndef other_view(request):\n    from app import helpers\n    return helpers.load_orders()\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            [
+                "app/views.py:orders_view -> app/helpers.py:load_orders",
+                "app/views.py:other_view -> app/helpers.py:load_orders",
+            ],
+            "{views}"
+        );
+    }
+}
+
+#[test]
+fn a_module_import_is_still_seen_when_another_function_repeats_it_locally() {
+    // #204 case 2.
+    for views in [
+        "from app.helpers import load_orders\n\n\ndef orders_view(request):\n    return load_orders()\n\n\ndef export_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+        "import app.helpers as h\n\n\ndef orders_view(request):\n    return h.load_orders()\n\n\ndef export_view(request):\n    import app.helpers as h\n    return h.load_orders()\n",
+        "import app.helpers\n\n\ndef orders_view(request):\n    return app.helpers.load_orders()\n\n\ndef export_view(request):\n    import app.helpers\n    return app.helpers.load_orders()\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            [
+                "app/views.py:export_view -> app/helpers.py:load_orders",
+                "app/views.py:orders_view -> app/helpers.py:load_orders",
+            ],
+            "{views}"
+        );
+    }
+}
+
+#[test]
+fn an_import_in_an_enclosing_function_is_seen_by_a_nested_one() {
+    let edges = calls(&[(
+        "app/views.py",
+        "def orders_view(request):\n    from app.helpers import load_orders\n    def inner():\n        return load_orders()\n    return inner()\n\n\ndef other_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+    )]);
+    assert_eq!(
+        edges,
+        [
+            "app/views.py:inner -> app/helpers.py:load_orders",
+            "app/views.py:other_view -> app/helpers.py:load_orders",
+        ]
+    );
+}
+
+#[test]
+fn local_imports_of_different_targets_still_refuse() {
+    for views in [
+        // A module import, and another function's import of another helper
+        // under the same name.
+        "from app.helpers import load_orders\n\n\ndef orders_view(request):\n    return load_orders()\n\n\ndef export_view(request):\n    from app.other import load_orders\n    return load_orders()\n",
+        // The same, by an alias.
+        "from app.helpers import load_orders\n\n\ndef orders_view(request):\n    return load_orders()\n\n\ndef export_view(request):\n    from app.other import thing as load_orders\n    return load_orders()\n",
+        // Two functions, each importing a different helper.
+        "def orders_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n\n\ndef export_view(request):\n    from app.other import load_orders\n    return load_orders()\n",
+        // A module alias bound to another module in another function.
+        "import app.helpers as h\n\n\ndef orders_view(request):\n    return h.load_orders()\n\n\ndef export_view(request):\n    import app.other as h\n    return h.load_orders()\n",
+    ] {
+        let edges = calls(&[("app/other.py", OTHER), ("app/views.py", views)]);
+        let from_views: Vec<&String> = edges
+            .iter()
+            .filter(|e| e.starts_with("app/views.py:"))
+            .collect();
+        assert!(from_views.is_empty(), "{views}: {edges:?}");
+    }
+    // The same module bound by two different forms is not proven the same
+    // binding, so only the function whose own import the call sees resolves.
+    let edges = calls(&[(
+        "app/views.py",
+        "from app import helpers\n\n\ndef orders_view(request):\n    return helpers.load_orders()\n\n\ndef export_view(request):\n    import app.helpers as helpers\n    return helpers.load_orders()\n",
+    )]);
+    assert_eq!(
+        edges,
+        ["app/views.py:export_view -> app/helpers.py:load_orders"]
+    );
+}
+
+#[test]
+fn an_import_the_call_cannot_see_still_binds_nothing_there() {
+    for views in [
+        // Imported in two other functions, never where the call is.
+        "def setup():\n    from app.helpers import load_orders\n\n\ndef teardown():\n    from app.helpers import load_orders\n\n\ndef orders_view(request):\n    return load_orders()\n",
+        // A class body's import is an attribute of the class, not seen by
+        // its methods.
+        "class V:\n    from app.helpers import load_orders\n    def get(self, request):\n        return load_orders()\n\n\ndef setup():\n    from app.helpers import load_orders\n",
+        // An import in a function nested in the caller.
+        "def orders_view(request):\n    def setup():\n        from app.helpers import load_orders\n    return load_orders()\n\n\ndef other(request):\n    from app.helpers import load_orders\n",
+    ] {
+        let edges = calls(&[("app/views.py", views)]);
+        let wrong: Vec<&String> = edges
+            .iter()
+            .filter(|e| {
+                e.starts_with("app/views.py:orders_view") || e.starts_with("app/views.py:get")
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{views}: {edges:?}");
+    }
+}
+
+#[test]
+fn a_local_import_does_not_lift_another_refusal() {
+    for views in [
+        // A parameter shadows it in the calling function.
+        "def orders_view(load_orders):\n    return load_orders()\n\n\ndef export_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+        // A module-scope rebinding.
+        "from app.helpers import load_orders\nload_orders = None\n\n\ndef orders_view(request):\n    return load_orders()\n\n\ndef export_view(request):\n    from app.helpers import load_orders\n    return load_orders()\n",
+    ] {
+        let edges = calls(&[("app/views.py", views)]);
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.starts_with("app/views.py:orders_view")),
+            "{views}: {edges:?}"
+        );
+    }
+}

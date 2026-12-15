@@ -58,7 +58,15 @@ not mean the helper:
   around the call (the function-local binding model of issue #167); a `lambda`
   parameter or a comprehension target around the call; a module-scope
   rebinding, or a `global` one in another function; or an import of the name
-  inside another function, which binds nothing where the call is.
+  inside another function, which binds nothing where the call is, unless the
+  call sees an import of its own — at module scope or in a function around
+  it — and every import of the name binds the same target (#204). The same
+  helper imported in two views, or imported at module scope and again in one
+  function, is followed from each; two imports binding the name to different
+  modules, or to one module by different forms (`from app import helpers` and
+  `import app.helpers as helpers`), refuse the calls that do not see their own.
+  An import in a class body is an attribute of the class and binds nothing for
+  its methods.
 - **It is declared twice.** The graph names a function by kind, name and file
   (ADR-0011). A callee whose name any other symbol in its file also bears — a
   second `def`, a method, a module variable, a class — would share one node

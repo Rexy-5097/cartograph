@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a helper imported in several functions keeps its Python call edges
+
+A Python call was refused whenever any other function in the same file
+imported the same name locally, even when the calling function, or module
+scope, bound it to the very same helper, so views that each imported a helper
+locally, or one view's redundant local import beside a module-level one, lost
+every `Call` edge and vanished from `blast` (#204). An import in another
+function now refuses the call only when the call sees no import of its own, or
+the imports bind the name to different targets. Resolving those calls also no
+longer scans the whole file for each call: each file's symbols, bindings and
+imports are indexed once, so a module with tens of thousands of functions
+costs time in proportion to its size, not its square (#222). Edges are
+otherwise unchanged.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base
