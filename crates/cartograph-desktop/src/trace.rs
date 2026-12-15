@@ -43,6 +43,10 @@ pub struct TracePayload {
     pub stop: Option<Stop>,
     /// The hops.
     pub steps: Vec<TraceHop>,
+    /// Whether the walk's path limit cut it, so more paths exist than `steps`
+    /// holds (#197). Present, as `true`, only when it did.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Traces outward from `node` in the session's graph.
@@ -79,6 +83,7 @@ pub fn walk(
         max_depth: computed.max_depth,
         stop: computed.stop,
         steps: computed.steps.iter().map(hop).collect(),
+        truncated: computed.truncated,
     })
 }
 

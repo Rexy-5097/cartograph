@@ -701,3 +701,131 @@ fn the_exclusion_has_one_shape_wherever_it_appears() {
         "the exclusion is optional: a document without the flag has none"
     );
 }
+
+// ── 1.5: where a trace stopped looking (#197, #206) ─────────────────────
+
+/// 1.5 is 1.4 with two optional trace properties and one more stop value:
+/// nothing else may differ.
+#[test]
+fn schema_1_5_is_1_4_plus_the_trace_cut_and_nothing_else() {
+    let mut newer = schema_version_file("1.5");
+    let mut older = schema_version_file("1.4");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+        let trace = &mut document["properties"]["result"]["oneOf"][0];
+        trace.as_object_mut().expect("object").remove("description");
+        trace["properties"]["stop"]
+            .as_object_mut()
+            .expect("object")
+            .remove("description");
+    }
+    let trace = &mut newer["properties"]["result"]["oneOf"][0]["properties"];
+    for added in ["truncated", "max_paths"] {
+        trace
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.5 adds the trace result's {added}"));
+    }
+    for path in ["/stop/enum", "/steps/items/properties/stop/enum"] {
+        let values = trace
+            .pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .expect("enum");
+        assert_eq!(values.pop(), Some(Value::from("excluded-tests")), "{path}");
+    }
+    assert_eq!(newer, older);
+}
+
+/// A trace the path limit cut, and one `--exclude-tests` stopped, each
+/// declare 1.5 and conform to it; read as 1.4 their version is wrong.
+#[test]
+fn a_trace_cut_short_declares_1_5_and_conforms() {
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root =
+        Removed(std::env::temp_dir().join(format!("cartograph-schema-1-5-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    let write = |relative: &str, contents: &str| {
+        let path = root.0.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+        std::fs::write(path, contents).expect("write");
+    };
+    write("dense/app/__init__.py", "");
+    write(
+        "dense/app/models.py",
+        "from django.db import models\n\nclass Order(models.Model):\n    pass\n",
+    );
+    write(
+        "dense/app/svc.py",
+        "from .models import Order\n\ndef f0():\n    Order.objects.all()\n    f1()\n    f2()\n\n\
+         def f1():\n    Order.objects.all()\n    f2()\n    f0()\n\n\
+         def f2():\n    Order.objects.all()\n    f0()\n    f1()\n",
+    );
+    write(
+        "testing-tree/testing/models.py",
+        "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        db_table = 'orders'\n",
+    );
+    write(
+        "testing-tree/testing/server.py",
+        "from flask import Flask\nfrom .models import Order\n\napp = Flask(__name__)\n\n\n@app.route('/api/orders', methods=['GET'])\ndef list_orders():\n    return Order.objects.all()\n",
+    );
+    write(
+        "testing-tree/web/client.ts",
+        "export async function loadOrders() {\n  return fetch('/api/orders', { method: 'GET' });\n}\n",
+    );
+    let dense = root.0.join("dense");
+    let testing = root.0.join("testing-tree");
+    let (dense, testing) = (
+        dense.to_str().expect("UTF-8"),
+        testing.to_str().expect("UTF-8"),
+    );
+
+    for (label, args, key) in [
+        (
+            "cut",
+            vec!["trace", "f0", "--json", "--max-paths", "2", "--path", dense],
+            "truncated",
+        ),
+        (
+            "excluded",
+            vec![
+                "trace",
+                "loadOrders",
+                "--json",
+                "--exclude-tests",
+                "--path",
+                testing,
+            ],
+            "excluded-tests",
+        ),
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.5", "{label}");
+        assert!(document["result"].to_string().contains(key), "{label}");
+        assert_conforms_to("1.5", label, &document);
+
+        let mut problems = Vec::new();
+        validate(
+            &document,
+            &schema_version_file("1.4"),
+            "as 1.4",
+            &mut problems,
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("schema_version")),
+            "{label}: a 1.5 document validated as 1.4: {problems:?}"
+        );
+    }
+}

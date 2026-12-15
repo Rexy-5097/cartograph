@@ -7,6 +7,10 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
+**A `trace` cut short by `--max-paths` or `--exclude-tests`:**
+[`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
+· **Version:** `1.5`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -68,6 +72,16 @@ Every other count in the document already excludes what is listed here. The
 rule is a naming convention, so a test named otherwise is still counted; the
 [CLI reference](../development/cli.md#leaving-test-code-out) says exactly what
 is left out.
+
+`1.5` lets a `trace` result say where it stopped looking for a reason other
+than the graph. When `--max-paths` cut the walk (#197) the result carries
+`"truncated": true` and `max_paths`, the limit; a step where `--exclude-tests`
+left out every relationship its node is the source of has
+`"stop": "excluded-tests"` (#206), as does the result itself when the walk
+could not leave its start for that reason. Before 1.5 such a step said
+`chain-end`, which claims the chain ends in the code. As with 1.4, **only a
+trace document that carries one of these declares `1.5`**; every other
+document is byte-for-byte what it was and declares `1.3` or `1.4`.
 
 ## Shape
 
@@ -195,19 +209,25 @@ serialised output is meant to be shareable.
       "edge": { /* a full edge, as above */ },
       "to":   { /* a full node */ },
       "next": [ /* further steps, recursively */ ],
-      "stop": "chain-end",     // chain-end | max-depth | cycle — omitted if the walk continued
+      "stop": "chain-end",     // chain-end | max-depth | cycle | excluded-tests (1.5) — omitted if the walk continued
       "refusals": [ /* observations refused in the same file */ ]
     }
   ],
   "reaches_table": true,
-  "max_depth": 10
+  "max_depth": 10,
+  "truncated": true,            // 1.5; present only when --max-paths cut the walk
+  "max_paths": 1000             // 1.5; present exactly when truncated is
 }
 ```
 
 `steps` is a **tree**, not a list: a node with two outgoing edges has two steps
 at the same level. `stop` is how a consumer distinguishes "the chain genuinely
 ends here" from "we stopped looking" — never infer completeness from an empty
-`next`.
+`next`. Only `chain-end` means the chain ends; `max-depth`, `cycle` and
+`excluded-tests` each mean the walk stopped looking. `truncated` says the
+whole tree is the start of a longer walk: the paths shown are the first
+`max_paths`, in walk order, and a node may have fewer branches shown than it
+has, so neither `reaches_table: false` nor a short branch is complete.
 
 ## Stability of the per-stage commands
 

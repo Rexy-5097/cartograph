@@ -203,9 +203,15 @@ impl Session {
 
     /// **trace** — follow one symbol's relationships outward.
     ///
+    /// The walk is the CLI's, with its default path limit: this is a
+    /// long-lived process, and a dense call graph must not hang or kill it
+    /// (#197). A cut walk says so in [`TraceAnswer::truncated`].
+    ///
     /// # Errors
     ///
-    /// Refused, not found, ambiguous, or an analysis failure.
+    /// Invalid when `max_depth` is above
+    /// [`cartograph_graph::trace::MAX_DEPTH_LIMIT`]; otherwise refused, not
+    /// found, ambiguous, or an analysis failure.
     pub fn trace(
         &self,
         tree: &Path,
@@ -213,6 +219,15 @@ impl Session {
         max_depth: usize,
     ) -> Result<TraceAnswer, QueryError> {
         use cartograph_graph::trace;
+
+        // Refused rather than clamped: an answer for a depth other than the
+        // one asked for, without saying so, is the quiet kind of wrong.
+        if max_depth > trace::MAX_DEPTH_LIMIT {
+            return Err(QueryError::Invalid(format!(
+                "`max_depth` may be at most {}",
+                trace::MAX_DEPTH_LIMIT
+            )));
+        }
 
         let analysis = self.analyse(tree)?;
         let graph = &analysis.graph;
@@ -236,6 +251,8 @@ impl Session {
             reaches_table: reaches_table(graph, &walk.steps),
             steps: steps_of(graph, &walk.steps),
             stop: walk.stop.map(stop_token),
+            truncated: walk.truncated,
+            max_paths: walk.truncated.then_some(walk.max_paths),
         })
     }
 
@@ -358,6 +375,13 @@ pub struct TraceAnswer {
     pub stop: Option<&'static str>,
     /// The depth limit in force.
     pub max_depth: usize,
+    /// Whether the path limit cut the walk, so more paths exist than `steps`
+    /// holds. Present, as `true`, only when it did (#197).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// The path limit, present only when it cut the walk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_paths: Option<usize>,
 }
 
 /// One artefact that would be affected.

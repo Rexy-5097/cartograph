@@ -349,3 +349,52 @@ fn a_call_in_a_comprehension_or_a_generators_first_iterable_is_made_at_once() {
         assert_eq!(calls(&[("app/views.py", views)]), [VIEW_EDGE], "{views}");
     }
 }
+
+// ── Star re-exports (#190) ──────────────────────────────────────────
+
+#[test]
+fn a_helper_re_exported_by_a_star_import_in_its_package_is_followed() {
+    // #190 C: `app/services/__init__.py: from .orders import *`.
+    let edges = calls_with(
+        &[
+            ("app/services/__init__.py", "from .orders import *\n"),
+            ("app/services/orders.py", HELPERS),
+            (
+                "app/views.py",
+                "from app.services import load_orders\n\ndef orders_view(request):\n    return load_orders()\n",
+            ),
+        ],
+        false,
+    );
+    assert_eq!(
+        edges,
+        ["app/views.py:orders_view -> app/services/orders.py:load_orders"]
+    );
+}
+
+#[test]
+fn a_helper_behind_an_undecidable_star_import_is_not_followed() {
+    for init in [
+        // Two star modules both declare it.
+        "from .orders import *\nfrom .legacy import *\n",
+        // A star import leaving the project may bind it.
+        "from .orders import *\nfrom extlib.services import *\n",
+    ] {
+        let edges = calls_with(
+            &[
+                ("app/services/__init__.py", init),
+                ("app/services/orders.py", HELPERS),
+                (
+                    "app/services/legacy.py",
+                    "def load_orders():\n    return []\n",
+                ),
+                (
+                    "app/views.py",
+                    "from app.services import load_orders\n\ndef orders_view(request):\n    return load_orders()\n",
+                ),
+            ],
+            false,
+        );
+        assert!(edges.is_empty(), "{init}: {edges:?}");
+    }
+}

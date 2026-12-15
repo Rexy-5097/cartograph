@@ -43,7 +43,8 @@ accept GET at runtime, but that is framework semantics — inference, not
 observation. It excludes nothing, so it weakens the claim rather than
 constraining it.
 
-A string passed to an unshadowed fetch with no method option rules out
+A string passed to the global fetch (bare, or as `window.fetch`,
+`globalThis.fetch` or `self.fetch`) with no method option rules out
 a route declared only for a non-GET method. Its method hint remains unknown.
 Dynamic options or a spread cannot prove that a method was omitted.
 
@@ -149,9 +150,9 @@ Clients are refused outright when:
 
 | Reason | Why |
 |---|---|
-| `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare. This includes a URL of which no text is determined: a variable (`axios.get(url)`, `row.url`) or a call Cartograph does not follow (`apiUrl(endpoint)`, where `endpoint` is not a string-enum member). `normalize` notes these `dynamic-path-not-interpreted`, and the text output of `match` names the expression |
+| `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare. This includes a URL of which no text is determined: a variable (`axios.get(url)`, `row.url`) or a call Cartograph does not follow (`apiUrl(endpoint)`, where `endpoint` is not a string-enum member). `normalize` notes these `dynamic-path-not-interpreted`, and the text output of `match` names the expression. It also includes a URL with no path (`''`, `?page=2`, `#top`), which resolves against the page that issues it rather than `/`; the text output of `match` says the URL has no path. And it includes a URL with a `.` or `..` segment (`./orders`, `/a/../orders`), which the client resolves before sending; the text output of `match` names the segment |
 | `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these** |
-| `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service |
+| `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service. Nor is a network-path URL, `//two.example/orders`, which keeps the page's scheme but names its own host |
 
 A call is also refused **after ranking**, with `RoutePrefixUnknown`, when its
 best candidate carries `MountPrefixUnknown` and the result would otherwise be

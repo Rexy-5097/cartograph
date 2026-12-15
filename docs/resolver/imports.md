@@ -20,6 +20,7 @@ cannot tell them apart.
 | Python | package | resolved through `__init__.py` |
 | Python | alias | `from app.models import Order as OrderModel` |
 | Python | re-export | a module that imports a name and is imported for it |
+| Python | star re-export | a module imported for a name that it binds only through `from .order import *` (see below) |
 | TypeScript | named | `import { X } from "./m"` |
 | TypeScript | default | `import X from "./m"` |
 | TypeScript | namespace | `import * as m from "./m"` |
@@ -50,6 +51,36 @@ import, or a name bound by machinery this analysis does not model all land
 there, and callers decide what it means for them. The ORM resolver treats it as
 permissive, because refusing it would trade M07's false positives for false
 negatives.
+
+That holds for a star import **in the file that uses the name**. A star import
+one hop away, in the module a name is imported from, is followed (#190):
+
+```python
+# shop/models/__init__.py
+from .order import *
+
+# shop/views.py
+from shop.models import Order      # Declared in shop/models/order.py
+```
+
+A star import binds what the module's `__all__` lists, or, without an
+`__all__`, every module-level name not starting with `_`. It is followed only
+when that is known:
+
+| Outcome | When |
+|---|---|
+| `Declared` | exactly one star module, in the project, binds the name, by declaration or by a named import that resolves; through further star modules, up to eight hops from the use. Named and star hops count alike, and a named import is followed only within the first four, so eight is the limit for star imports alone |
+| `Ambiguous` | two star modules declare the name. Python takes the last one, but that makes the answer import order |
+| `Unresolved` | a star import leaves the project, or matches several files: it may bind the name too |
+| `Unresolved` | the star module has an `__all__` and the name is not a class, function or variable it declares and its literal `__all__` lists. `__all__` is read from the parser's export marks, which cover only names a literal list or tuple holds and the module declares, so a name it re-exports, a computed `__all__` (`BASE + ["Order"]`), one assigned conditionally or more than once, and one extended later are refused rather than assumed |
+| `Unresolved` | the star module binds the name more than once, conditionally (under `if`, `try` or `with`), in a form not read, or binds it and then star-imports a module that may bind it again |
+| `Unresolved` | as before, `does not declare or re-export`, when no star module binds the name; a name starting with `_` is never bound by a star import from a module without `__all__` |
+
+The same lookup answers the ORM resolver's question about a base class bound
+only by a star import in the model's own file (`from core.models.base import *`
+then `class Order(TimeStamped)`, #203), through
+`ModuleIndex::resolve_python_star`. A use-site star import is otherwise still
+`NotBound`.
 
 ## What is out of scope
 

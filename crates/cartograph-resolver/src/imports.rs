@@ -23,9 +23,9 @@
 //! - **Rank candidates.** There is no "best" match. There is a match, or a
 //!   refusal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use cartograph_parser::model::{FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
 
@@ -134,6 +134,20 @@ pub struct ModuleIndex<'a> {
 /// this is either generated indirection or a cycle, and stopping is safer than
 /// continuing. Each hop is recorded in the resolution's route.
 const MAX_REEXPORT_HOPS: usize = 4;
+
+/// How far a chain of star imports is followed.
+///
+/// Wider than [`MAX_REEXPORT_HOPS`] because a package that re-exports its
+/// modules by star (`models/__init__.py: from .order import *`), each of which
+/// star-imports a shared base module, is ordinary Django layout; the ORM's own
+/// star-import walk went this deep before it moved here. Cycles end earlier:
+/// a module already searched adds nothing.
+///
+/// The count is of every hop from the name's use, named or star, so a named
+/// import met inside a star chain is still followed only within the first
+/// [`MAX_REEXPORT_HOPS`]: eight is the limit for a chain of star imports
+/// alone.
+const MAX_STAR_HOPS: usize = 8;
 
 impl<'a> ModuleIndex<'a> {
     /// Indexes an analysed project.
@@ -389,11 +403,274 @@ impl<'a> ModuleIndex<'a> {
                 line,
                 route: format!("{hop_taken} then {route}"),
             },
-            Resolution::NotBound => Resolution::Unresolved {
-                module: import.specifier.clone(),
-                reason: format!("does not declare or re-export `{exported}`"),
-            },
+            // Nothing in the module binds the name by declaration or by a
+            // named import, so only its star imports can: the package
+            // `__init__.py` that re-exports with `from .order import *` (#190).
+            Resolution::NotBound => {
+                match self.star_bound_in(module, exported, hop + 1, &mut HashSet::new(), deps) {
+                    Resolution::NotBound => Resolution::Unresolved {
+                        module: import.specifier.clone(),
+                        reason: format!("does not declare or re-export `{exported}`"),
+                    },
+                    Resolution::Declared {
+                        file,
+                        name,
+                        line,
+                        route,
+                    } => Resolution::Declared {
+                        file,
+                        name,
+                        line,
+                        route: format!("{hop_taken} then {route}"),
+                    },
+                    other => other,
+                }
+            }
             other => other,
+        }
+    }
+
+    /// What the star imports in `file` bind `name` to.
+    ///
+    /// [`Resolution::Declared`] when they bind it to exactly one declaration
+    /// in the project, [`Resolution::NotBound`] when none of them binds it,
+    /// and a refusal otherwise: [`Resolution::Ambiguous`] when two star
+    /// modules declare it, [`Resolution::Unresolved`] when a star import
+    /// leaves the project or what a star module exports cannot be read.
+    ///
+    /// A star import binds what the module's `__all__` lists, or, without
+    /// one, every module-level name not starting with `_`. `__all__` is read
+    /// only through the parser's export marks, which cover the names a
+    /// literal `__all__` lists **and** the module declares; anything else a
+    /// module with an `__all__` binds is refused, never assumed exported.
+    ///
+    /// [`resolve_python`](Self::resolve_python) leaves a name that only a star
+    /// import in the using file binds [`Resolution::NotBound`], because its
+    /// callers treat that case each in their own way. This is the question
+    /// they ask when they follow it.
+    #[must_use]
+    pub fn resolve_python_star(&self, file: &FileAnalysis, name: &str) -> Resolution {
+        self.resolve_python_star_tracked(file, name, &mut ResolutionContext::new())
+    }
+
+    /// [`resolve_python_star`](Self::resolve_python_star), recording what it
+    /// read.
+    pub fn resolve_python_star_tracked(
+        &self,
+        file: &FileAnalysis,
+        name: &str,
+        deps: &mut ResolutionContext,
+    ) -> Resolution {
+        self.star_bound_in(file, name, 0, &mut HashSet::new(), deps)
+    }
+
+    /// [`resolve_python_star`](Self::resolve_python_star) for the star imports
+    /// of `file` written after `after_line`, `hop` star or re-export hops from
+    /// the name's use.
+    ///
+    /// `visited` holds the modules already searched for this name: a cycle,
+    /// or a module two star imports both reach, adds nothing new.
+    fn star_bound_in(
+        &self,
+        file: &FileAnalysis,
+        name: &str,
+        hop: usize,
+        visited: &mut HashSet<String>,
+        deps: &mut ResolutionContext,
+    ) -> Resolution {
+        self.star_bound_after(file, name, 0, hop, visited, deps)
+    }
+
+    fn star_bound_after(
+        &self,
+        file: &FileAnalysis,
+        name: &str,
+        after_line: u32,
+        hop: usize,
+        visited: &mut HashSet<String>,
+        deps: &mut ResolutionContext,
+    ) -> Resolution {
+        deps.record_file(&file.path);
+        visited.insert(file.path.clone());
+        let mut answers: Vec<Resolution> = Vec::new();
+        for import in file.imports.iter().filter(|import| {
+            import.namespace_name.as_deref() == Some("*") && import.span.start_line > after_line
+        }) {
+            let refused = |reason: String| Resolution::Unresolved {
+                module: import.specifier.clone(),
+                reason,
+            };
+            if hop >= MAX_STAR_HOPS {
+                return refused(format!(
+                    "is star-imported more than {MAX_STAR_HOPS} hops from the use of `{name}`"
+                ));
+            }
+            // As for a named import, the answer depends on which files exist.
+            deps.record_path_set();
+            let Some(target) = self.resolve_python_module(&import.specifier, &file.path) else {
+                // Worded apart from a named import's refusal: the name is not
+                // known to come from outside the project, only that this star
+                // import may bind it.
+                return refused(format!(
+                    "is star-imported but is not one file in the project, so whether it binds `{name}` is unknown"
+                ));
+            };
+            deps.record_file(&target);
+            let Some(module) = self.file(&target) else {
+                return refused("resolved to a file that was not analysed".to_owned());
+            };
+            if !visited.insert(target.clone()) {
+                continue;
+            }
+            let star = format!("`from {} import *`", import.specifier);
+            match self.star_export(module, name, hop + 1, visited, deps) {
+                Resolution::NotBound => {}
+                Resolution::Declared {
+                    file,
+                    name,
+                    line,
+                    route,
+                } => answers.push(Resolution::Declared {
+                    file,
+                    name,
+                    line,
+                    route: if route.is_empty() {
+                        star
+                    } else {
+                        format!("{star} then {route}")
+                    },
+                }),
+                other => answers.push(other),
+            }
+        }
+        // Two star imports reaching one declaration by different routes are
+        // one binding.
+        let mut distinct: Vec<Resolution> = Vec::new();
+        for answer in answers {
+            let same = distinct.iter().any(|known| match (known, &answer) {
+                (
+                    Resolution::Declared {
+                        file: a, name: x, ..
+                    },
+                    Resolution::Declared {
+                        file: b, name: y, ..
+                    },
+                ) => a == b && x == y,
+                _ => *known == answer,
+            });
+            if !same {
+                distinct.push(answer);
+            }
+        }
+        match distinct.len() {
+            0 => Resolution::NotBound,
+            1 => distinct.remove(0),
+            // Python takes the last star import's binding, but two modules
+            // that both bind the name make that a matter of import order,
+            // which is exactly the kind of answer not drawn as an edge.
+            _ if distinct.iter().all(Resolution::is_definite) => Resolution::Ambiguous {
+                candidates: distinct
+                    .iter()
+                    .filter_map(|r| r.declared_in().map(str::to_owned))
+                    .collect(),
+            },
+            _ => Resolution::Unresolved {
+                module: file.path.clone(),
+                reason: format!("binds `{name}` through more than one star import"),
+            },
+        }
+    }
+
+    /// What `from <module> import *` binds `name` to, `hop` hops from its use.
+    ///
+    /// The route of a [`Resolution::Declared`] answer is empty when `module`
+    /// declares the name itself; the caller prefixes its own star import.
+    fn star_export(
+        &self,
+        module: &FileAnalysis,
+        name: &str,
+        hop: usize,
+        visited: &mut HashSet<String>,
+        deps: &mut ResolutionContext,
+    ) -> Resolution {
+        deps.record_file(&module.path);
+        let refused = |reason: String| Resolution::Unresolved {
+            module: module.path.clone(),
+            reason,
+        };
+        let all = dunder_all(module);
+        if all == DunderAll::Absent && name.starts_with('_') {
+            return Resolution::NotBound;
+        }
+
+        // What the module itself binds the name to, and the line of that
+        // binding: a star import after it may rebind it.
+        let declared: Vec<&Symbol> = module
+            .symbols
+            .iter()
+            .filter(|s| s.name == name && s.enclosing.is_none())
+            .collect();
+        let imported: Vec<&cartograph_parser::model::Import> = module
+            .imports
+            .iter()
+            .filter(|import| import_binds(import, name))
+            .collect();
+        let otherwise_bound = module
+            .name_bindings
+            .iter()
+            .any(|b| b.name == name && b.function.is_none() && b.class.is_none());
+        let (binding, bound_at) = match (declared.as_slice(), imported.as_slice(), otherwise_bound)
+        {
+            ([], [], false) => match self.star_bound_in(module, name, hop, visited, deps) {
+                Resolution::NotBound => return Resolution::NotBound,
+                through_stars => (through_stars, None),
+            },
+            // Written at module level: column 1. Anything further in is under
+            // an `if`, `try` or `with` and may not run.
+            ([only], [], false) if only.span.start_column == 1 => (
+                Resolution::Declared {
+                    file: module.path.clone(),
+                    name: name.to_owned(),
+                    line: only.span.start_line,
+                    route: String::new(),
+                },
+                Some(only.span.start_line),
+            ),
+            ([], [import], false)
+                if import.span.start_column == 1
+                    && import.namespace_name.is_none()
+                    && !import.named.is_empty() =>
+            {
+                (
+                    self.follow_python(module, name, hop, deps),
+                    Some(import.span.start_line),
+                )
+            }
+            _ => {
+                return refused(format!(
+                    "binds `{name}` more than once, conditionally or in a form not read"
+                ));
+            }
+        };
+        if let Some(line) = bound_at
+            && !matches!(
+                self.star_bound_after(module, name, line, hop, visited, deps),
+                Resolution::NotBound
+            )
+        {
+            return refused(format!(
+                "binds `{name}`, then star-imports a module that may bind it again"
+            ));
+        }
+        match all {
+            DunderAll::Absent => binding,
+            // Exported means a literal `__all__` lists the name.
+            DunderAll::Single if matches!(declared.as_slice(), [only] if only.export == ExportStatus::Exported) => {
+                binding
+            }
+            DunderAll::Single | DunderAll::Unreadable => refused(format!(
+                "declares `__all__`, and whether it lists `{name}` is not read"
+            )),
         }
     }
 
@@ -747,6 +1024,52 @@ fn python_import_binding<'f>(
             .iter()
             .any(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name)
     })
+}
+
+/// Whether one import statement binds `name`: by a named import, as a module
+/// alias, or as the top-level package of a plain `import a.b`.
+fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
+    import
+        .named
+        .iter()
+        .any(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name)
+        || import.namespace_name.as_deref() == Some(name)
+        || (import.named.is_empty()
+            && import.namespace_name.is_none()
+            && import.specifier.split('.').next() == Some(name))
+}
+
+/// How a module declares `__all__`, which decides what a star import of it
+/// binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DunderAll {
+    /// No `__all__`: every module-level name not starting with `_`.
+    Absent,
+    /// One unconditional module-level assignment. The parser marks the
+    /// declared names a literal list or tuple holds as exported.
+    Single,
+    /// Assigned more than once, conditionally, or bound some other way.
+    Unreadable,
+}
+
+fn dunder_all(module: &FileAnalysis) -> DunderAll {
+    let mut assigned = module
+        .symbols
+        .iter()
+        .filter(|s| s.name == "__all__" && s.enclosing.is_none());
+    let otherwise_bound = module
+        .imports
+        .iter()
+        .any(|import| import_binds(import, "__all__"))
+        || module
+            .name_bindings
+            .iter()
+            .any(|b| b.name == "__all__" && b.function.is_none() && b.class.is_none());
+    match (assigned.next(), assigned.next(), otherwise_bound) {
+        (None, None, false) => DunderAll::Absent,
+        (Some(only), None, false) if only.span.start_column == 1 => DunderAll::Single,
+        _ => DunderAll::Unreadable,
+    }
 }
 
 /// A module-scope declaration of `name` in one file.
