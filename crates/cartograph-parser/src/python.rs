@@ -759,6 +759,15 @@ impl Walker<'_> {
         // Assignments inside a function are still skipped: a local's value
         // depends on control flow this analysis does not model.
         if !self.scope.is_empty() && !Self::is_class_attribute(node) {
+            // A `FastAPI` application built in a `create_app()` factory is
+            // declared, so the routers it mounts compose (issue #189).
+            if let Some(left) = node
+                .child_by_field_name("left")
+                .filter(|l| l.kind() == "identifier")
+            {
+                let name = self.text(left);
+                self.extract_router_declaration(node, &name, true);
+            }
             // One exception: `queryset` assigned under an `if` or `try` in a
             // class body. Its value is not read, but recording that the class
             // may set it keeps a base class's queryset from being claimed for
@@ -791,7 +800,7 @@ impl Walker<'_> {
         }
         let name = self.text(left);
 
-        self.extract_router_declaration(node, &name);
+        self.extract_router_declaration(node, &name, false);
 
         if name == "urlpatterns" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
@@ -952,6 +961,27 @@ impl Walker<'_> {
             return;
         };
         let Some(callee) = self.callee_shape(function) else {
+            // `get_app().include_router(router)`: no name identifies the
+            // parent, but the mount is real, and dropping it left the child
+            // looking unmounted (issue #189). The parent is recorded as
+            // written; an expression names no router, so the child refuses.
+            if function.kind() == "attribute"
+                && function
+                    .child_by_field_name("attribute")
+                    .is_some_and(|a| self.text(a) == "include_router")
+            {
+                if let Some(object) = function.child_by_field_name("object") {
+                    let callee = Callee::Member {
+                        object: vec![self.text(object)],
+                        property: "include_router".to_owned(),
+                    };
+                    self.extract_router_inclusion(
+                        &callee,
+                        node.child_by_field_name("arguments"),
+                        node,
+                    );
+                }
+            }
             return; // not reliably identifiable — skip, don't guess
         };
 
@@ -1005,7 +1035,17 @@ impl Walker<'_> {
     /// requiring the exact name `APIRouter` would miss every one of them.
     /// The suffix is the evidence, and a constructor that is not called at all
     /// declares nothing.
-    fn extract_router_declaration(&mut self, assignment: Node<'_>, name: &str) {
+    ///
+    /// In a function body only the application is declared. It takes no
+    /// prefix, so two applications bound to one name in one file cannot
+    /// disagree about one; a function-local router could, and stays
+    /// undeclared, which refuses rather than guesses.
+    fn extract_router_declaration(
+        &mut self,
+        assignment: Node<'_>,
+        name: &str,
+        function_local: bool,
+    ) {
         let Some(right) = assignment.child_by_field_name("right") else {
             return;
         };
@@ -1020,16 +1060,35 @@ impl Walker<'_> {
             Some(Callee::Member { property, .. }) => property,
             None => return,
         };
+        // The application is recognised wherever it is built — at module
+        // scope or in a `create_app()` factory — and however the framework is
+        // named, `FastAPI()` or `fastapi.FastAPI()`. Missing it was not
+        // harmless: its `include_router` calls were dropped, and every router
+        // it mounts was matched at its unprefixed path (issue #189).
         let application = constructor == "FastAPI"
-            && self.scope.is_empty()
-            && function.kind() == "identifier"
-            && self.analysis.imports.iter().any(|i| {
-                i.specifier == "fastapi"
-                    && i.named
-                        .iter()
-                        .any(|n| n.imported == "FastAPI" && n.local.is_none())
-            });
-        if !constructor.ends_with("Router") && !application {
+            && match function.kind() {
+                "identifier" => self.analysis.imports.iter().any(|i| {
+                    i.specifier == "fastapi"
+                        && i.named
+                            .iter()
+                            .any(|n| n.imported == "FastAPI" && n.local.is_none())
+                }),
+                // `fastapi.FastAPI()`, or `fa.FastAPI()` after `import
+                // fastapi as fa`: the receiver must be the module itself.
+                "attribute" => function
+                    .child_by_field_name("object")
+                    .filter(|o| o.kind() == "identifier")
+                    .is_some_and(|o| {
+                        let module = self.text(o);
+                        self.analysis.imports.iter().any(|i| {
+                            i.specifier == "fastapi"
+                                && i.named.is_empty()
+                                && i.namespace_name.as_deref().unwrap_or("fastapi") == module
+                        })
+                    }),
+                _ => false,
+            };
+        if !application && (function_local || !constructor.ends_with("Router")) {
             return;
         }
         let arguments = right.child_by_field_name("arguments");

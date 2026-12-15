@@ -70,7 +70,12 @@ struct JsonReport {
 pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), CliError> {
     let sources = discovery::discover(path)?;
     let repository = crate::pipeline::Repository::describe(path, &sources);
-    let discovery::Sources { root, files, .. } = sources;
+    let discovery::Sources {
+        root,
+        files,
+        unlistable,
+        ..
+    } = sources;
     if files.is_empty() {
         return Err(CliError::new(
             ErrorCode::NoSupportedSources,
@@ -106,7 +111,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
     let totals = tally(&results);
     debug!(files = totals.files, ?elapsed, "extraction finished");
 
-    let complaint = crate::partial_error(strict, totals.failed);
+    let complaint = crate::partial_error(strict, totals.failed, unlistable.len());
     let code = crate::analysis_exit(complaint.as_ref(), json);
     if json {
         let report = JsonReport {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Rexy-5097/cartograph/blob/main/docs/architecture/cartograph-output-1.5.schema.json",
   "title": "Cartograph CLI output, contract 1.5",
-  "description": "Cartograph --json output, schema 1.5. Additive over 1.4: a `diff` result carries `parsing`, each tree's count of files that could not be parsed and its parse diagnostics, whenever either tree has a parse problem. The envelope's `summary` and `diagnostics` are the after tree's, so the before tree's parse problems are reported only here. Only such a document carries it, and only such a document declares 1.5: one without it is unchanged and still declares 1.3, or 1.4 with `--exclude-tests`. Every 1.4 field is unchanged, `excluded_tests` included. Definitions are written out rather than referenced through $defs so the document stays checkable by the conformance validator that guards it.",
+  "description": "Cartograph --json output, schema 1.5. Additive over 1.4, in two places. A `trace` result says when its walk was cut short by something other than the graph: `truncated` and `max_paths` appear when `--max-paths` stopped the walk with more paths left, and the `stop` value `excluded-tests` marks a node where `--exclude-tests` left out every relationship it is the source of. A `diff` result carries `parsing`, each tree's count of files that could not be parsed and its parse diagnostics, whenever either tree has a parse problem; the envelope's `summary` and `diagnostics` are the after tree's, so the before tree's parse problems are reported only there. Only a document carrying one of these declares 1.5: any other document is unchanged and still declares 1.3, or 1.4 with `--exclude-tests`. Every 1.4 field is unchanged, `excluded_tests` included. Definitions are written out rather than referenced through $defs so the document stays checkable by the conformance validator that guards it.",
   "type": "object",
   "required": [
     "schema_version",
@@ -10,7 +10,7 @@
   ],
   "properties": {
     "schema_version": {
-      "description": "The version of this contract. Minor for additive changes; major for anything a consumer could break on. 1.1 added the `blast` result branch, 1.2 the `diff` branch, 1.3 the directories discovery skipped, 1.4 what `--exclude-tests` left out, and 1.5 each diff tree's parse problems, each without altering an earlier shape. A document declares 1.5 only when it carries the diff result's `parsing`.",
+      "description": "The version of this contract. Minor for additive changes; major for anything a consumer could break on. 1.1 added the `blast` result branch, 1.2 the `diff` branch, 1.3 the directories discovery skipped, 1.4 what `--exclude-tests` left out, and 1.5 a trace's own record of where it stopped looking and each diff tree's parse problems, each without altering an earlier shape. A document declares 1.5 only when its trace result carries `truncated` or a stop of `excluded-tests`, or its diff result carries `parsing`.",
       "type": "string",
       "const": "1.5"
     },
@@ -42,7 +42,7 @@
           "type": "string"
         },
         "requested": {
-          "description": "The path as typed, when relative. A rooted path \u2014 absolute, or Windows drive-less \u2014 is replaced by the literal `<absolute>`.",
+          "description": "The path as typed, when relative. A rooted path — absolute, or Windows drive-less — is replaced by the literal `<absolute>`.",
           "type": "string"
         },
         "skipped_directories": {
@@ -467,7 +467,7 @@
       "description": "The command-specific section, discriminated by `command`. Omitted rather than emitted empty, so a consumer can tell 'this command produces no result' from 'this query found nothing'.",
       "oneOf": [
         {
-          "description": "The `trace` result. Byte-identical to the 1.0 shape.",
+          "description": "The `trace` result. The 1.0 shape, plus what 1.5 added: `truncated`, `max_paths` and the stop `excluded-tests`.",
           "type": "object",
           "required": [
             "symbol",
@@ -509,7 +509,8 @@
                     "enum": [
                       "chain-end",
                       "max-depth",
-                      "cycle"
+                      "cycle",
+                      "excluded-tests"
                     ]
                   },
                   "refusals": {
@@ -519,16 +520,17 @@
               }
             },
             "reaches_table": {
-              "description": "Whether any branch reached a database table \u2014 the full cross-stack chain.",
+              "description": "Whether any branch reached a database table — the full cross-stack chain.",
               "type": "boolean"
             },
             "stop": {
-              "description": "Why the walk stopped, when it stopped immediately.",
+              "description": "Why the walk stopped, when it stopped immediately. `excluded-tests`, added in 1.5, means `--exclude-tests` left out every relationship the node is the source of: the chain may continue in the code.",
               "type": "string",
               "enum": [
                 "chain-end",
                 "max-depth",
-                "cycle"
+                "cycle",
+                "excluded-tests"
               ]
             },
             "refusals": {
@@ -537,6 +539,16 @@
             "max_depth": {
               "type": "integer",
               "minimum": 0
+            },
+            "truncated": {
+              "description": "Added in 1.5. Present, and true, only when `--max-paths` stopped the walk with more paths left: `steps` is the start of the full walk, in its order, and no branch may be read as complete. Absent when the walk was complete.",
+              "type": "boolean",
+              "const": true
+            },
+            "max_paths": {
+              "description": "Added in 1.5. The path limit that cut the walk; present exactly when `truncated` is. A path is one route from the start to a stop.",
+              "type": "integer",
+              "minimum": 1
             }
           }
         },

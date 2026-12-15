@@ -120,6 +120,8 @@ export interface TraceResult {
   maxDepth: number;
   stop?: "chain-end" | "max-depth" | "cycle";
   steps: TraceHop[];
+  /** Present, as `true`, when the walk stopped at its path limit (1000) and more routes exist. */
+  truncated?: boolean;
 }
 
 /** A relationship of an inspected node. */

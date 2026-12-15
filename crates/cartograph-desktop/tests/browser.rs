@@ -240,3 +240,48 @@ fn assert_same_hops(ours: &[trace::TraceHop], core: &[cartograph_graph::trace::T
         assert_same_hops(&a.next, &b.next);
     }
 }
+
+/// The window's trace is the core walk, bound and all (#197): a densely
+/// connected module is cut at the core's path limit, and the payload says so.
+/// A trace that was not cut carries no such key.
+#[test]
+fn a_dense_trace_is_cut_and_the_payload_says_so() {
+    use std::fmt::Write as _;
+
+    let fixture = Fixture::new("dense-trace");
+    let mut svc = String::from("from shop.models import Order\n\n");
+    for i in 0..12 {
+        let _ = writeln!(svc, "def f{i}():\n    Order.objects.all()");
+        for j in (0..12).filter(|j| *j != i) {
+            let _ = writeln!(svc, "    f{j}()");
+        }
+        svc.push('\n');
+    }
+    fixture.write("shop/svc.py", &svc);
+    let repository = validate(fixture.path()).expect("validates");
+    let (payload, session) = analyze_as(&repository, AnalysisId::first()).expect("analyses");
+    let start = |name: &str| {
+        session
+            .graph()
+            .nodes()
+            .find(|n| n.name() == name)
+            .expect("a node")
+            .id()
+    };
+
+    let dense = trace::walk(&session, payload.analysis, start("f0")).expect("traces");
+    assert!(dense.truncated);
+    assert!(
+        serde_json::to_string(&dense)
+            .expect("serialises")
+            .contains("\"truncated\":true")
+    );
+
+    let whole = trace::walk(&session, payload.analysis, start("loadOrders")).expect("traces");
+    assert!(!whole.truncated);
+    assert!(
+        !serde_json::to_string(&whole)
+            .expect("serialises")
+            .contains("truncated")
+    );
+}

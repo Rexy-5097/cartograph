@@ -55,6 +55,33 @@ use crate::ArchitectureGraph;
 /// with a long import spine.
 pub const DEFAULT_MAX_DEPTH: usize = 10;
 
+/// The deepest walk any client may ask for.
+///
+/// The walk itself keeps its own stack and could go deeper, but every client
+/// renders the tree it returns by recursing once per hop — the text renderer,
+/// the JSON serialiser, the MCP and desktop shapes, and the tree's own drop —
+/// so an unbounded depth would move the stack overflow of #197 from the walk
+/// into whichever renderer ran next. A client refuses a larger request before
+/// walking (`--max-depth` exits `2`); [`trace_with`] clamps to this as a
+/// backstop and reports the depth it actually used. Fifty times the default,
+/// and far past the five hops of a frontend-to-table chain; the CLI's tests
+/// render a trace this deep, as text and as JSON, from an unoptimised build
+/// on the main thread's stack, where each hop costs the most.
+pub const MAX_DEPTH_LIMIT: usize = 500;
+
+/// How many paths a trace reports before it stops looking.
+///
+/// A path is one route from the start to a stop: one leaf of the tree. The
+/// walk reports a node reached by two branches on both (two routes to one
+/// artefact are two facts), so on a densely connected call graph the number
+/// of paths grows as out-degree to the power of depth — 60 functions calling
+/// 8 siblings each gave over a million lines at depth 6 and no answer at the
+/// default depth (#197). A thousand is far above what a real repository
+/// needs — no symbol in the `InvenTree` evaluation has more than 18 paths
+/// within the default depth — and a walk cut by it says so through
+/// [`Trace::truncated`].
+pub const DEFAULT_MAX_PATHS: usize = 1000;
+
 /// Why a walk stopped.
 ///
 /// Serialised as a stable kebab-case slug because it reaches the CLI's JSON
@@ -98,6 +125,12 @@ pub struct Trace {
     pub stop: Option<Stop>,
     /// The depth limit that was in force.
     pub max_depth: usize,
+    /// The path limit that was in force.
+    pub max_paths: usize,
+    /// Whether the path limit cut the walk: more of the tree exists than
+    /// `steps` holds. A branch may then show fewer hops below a node than the
+    /// node has, so nothing in the tree may be read as complete.
+    pub truncated: bool,
 }
 
 /// Why a symbol query did not name exactly one node.
@@ -218,7 +251,8 @@ pub fn near_misses(graph: &ArchitectureGraph, name: &str) -> Vec<NodeId> {
         .collect()
 }
 
-/// Walks outward from `from`, depth-first, following graph edges only.
+/// Walks outward from `from`, depth-first, following graph edges only, with
+/// the default path limit, [`DEFAULT_MAX_PATHS`].
 ///
 /// `max_depth` bounds the number of hops. A node is not revisited while it is
 /// on the current path, so a cycle terminates as [`Stop::Cycle`] rather than
@@ -226,32 +260,157 @@ pub fn near_misses(graph: &ArchitectureGraph, name: &str) -> Vec<NodeId> {
 /// reported on both, because two routes to one artefact are two facts.
 #[must_use]
 pub fn trace(graph: &ArchitectureGraph, from: NodeId, max_depth: usize) -> Trace {
-    let mut visited = HashSet::new();
-    visited.insert(from);
-    let (steps, stop) = walk(graph, from, max_depth, &mut visited);
+    trace_with(graph, from, max_depth, DEFAULT_MAX_PATHS)
+}
 
-    Trace {
+/// [`trace`], reporting at most `max_paths` paths.
+///
+/// # Why the walk keeps its own stack
+///
+/// It recursed once per hop until #197, so a long call chain with a large
+/// depth overflowed the thread's stack and the process died with no
+/// documented exit code. The frames now live on the heap: depth costs memory
+/// in proportion to the path, never the call stack.
+///
+/// # Why the paths are counted
+///
+/// Reporting every route is what makes a diamond honest, and it is also what
+/// makes the output exponential in depth on a dense graph. The walk stops at
+/// the first path past the limit and sets [`Trace::truncated`], so the
+/// result is a prefix of the full walk, in the same order, and never claims
+/// to be the whole of it. A walk with exactly `max_paths` paths is complete
+/// and is not marked.
+///
+/// `max_depth` is clamped to [`MAX_DEPTH_LIMIT`]; [`Trace::max_depth`] is the
+/// depth actually used.
+#[must_use]
+pub fn trace_with(
+    graph: &ArchitectureGraph,
+    from: NodeId,
+    max_depth: usize,
+    max_paths: usize,
+) -> Trace {
+    let max_depth = max_depth.min(MAX_DEPTH_LIMIT);
+    let finished = |steps, stop, truncated| Trace {
         from,
         steps,
         stop,
         max_depth,
+        max_paths,
+        truncated,
+    };
+
+    let edges = match outgoing(graph, from, max_depth) {
+        Ok(edges) => edges,
+        Err(stop) => return finished(Vec::new(), Some(stop), false),
+    };
+
+    // The nodes on the current path, for the cycle check: a node is on it
+    // from the moment its frame is pushed until the frame is popped.
+    let mut on_path = HashSet::from([from]);
+    let mut stack = vec![Frame {
+        node: from,
+        via: None,
+        remaining: max_depth,
+        edges: edges.into_iter(),
+        steps: Vec::new(),
+    }];
+    let mut paths = 0usize;
+    let mut truncated = false;
+
+    while let Some(top) = stack.last_mut() {
+        let edge = if truncated { None } else { top.edges.next() };
+
+        let Some(edge) = edge else {
+            // Every hop below this node has been reported (or the limit was
+            // reached): hand its subtree to its parent.
+            let Some(done) = stack.pop() else { break };
+            match (done.via, stack.last_mut()) {
+                (Some(via), Some(parent)) => {
+                    on_path.remove(&done.node);
+                    parent.steps.push(TraceStep {
+                        edge: via,
+                        to: done.node,
+                        next: done.steps,
+                        stop: None,
+                    });
+                }
+                _ => return finished(done.steps, None, truncated),
+            }
+            continue;
+        };
+
+        // Every step reported leads to at least one more path, so one taken
+        // past the limit would exceed it.
+        if paths == max_paths {
+            truncated = true;
+            continue;
+        }
+
+        let target = edge.target();
+        let leaf = |stop| TraceStep {
+            edge: edge.id(),
+            to: target,
+            next: Vec::new(),
+            stop: Some(stop),
+        };
+        if on_path.contains(&target) {
+            top.steps.push(leaf(Stop::Cycle));
+            paths += 1;
+            continue;
+        }
+        // A frame is only pushed for a node with somewhere to go and depth
+        // left to go there, so `remaining` is at least one here.
+        let remaining = top.remaining - 1;
+        match outgoing(graph, target, remaining) {
+            Err(stop) => {
+                top.steps.push(leaf(stop));
+                paths += 1;
+            }
+            Ok(edges) => {
+                on_path.insert(target);
+                stack.push(Frame {
+                    node: target,
+                    via: Some(edge.id()),
+                    remaining,
+                    edges: edges.into_iter(),
+                    steps: Vec::new(),
+                });
+            }
+        }
     }
+
+    // Unreachable: the root frame returns above when it is popped.
+    finished(Vec::new(), None, truncated)
 }
 
-fn walk(
-    graph: &ArchitectureGraph,
-    from: NodeId,
+/// A node being expanded, with the hops below it reported so far.
+struct Frame<'g> {
+    node: NodeId,
+    /// The edge that led here; `None` for the start.
+    via: Option<EdgeId>,
+    /// Hops still allowed below this node.
     remaining: usize,
-    visited: &mut HashSet<NodeId>,
-) -> (Vec<TraceStep>, Option<Stop>) {
-    let mut outgoing: Vec<&cartograph_core::Edge> = graph.edges_from(from).collect();
+    /// Outgoing edges not yet followed, in branch order.
+    edges: std::vec::IntoIter<&'g cartograph_core::Edge>,
+    steps: Vec<TraceStep>,
+}
+
+/// The edges to follow from `node`, in branch order, or why the walk stops
+/// there.
+fn outgoing(
+    graph: &ArchitectureGraph,
+    node: NodeId,
+    remaining: usize,
+) -> Result<Vec<&cartograph_core::Edge>, Stop> {
+    let mut outgoing: Vec<&cartograph_core::Edge> = graph.edges_from(node).collect();
 
     // Order matters: a leaf at the depth limit has ended, not been cut short.
     if outgoing.is_empty() {
-        return (Vec::new(), Some(Stop::ChainEnd));
+        return Err(Stop::ChainEnd);
     }
     if remaining == 0 {
-        return (Vec::new(), Some(Stop::MaxDepth));
+        return Err(Stop::MaxDepth);
     }
 
     // Deterministic branch order, independent of insertion order.
@@ -262,33 +421,7 @@ fn walk(
             edge.id().as_u64(),
         )
     });
-
-    let mut steps = Vec::with_capacity(outgoing.len());
-    for edge in outgoing {
-        let target = edge.target();
-        let step = if visited.contains(&target) {
-            TraceStep {
-                edge: edge.id(),
-                to: target,
-                next: Vec::new(),
-                stop: Some(Stop::Cycle),
-            }
-        } else {
-            visited.insert(target);
-            let (next, stop) = walk(graph, target, remaining - 1, visited);
-            visited.remove(&target);
-
-            TraceStep {
-                edge: edge.id(),
-                to: target,
-                next,
-                stop,
-            }
-        };
-        steps.push(step);
-    }
-
-    (steps, None)
+    Ok(outgoing)
 }
 
 #[cfg(test)]
@@ -631,5 +764,208 @@ mod tests {
         let graph = graph_of(&[("a", "b"), ("b", "c"), ("a", "c")]);
         let result = trace(&graph, named(&graph, "a"), DEFAULT_MAX_DEPTH);
         assert_resolvable(&graph, &result.steps);
+    }
+
+    // ── bounds (#197) ────────────────────────────────────────────────
+
+    /// The issue's dense module: `n` functions, each calling `k` siblings.
+    fn dense(n: usize, k: usize) -> ArchitectureGraph {
+        let pairs: Vec<(String, String)> = (0..n)
+            .flat_map(|i| (1..=k).map(move |j| (format!("f{i}"), format!("f{}", (i + j * j) % n))))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        graph_of(&borrowed)
+    }
+
+    fn chain(n: usize) -> ArchitectureGraph {
+        let pairs: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("f{i}"), format!("f{}", i + 1)))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        graph_of(&borrowed)
+    }
+
+    /// Every path, as the edges along it, in walk order. Iterative, so the
+    /// check itself cannot overflow on a deep tree.
+    fn paths_of(steps: &[TraceStep]) -> Vec<Vec<EdgeId>> {
+        let mut paths = Vec::new();
+        let mut pending: Vec<(&TraceStep, Vec<EdgeId>)> =
+            steps.iter().rev().map(|step| (step, Vec::new())).collect();
+        while let Some((step, mut prefix)) = pending.pop() {
+            prefix.push(step.edge);
+            if step.next.is_empty() {
+                assert!(
+                    step.stop.is_some(),
+                    "a step with nothing below it must say why the walk stopped"
+                );
+                paths.push(prefix);
+            } else {
+                for child in step.next.iter().rev() {
+                    pending.push((child, prefix.clone()));
+                }
+            }
+        }
+        paths
+    }
+
+    /// The walk as it was before #197, recursive and unbounded, kept as the
+    /// specification the bounded walk must agree with wherever the bound
+    /// does not bite.
+    fn reference(
+        graph: &ArchitectureGraph,
+        from: NodeId,
+        remaining: usize,
+        visited: &mut HashSet<NodeId>,
+    ) -> (Vec<TraceStep>, Option<Stop>) {
+        let mut outgoing: Vec<&cartograph_core::Edge> = graph.edges_from(from).collect();
+        if outgoing.is_empty() {
+            return (Vec::new(), Some(Stop::ChainEnd));
+        }
+        if remaining == 0 {
+            return (Vec::new(), Some(Stop::MaxDepth));
+        }
+        outgoing.sort_by_key(|edge| {
+            (
+                edge.kind() as u8,
+                edge.target().as_u64(),
+                edge.id().as_u64(),
+            )
+        });
+        let mut steps = Vec::new();
+        for edge in outgoing {
+            let target = edge.target();
+            if visited.contains(&target) {
+                steps.push(TraceStep {
+                    edge: edge.id(),
+                    to: target,
+                    next: Vec::new(),
+                    stop: Some(Stop::Cycle),
+                });
+            } else {
+                visited.insert(target);
+                let (next, stop) = reference(graph, target, remaining - 1, visited);
+                visited.remove(&target);
+                steps.push(TraceStep {
+                    edge: edge.id(),
+                    to: target,
+                    next,
+                    stop,
+                });
+            }
+        }
+        (steps, None)
+    }
+
+    #[test]
+    fn the_bounded_walk_is_the_old_walk_wherever_the_bound_does_not_bite() {
+        let graphs = [
+            graph_of(&[("a", "b"), ("b", "c"), ("c", "d")]),
+            graph_of(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]),
+            graph_of(&[("a", "b"), ("b", "c"), ("c", "a"), ("b", "a")]),
+            graph_of(&[("a", "a"), ("a", "b")]),
+            dense(7, 3),
+        ];
+        for graph in &graphs {
+            let start = graph.nodes().next().expect("a node").id();
+            for depth in [0, 1, 2, 3, 5, DEFAULT_MAX_DEPTH] {
+                let mut visited = HashSet::from([start]);
+                let (steps, stop) = reference(graph, start, depth, &mut visited);
+                let bounded = trace_with(graph, start, depth, usize::MAX);
+                assert_eq!(bounded.steps, steps, "depth {depth}");
+                assert_eq!(bounded.stop, stop, "depth {depth}");
+                assert!(!bounded.truncated);
+            }
+        }
+    }
+
+    /// The issue's reproduction: 60 functions calling 8 siblings each. The
+    /// unbounded walk produced no answer within a minute at the default depth.
+    #[test]
+    fn a_dense_call_graph_stops_at_the_path_limit_and_says_so() {
+        let graph = dense(60, 8);
+        let result = trace(&graph, named(&graph, "f0"), DEFAULT_MAX_DEPTH);
+
+        assert!(result.truncated, "the walk was cut, and must say so");
+        assert_eq!(result.max_paths, DEFAULT_MAX_PATHS);
+        assert_eq!(paths_of(&result.steps).len(), DEFAULT_MAX_PATHS);
+        assert_eq!(result.stop, None);
+    }
+
+    #[test]
+    fn a_walk_with_exactly_the_limit_of_paths_is_complete() {
+        let graph = graph_of(&[("a", "b"), ("a", "c"), ("a", "d")]);
+        let a = named(&graph, "a");
+
+        let exact = trace_with(&graph, a, DEFAULT_MAX_DEPTH, 3);
+        assert!(!exact.truncated, "nothing was left out");
+        assert_eq!(exact.steps.len(), 3);
+
+        let cut = trace_with(&graph, a, DEFAULT_MAX_DEPTH, 2);
+        assert!(cut.truncated);
+        assert_eq!(
+            cut.steps,
+            exact.steps[..2],
+            "the first two, in branch order"
+        );
+    }
+
+    /// A cut walk is the start of the full one, path for path: the limit
+    /// decides how much is shown, never which paths.
+    #[test]
+    fn a_cut_walk_is_a_prefix_of_the_full_walk() {
+        let graph = dense(9, 3);
+        let start = named(&graph, "f0");
+        let full = paths_of(&trace_with(&graph, start, 6, usize::MAX).steps);
+        assert!(full.len() > 50, "the graph must be dense enough to cut");
+
+        for limit in [1, 2, 17, 50] {
+            let cut = trace_with(&graph, start, 6, limit);
+            assert!(cut.truncated);
+            assert_eq!(paths_of(&cut.steps), full[..limit], "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn a_limit_of_zero_reports_nothing_and_says_it_was_cut() {
+        let graph = graph_of(&[("a", "b")]);
+        let cut = trace_with(&graph, named(&graph, "a"), DEFAULT_MAX_DEPTH, 0);
+        assert!(cut.steps.is_empty());
+        assert!(cut.truncated);
+        assert_eq!(cut.stop, None, "the chain did not end; the walk was cut");
+
+        // A start with nowhere to go has ended, whatever the limit.
+        let ended = trace_with(&graph, named(&graph, "b"), DEFAULT_MAX_DEPTH, 0);
+        assert_eq!(ended.stop, Some(Stop::ChainEnd));
+        assert!(!ended.truncated);
+    }
+
+    /// The issue's second reproduction: a long chain with a large depth
+    /// overflowed the stack. The walk now keeps its own, and the depth is
+    /// clamped to the limit every renderer is tested at.
+    #[test]
+    fn a_long_chain_is_walked_to_the_depth_limit_without_overflowing() {
+        let graph = chain(3 * MAX_DEPTH_LIMIT);
+        let result = trace(&graph, named(&graph, "f0"), 1_000_000);
+
+        assert_eq!(
+            result.max_depth, MAX_DEPTH_LIMIT,
+            "the depth used is reported"
+        );
+        let paths = paths_of(&result.steps);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].len(), MAX_DEPTH_LIMIT);
+
+        let mut last = &result.steps[0];
+        while let Some(next) = last.next.first() {
+            last = next;
+        }
+        assert_eq!(last.stop, Some(Stop::MaxDepth));
+        assert!(!result.truncated);
     }
 }

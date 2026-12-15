@@ -79,7 +79,7 @@ locality above `FileAnalysis`. Five structures each consume *every* file:
 |---|---|---|
 | `ModuleIndex` | imports, symbols, module_aliases | a specifier resolves against every module in the project |
 | `ExportedConstants` | strings, symbols | a dynamic URL may follow an import to any file |
-| `RouterIndex` | routers, router_inclusions | an `include_router` chain spans files |
+| `RouterIndex` | routers, router_inclusions, route receivers, imports | an `include_router` chain spans files, and a decorator may name a router imported from another |
 | `RouteIndex` | every canonical route | a client matches against all routes |
 | `OrmAnalysis` | every file | a model's base class may be declared elsewhere |
 

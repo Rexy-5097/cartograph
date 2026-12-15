@@ -79,7 +79,8 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Exit non-zero when some files could not be parsed.
+    /// Exit non-zero when some files could not be parsed, or a directory
+    /// below the path could not be listed.
     ///
     /// Off by default: real repositories contain files no parser handles, and
     /// a partial analysis is a normal, reported outcome rather than a failure.
@@ -110,9 +111,28 @@ enum Command {
         /// Repository to analyse.
         #[arg(long, default_value = ".", value_name = "PATH")]
         path: PathBuf,
-        /// How many hops to follow before stopping.
-        #[arg(long, default_value_t = trace_cmd::DEFAULT_MAX_DEPTH, value_name = "N")]
+        /// How many hops to follow before stopping. At most 500.
+        #[arg(
+            long,
+            default_value_t = trace_cmd::DEFAULT_MAX_DEPTH,
+            value_name = "N",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(0..=trace_cmd::MAX_DEPTH_LIMIT as u64),
+        )]
         max_depth: usize,
+        /// How many paths to report before stopping.
+        ///
+        /// A path is one route from the symbol to where the walk stopped. A
+        /// node reached by two routes is shown on both, so a densely
+        /// connected call graph has far more paths than nodes. When the limit
+        /// cuts the walk, the output says so.
+        #[arg(
+            long,
+            default_value_t = trace_cmd::DEFAULT_MAX_PATHS,
+            value_name = "N",
+            value_parser = at_least_one_path,
+        )]
+        max_paths: usize,
         /// Leave out every relationship whose source is in a test path.
         ///
         /// Test paths are recognised by name alone (the rule `path-test/1`),
@@ -281,14 +301,30 @@ impl Tests {
 }
 
 /// Keep successful partial results available even when CI asks for exit 7.
-fn partial_error(strict: bool, failed: usize) -> Option<CliError> {
-    (strict && failed > 0).then(|| {
-        CliError::new(
-            error::ErrorCode::PartialAnalysis,
-            format!("{failed} file(s) could not be parsed, and --strict treats that as a failure"),
-        )
-        .with_hint("run `cartograph parse` on the repository to see which files, or drop --strict")
-    })
+///
+/// A directory below the root that could not be listed (#198) counts like a
+/// file that could not be read: whatever it holds is missing from the result,
+/// so a `no-match` there is not a finding, and `--strict` must not pass it.
+fn partial_error(strict: bool, failed: usize, unlistable: usize) -> Option<CliError> {
+    if !strict || failed + unlistable == 0 {
+        return None;
+    }
+    let dirs = if unlistable == 1 {
+        "1 directory".to_owned()
+    } else {
+        format!("{unlistable} directories")
+    };
+    let message = match (failed, unlistable) {
+        (_, 0) => format!("{failed} file(s) could not be parsed"),
+        (0, _) => format!("{dirs} could not be listed"),
+        _ => format!("{failed} file(s) could not be parsed and {dirs} could not be listed"),
+    } + ", and --strict treats that as a failure";
+    let hint = if unlistable == 0 {
+        "run `cartograph parse` on the repository to see which files, or drop --strict"
+    } else {
+        "the warnings on stderr name each directory; grant read access to them, or drop --strict"
+    };
+    Some(CliError::new(error::ErrorCode::PartialAnalysis, message).with_hint(hint))
 }
 
 fn analysis_exit(complaint: Option<&CliError>, json: bool) -> ExitCode {
@@ -309,11 +345,13 @@ fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
             symbol,
             path,
             max_depth,
+            max_paths,
             exclude_tests,
         }) => trace_cmd::run(
             path,
             symbol,
             *max_depth,
+            *max_paths,
             cli.json,
             cli.strict,
             Tests::from_flag(*exclude_tests),
@@ -425,8 +463,25 @@ fn init_tracing(verbosity: u8) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // Colour only for a terminal. A warning shows at the default level
+        // (an unlistable directory, #198), and a script reading stderr should
+        // get its words, not escape codes.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .fmt_fields(cartograph_pipeline::redaction::Redacting)
         .init();
+}
+
+/// Parses `--max-paths`: a whole number, at least `1`.
+///
+/// A ranged parser would say `0 is not in 1..18446744073709551615`, which is
+/// true and unhelpful; this says what the flag needs. Still a usage error,
+/// exit `2`, before anything is analysed.
+fn at_least_one_path(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(0) => Err("a trace reports at least 1 path".to_owned()),
+        Ok(paths) => Ok(paths),
+        Err(_) => Err("expected a whole number of paths, at least 1".to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +570,7 @@ mod tests {
                 path,
                 max_depth,
                 exclude_tests,
+                ..
             }) => {
                 assert_eq!(symbol, "CheckoutButton");
                 assert_eq!(path, PathBuf::from("."));

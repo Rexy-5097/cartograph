@@ -7,7 +7,8 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
-**A `diff` with a parse problem in either tree:**
+**A `trace` cut short by `--max-paths` or `--exclude-tests`, or a `diff` with a
+parse problem in either tree:**
 [`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
 · **Version:** `1.5`. See [Versioning](#versioning).
 
@@ -73,11 +74,21 @@ rule is a naming convention, so a test named otherwise is still counted; the
 [CLI reference](../development/cli.md#leaving-test-code-out) says exactly what
 is left out.
 
-`1.5` adds each tree's parse problems to the `diff` result, as `parsing`
+`1.5` lets a `trace` result say where it stopped looking for a reason other
+than the graph. When `--max-paths` cut the walk (#197) the result carries
+`"truncated": true` and `max_paths`, the limit; a step where `--exclude-tests`
+left out every relationship its node is the source of has
+`"stop": "excluded-tests"` (#206), as does the result itself when the walk
+could not leave its start for that reason. Before 1.5 such a step said
+`chain-end`, which claims the chain ends in the code. As with 1.4, **only a
+trace document that carries one of these declares `1.5`**; every other
+document is byte-for-byte what it was and declares `1.3` or `1.4`.
+
+`1.5` also adds each tree's parse problems to the `diff` result, as `parsing`
 (#179). The envelope's `summary.files_failed` and `diagnostics` describe the
 after tree, so a file the before tree could not parse was reported nowhere.
-`parsing` is present whenever either tree has a parse problem, and **only a
-document that carries it declares `1.5`**; a diff of two clean trees still
+`parsing` is present whenever either tree has a parse problem, and a `diff`
+document declares `1.5` only when it carries it; a diff of two clean trees still
 declares `1.3`, or `1.4` with `--exclude-tests`. `1.5` keeps `1.4`'s optional
 `excluded_tests`.
 
@@ -223,19 +234,25 @@ serialised output is meant to be shareable.
       "edge": { /* a full edge, as above */ },
       "to":   { /* a full node */ },
       "next": [ /* further steps, recursively */ ],
-      "stop": "chain-end",     // chain-end | max-depth | cycle — omitted if the walk continued
+      "stop": "chain-end",     // chain-end | max-depth | cycle | excluded-tests (1.5) — omitted if the walk continued
       "refusals": [ /* observations refused in the same file */ ]
     }
   ],
   "reaches_table": true,
-  "max_depth": 10
+  "max_depth": 10,
+  "truncated": true,            // 1.5; present only when --max-paths cut the walk
+  "max_paths": 1000             // 1.5; present exactly when truncated is
 }
 ```
 
 `steps` is a **tree**, not a list: a node with two outgoing edges has two steps
 at the same level. `stop` is how a consumer distinguishes "the chain genuinely
 ends here" from "we stopped looking" — never infer completeness from an empty
-`next`.
+`next`. Only `chain-end` means the chain ends; `max-depth`, `cycle` and
+`excluded-tests` each mean the walk stopped looking. `truncated` says the
+whole tree is the start of a longer walk: the paths shown are the first
+`max_paths`, in walk order, and a node may have fewer branches shown than it
+has, so neither `reaches_table: false` nor a short branch is complete.
 
 ## Stability of the per-stage commands
 

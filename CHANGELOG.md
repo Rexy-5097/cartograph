@@ -20,6 +20,120 @@ text and Markdown forms name each tree's files that could not be parsed at
 all, and an empty diff over such a tree is called incomplete rather than a
 match; the `--strict` error counts each tree apart.
 
+### Fixed — one unlistable directory no longer fails the whole run
+
+A directory inside the repository that could not be listed, such as a
+database volume a container created as another user, failed every command with
+`invalid-path` and exit 3, and nothing was analysed (#198). Such a directory is
+now skipped and named in a warning on stderr, the rest of the tree is
+analysed, and the run exits as it otherwise would. The warning carries no
+operating-system error text; that shows only with `-vv`. So that a call whose
+route is in such a directory does not read as a finding, the directory is
+also a `warning` diagnostic of kind `UnlistableDirectory` in the summary,
+`match`, `trace` and `blast` documents, `diff` names it, and `--strict`
+exits 7 on it. Only the path given still fails when it cannot be listed. Log
+lines are no longer coloured when stderr is not a terminal.
+
+### Fixed — redaction removes private keys and paths with spaces
+
+`redact()`, which the tracing layer runs over every logged value, left two
+kinds of value that `found_in()` reports as sensitive (#217). A private key
+block went through unchanged, because the key test needs two markers that no
+single word holds; it is now replaced from its `-----BEGIN ` line through its
+`-----END ` line, or to the end of the text when it has none. A machine path
+with a space in a directory name, such as the home directory of an account
+named with a space, was cut at the space and kept the rest; it is now replaced
+in full, and a Unix or macOS home path whose account name holds a space is
+detected. Both functions now read the same spans, so whatever `found_in()`
+reports, `redact()` removes. No current log call passed such a value.
+
+### Fixed — `trace` is bounded, and says where it stopped looking
+
+`trace` reported every path from the symbol, so a densely connected call
+graph — 60 functions that each call 8 others — produced no answer within a
+minute, and a long chain with a large `--max-depth` overflowed the stack and
+crashed (#197). The walk now keeps its own stack and stops after
+`--max-paths` paths (default 1000), in the order a full walk would report
+them; when that cuts it, the text says so and `--json` adds
+`"truncated": true` and `max_paths`. `--max-depth` accepts at most 500, and a
+larger value exits `2`. The MCP `trace` tool and the desktop use the same
+walk and default limit, and the MCP tool refuses a `max_depth` past 500. When
+`--exclude-tests` left something out, a step whose node is in a test path now
+has `"stop": "excluded-tests"` in `trace --json` instead of `chain-end`, which
+claimed the chain ends in the code; the text already said so (#206). A trace
+document carrying any of these declares schema 1.5; every other document is
+unchanged. On InvenTree no trace is cut: no symbol has more than 18 paths
+within the default depth.
+
+### Fixed — names re-exported by a star import are followed
+
+A package `__init__.py` that re-exports its modules with `from .order import *`
+was read as not exporting anything, so a model imported through it had no ORM
+access edges, a class whose base came through it was not a model, and a helper
+imported through it had no `Call` edge, all without a diagnostic (#190). A
+model whose base came from a star import in its own file was not a model
+either, and was reported as a candidate claiming Django's own `models.Model`
+was outside the analysed tree (#203). Both star imports are now followed when
+the star module is in the project and what it exports is known: the names its
+literal `__all__` lists, or, without one, every name not starting with `_`.
+Two star modules binding the name, a star import leaving the project, an
+`__all__` that is not read in full and a name bound more than once are
+refused. `__all__` is read only for names the module declares, so a name a
+star module re-exports and lists in `__all__` is now refused where the ORM's
+old star walk, which ignored `__all__`, followed it. Model discovery and the
+candidate check now resolve a base the same way, so a subclass of a project
+model is never reported as a candidate. A star import in the file that uses
+the name is unchanged. InvenTree's output is unchanged.
+
+### Fixed — a `//host/path`, query-only or dot-segment client URL is no longer joined to a local route
+
+A client URL that begins with two slashes, `fetch('//two.example/orders')`,
+names another host, but it was read as the path `/two.example/orders`, and a
+route such as `/{tenant}/orders` took the host as its parameter, so the graph
+had a strong edge to a handler the request never reaches (#176). It is now
+read as a host and refused as `ClientTargetsAbsoluteHost`, like
+`https://two.example/orders`; `///host`, `/\host` and `\\host`, which a browser
+reads the same way, are refused too. A client URL with no path, `''`,
+`'?page=2'` or `'#top'`, resolves against the page that issues it, but it was
+rooted at `/` and joined to the root route (#219). It is now refused as
+`ClientPathNotCanonical`, and the text output of `match` says the URL has no
+path. So is a client URL with a `.` or `..` segment, `'./orders'`,
+`'../orders'` or `'/a/../orders'`, which the client resolves before sending:
+`./orders` was compared as `/./orders`, and `/{tenant}/orders` took `.` as
+its parameter. The `match --json` shape is unchanged: all of these use
+existing refusal reasons.
+
+### Fixed — FastAPI routes are no longer matched at a path their mount does not serve
+
+An `include_router` whose parent or child the resolver could not identify was
+dropped, so the child looked like a router mounted nowhere and its routes were
+matched, with a strong edge, at their unprefixed path (#189). The application
+is now recognised when built in a `create_app()` factory or as
+`fastapi.FastAPI()`, and a child named through `import package.module as
+alias` or a full dotted path composes. An `include_router` that still cannot
+be identified marks the routers it may mount `mount_prefix_unresolved`, and
+they produce no edge. A sub-application mounted with `app.mount()` is still not
+followed. A route decorated on a router imported from another module now gets
+that router's prefix and mounts instead of its bare path (#201).
+
+### Fixed — only the global `fetch` is read as a request
+
+A local function named `fetch` was observed as an HTTP request, so a string
+helper produced a strong edge to a route it never calls (#177). A bare
+`fetch(…)` is now observed only when no binding named `fetch` is in scope at
+the call: not a module-level declaration, a parameter, a local, or an import
+whose local name is `fetch`. Imports are read by the names they bind rather
+than by their text, so `import { fetcher } from './lib/fetch'`,
+`import 'isomorphic-fetch'` and `import createClient from 'openapi-fetch'` no
+longer cost every `fetch` in the file its GET default, which turned a GET
+match into an ambiguity whenever the path also had a POST route (#194).
+`window.fetch(…)`, `globalThis.fetch(…)` and `self.fetch(…)` are observed as
+the same global `fetch`, unless the file binds that receiver itself (#215).
+A `fetch` imported from a Fetch API library (`node-fetch`, `cross-fetch`,
+`undici` and others) is still observed, without the GET default, as before; a
+`fetch` parameter, such as SvelteKit's `load({ fetch })`, is no longer
+observed. InvenTree's `match` result is unchanged.
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one

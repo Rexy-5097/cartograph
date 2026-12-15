@@ -41,12 +41,14 @@
 //! result's `excluded_tests` for both trees. Only a document produced with
 //! the flag carries them, and only such a document declares 1.4: every
 //! document produced without it is byte-for-byte what it was, 1.3 included,
-//! because `match`'s is the frozen input to the M07 benchmark. **1.5** —
-//! the `diff` result gains `parsing`, each tree's failed-file count and
-//! diagnostics (issue #179): the envelope's are the after tree's, so the
-//! before tree's parse failures were reported nowhere. Only a `diff`
-//! document where either tree has a parse problem carries it, and only such
-//! a document declares 1.5; 1.5 keeps 1.4's optional `excluded_tests`.
+//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — two
+//! additive changes. A `trace` result says when it was cut short by something
+//! other than the graph: `truncated` and `max_paths` when `--max-paths` stopped
+//! the walk (#197), and the `stop` value `excluded-tests` where `--exclude-tests`
+//! did (#206). The `diff` result gains `parsing`, each tree's failed-file count
+//! and diagnostics (issue #179): the envelope's are the after tree's, so the
+//! before tree's parse failures were reported nowhere. Only a document carrying
+//! one of these declares 1.5; 1.5 keeps 1.4's optional `excluded_tests`.
 //!
 //! # Compatibility
 //!
@@ -80,6 +82,16 @@ pub const SCHEMA_VERSION_EXCLUDING_TESTS: &str = "1.4";
 /// One minor above [`SCHEMA_VERSION_EXCLUDING_TESTS`], whose optional fields
 /// it keeps, because such a document carries a field 1.4 does not define.
 pub const SCHEMA_VERSION_DIFF_PARSING: &str = "1.5";
+
+/// The version a `trace` document declares when its walk was cut short by
+/// something other than the graph: `--max-paths` (#197) or `--exclude-tests`
+/// (#206).
+///
+/// One minor above [`SCHEMA_VERSION_EXCLUDING_TESTS`]: a 1.4 consumer reading
+/// `stop` knows only `chain-end`, `max-depth` and `cycle`, and must not be
+/// told `chain-end` where the walk stopped looking. A trace that neither cut
+/// reached is unchanged and still declares 1.3 or 1.4.
+pub const SCHEMA_VERSION_TRACE_CUT: &str = "1.5";
 
 /// The version a document declares, given whether its analysis left test code
 /// out.
