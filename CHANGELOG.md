@@ -25,6 +25,23 @@ a router or mount `prefix=` written as an f-string with a substitution
 route served at `/api/v1/items` was matched as `/api/items`, a false edge; such
 a prefix is now unresolved.
 
+### Fixed — request bodies and later overrides no longer decide a request's URL or method
+
+`axios.post('/orders', {url: '/preview', method: 'GET'})` was linked to
+`GET /preview` as an exact match, because any object argument with a `url` key
+was read as the request's configuration, including the POST body (#173). Only
+a config-first call such as `axios(config)` or `client.get({url})` now has its
+URL read from an object; a URL passed positionally, literal or not, is the
+request's URL in `axios.post(url, data, config)`, `axios(url, config)` and
+`fetch(url, init)`, as axios merges it and as a fetch init has no URL.
+An options object's `method` was also the first literal one, so
+`fetch('/orders', {method: 'POST', ...override})` was an exact `POST` edge
+although the spread replaces it (#174). The last effective `method` now wins,
+and when a later spread or non-literal value, or a computed key anywhere, may
+replace it, none is recorded rather than guessed. This refusal also applies to
+verb-named calls: `client.post({url, method: 'POST', ...opts})` now records no
+method instead of `POST`.
+
 ### Fixed — the architecture review compares a pull request with its merge base
 
 The review workflow diffed a pull request's head against the tip of the base

@@ -38,6 +38,23 @@ The value must be a literal or template whose text begins a URL path. A method
 comes from a literal `method` property, or failing that from a callee named for
 a verb; `.get({url})` is a GET because that is what it says.
 
+A request body is not a configuration object. In `axios.post('/orders', data)`
+the URL and method are the call's own, even when `data` has `url` or `method`
+keys (#173). A URL passed positionally is the request's URL whatever it is, a
+variable included: in `axios.post(url, data, config)`, `axios.get(url, config)`
+and `axios(url, config)` axios merges the call's own URL over the config's, and
+the init of `fetch(url, init)` has no URL at all. So only a config-first call
+such as `axios(config)` or `client.get({url})` has its URL read from an object.
+
+An object's `method` is its last effective value, as JavaScript evaluates it:
+`{...override, method: 'POST'}` is a POST, and so is `{method: 'GET', method:
+'POST'}`. When a spread, a computed key or a non-literal value follows a stated
+method, as in `fetch(url, {method: 'POST', ...override})`, the method cannot be
+decided statically and none is recorded (#174), rather than the first literal
+or the callee's verb. A computed key such as `[m]` may itself be `method`, so
+it leaves the method undecided wherever it appears, unless a literal `method`
+follows it.
+
 **The function containing the request is the edge's source.** A generated
 client wraps every request in a function that components import and call, and
 that function is a `Function` node in its own right. So is a function kept in
