@@ -20,8 +20,10 @@ longer cost every `fetch` in the file its GET default, which turned a GET
 match into an ambiguity whenever the path also had a POST route (#194).
 `window.fetch(…)`, `globalThis.fetch(…)` and `self.fetch(…)` are observed as
 the same global `fetch`, unless the file binds that receiver itself (#215).
-A call to a `fetch` the file imports under that name, such as `node-fetch`, is
-no longer observed. InvenTree's `match` result is unchanged.
+A `fetch` imported from a Fetch API library (`node-fetch`, `cross-fetch`,
+`undici` and others) is still observed, without the GET default, as before; a
+`fetch` parameter, such as SvelteKit's `load({ fetch })`, is no longer
+observed. InvenTree's `match` result is unchanged.
 
 ### Fixed — the architecture review runs again
 

@@ -3,7 +3,8 @@
 //! The global `fetch` is the one observed. A binding named `fetch` between
 //! the call and the global scope — a function, variable, class, parameter, or
 //! an import whose *local name* is `fetch` — shadows it, and the call is not a
-//! request Cartograph can vouch for. An import that binds some other name
+//! request Cartograph can vouch for, unless that import is of a Fetch API
+//! library such as `node-fetch` (observed, without the GET default). An import that binds some other name
 //! shadows nothing, whatever its module is called. `window.fetch`,
 //! `globalThis.fetch` and `self.fetch` reach the same global unless the
 //! receiver is itself bound in the file.
@@ -107,14 +108,14 @@ fn an_import_that_binds_another_name_keeps_the_global_fetch() {
 
 #[test]
 fn an_import_that_binds_fetch_shadows_the_global_fetch() {
+    // Imports from a Fetch API library are observed instead: see
+    // `a_fetch_library_import_is_observed_without_the_get_default`.
     for import in [
-        "import fetch from 'node-fetch';",
-        "import fetch, { Headers } from 'node-fetch';",
-        "import { fetch } from 'undici';",
-        "import { fetch, Agent } from 'undici';",
         "import { request as fetch } from './http';",
         "import * as fetch from './fetch';",
-        "import fetch = require('node-fetch');",
+        "import fetch from './lib/fetch';",
+        "import fetch from 'ofetch';",
+        "import fetch = require('./fetch');",
         "import fetch = Http.request;",
     ] {
         let source = format!("{import}\nexport const load = () => fetch('/api/items');\n");
@@ -177,4 +178,98 @@ fn other_receivers_of_fetch_are_not_observed() {
     ] {
         assert_eq!(observed(source), [], "{source}");
     }
+}
+
+// ── Review of #177: a Fetch API library's `fetch` is still a request ─
+
+/// `(callee, method hint, has the GET-default context)` for a library fetch.
+fn library(method: Option<HttpMethodHint>) -> (String, Option<HttpMethodHint>, bool) {
+    ("fetch".to_owned(), method, false)
+}
+
+#[test]
+fn a_fetch_library_import_is_observed_without_the_get_default() {
+    // Observed as before #177: a request, but the GET default is promised
+    // only for the global `fetch`.
+    for binding in [
+        "import fetch from 'node-fetch';",
+        "import fetch, { Headers } from 'node-fetch';",
+        "import { default as fetch } from 'cross-fetch';",
+        "import { fetch } from 'undici';",
+        "import { fetch, Agent } from 'undici';",
+        "import { fetch } from 'whatwg-fetch';",
+        "import fetch from 'isomorphic-unfetch';",
+        "import fetch = require('node-fetch');",
+        "const fetch = require('node-fetch');",
+        "var fetch = require('cross-fetch');",
+    ] {
+        let source = format!(
+            "{binding}\nexport const load = () => fetch('/api/items');\n\
+             export const save = () => fetch('/api/items', {{ method: 'POST' }});\n"
+        );
+        assert_eq!(
+            observed(&source),
+            [library(None), library(Some(HttpMethodHint::Post))],
+            "{binding}"
+        );
+    }
+}
+
+#[test]
+fn only_the_library_export_that_is_fetch_counts() {
+    for binding in [
+        "import * as fetch from 'node-fetch';",
+        "import { Agent as fetch } from 'undici';",
+        "import type fetch from 'node-fetch';\nconst fetch = make();",
+        "const fetch = require('node-fetch').wrap(x);",
+        "const fetch = require('./node-fetch');",
+        "const fetch = load('node-fetch');",
+    ] {
+        let source = format!("{binding}\nexport const load = () => fetch('/api/items');\n");
+        assert_eq!(observed(&source), [], "{binding}");
+    }
+}
+
+#[test]
+fn a_parameter_shadows_a_library_fetch_too() {
+    // SvelteKit's `load({ fetch })` and any other parameter stay refused:
+    // nothing in the file says what the caller passes.
+    let source = "import fetch from 'node-fetch';\n\
+                  export const load = ({ fetch }: Ctx) => fetch('/api/a');\n\
+                  export const other = () => fetch('/api/b');\n";
+    assert_eq!(observed(source), [library(None)]);
+    assert_eq!(
+        observed("export const load = ({ fetch }: Ctx) => fetch('/api/a');\n"),
+        []
+    );
+}
+
+#[test]
+fn a_type_only_import_binds_no_value() {
+    for import in [
+        "import type { fetch } from './types';",
+        "import { type fetch } from './types';",
+        "import type fetch from './types';",
+    ] {
+        let source = format!("{import}\nexport const load = () => fetch('/api/items');\n");
+        assert_eq!(observed(&source), [global_get("fetch")], "{import}");
+    }
+}
+
+#[test]
+fn a_var_hoisted_from_a_top_level_block_shadows_the_global_fetch() {
+    for source in [
+        "if (!globalThis.fetch) { var fetch = polyfill(); }\n\
+         export const load = () => fetch('/api/items');",
+        "try { var fetch = polyfill(); } catch (e) {}\n\
+         export const load = () => fetch('/api/items');",
+        "if (old) { var window = fake(); }\n\
+         export const load = () => window.fetch('/api/items');",
+    ] {
+        assert_eq!(observed(source), [], "{source}");
+    }
+    // A `let` or `const` in a block stays in that block.
+    let source = "if (old) { let fetch = polyfill(); }\n\
+                  export const load = () => fetch('/api/items');";
+    assert_eq!(observed(source), [global_get("fetch")]);
 }

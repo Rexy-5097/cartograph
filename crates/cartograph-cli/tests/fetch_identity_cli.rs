@@ -224,3 +224,39 @@ fn window_global_this_and_self_fetch_are_the_global_fetch() {
     );
     assert_eq!(report["totals"]["edges"], 4, "{report:#}");
 }
+
+/// Review of #177: a `fetch` imported from a Fetch API library sends real
+/// requests and keeps its edge, as before the fix, but without the GET
+/// default; a `fetch` parameter (a Svelte route's `load({ fetch })`) stays
+/// refused.
+#[test]
+fn a_fetch_library_import_keeps_its_edge_and_a_parameter_does_not() {
+    let tree = Tree::new("library-fetch");
+    tree.write(
+        "app.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n\
+         @app.get('/orders')\ndef list_orders(): return []\n",
+    );
+    tree.write(
+        "server/orders.ts",
+        "import fetch from 'node-fetch';\n\
+         export const orders = () => fetch('/orders');\n",
+    );
+    tree.write(
+        "routes/+page.ts",
+        "export const load = ({ fetch }: Ctx) => fetch('/orders');\n",
+    );
+    let report = tree.matched();
+    assert_eq!(report["totals"]["client_calls"], 1, "{report:#}");
+    assert_eq!(
+        decisions(&report),
+        [(
+            "server/orders.ts".into(),
+            2,
+            "strong".into(),
+            "GET /orders".into()
+        )],
+        "{report:#}"
+    );
+    assert_eq!(report["totals"]["edges"], 1, "{report:#}");
+}

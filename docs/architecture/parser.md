@@ -114,15 +114,27 @@ whatever its local name, path-like heuristic).
 
 `fetch(…)` is observed only when it is the global Fetch API. A binding named
 `fetch` in scope at the call shadows it, and the call is not observed: a
-module-level function, variable or class, a parameter, a local, or an import
-whose *local* name is `fetch` (`import fetch from 'node-fetch'`,
-`{ request as fetch }`, `* as fetch`, `import fetch = require(…)`) (#177).
+module-level function, variable or class (including a `var` in a top-level
+block, which hoists to the module), a parameter, a local, or an import whose
+*local* name is `fetch` (`{ request as fetch }`, `* as fetch`,
+`import fetch from './lib/fetch'`, `import fetch = require(…)`) (#177).
+One exception: `fetch` bound to a Fetch API library — `node-fetch`,
+`cross-fetch`, `isomorphic-fetch`, `isomorphic-unfetch`, `unfetch`, `undici`
+or `whatwg-fetch`, by `import fetch from …`, `import { fetch } from …`,
+`import fetch = require(…)` or `const fetch = require(…)` — sends real
+requests and is observed, but without the GET default, which only the global
+`fetch` carries. A parameter named `fetch`, such as SvelteKit's
+`load({ fetch })`, stays unobserved: nothing in the file says what the caller
+passes.
+
 An import is read by the names it binds, never by its text, so
-`import { fetcher } from './lib/fetch'`, `import 'isomorphic-fetch'` and
-`{ fetch as fetchJson }` shadow nothing (#194). `window.fetch(…)`,
-`globalThis.fetch(…)` and `self.fetch(…)` are the same global and are observed
-like `fetch(…)`, unless the file binds `window`, `globalThis` or `self` itself
-(#215).
+`import { fetcher } from './lib/fetch'`, `import 'isomorphic-fetch'`,
+`{ fetch as fetchJson }` and a type-only `import type { fetch }` shadow
+nothing (#194). `window.fetch(…)`, `globalThis.fetch(…)` and
+`self.fetch(…)` are the same global and are observed like `fetch(…)`, unless
+the file binds `window`, `globalThis` or `self` itself (#215). Only that
+plain member form is read: `(window as any).fetch(…)`, `window['fetch'](…)`
+and `globalThis.window.fetch(…)` are not observed.
 
 ## Error tolerance
 
