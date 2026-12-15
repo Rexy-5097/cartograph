@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — FastAPI routes are no longer matched at a path their mount does not serve
+
+An `include_router` whose parent or child the resolver could not identify was
+dropped, so the child looked like a router mounted nowhere and its routes were
+matched, with a strong edge, at their unprefixed path (#189). The application
+is now recognised when built in a `create_app()` factory or as
+`fastapi.FastAPI()`, and a child named through `import package.module as
+alias` or a full dotted path composes. A mount that still cannot be identified
+marks the routers it may mount `mount_prefix_unresolved`, and they produce no
+edge. A route decorated on a router imported from another module now gets
+that router's prefix and mounts instead of its bare path (#201).
+
 ### Fixed — the architecture review runs again
 
 The move to `workflow_run` (#160) left `persist-credentials` set twice in one

@@ -22,7 +22,20 @@ route on `AirflowRouter`, and requiring the literal `APIRouter` finds none of
 them.
 
 Names at an inclusion site are resolved through the project's imports, so a
-router declared in one module and mounted in another composes correctly.
+router declared in one module and mounted in another composes correctly. A
+child may be named directly, through `from package import module` or
+`import package.module as alias` (`items.router`), or by its full dotted path
+after `import package.module`.
+
+A decorator is resolved the same way. A route declared with
+`@router.get(...)` on a `router` imported from another module gets that
+router's prefix and every mount above it (#201).
+
+The application is a `FastAPI()` built from `from fastapi import FastAPI`, or
+a `fastapi.FastAPI()` after `import fastapi`, at module scope or inside a
+factory function such as `create_app()` (#189). Only the application is read
+inside a function: a router built there is not declared, so a mount through it
+refuses.
 
 ## What refuses
 
@@ -32,7 +45,16 @@ router declared in one module and mounted in another composes correctly.
 | `Unresolved` | a `prefix=` at the inclusion site is not a literal |
 | `Unresolved` | the inclusion chain cycles, or is deeper than twelve |
 | `Ambiguous` | a router is mounted in more than one parent |
+| `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
+| `Unresolved` | the included name is not built by a router constructor |
+| `Unresolved` | some `include_router` names a child this analysis cannot identify (a loop variable, a function-local name), and this router is mounted nowhere it can see; the application itself is exempt |
 | — | the receiver names no router this project declares |
+
+An inclusion is never dropped because one of its names cannot be identified.
+Dropping it left the child looking like a router mounted nowhere, so its routes
+were matched, with a strong edge, at a path the application does not serve
+(#189). A child imported from a package the project does not contain serves no
+route Cartograph observes and refuses nothing.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
 It cannot produce an edge. For a simple attribute on a settings instance,

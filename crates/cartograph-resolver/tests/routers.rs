@@ -506,3 +506,152 @@ fn audit_generated_sdk_dotted_router_ignores_test_app_but_refuses_dynamic_mount(
         }
     }
 }
+
+// ── Unidentified mounts (issues #189 and #201) ──────────────────────
+
+const ITEMS: &str =
+    "router = APIRouter(prefix='/items')\n@router.get('/count')\ndef count(): pass\n";
+
+/// A router from a package the project does not contain serves no route this
+/// analysis observes; including it says nothing about the project's own
+/// routers.
+#[test]
+fn an_external_child_leaves_the_projects_own_routers_alone() {
+    let r = resolution(
+        &[
+            ("api/items.py", ITEMS),
+            (
+                "main.py",
+                "from fastapi import FastAPI\nfrom fastapi_users import users_router\nimport plugin.admin as admin\napp = FastAPI()\napp.include_router(users_router)\napp.include_router(admin.router, prefix='/admin')\n",
+            ),
+        ],
+        "api/items.py",
+        "router",
+    );
+    assert_eq!(r.known(), Some("/items"), "{r:?}");
+}
+
+/// An unidentified child in a test file is not evidence about production
+/// routers, as a test file's identified mounts are not.
+#[test]
+fn an_unidentified_child_in_a_test_file_refuses_nothing() {
+    let r = resolution(
+        &[
+            ("api/items.py", ITEMS),
+            (
+                "tests/test_app.py",
+                "from fastapi import FastAPI\napp = FastAPI()\nfor r in routers:\n    app.include_router(r)\n",
+            ),
+        ],
+        "api/items.py",
+        "router",
+    );
+    assert_eq!(r.known(), Some("/items"), "{r:?}");
+}
+
+/// An unidentified child refuses every router not visibly mounted, but not
+/// one whose mount is known, and not the application.
+#[test]
+fn an_unidentified_child_refuses_only_routers_mounted_nowhere() {
+    let files = [
+        ("api/items.py", ITEMS),
+        ("api/users.py", "router = APIRouter(prefix='/users')\n"),
+        (
+            "main.py",
+            "from fastapi import FastAPI\nfrom api import users\napp = FastAPI()\napp.include_router(users.router, prefix='/v1')\nfor r in extra_routers():\n    app.include_router(r)\n",
+        ),
+    ];
+    let items = resolution(&files, "api/items.py", "router");
+    assert!(items.known().is_none(), "{items:?}");
+    assert!(items.explain().contains("cannot identify"), "{items:?}");
+    assert_eq!(
+        resolution(&files, "api/users.py", "router").known(),
+        Some("/v1/users")
+    );
+    assert_eq!(resolution(&files, "main.py", "app").known(), Some(""));
+}
+
+/// A parent named through an object attribute, or a router built inside a
+/// function, is not identified, so what it mounts refuses.
+#[test]
+fn a_child_of_an_unidentified_parent_refuses() {
+    for main in [
+        "from api.items import router\nclass Server:\n    def setup(self):\n        self.app.include_router(router, prefix='/api')\n",
+        "from fastapi import FastAPI, APIRouter\nfrom api.items import router as items_router\ndef create_app():\n    app = FastAPI()\n    api = APIRouter(prefix='/api')\n    api.include_router(items_router)\n    app.include_router(api)\n    return app\n",
+        "from api.items import router\nget_app().include_router(router, prefix='/api')\n",
+    ] {
+        let r = resolution(
+            &[("api/items.py", ITEMS), ("main.py", main)],
+            "api/items.py",
+            "router",
+        );
+        assert!(
+            matches!(&r, PrefixResolution::Unresolved { reason } if reason.contains("parent")),
+            "{main}: {r:?}"
+        );
+    }
+}
+
+/// An identified parent and unidentified ones are each a mount: a name bound
+/// to something else and an expression no name identifies.
+#[test]
+fn a_known_and_an_unknown_parent_are_ambiguous() {
+    let r = resolution(
+        &[
+            ("api/items.py", ITEMS),
+            (
+                "main.py",
+                "from fastapi import FastAPI\nfrom api.items import router\napp = FastAPI()\napp.include_router(router, prefix='/v1')\nget_app().include_router(router, prefix='/v2')\nlegacy = make_app()\nlegacy.include_router(router, prefix='/v0')\n",
+            ),
+        ],
+        "api/items.py",
+        "router",
+    );
+    assert!(
+        matches!(r, PrefixResolution::Ambiguous { parents: 3 }),
+        "{r:?}"
+    );
+}
+
+/// A decorator's receiver imported from the module that declares the router
+/// resolves to that router (issue #201), and the application declared with
+/// `fastapi.FastAPI()` mounts it (issue #189).
+#[test]
+fn a_route_on_an_imported_router_composes_through_the_declaring_module() {
+    let served = served(
+        &[
+            (
+                "server/api/items.py",
+                "from server.api.base import router as items\n@items.get('/stats')\ndef stats(): pass\n",
+            ),
+            (
+                "server/api/base.py",
+                "router = APIRouter(prefix='/items')\n",
+            ),
+            (
+                "server/main.py",
+                "import fastapi\nfrom server.api import base\napp = fastapi.FastAPI()\napp.include_router(base.router, prefix='/api')\n",
+            ),
+        ],
+        "server/api/items.py",
+    );
+    assert_eq!(served.as_deref(), Some("/api/items/stats"));
+}
+
+/// `FastAPI` named through a module that is not `fastapi` is not the
+/// application.
+#[test]
+fn only_the_fastapi_module_builds_an_application() {
+    let r = resolution(
+        &[
+            ("api/items.py", ITEMS),
+            (
+                "main.py",
+                "import other\nfrom api.items import router\napp = other.FastAPI()\napp.include_router(router, prefix='/api')\n",
+            ),
+        ],
+        "api/items.py",
+        "router",
+    );
+    assert!(r.known().is_none(), "{r:?}");
+}
