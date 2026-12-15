@@ -189,10 +189,11 @@ Cartograph works in three steps. None of them uses AI.
 - Django REST Framework routers (`router.register`, view sets, `@action`);
 - the methods of a class-based view: a request is followed to the view class,
   not into its `get` or `post`;
-- an axios `baseURL` that is not a literal, or that is written or shared
-  across modules: a literal `baseURL` on an instance created once and never
-  written is composed with the request path, and any other base is refused
-  rather than guessed;
+- an axios `baseURL` that is not a literal, or that the code may change: a
+  literal `baseURL` (or none) on an instance created once, which no module
+  writes, intercepts or passes on, is composed with the request path, also
+  when the instance is imported; any other base is refused rather than
+  guessed;
 - queries written as `session.query(Model)` or raw SQL.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).

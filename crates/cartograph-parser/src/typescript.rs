@@ -34,9 +34,10 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    AxiosInstance, AxiosRequest, CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport, ParseStatus,
-    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact, UrlObservation,
+    AxiosBinding, AxiosInstance, AxiosRequest, CallSite, Callee, ConcatPart, ExportStatus,
+    FileAnalysis, HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport,
+    ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact,
+    UrlObservation,
 };
 use crate::syntax::{has_keyword_child, request_span, span_of};
 
@@ -180,7 +181,7 @@ impl TypeScriptExtractor {
             url_shadows: Vec::new(),
         };
         walker.index_clients(root);
-        walker.index_base_writes(root);
+        walker.index_unsettled(root);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
@@ -818,6 +819,32 @@ fn binds_fetch_library(root: Node<'_>, source: &str) -> bool {
         })
 }
 
+/// Whether this reference to a binding lets the instance go where this
+/// reading cannot follow it: anything but a property read or call on it
+/// (`api.get`, `api.defaults` — read by `Walker::may_write_base`), a
+/// call of it, a copy to another name, an export or a type query.
+fn escapes(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let field_is = |field: &str| parent.child_by_field_name(field) == Some(node);
+    match parent.kind() {
+        "member_expression" => !field_is("object"),
+        "call_expression" => !field_is("function"),
+        "variable_declarator" => {
+            field_is("value")
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.kind() != "identifier")
+        }
+        "export_statement" | "export_specifier" | "type_query" | "import_specifier"
+        | "import_clause" | "namespace_import" | "required_parameter" | "optional_parameter" => {
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Is this declarator written at the top level of the module?
 ///
 /// Its declaration's parent is the program itself, or an `export` statement
@@ -1089,10 +1116,6 @@ impl Walker<'_> {
             let mut inner = declaration.walk();
             for binding in declaration.named_children(&mut inner) {
                 if let Some((name, base)) = self.axios_binding(binding) {
-                    self.analysis.axios.instances.push(AxiosInstance {
-                        name: name.clone(),
-                        alias_of: None,
-                    });
                     self.axios_bases
                         .entry(name)
                         .and_modify(|b| *b = None)
@@ -1121,10 +1144,10 @@ impl Walker<'_> {
                 }
                 if value.kind() == "identifier" {
                     exports.push(("default".to_owned(), self.text(value)));
-                } else if value.kind() == "call_expression" && self.creates_instance(value) {
+                } else if let Some(binding) = self.created(value) {
                     self.analysis.axios.instances.push(AxiosInstance {
                         name: "default".to_owned(),
-                        alias_of: None,
+                        binding,
                     });
                 }
                 continue;
@@ -1146,38 +1169,50 @@ impl Walker<'_> {
                 }
             }
         }
-        for (name, target) in exports {
-            if self.axios_bases.contains_key(&target) || self.imports_value(&target) {
+        for (name, of) in exports {
+            if self.axios_bases.contains_key(&of) || self.imports_value(&of) {
                 self.analysis.axios.instances.push(AxiosInstance {
                     name,
-                    alias_of: Some(target),
+                    binding: AxiosBinding::Exported { of },
                 });
             }
         }
     }
 
-    /// Whether a call is `<library>.create(…)`, on a binding of an HTTP client
-    /// module.
-    fn creates_instance(&self, call: Node<'_>) -> bool {
-        call.child_by_field_name("function")
-            .and_then(|function| self.callee_shape(function))
-            .is_some_and(|callee| {
-                matches!(&callee, Callee::Member { object, property }
-                    if property == "create"
-                        && object.len() == 1
-                        && self.bound_to_http_client(&object[0]))
-            })
+    /// `export default <library>.create(…)`, with its base read as a `const`
+    /// binding's would be; `None` when the expression is not one.
+    fn created(&self, value: Node<'_>) -> Option<AxiosBinding> {
+        if value.kind() != "call_expression" || value.has_error() {
+            return None;
+        }
+        let callee = self.callee_shape(value.child_by_field_name("function")?)?;
+        let Callee::Member { object, property } = &callee else {
+            return None;
+        };
+        if property != "create" || object.len() != 1 || !self.bound_to_http_client(&object[0]) {
+            return None;
+        }
+        let args = value.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let args: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let base = match args.as_slice() {
+            [] => Some(String::new()),
+            [config] => self.config_base(*config),
+            _ => None,
+        };
+        Some(AxiosBinding::Created { base })
     }
 
     /// Records every `const client = api` that copies an axios instance or an
     /// imported binding, in any scope (#175).
     ///
-    /// An alias of a local instance gets an unresolved base, and so does the
-    /// instance when a write through the alias is seen (see
-    /// [`Self::index_base_writes`]): the alias is the same object, so which
-    /// base it is sent on depends on writes this reading does not order. An
-    /// alias of an import is the resolver's to follow, into the module that
-    /// creates the instance.
+    /// An alias of a local instance gets an unresolved base, as a request
+    /// through any alias does: which base it is sent on is a question about
+    /// the object, and this reading follows names. An alias of an import is
+    /// the resolver's to follow, to the instance a write through it changes.
     fn index_instance_aliases(&mut self, root: Node<'_>) {
         // In source order, so an alias of an alias meets what it copies first.
         let mut stack = vec![root];
@@ -1197,9 +1232,9 @@ impl Walker<'_> {
             if name.kind() != "identifier" || value.kind() != "identifier" {
                 continue;
             }
-            let (name, target) = (self.text(name), self.text(value));
-            let local = self.axios_bases.contains_key(&target);
-            if !local && !self.imports_value(&target) {
+            let (name, of) = (self.text(name), self.text(value));
+            let local = self.axios_bases.contains_key(&of);
+            if !local && !self.imports_value(&of) {
                 continue;
             }
             if local {
@@ -1207,7 +1242,7 @@ impl Walker<'_> {
             }
             self.analysis.axios.instances.push(AxiosInstance {
                 name,
-                alias_of: Some(target),
+                binding: AxiosBinding::Alias { of },
             });
         }
     }
@@ -1225,74 +1260,137 @@ impl Walker<'_> {
         })
     }
 
-    /// Finds every place the file may change an axios base through its
-    /// `defaults` (#175), before any request is read.
+    /// Finds every place the file may change an axios base, or lose track of
+    /// the instance that holds one (#175), before any request is read.
     ///
     /// `api.defaults.baseURL = …` changes the base of every later request on
     /// `api`, and a write in a function or a branch may or may not have run
     /// when a request is sent. No ordering is attempted: a written base is an
-    /// unresolved base. The same holds for replacing `defaults` whole and for
-    /// handing it to code that may change it (`Object.assign(api.defaults,
-    /// …)`), and for `axios.defaults`, which is the default for the library's
-    /// own requests and for any instance created without a `baseURL`. Writes
-    /// to another default (`api.defaults.headers…`) leave the base alone.
+    /// unresolved base. The same holds for replacing `defaults` whole or
+    /// handing it on (`Object.assign(api.defaults, …)`, `const {defaults} =
+    /// api`), for an interceptor, which may rewrite any request's base, and
+    /// for the instance itself passed to a function, stored, returned or
+    /// destructured: the code it reaches may do any of these, through a name
+    /// this reading cannot follow. Writes to another default
+    /// (`api.defaults.headers…`) and requests leave the base alone.
     ///
-    /// Only a module-scope binding is followed: a write through a parameter
-    /// or a local names an object this reading cannot identify.
-    fn index_base_writes(&mut self, root: Node<'_>) {
-        let mut written: Vec<String> = Vec::new();
+    /// The library's own binding is read the same way: `axios.defaults` is
+    /// the base of its requests and of instances created without a `baseURL`.
+    fn index_unsettled(&mut self, root: Node<'_>) {
+        let mut tracked: Vec<String> = self.axios_bases.keys().cloned().collect();
+        tracked.extend(
+            self.analysis
+                .imports
+                .iter()
+                .filter(|i| !i.type_only)
+                .flat_map(|i| {
+                    i.default_name.iter().cloned().chain(
+                        i.named
+                            .iter()
+                            .map(|n| n.local.clone().unwrap_or_else(|| n.imported.clone())),
+                    )
+                }),
+        );
+        tracked.extend(self.analysis.axios.instances.iter().map(|i| i.name.clone()));
+        let mut unsettled: Vec<String> = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             let mut cursor = node.walk();
             stack.extend(node.named_children(&mut cursor));
-            if node.kind() != "member_expression" {
-                continue;
-            }
-            let (Some(object), Some(property)) = (
-                node.child_by_field_name("object"),
-                node.child_by_field_name("property"),
-            ) else {
-                continue;
+            let name = match node.kind() {
+                "member_expression" => {
+                    let (Some(object), Some(property)) = (
+                        node.child_by_field_name("object"),
+                        node.child_by_field_name("property"),
+                    ) else {
+                        continue;
+                    };
+                    let changes = match self.text(property).as_str() {
+                        "defaults" => self.may_write_base(node),
+                        "interceptors" => true,
+                        _ => false,
+                    };
+                    if object.kind() != "identifier" || !changes {
+                        continue;
+                    }
+                    self.text(object)
+                }
+                "identifier" | "shorthand_property_identifier" => {
+                    let name = self.text(node);
+                    if !tracked.contains(&name) && !self.bound_to_http_client(&name) {
+                        continue;
+                    }
+                    if !escapes(node) {
+                        continue;
+                    }
+                    name
+                }
+                _ => continue,
             };
-            if object.kind() != "identifier"
-                || self.text(property) != "defaults"
-                || !self.may_write_base(node)
-            {
+            let library = self.bound_to_http_client(&name);
+            let known = if library {
+                self.analysis.axios.library_unsettled
+            } else {
+                unsettled.contains(&name)
+            };
+            if known || is_shadowed(&name, node, self.source) {
                 continue;
             }
-            let name = self.text(object);
-            if is_shadowed(&name, node, self.source) {
-                continue;
-            }
-            if self.bound_to_http_client(&name) {
-                self.analysis.axios.writes_library_base = true;
-            } else if !written.contains(&name) {
-                written.push(name);
+            if library {
+                self.analysis.axios.library_unsettled = true;
+            } else if !unsettled.contains(&name) {
+                unsettled.push(name);
             }
         }
-        // A write through an alias changes the instance it copies, and every
-        // other alias of it.
+        self.settle_instances(unsettled);
+    }
+
+    /// Records the names found unsettled, under every name their instance has
+    /// here, and the creation base each instance keeps after them.
+    fn settle_instances(&mut self, mut unsettled: Vec<String>) {
         let mut changed = true;
         while changed {
             changed = false;
             for instance in &self.analysis.axios.instances {
-                let Some(target) = &instance.alias_of else {
+                let (AxiosBinding::Alias { of } | AxiosBinding::Exported { of }) =
+                    &instance.binding
+                else {
                     continue;
                 };
-                for (from, to) in [(&instance.name, target), (target, &instance.name)] {
-                    if written.contains(from) && !written.contains(to) {
-                        written.push(to.clone());
+                for (from, to) in [(&instance.name, of), (of, &instance.name)] {
+                    if unsettled.contains(from) && !unsettled.contains(to) {
+                        unsettled.push(to.clone());
                         changed = true;
                     }
                 }
             }
         }
-        for name in &written {
+        for name in &unsettled {
             if let Some(base) = self.axios_bases.get_mut(name) {
                 *base = None;
             }
         }
-        self.analysis.axios.base_writes = written;
+        // What another module composes a request on: the base as settled
+        // here, after every write and escape this file makes.
+        let mut created: Vec<_> = self
+            .axios_bases
+            .iter()
+            .filter(|(name, _)| {
+                !self
+                    .analysis
+                    .axios
+                    .instances
+                    .iter()
+                    .any(|i| &i.name == *name)
+            })
+            .map(|(name, base)| AxiosInstance {
+                name: name.clone(),
+                binding: AxiosBinding::Created { base: base.clone() },
+            })
+            .collect();
+        created.sort_by(|a, b| a.name.cmp(&b.name));
+        self.analysis.axios.instances.splice(0..0, created);
+        self.analysis.axios.unsettled = unsettled;
     }
 
     /// Whether this use of `<name>.defaults` may change the base it holds.
@@ -1439,34 +1537,22 @@ impl Walker<'_> {
         let base = match self.axios_bases.get(name) {
             Some(base) => base,
             None if self.bound_to_http_client(name) && !is_shadowed(name, call, self.source) => {
-                library = (!self.analysis.axios.writes_library_base).then(String::new);
+                library = (!self.analysis.axios.library_unsettled).then(String::new);
                 &library
             }
             None => return None,
         };
-        let config_index = if matches!(property, "put" | "post" | "patch") {
-            2
-        } else {
-            1
-        };
-        let config = if args.first()?.kind() == "object" {
-            args.first()
-        } else {
-            args.get(config_index)
-        };
+        args.first()?;
         if is_shadowed(name, call, self.source)
             || call.has_error()
-            || config.is_some_and(|c| {
-                self.config_base(*c).as_deref() != Some("")
-                    || self.literal_property(*c, &["baseURL"]).is_some()
-            })
+            || self.config_sets_base(property, args)
         {
             return Some(AxiosBaseUnresolved);
         }
         match base {
             // An instance created with no `baseURL` takes the library's, which
             // a write to `axios.defaults` in this file may have changed.
-            Some(path) if path.is_empty() && self.analysis.axios.writes_library_base => {
+            Some(path) if path.is_empty() && self.analysis.axios.library_unsettled => {
                 Some(AxiosBaseUnresolved)
             }
             Some(path) if path.is_empty() => None,
@@ -1858,7 +1944,7 @@ impl Walker<'_> {
             let observed = self.analysis.http_calls.len();
             self.observe_http(&callee, arguments, node);
             if self.analysis.http_calls.len() > observed {
-                self.record_axios_request(&callee, node);
+                self.record_axios_request(&callee, arguments, node);
             }
         }
     }
@@ -2040,26 +2126,71 @@ impl Walker<'_> {
         });
     }
 
+    /// Whether a request's own config may set its base: a `baseURL` in it, or
+    /// a key this reading cannot name. The config is the first argument when
+    /// it is an object, else the one after the URL (and data).
+    fn config_sets_base(&self, property: &str, args: &[Node<'_>]) -> bool {
+        let index = if matches!(property, "put" | "post" | "patch") {
+            2
+        } else {
+            1
+        };
+        let config = match args.first() {
+            Some(first) if first.kind() == "object" => Some(first),
+            _ => args.get(index),
+        };
+        config.is_some_and(|c| {
+            self.config_base(*c).as_deref() != Some("")
+                || self.literal_property(*c, &["baseURL"]).is_some()
+        })
+    }
+
     /// Records the module-scope binding a request goes through, for the
     /// resolver to decide its base across modules (#175).
-    fn record_axios_request(&mut self, callee: &Callee, call: Node<'_>) {
-        let receiver = match callee {
-            Callee::Member { object, .. } if object.len() == 1 => &object[0],
-            Callee::Identifier { name } if self.is_axios_function(callee, call) => name,
+    fn record_axios_request(
+        &mut self,
+        callee: &Callee,
+        arguments: Option<Node<'_>>,
+        call: Node<'_>,
+    ) {
+        let (receiver, member, property) = match callee {
+            Callee::Member { object, property } if object.len() == 1 => {
+                (&object[0], None, property.as_str())
+            }
+            // `ns.api.get(…)`, on a namespace import.
+            Callee::Member { object, property }
+                if object.len() == 2
+                    && self.analysis.imports.iter().any(|i| {
+                        !i.type_only && i.namespace_name.as_deref() == Some(&object[0])
+                    }) =>
+            {
+                (&object[0], Some(object[1].clone()), property.as_str())
+            }
+            Callee::Identifier { name } if self.is_axios_function(callee, call) => (name, None, ""),
             _ => return,
         };
         if is_shadowed(receiver, call, self.source) {
             return;
         }
-        let library_base = self.bound_to_http_client(receiver)
-            || self
-                .axios_bases
-                .get(receiver)
-                .is_some_and(|base| base.as_deref() == Some(""));
+        let library_base = member.is_none()
+            && (self.bound_to_http_client(receiver)
+                || self
+                    .axios_bases
+                    .get(receiver)
+                    .is_some_and(|base| base.as_deref() == Some("")));
+        let args: Vec<_> = arguments.map_or_else(Vec::new, |a| {
+            let mut cursor = a.walk();
+            a.named_children(&mut cursor)
+                .filter(|n| n.kind() != "comment")
+                .collect()
+        });
+        let config_base = self.config_sets_base(property, &args);
         self.analysis.axios.requests.push(AxiosRequest {
             span: request_location(call),
             receiver: receiver.clone(),
+            member,
             library_base,
+            config_base,
         });
     }
 

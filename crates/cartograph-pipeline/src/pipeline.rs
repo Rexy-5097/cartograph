@@ -659,11 +659,10 @@ fn collect_clients(
         let mut effective = resolved
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
-        // A base another module may change is not the one the extractor read
-        // in this file (#175).
-        if axios.unresolved(analysis, call) {
-            effective.request_context =
-                Some(cartograph_parser::model::RequestContext::AxiosBaseUnresolved);
+        // An axios base another module decides: an imported instance's, or
+        // one some module may change (#175).
+        if let Some(context) = axios.context(analysis, call) {
+            effective.request_context = context;
         }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
         if enum_path {

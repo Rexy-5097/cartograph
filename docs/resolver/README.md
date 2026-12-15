@@ -164,18 +164,24 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   `@action` and `include(router.urls)` produce no route, so a request served
   only through a router is reported as having no matching route.
 - **Deployment-time URL rewrites are not modelled.** An axios `baseURL` is
-  composed only when it is provable for the call: a literal on an instance
-  created once with `axios.create({ baseURL })` in the same module, and never
-  written. A base that is not a literal (`import.meta.env.VITE_API_URL`), a
-  `baseURL` in the call's own config, an instance imported from another
-  module or aliased, a write to its `defaults` (`api.defaults.baseURL = …`,
-  anywhere and under any condition), and a write to the library's
-  `axios.defaults.baseURL`, which reaches requests on the library and on
-  instances created without a `baseURL`, all make the base unknown (#175).
-  Such a request keeps the path it wrote behind an unknown prefix
-  (`GET /{*}/api/orders`) and is refused as `ClientPrefixUnresolved` (#218).
-  A write made through a parameter, or a base an interceptor sets per
-  request, is not seen.
+  composed only when it is provable for the call: a literal (or no
+  `baseURL`) on an instance created once with `axios.create(…)` and bound by
+  `const`, which no module unsettles. The instance may be imported, under any
+  name, through re-exports or a namespace import. A module unsettles it by
+  writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
+  any condition), replacing, destructuring or passing on `defaults`, using
+  its `interceptors`, or passing, storing, returning or destructuring the
+  instance itself. The base is also unknown for a base that is not a literal
+  (`import.meta.env.VITE_API_URL`), a `baseURL` or a spread in the call's own
+  config, a request through an alias (`const client = api`), a receiver
+  imported from a project module that cannot be followed (a specifier that
+  resolves to no analysed file, an unconfigured `@/` alias), and, once any
+  module unsettles the library (`axios.defaults.baseURL = …`,
+  `axios.interceptors`, `axios` passed on), every request on the library and
+  on instances created without a `baseURL` (#175). Such a request keeps the
+  path it wrote behind an unknown prefix (`GET /{*}/api/orders`) and is
+  refused as `ClientPrefixUnresolved` (#218). An instance built by a factory
+  in a module that does not itself import axios is not recognised.
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
 - **A client URL with an absolute host never matches**, even when it addresses

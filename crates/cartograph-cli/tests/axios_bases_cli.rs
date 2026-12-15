@@ -1,11 +1,13 @@
 //! Axios bases that the call site cannot prove, through the real binary
 //! (#175, #218).
 //!
-//! An instance imported from another module, an instance whose `defaults` are
-//! written, an alias of one, and the library's own `axios.defaults` all make
-//! the base unknown for the calls they reach, and such a call is refused for
-//! its unknown prefix with the path it wrote kept (#218). An instance created
-//! once with a literal `baseURL` and never written keeps its composed match.
+//! An instance imported from another module is sent on its creation base when
+//! no module writes it, lets it go or intercepts it. Any of those, an alias, a
+//! receiver that cannot be followed, and the library's own `axios.defaults`
+//! make the base unknown for the calls they reach, and such a call is refused
+//! for its unknown prefix with the path it wrote kept (#218). An instance
+//! created once with a literal `baseURL` and never written keeps its composed
+//! match.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -85,9 +87,10 @@ fn refused(status: &(String, String, String, String), route: &str) {
     );
 }
 
-/// #175, first reproduction: an instance imported from another module.
+/// #175, first reproduction: an instance imported from another module is
+/// sent on the base it was created with, which nothing else changes.
 #[test]
-fn a_request_on_an_imported_instance_is_refused_not_joined_without_its_base() {
+fn a_request_on_an_imported_instance_is_sent_on_its_creation_base() {
     let tree = Tree::new("imported");
     tree.write(
         "instance.ts",
@@ -98,7 +101,16 @@ fn a_request_on_an_imported_instance_is_refused_not_joined_without_its_base() {
         "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
     );
     tree.write("app.py", ORDERS_DEFAULT_AND_V2);
-    refused(&only_match(&tree.matched(), "client.ts"), "GET /{*}/orders");
+    let decision = only_match(&tree.matched(), "client.ts");
+    assert_eq!(
+        (
+            decision.0.as_str(),
+            decision.1.as_str(),
+            decision.3.as_str()
+        ),
+        ("exact", "GET /v2/orders", "list_v2"),
+        "{decision:?}"
+    );
 }
 
 /// #175, second reproduction: a write to the instance's `defaults`.
@@ -191,11 +203,11 @@ fn a_write_in_another_module_unsettles_the_creating_modules_own_requests() {
     );
 }
 
-/// A default export, a renamed export and a barrel re-export are the same
-/// instance, and so is a local alias of an import.
+/// A default export, a renamed export, a barrel re-export and a namespace
+/// member are the same instance, sent on its creation base.
 #[test]
 fn exported_instances_are_followed_through_default_renamed_and_barrel_exports() {
-    let layouts: [(&str, &str, &str); 5] = [
+    let layouts: [(&str, &str, &str); 6] = [
         (
             "import axios from 'axios';\nconst instance = axios.create({baseURL:'/v2'});\nexport default instance;\n",
             "",
@@ -218,8 +230,13 @@ fn exported_instances_are_followed_through_default_renamed_and_barrel_exports() 
         ),
         (
             "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v2'});\n",
+            "export { api } from './http';\n",
+            "import {api} from './index';\nexport function load(){return api.get('/orders');}\n",
+        ),
+        (
+            "import axios from 'axios';\nexport default axios.create({baseURL:'/v2'});\n",
             "",
-            "import {api} from './http';\nconst client = api;\nexport function load(){return client.get('/orders');}\n",
+            "import * as ns from './http';\nexport function load(){return ns.default.get('/orders');}\n",
         ),
     ];
     for (http, index, client) in layouts {
@@ -231,9 +248,13 @@ fn exported_instances_are_followed_through_default_renamed_and_barrel_exports() 
         tree.write("client.ts", client);
         tree.write("app.py", ORDERS_DEFAULT_AND_V2);
         let decision = only_match(&tree.matched(), "client.ts");
-        assert_eq!(decision.0, "unsupported", "{client}: {decision:?}");
         assert_eq!(
-            decision.2, "ClientPrefixUnresolved",
+            (
+                decision.0.as_str(),
+                decision.1.as_str(),
+                decision.3.as_str()
+            ),
+            ("exact", "GET /v2/orders", "list_v2"),
             "{client}: {decision:?}"
         );
     }
@@ -466,4 +487,138 @@ fn a_shorthand_option_other_than_base_url_keeps_the_base() {
     let own = only_match(&report, "own.ts");
     assert_eq!((own.0.as_str(), own.3.as_str()), ("exact", "list_v2"));
     refused(&only_match(&report, "base.ts"), "GET /{*}/orders");
+}
+
+/// An instance imported from a module that may change it is refused: a write
+/// to its base anywhere, an interceptor, or the instance handed to code this
+/// reading does not follow. A local alias of an imported instance is refused
+/// as a local alias is. One created with no base and left alone is read with
+/// no base.
+#[test]
+fn an_imported_instance_is_refused_when_any_module_may_change_it() {
+    for (other, client) in [
+        (
+            "import {api} from './instance';\nexport function boot(){ api.defaults.baseURL = '/v1'; }\n",
+            "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
+        ),
+        (
+            "import {api} from './instance';\napi.interceptors.request.use((c) => c);\n",
+            "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
+        ),
+        (
+            "import {api} from './instance';\nimport {configure} from './configure';\nconfigure(api);\n",
+            "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
+        ),
+        (
+            "import {api} from './instance';\nexport const clients = { api };\n",
+            "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
+        ),
+        (
+            "",
+            "import {api as client} from './instance';\nexport function setup(c: any){ c.defaults.baseURL = '/v1'; }\nsetup(client);\nexport function load(){return client.get('/orders');}\n",
+        ),
+        (
+            "",
+            "import {api} from './instance';\nconst svc = api;\nexport function load(){return svc.get('/orders');}\n",
+        ),
+    ] {
+        let tree = Tree::new("imported-unsettled");
+        tree.write(
+            "instance.ts",
+            "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v2'});\n",
+        );
+        if !other.is_empty() {
+            tree.write("other.ts", other);
+        }
+        tree.write("client.ts", client);
+        tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+        let decision = only_match(&tree.matched(), "client.ts");
+        assert_eq!(decision.0, "unsupported", "{other}{client}: {decision:?}");
+        assert_eq!(
+            decision.2, "ClientPrefixUnresolved",
+            "{other}{client}: {decision:?}"
+        );
+    }
+
+    let tree = Tree::new("imported-no-base");
+    tree.write(
+        "instance.ts",
+        "import axios from 'axios';\nexport const api = axios.create({timeout: 5});\n",
+    );
+    tree.write(
+        "client.ts",
+        "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
+    );
+    tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+    let decision = only_match(&tree.matched(), "client.ts");
+    assert_eq!(
+        (decision.0.as_str(), decision.3.as_str()),
+        ("exact", "list_default")
+    );
+}
+
+/// Review findings on the first fix: a write through a parameter, an
+/// interceptor, and a destructured `defaults` on a local instance.
+#[test]
+fn passing_intercepting_or_destructuring_a_local_instance_unsettles_it() {
+    for line in [
+        "function cfg(c: any){ c.defaults.baseURL = '/v2'; }\ncfg(api);",
+        "api.interceptors.request.use((c) => { c.baseURL = '/v2'; return c; });",
+        "const {defaults} = api;\ndefaults.baseURL = '/v2';",
+        "export const registry = [api];",
+        "export function get(){ return api; }",
+    ] {
+        let tree = Tree::new("local-unsettled");
+        tree.write(
+            "client.ts",
+            &format!(
+                "import axios from 'axios';\nconst api = axios.create({{baseURL:'/v1'}});\n{line}\nexport function load(){{return api.get('/orders');}}\n"
+            ),
+        );
+        tree.write(
+            "app.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/v1/orders')\ndef list_v1(): return []\n",
+        );
+        let decision = only_match(&tree.matched(), "client.ts");
+        assert_eq!(decision.0, "unsupported", "{line}: {decision:?}");
+        assert_eq!(decision.2, "ClientPrefixUnresolved", "{line}: {decision:?}");
+    }
+}
+
+/// A receiver imported from a project module that cannot be followed may be
+/// an instance: an unresolved relative specifier, an unconfigured alias, or a
+/// namespace import of either. One imported from a package is read as before.
+#[test]
+fn a_receiver_that_cannot_be_followed_is_refused_unless_it_is_a_package() {
+    for client in [
+        "import {api} from './instance.js';\nexport function load(){return api.get('/orders');}\n",
+        "import {api} from '@/instance';\nexport function load(){return api.get('/orders');}\n",
+        "import * as ns from './missing';\nexport function load(){return ns.api.get('/orders');}\n",
+    ] {
+        let tree = Tree::new("unfollowable");
+        tree.write(
+            "instance.ts",
+            "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v1'});\n",
+        );
+        tree.write("client.ts", client);
+        tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+        let decision = only_match(&tree.matched(), "client.ts");
+        assert_eq!(decision.0, "unsupported", "{client}: {decision:?}");
+        assert_eq!(
+            decision.2, "ClientPrefixUnresolved",
+            "{client}: {decision:?}"
+        );
+    }
+
+    let tree = Tree::new("package");
+    tree.write(
+        "client.ts",
+        "import {api} from 'some-sdk';\nexport function load(){return api.get('/orders');}\n",
+    );
+    tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+    let decision = only_match(&tree.matched(), "client.ts");
+    assert_eq!(
+        (decision.0.as_str(), decision.3.as_str()),
+        ("exact", "list_default")
+    );
 }

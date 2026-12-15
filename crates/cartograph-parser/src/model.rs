@@ -209,37 +209,63 @@ pub struct ChainedCall {
 /// (#175).
 ///
 /// One file settles a base only for an instance it creates once and never
-/// writes to. The rest is decided across modules: an instance exported from
-/// here and imported elsewhere, a write here to an instance another module
-/// created, and a write to the library's own `axios.defaults`, which every
-/// module shares. The resolver reads these facts; the extractor alone cannot.
+/// writes to or lets go of. The rest is decided across modules: an instance
+/// exported from here and imported elsewhere, a write here to an instance
+/// another module created, and the library's own `axios.defaults`, which
+/// every module shares. The resolver reads these facts; the extractor alone
+/// cannot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AxiosFacts {
-    /// Module-scope `const` bindings to an axios instance: created here by
-    /// `axios.create(…)`, or an alias of another binding
-    /// (`const client = api`) that the resolver follows.
+    /// Bindings to an axios instance: created here, exported under another
+    /// name, or aliased.
     pub instances: Vec<AxiosInstance>,
-    /// Module-scope names through which this file may change an instance's
-    /// `defaults` base: `api.defaults.baseURL = …`, `api.defaults = …`,
-    /// `Object.assign(api.defaults, …)`. The library's own binding is
-    /// [`writes_library_base`](Self::writes_library_base) instead.
-    pub base_writes: Vec<String>,
-    /// Whether this file may change the library's default base
-    /// (`axios.defaults.baseURL = …`), which reaches every module's requests
-    /// on the default instance.
-    pub writes_library_base: bool,
+    /// Module-scope names whose instance this file may change or hand to code
+    /// that may: a write to its `defaults` base (`api.defaults.baseURL = …`,
+    /// `defaults` replaced, destructured or passed on), any use of its
+    /// `interceptors`, or the instance itself passed as an argument, stored,
+    /// returned or destructured. The library's own binding is
+    /// [`library_unsettled`](Self::library_unsettled) instead.
+    pub unsettled: Vec<String>,
+    /// The same for the library's own binding (`axios.defaults.baseURL = …`,
+    /// `axios.interceptors…`): it reaches every module's requests on the
+    /// library and on instances created without a `baseURL`.
+    pub library_unsettled: bool,
     /// The HTTP calls made through a module-scope binding, with that binding:
     /// what the resolver needs to decide the base the call is sent on.
     pub requests: Vec<AxiosRequest>,
 }
 
-/// A module-scope binding to an axios instance; see [`AxiosFacts`].
+/// A binding to an axios instance; see [`AxiosFacts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxiosInstance {
-    /// The binding's name.
+    /// The binding's name; `default` for a default export.
     pub name: String,
-    /// For an alias, the binding it copies: a local instance or an import.
-    pub alias_of: Option<String>,
+    /// What binds it.
+    pub binding: AxiosBinding,
+}
+
+/// How an [`AxiosInstance`] is bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxiosBinding {
+    /// `const api = axios.create(…)`, or `export default axios.create(…)`,
+    /// with the base its requests are sent on as far as this file can tell:
+    /// `Some("")` for none, `None` when not known.
+    Created {
+        /// The creation base, or `None` when it is not provable.
+        base: Option<String>,
+    },
+    /// `export default api` or `export { api as client }`: the same instance
+    /// under another exported name.
+    Exported {
+        /// The local binding exported.
+        of: String,
+    },
+    /// `const client = api`, in any scope: a copy of a local instance or of
+    /// an imported binding. A request through it is never composed.
+    Alias {
+        /// The binding copied.
+        of: String,
+    },
 }
 
 /// An HTTP call made through a module-scope binding; see [`AxiosFacts`].
@@ -247,12 +273,19 @@ pub struct AxiosInstance {
 pub struct AxiosRequest {
     /// The call, as [`HttpCallObservation::span`].
     pub span: Span,
-    /// The binding the request goes through: `api` in `api.get(…)`.
+    /// The binding the request goes through: `api` in `api.get(…)`, `ns` in
+    /// `ns.api.get(…)`.
     pub receiver: String,
+    /// For a namespace import, the member called on: `api` in
+    /// `ns.api.get(…)`.
+    pub member: Option<String>,
     /// Whether the base it is sent on comes from the library's defaults: a
     /// request on the library itself (`axios.get(…)`, `axios(…)`), or on an
     /// instance this file created without a `baseURL` of its own.
     pub library_base: bool,
+    /// Whether the call's own config may set its base (`{ baseURL }`, or a
+    /// spread that could carry one).
+    pub config_base: bool,
 }
 
 /// Restricted URL expressions. No JS is executed to collect these.

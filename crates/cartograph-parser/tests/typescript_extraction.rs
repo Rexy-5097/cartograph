@@ -523,7 +523,9 @@ fn analysis_round_trips_through_json() {
     let mut analysis = analyze("component.tsx");
     let json = serde_json::to_string(&analysis).unwrap();
     let back: FileAnalysis = serde_json::from_str(&json).unwrap();
-    // The axios facts are for the resolver and are not serialised (#175).
+    // The axios facts (#175) are `#[serde(skip)]`: the resolver reads them,
+    // and the `parse --json` shape is versioned, so they are not in the JSON
+    // and come back empty. Every serialised field must still round-trip.
     analysis.axios = cartograph_parser::model::AxiosFacts::default();
     assert_eq!(analysis, back);
 }
@@ -1809,13 +1811,14 @@ fn a_chained_url_builder_fact_stays_joined_to_its_request() {
 
 // ── #175: what decides an axios base beyond the file ────────────────
 
-/// The instances a module binds and exports, the bases it may write, and the
-/// binding each request goes through, for the resolver to follow across
-/// modules. A write to another default, or one through a parameter, is not a
-/// base write; a written instance's own requests are unresolved here already.
+/// The instances a module binds and exports, the names it may unsettle, and
+/// the binding each request goes through, for the resolver to follow across
+/// modules. Another default and a write through a parameter's own name are
+/// not unsettling; passing the instance is. A local instance unsettled here
+/// has its requests unresolved here already, and records no creation base.
 #[test]
-fn axios_facts_record_instances_base_writes_and_request_receivers() {
-    use cartograph_parser::model::{AxiosInstance, RequestContext};
+fn axios_facts_record_instances_unsettled_names_and_request_receivers() {
+    use cartograph_parser::model::{AxiosBinding, AxiosInstance, RequestContext};
     let mut analyzer = Analyzer::new().expect("grammars load");
     let analysis = analyzer
         .analyze_source(
@@ -1823,53 +1826,79 @@ fn axios_facts_record_instances_base_writes_and_request_receivers() {
             r"
 import axios from 'axios';
 import { shared } from './shared';
+import * as ns from './ns';
 export const api = axios.create({ baseURL: '/v1' });
 const fixed = axios.create({ baseURL: '/v2' });
+const passed = axios.create({ baseURL: '/v3' });
 const client = shared;
 export default fixed;
 shared.defaults.baseURL = '/v3';
 fixed.defaults.headers.common['X'] = 'y';
 function rebase(instance: any) { instance.defaults.baseURL = '/v4'; }
+rebase(passed);
 if (flag) { api.defaults.baseURL = '/v5'; }
-axios.defaults.baseURL = '/v6';
+axios.interceptors.request.use((c) => c);
 export const a = () => api.get('/orders');
-export const b = () => fixed.get('/orders');
+export const b = () => fixed.get('/orders', { params });
 export const c = () => client.get('/orders');
 export const d = () => axios.get('/orders');
+export const e = () => ns.api.get('/orders', { baseURL: '/x' });
 ",
         )
         .expect("parse");
     let facts = &analysis.axios;
-    let instance = |name: &str, alias_of: Option<&str>| AxiosInstance {
+    let instance = |name: &str, binding: AxiosBinding| AxiosInstance {
         name: name.to_owned(),
-        alias_of: alias_of.map(str::to_owned),
+        binding,
+    };
+    let created = |base: Option<&str>| AxiosBinding::Created {
+        base: base.map(str::to_owned),
     };
     assert_eq!(
         facts.instances,
         [
-            instance("api", None),
-            instance("fixed", None),
-            instance("client", Some("shared")),
-            instance("default", Some("fixed")),
+            instance("api", created(None)),
+            instance("fixed", created(Some("/v2"))),
+            instance("passed", created(None)),
+            instance(
+                "client",
+                AxiosBinding::Alias {
+                    of: "shared".to_owned()
+                }
+            ),
+            instance(
+                "default",
+                AxiosBinding::Exported {
+                    of: "fixed".to_owned()
+                }
+            ),
         ]
     );
-    let mut writes = facts.base_writes.clone();
-    writes.sort();
+    let mut unsettled = facts.unsettled.clone();
+    unsettled.sort();
     // A write through `shared` reaches its alias `client` too.
-    assert_eq!(writes, ["api", "client", "shared"]);
-    assert!(facts.writes_library_base);
-    let receivers: Vec<(&str, bool)> = facts
+    assert_eq!(unsettled, ["api", "client", "passed", "shared"]);
+    assert!(facts.library_unsettled);
+    let requests: Vec<(&str, Option<&str>, bool, bool)> = facts
         .requests
         .iter()
-        .map(|r| (r.receiver.as_str(), r.library_base))
+        .map(|r| {
+            (
+                r.receiver.as_str(),
+                r.member.as_deref(),
+                r.library_base,
+                r.config_base,
+            )
+        })
         .collect();
     assert_eq!(
-        receivers,
+        requests,
         [
-            ("api", false),
-            ("fixed", false),
-            ("client", false),
-            ("axios", true)
+            ("api", None, false, false),
+            ("fixed", None, false, false),
+            ("client", None, false, false),
+            ("axios", None, true, false),
+            ("ns", Some("api"), false, true),
         ]
     );
     let contexts: Vec<_> = analysis
@@ -1884,6 +1913,7 @@ export const d = () => axios.get('/orders');
             Some(RequestContext::AxiosBase("/v2".to_owned())),
             None,
             Some(RequestContext::AxiosBaseUnresolved),
+            None,
         ]
     );
 }
