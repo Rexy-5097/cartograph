@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a `//host/path`, query-only or dot-segment client URL is no longer joined to a local route
+
+A client URL that begins with two slashes, `fetch('//two.example/orders')`,
+names another host, but it was read as the path `/two.example/orders`, and a
+route such as `/{tenant}/orders` took the host as its parameter, so the graph
+had a strong edge to a handler the request never reaches (#176). It is now
+read as a host and refused as `ClientTargetsAbsoluteHost`, like
+`https://two.example/orders`; `///host`, `/\host` and `\\host`, which a browser
+reads the same way, are refused too. A client URL with no path, `''`,
+`'?page=2'` or `'#top'`, resolves against the page that issues it, but it was
+rooted at `/` and joined to the root route (#219). It is now refused as
+`ClientPathNotCanonical`, and the text output of `match` says the URL has no
+path. So is a client URL with a `.` or `..` segment, `'./orders'`,
+`'../orders'` or `'/a/../orders'`, which the client resolves before sending:
+`./orders` was compared as `/./orders`, and `/{tenant}/orders` took `.` as
+its parameter. The `match --json` shape is unchanged: all of these use
+existing refusal reasons.
+
 ### Fixed — FastAPI routes are no longer matched at a path their mount does not serve
 
 An `include_router` whose parent or child the resolver could not identify was

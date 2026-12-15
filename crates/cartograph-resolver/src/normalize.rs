@@ -184,7 +184,11 @@ fn canonicalize(
     match url {
         UrlObservation::Literal { value } => {
             let (path, mut notes) = parse_path(value, syntax);
-            let status = if path.segments.iter().any(Segment::is_variable)
+            let status = if syntax == ParameterSyntax::Literal
+                && (has_no_path(value) || has_unresolved_dot_segment(&path))
+            {
+                NormalizationStatus::Unsupported
+            } else if path.segments.iter().any(Segment::is_variable)
                 && syntax == ParameterSyntax::Literal
             {
                 NormalizationStatus::Partial
@@ -255,8 +259,27 @@ fn canonicalize_template(
     let (mut path, parse_notes) = parse_path(&assembled, syntax);
     notes.extend(parse_notes);
 
-    // Any segment containing a placeholder has an unknown value.
     let mut next = expressions.into_iter();
+    // A substitution in the host precedes the path's in source order. Name it
+    // as written, and consume it here, so each path segment below keeps the
+    // source of its own substitution rather than the host's.
+    if let Some(authority) = path.authority.as_mut() {
+        if authority.contains(PLACEHOLDER) {
+            let mut named = String::with_capacity(authority.len());
+            for c in authority.chars() {
+                if c == PLACEHOLDER {
+                    named.push_str("${");
+                    named.push_str(&next.next().unwrap_or_default());
+                    named.push('}');
+                } else {
+                    named.push(c);
+                }
+            }
+            *authority = named;
+        }
+    }
+
+    // Any segment containing a placeholder has an unknown value.
     for segment in &mut path.segments {
         if let Segment::Static { value } = segment {
             let count = value.matches(PLACEHOLDER).count();
@@ -270,13 +293,49 @@ fn canonicalize_template(
     }
 
     notes.dedup();
+    // An unknown prefix keeps its own refusal: what the dots climb out of is
+    // not known either way.
+    let status = if syntax == ParameterSyntax::Literal
+        && (has_no_path(&assembled)
+            || (!notes.contains(&NormalizationNote::TemplatePrefixUnknown)
+                && has_unresolved_dot_segment(&path)))
+    {
+        NormalizationStatus::Unsupported
+    } else {
+        NormalizationStatus::Partial
+    };
     CanonicalRoute {
         path,
         methods,
-        status: NormalizationStatus::Partial,
+        status,
         notes,
         provenance,
     }
+}
+
+/// Whether a client URL has no path at all: empty, or only a query or a
+/// fragment (`''`, `?page=2`, `#top`).
+///
+/// Such a URL is resolved against the page that issues it — `?page=2` from
+/// `/orders/` requests `/orders/?page=2` — and which page that is, is not in
+/// the source. Splitting off the query leaves zero segments, which is the
+/// root path `/`, so without this check the call would be joined to a root
+/// route it never reaches (#219). It is refused instead. A route
+/// declaration's empty path is the router's root and is never asked this.
+fn has_no_path(raw: &str) -> bool {
+    raw.split(['?', '#']).next() == Some("")
+}
+
+/// Whether a client URL on this service has a `.` or `..` segment that the
+/// client would resolve before sending it.
+///
+/// `./orders` and `../orders` resolve against the page that issues them, and
+/// `/a/../orders` to `/orders`; compared as written, the dots were a segment
+/// that a route such as `/{tenant}/orders` bound to its parameter. They are
+/// refused rather than resolved, as a query-only URL is. A URL naming a host
+/// keeps its own refusal, `ClientTargetsAbsoluteHost`.
+fn has_unresolved_dot_segment(path: &CanonicalPath) -> bool {
+    path.authority.is_none() && path.has_dot_segment()
 }
 
 /// Splits a raw path into its canonical parts.
@@ -291,7 +350,14 @@ fn parse_path(raw: &str, syntax: ParameterSyntax) -> (CanonicalPath, Vec<Normali
             rest = remainder;
             (Some(scheme), Some(authority))
         }
-        None => (None, None),
+        None => match split_network_path(rest).filter(|_| syntax == ParameterSyntax::Literal) {
+            Some((authority, remainder)) => {
+                notes.push(NormalizationNote::AuthoritySeparated);
+                rest = remainder;
+                (None, Some(authority))
+            }
+            None => (None, None),
+        },
     };
 
     // Fragment, then query — in that order, since a fragment may contain `?`.
@@ -364,6 +430,29 @@ fn split_authority(raw: &str) -> Option<(String, String, &str)> {
         None => (after, ""),
     };
     Some((scheme.to_ascii_lowercase(), authority.to_owned(), rest))
+}
+
+/// Splits a network-path reference, `//authority/rest`, if present.
+///
+/// A client URL that begins with two slashes keeps the issuing page's scheme
+/// but names its own host: from `https://app.example/`, `//two.example/orders`
+/// requests `https://two.example/orders` (RFC 3986 §4.2). Read as a path, the
+/// host became a first segment that a parameter route such as
+/// `/{tenant}/orders` accepted (#176). Against an http(s) page a browser
+/// reads `\` as `/` and skips any run of them before the host (WHATWG URL),
+/// so `///host`, `/\host` and `\\host` name a host too.
+///
+/// Only client URLs are read this way: a route declaration is a path its own
+/// router serves, never a reference to another host.
+fn split_network_path(raw: &str) -> Option<(String, &str)> {
+    let is_slash = |c: char| c == '/' || c == '\\';
+    let mut leading = raw.chars();
+    if !(leading.next().is_some_and(is_slash) && leading.next().is_some_and(is_slash)) {
+        return None;
+    }
+    let after = raw.trim_start_matches(is_slash);
+    let end = after.find(['/', '\\', '?', '#']).unwrap_or(after.len());
+    Some((after[..end].to_owned(), &after[end..]))
 }
 
 /// Classifies one segment.
