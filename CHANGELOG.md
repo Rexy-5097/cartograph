@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — deeply nested calls no longer make parsing hang
+
+Parsing a Python file took time that grew with the cube of how deeply calls
+nest in one expression, and so did a TypeScript expression of many `fetch`
+calls joined by `+`: 500 nested Python calls took 31 seconds, 400 `fetch`
+terms 4 seconds (#214). Each call's scope questions (a `lambda` or
+comprehension that binds its name, whether it runs later, a local that
+shadows `fetch`) climbed every ancestor with a lookup that itself searches down
+from the root. The Python walker now keeps the enclosing definitions, lambdas
+and comprehensions as it descends, and the TypeScript extractor reads each
+node's parent once and remembers what every ancestor binds, so both files
+parse in a quarter of a second. Output is unchanged.
+
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
 Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django
