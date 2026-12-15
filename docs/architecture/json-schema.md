@@ -7,6 +7,10 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
+**A `diff` with a parse problem in either tree:**
+[`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
+· **Version:** `1.5`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -68,6 +72,30 @@ Every other count in the document already excludes what is listed here. The
 rule is a naming convention, so a test named otherwise is still counted; the
 [CLI reference](../development/cli.md#leaving-test-code-out) says exactly what
 is left out.
+
+`1.5` adds each tree's parse problems to the `diff` result, as `parsing`
+(#179). The envelope's `summary.files_failed` and `diagnostics` describe the
+after tree, so a file the before tree could not parse was reported nowhere.
+`parsing` is present whenever either tree has a parse problem, and **only a
+document that carries it declares `1.5`**; a diff of two clean trees still
+declares `1.3`, or `1.4` with `--exclude-tests`. `1.5` keeps `1.4`'s optional
+`excluded_tests`.
+
+```jsonc
+"parsing": {
+  "before": {
+    "files_failed": 1,         // files this tree could not parse at all
+    "diagnostics": [           // the envelope's diagnostics shape
+      { "file": "broken.py", "severity": "error", "kind": "NotUtf8",
+        "message": "file is not valid UTF-8" }
+    ]
+  },
+  "after": { "files_failed": 0, "diagnostics": [] }  // as the envelope's
+}
+```
+
+A file a tree could not parse is missing from that side of the comparison,
+so an empty diff is not evidence that nothing changed in it.
 
 ## Shape
 

@@ -707,3 +707,217 @@ fn audit_fastapi_settings_defaults_remain_candidates_never_edges() {
         "GET /api/v1/items/"
     );
 }
+
+// ── Parse failures on either side (#179) ────────────────────────────────
+
+/// The issue's reproduction: the same `FastAPI` app on both sides, and a file
+/// that is not UTF-8 in the tree named by `unreadable` (if any).
+fn with_unreadable_file(tag: &str, unreadable: &[&str]) -> Pair {
+    let pair = Pair::new(tag);
+    for side in ["before", "after"] {
+        pair.write(
+            side,
+            "app.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/orders')\ndef orders(): return []\n",
+        );
+    }
+    for side in unreadable {
+        let path = pair.root.join(side).join("broken.py");
+        std::fs::write(path, [0xFF, 0xFE, 0xFF]).expect("write");
+    }
+    pair
+}
+
+fn document_of(stdout: &str, stderr: &str, code: i32) -> Value {
+    serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("diff (exit {code}) did not emit JSON: {e}\n{stderr}"))
+}
+
+/// Issue #179: a file the before tree could not parse was invisible in the
+/// JSON, so a consumer could not tell an incomplete comparison from an empty
+/// diff. It is now reported in `result.parsing`, labelled with its side.
+#[test]
+fn a_parse_failure_in_the_before_tree_is_reported_and_labelled() {
+    let pair = with_unreadable_file("before-unparsed", &["before"]);
+    let (stdout, stderr, code) = pair.run(&["--json"]);
+    assert_eq!(
+        code, 0,
+        "without --strict a partial analysis succeeds\n{stderr}"
+    );
+    let document = document_of(&stdout, &stderr, code);
+
+    assert_eq!(document["schema_version"], "1.5");
+    let parsing = &document["result"]["parsing"];
+    assert_eq!(parsing["before"]["files_failed"], 1, "{parsing}");
+    let before = parsing["before"]["diagnostics"].as_array().expect("before");
+    assert_eq!(before.len(), 1, "{parsing}");
+    assert_eq!(before[0]["file"], "broken.py");
+    assert_eq!(before[0]["kind"], "NotUtf8");
+    assert_eq!(before[0]["severity"], "error");
+    assert_eq!(parsing["after"]["files_failed"], 0);
+    assert_eq!(parsing["after"]["diagnostics"], serde_json::json!([]));
+
+    // The envelope is still the after tree's, as documented: the before
+    // tree's failure is not folded into it under the after tree's name.
+    assert_eq!(document["summary"]["files_failed"], 0);
+    assert_eq!(document["diagnostics"], serde_json::json!([]));
+}
+
+/// Strict mode already failed on the before tree's file; now the document it
+/// emits says which tree, rather than an error with nothing behind it.
+#[test]
+fn strict_json_names_the_before_tree_failure_it_exits_for() {
+    let pair = with_unreadable_file("before-unparsed-strict", &["before"]);
+    let (stdout, stderr, code) = pair.run(&["--json", "--strict"]);
+    assert_eq!(code, 7, "{stderr}");
+    let document = document_of(&stdout, &stderr, code);
+
+    let errors = document["errors"].as_array().expect("errors");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["code"], "partial-analysis");
+    let message = errors[0]["message"].as_str().expect("message");
+    assert!(
+        message.contains("1 in the before tree") && message.contains("0 in the after tree"),
+        "{message}"
+    );
+    assert_eq!(document["result"]["parsing"]["before"]["files_failed"], 1);
+    assert_eq!(
+        document["result"]["parsing"]["before"]["diagnostics"][0]["file"],
+        "broken.py"
+    );
+}
+
+/// The after tree's failure is labelled too, so both sides read the same way.
+#[test]
+fn a_parse_failure_in_the_after_tree_is_labelled_after() {
+    let pair = with_unreadable_file("after-unparsed", &["after"]);
+    let (stdout, stderr, code) = pair.run(&["--json", "--strict"]);
+    assert_eq!(code, 7, "{stderr}");
+    let document = document_of(&stdout, &stderr, code);
+    let parsing = &document["result"]["parsing"];
+    assert_eq!(parsing["before"]["files_failed"], 0, "{parsing}");
+    assert_eq!(parsing["before"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(parsing["after"]["files_failed"], 1, "{parsing}");
+    assert_eq!(parsing["after"]["diagnostics"][0]["file"], "broken.py");
+    // The envelope keeps describing the after tree.
+    assert_eq!(document["summary"]["files_failed"], 1);
+    assert_eq!(document["diagnostics"][0]["file"], "broken.py");
+    let message = document["errors"][0]["message"].as_str().expect("message");
+    assert!(
+        message.contains("0 in the before tree") && message.contains("1 in the after tree"),
+        "{message}"
+    );
+}
+
+/// Both trees failing are counted apart, never summed into one side.
+#[test]
+fn failures_in_both_trees_are_counted_per_side() {
+    let pair = with_unreadable_file("both-unparsed", &["before", "after"]);
+    let (stdout, stderr, code) = pair.run(&["--json", "--strict"]);
+    assert_eq!(code, 7, "{stderr}");
+    let document = document_of(&stdout, &stderr, code);
+    let parsing = &document["result"]["parsing"];
+    assert_eq!(parsing["before"]["files_failed"], 1, "{parsing}");
+    assert_eq!(parsing["after"]["files_failed"], 1, "{parsing}");
+    let message = document["errors"][0]["message"].as_str().expect("message");
+    assert!(message.starts_with("2 file(s)"), "{message}");
+}
+
+/// Two clean trees produce exactly the document they did before #179: no
+/// `parsing` key and the 1.3 version, so no existing consumer sees a change.
+#[test]
+fn clean_trees_carry_no_parsing_section_and_stay_1_3() {
+    let pair = with_unreadable_file("none-unparsed", &[]);
+    let document = pair.json();
+    assert_eq!(document["schema_version"], "1.3");
+    assert!(document["result"].get("parsing").is_none(), "{document}");
+}
+
+/// `--exclude-tests` and a parse failure together declare 1.5, which keeps
+/// 1.4's exclusion counts.
+#[test]
+fn a_parse_failure_with_tests_excluded_declares_1_5_with_both_sections() {
+    let pair = with_unreadable_file("before-unparsed-excluding", &["before"]);
+    let (stdout, stderr, code) = pair.run(&["--json", "--exclude-tests"]);
+    let document = document_of(&stdout, &stderr, code);
+    assert_eq!(document["schema_version"], "1.5");
+    assert!(
+        document["result"]["excluded_tests"].is_object(),
+        "{document}"
+    );
+    assert_eq!(document["result"]["parsing"]["before"]["files_failed"], 1);
+}
+
+/// The text form and the review name the unparsed file and its tree, so an
+/// empty diff is not read as "nothing changed" when one side is incomplete.
+#[test]
+fn text_and_markdown_name_the_unparsed_file_and_its_tree() {
+    let pair = with_unreadable_file("before-unparsed-text", &["before"]);
+    let (text, stderr, code) = pair.run(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        text.contains("Before: 1 file could not be parsed") && text.contains("broken.py"),
+        "{text}"
+    );
+    assert!(!text.contains("After: "), "{text}");
+
+    let (markdown, stderr, code) = pair.run(&["--markdown"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        markdown.contains("Before: 1 file could not be parsed") && markdown.contains("`broken.py`"),
+        "{markdown}"
+    );
+}
+
+/// Clean trees get no parse note in either form.
+#[test]
+fn clean_trees_get_no_parse_note() {
+    let pair = with_unreadable_file("none-unparsed-text", &[]);
+    for args in [&[][..], &["--markdown"][..]] {
+        let (out, _, _) = pair.run(args);
+        assert!(!out.contains("could not be parsed"), "{out}");
+    }
+}
+
+/// Five unparsed files are named and the rest counted, as the skipped
+/// directories are, so a tree full of them does not flood the review.
+#[test]
+fn the_parse_note_names_five_files_and_counts_the_rest() {
+    let pair = with_unreadable_file("many-unparsed", &[]);
+    for index in 0..7 {
+        let path = pair.before().join(format!("broken_{index}.py"));
+        std::fs::write(path, [0xFF, 0xFE, 0xFF]).expect("write");
+    }
+    let (text, stderr, code) = pair.run(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        text.contains("Before: 7 files could not be parsed, so whatever they hold")
+            && text.contains("broken_4.py, and 2 more."),
+        "{text}"
+    );
+    assert!(!text.contains("broken_5.py"), "{text}");
+}
+
+/// A recoverable syntax error is a parse problem, so the JSON carries it for
+/// its tree, but the file was still read: the text names no unparsed file.
+#[test]
+fn a_recoverable_diagnostic_is_reported_in_json_but_names_no_unparsed_file() {
+    let pair = with_unreadable_file("recoverable", &[]);
+    pair.write("before", "partial.py", "def broken(:\n    pass\n");
+    let (stdout, stderr, code) = pair.run(&["--json", "--strict"]);
+    assert_eq!(
+        code, 0,
+        "a recoverable diagnostic is not a failure\n{stderr}"
+    );
+    let document = document_of(&stdout, &stderr, code);
+    let parsing = &document["result"]["parsing"];
+    assert_eq!(parsing["before"]["files_failed"], 0, "{parsing}");
+    assert_eq!(
+        parsing["before"]["diagnostics"][0]["file"], "partial.py",
+        "{parsing}"
+    );
+    assert_eq!(document["errors"], serde_json::json!([]));
+
+    let (text, _, _) = pair.run(&[]);
+    assert!(!text.contains("could not be parsed"), "{text}");
+}

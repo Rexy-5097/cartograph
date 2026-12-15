@@ -161,6 +161,15 @@ the other tree analysed, so a directory present in one tree only, such as an
 untracked `dist/` beside a fresh worktree, was read in neither and gets no
 warning. The warning names five directories and counts the rest.
 
+A file either tree could not parse is reported for that tree in every form,
+because whatever it holds is missing from that side of the comparison. The
+text and Markdown forms name each tree's unparsed files, five at most, with
+the rest counted. The `--json` document's `summary` and `diagnostics` are the
+after tree's; `result.parsing` carries both trees' `files_failed` and
+`diagnostics`, labelled `before` and `after`, whenever either tree has a parse
+problem, and such a document declares schema `1.5`. With `--strict`, the
+partial-analysis error counts each tree apart.
+
 ### `cartograph parse <path>`
 
 Extracted syntactic facts and parse diagnostics. Observations only.
