@@ -539,3 +539,34 @@ fn a_local_import_does_not_lift_another_refusal() {
         );
     }
 }
+
+#[test]
+fn a_package_import_reaches_only_the_submodule_the_call_can_see_imported() {
+    // `import app.models` and `import app.helpers` both bind `app`, but only
+    // the second makes `app.helpers` reachable, and only where it is seen.
+    for views in [
+        // Review of #204: the module imports another submodule.
+        "import app.models\n\n\ndef v1(request):\n    return app.helpers.load_orders()\n\n\ndef v2(request):\n    import app.helpers\n    return app.helpers.load_orders()\n",
+        // The calling function's own import is of another submodule.
+        "def v1(request):\n    import app.models\n    return app.helpers.load_orders()\n\n\ndef v2(request):\n    import app.helpers\n    return app.helpers.load_orders()\n",
+    ] {
+        assert_eq!(
+            calls(&[("app/views.py", views)]),
+            ["app/views.py:v2 -> app/helpers.py:load_orders"],
+            "{views}"
+        );
+    }
+    // The module's import is of the submodule called, and another function
+    // imports a different one of the same package.
+    let edges = calls(&[(
+        "app/views.py",
+        "import app.helpers\n\n\ndef v1(request):\n    return app.helpers.load_orders()\n\n\ndef v2(request):\n    import app.models\n    return app.helpers.load_orders()\n",
+    )]);
+    assert_eq!(
+        edges,
+        [
+            "app/views.py:v1 -> app/helpers.py:load_orders",
+            "app/views.py:v2 -> app/helpers.py:load_orders",
+        ]
+    );
+}

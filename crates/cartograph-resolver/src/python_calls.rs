@@ -255,7 +255,7 @@ fn resolve_calls<'a>(files: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> Ve
                 continue;
             };
             if index.shadows(root, call.span)
-                || index.import_unseen_or_disputed(modules, root, call.span)
+                || index.import_unseen_or_disputed(modules, root, &call.callee, call.span)
             {
                 continue;
             }
@@ -404,6 +404,13 @@ struct ImportScopes {
     directly_in: HashSet<usize>,
     /// Whether every import binds the name to the same target.
     one_target: bool,
+    /// The target is a package, bound by `import name.sub` forms only. Those
+    /// all bind the package, but each makes only its own submodule an
+    /// attribute of it, so which one the call sees matters.
+    package: bool,
+    /// Each `import name.sub` by its specifier: whether one is at module
+    /// scope, and the functions one is directly in.
+    package_imports: HashMap<String, (bool, HashSet<usize>)>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -641,10 +648,16 @@ impl<'a> FileIndex<'a> {
     /// every import of the name binds the same target: the same helper
     /// imported in several views, often to avoid a circular import, is the
     /// same helper in each (issue #204). Otherwise the call is refused.
+    ///
+    /// `import a.x` and `import a.y` both bind the package `a`, but
+    /// `a.y.g()` reaches `a.y` only through an import of `a.y` itself, so for
+    /// those the call must see one whose specifier is the module it calls
+    /// into.
     fn import_unseen_or_disputed(
         &self,
         modules: &ModuleIndex<'_>,
         name: &'a str,
+        callee: &Callee,
         at: Span,
     ) -> bool {
         let mut scopes = self.import_scopes.borrow_mut();
@@ -668,8 +681,22 @@ impl<'a> FileIndex<'a> {
         if held == scopes.local {
             return false; // every function-local import is in a function around the call
         }
-        let seen = scopes.at_module_scope || around.iter().any(|f| scopes.directly_in.contains(f));
-        !seen || !scopes.one_target
+        let sees = |module_scope: bool, directly_in: &HashSet<usize>| {
+            module_scope || around.iter().any(|f| directly_in.contains(f))
+        };
+        if !scopes.one_target || !sees(scopes.at_module_scope, &scopes.directly_in) {
+            return true;
+        }
+        if !scopes.package {
+            return false;
+        }
+        let Callee::Member { object, .. } = callee else {
+            return true;
+        };
+        !scopes
+            .package_imports
+            .get(&object.join("."))
+            .is_some_and(|(module_scope, directly_in)| sees(*module_scope, directly_in))
     }
 
     fn import_scopes_of(&self, modules: &ModuleIndex<'_>, name: &str) -> ImportScopes {
@@ -679,6 +706,8 @@ impl<'a> FileIndex<'a> {
             at_module_scope: false,
             directly_in: HashSet::new(),
             one_target: true,
+            package: false,
+            package_imports: HashMap::new(),
         };
         let mut target: Option<String> = None;
         for import in self.imports_of(name) {
@@ -701,27 +730,37 @@ impl<'a> FileIndex<'a> {
             }
             // A class body's import is an attribute of the class, which
             // neither its methods nor the code around it see.
-            match innermost(false) {
-                None => scopes.at_module_scope = true,
-                Some((i, s)) if s.kind != SymbolKind::Class => {
-                    scopes.directly_in.insert(*i);
-                }
-                Some(_) => {}
-            }
+            let (module_scope, directly_in) = match innermost(false) {
+                None => (true, None),
+                Some((i, s)) if s.kind != SymbolKind::Class => (false, Some(*i)),
+                Some(_) => (false, None),
+            };
+            scopes.at_module_scope |= module_scope;
+            scopes.directly_in.extend(directly_in);
             let this = import_target(modules, self.file, import, name);
+            if this.starts_with("package ") {
+                let seen = scopes
+                    .package_imports
+                    .entry(import.specifier.clone())
+                    .or_default();
+                seen.0 |= module_scope;
+                seen.1.extend(directly_in);
+            }
             match &target {
                 None => target = Some(this),
                 Some(first) if *first != this => scopes.one_target = false,
                 Some(_) => {}
             }
         }
+        scopes.package = target.is_some_and(|t| t.starts_with("package "));
         scopes
     }
 }
 
 /// What one import binds `name` to, as a string two imports of the same
 /// target share: `module:name` for `from module import name`, `module:*` for
-/// `import module as name`, and the package for `import name.sub`. The module
+/// `import module as name`, and the package for `import name.sub`, whose
+/// submodule the caller checks apart. The module
 /// is the file it resolves to, so `from .helpers` and `from app.helpers` agree;
 /// one outside the project stays as written. Two forms that may reach the same
 /// object, such as `from app import helpers` and `import app.helpers as
