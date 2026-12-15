@@ -150,13 +150,20 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
             None => return false,
         },
     };
-    let binds = |target: Node<'_>| {
+    expression_binding(call, root, source).is_some()
+}
+
+/// The identifier by which a `lambda` parameter or a comprehension target
+/// around `at`, inside its nearest `def` or `class`, binds `root`; see
+/// [`bound_in_expression`].
+fn expression_binding<'t>(at: Node<'t>, root: &str, source: &str) -> Option<Node<'t>> {
+    let binds = |target: Node<'t>| {
         let mut stack = vec![target];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "identifier" => {
                     if text_of(node, source) == root {
-                        return true;
+                        return Some(node);
                     }
                 }
                 // A parameter's default value binds nothing.
@@ -168,15 +175,15 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
                 }
             }
         }
-        false
+        None
     };
-    let mut current = call.parent();
+    let mut current = at.parent();
     while let Some(node) = current {
         match node.kind() {
-            "function_definition" | "class_definition" | "module" => return false,
+            "function_definition" | "class_definition" | "module" => return None,
             "lambda" => {
-                if node.child_by_field_name("parameters").is_some_and(binds) {
-                    return true;
+                if let Some(binding) = node.child_by_field_name("parameters").and_then(binds) {
+                    return Some(binding);
                 }
             }
             "list_comprehension"
@@ -188,18 +195,18 @@ fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
                     .named_children(&mut cursor)
                     .filter(|n| n.kind() == "for_in_clause")
                     .collect();
-                if clauses
+                if let Some(binding) = clauses
                     .into_iter()
-                    .any(|clause| clause.child_by_field_name("left").is_some_and(binds))
+                    .find_map(|clause| clause.child_by_field_name("left").and_then(binds))
                 {
-                    return true;
+                    return Some(binding);
                 }
             }
             _ => {}
         }
         current = node.parent();
     }
-    false
+    None
 }
 
 /// Whether a `lambda` body or a generator expression around `call`, inside
@@ -238,10 +245,34 @@ fn deferred(call: Node<'_>) -> bool {
 
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
+///
+/// A binding of a name a request's URL reads is kept too when a module-level
+/// variable or an import also binds that name: the resolver would otherwise
+/// read the URL with the module's value where the binding shadows it (#172).
 fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     if analysis.name_bindings.is_empty() {
         return;
     }
+    let module_names: std::collections::HashSet<&str> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.enclosing.is_none() && s.kind == SymbolKind::Variable)
+        .map(|s| s.name.as_str())
+        .chain(analysis.imports.iter().flat_map(|import| {
+            import.namespace_name.iter().map(String::as_str).chain(
+                import
+                    .named
+                    .iter()
+                    .map(|n| n.local.as_deref().unwrap_or(n.imported.as_str())),
+            )
+        }))
+        .collect();
+    let url_names: std::collections::HashSet<String> = analysis
+        .http_calls
+        .iter()
+        .flat_map(|call| url_identifiers(&call.url))
+        .filter(|name| module_names.contains(name.as_str()))
+        .collect();
     let roots: std::collections::HashSet<&str> = analysis
         .calls
         .iter()
@@ -249,10 +280,33 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
             Callee::Identifier { name } => Some(name.as_str()),
             Callee::Member { object, .. } => object.first().map(String::as_str),
         })
+        .chain(url_names.iter().map(String::as_str))
         .collect();
     let mut bindings = std::mem::take(&mut analysis.name_bindings);
     bindings.retain(|b| roots.contains(b.name.as_str()));
     analysis.name_bindings = bindings;
+}
+
+/// The identifier-like words in a request URL's expressions: every name the
+/// resolver could read as a constant there.
+fn url_identifiers(url: &UrlObservation) -> Vec<String> {
+    let sources: Vec<&str> = match url {
+        UrlObservation::Literal { .. } => Vec::new(),
+        UrlObservation::Template { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                TemplatePart::Expression { source, .. } => Some(source.as_str()),
+                TemplatePart::Text { .. } => None,
+            })
+            .collect(),
+        UrlObservation::Dynamic { source } => vec![source.as_str()],
+    };
+    sources
+        .into_iter()
+        .flat_map(|source| source.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Where a name binding is visible from.
@@ -359,6 +413,7 @@ impl Walker<'_> {
             }
             "global_statement" => self.record_global(node),
             "if_statement" => self.record_type_checking_block(node),
+            "case_clause" => self.record_case_captures(node),
             "call" => self.extract_call(node),
             "string" => {
                 if self.concat_depth == 0 {
@@ -653,6 +708,53 @@ impl Walker<'_> {
                     stack.extend(node.named_children(&mut cursor));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// The names a `case` pattern captures: `case BASE:`, `case [BASE, *_]:`,
+    /// `case {"b": BASE}:`, `case Point(x=BASE):`, `case _ as BASE:`,
+    /// `case A | BASE:`, `case [*rest]:` (#172 review).
+    ///
+    /// A bare name is a capture; a dotted one (`case Consts.BASE:`) is a value
+    /// compared against, the class of a class pattern is looked up, and the
+    /// wildcard `_` binds nothing.
+    fn record_case_captures(&mut self, clause: Node<'_>) {
+        let owner = self.binding_owner(clause);
+        let mut cursor = clause.walk();
+        let mut stack: Vec<Node<'_>> = clause
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "case_pattern")
+            .collect();
+        let mut captures = Vec::new();
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "dotted_name" => {
+                    let is_class = node.parent().is_some_and(|p| p.kind() == "class_pattern");
+                    if !is_class && node.named_child_count() == 1 {
+                        captures.extend(node.named_child(0));
+                    }
+                }
+                "as_pattern" | "splat_pattern" => {
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            captures.push(child);
+                        } else {
+                            stack.push(child);
+                        }
+                    }
+                }
+                _ => {
+                    let mut cursor = node.walk();
+                    stack.extend(node.named_children(&mut cursor));
+                }
+            }
+        }
+        for capture in captures {
+            let name = self.text(capture);
+            if name != "_" {
+                self.push_binding(name, &owner, capture);
             }
         }
     }
@@ -1236,8 +1338,14 @@ impl Walker<'_> {
             let Some(value) = arg.child_by_field_name("value") else {
                 return (None, true);
             };
-            if value.kind() == "string" {
-                return (Some(string_content(value, self.source)), false);
+            // One literal, or adjacent literals read as one (#195). An
+            // f-string with a substitution is a prefix this analysis cannot
+            // read: its text without the substitution is a different path,
+            // and composing it matched requests to routes served elsewhere.
+            if matches!(value.kind(), "string" | "concatenated_string") {
+                if let UrlObservation::Literal { value } = self.url_observation(value) {
+                    return (Some(value), false);
+                }
             }
             return (None, true);
         }
@@ -1276,7 +1384,8 @@ impl Walker<'_> {
 
     // ── Routes ───────────────────────────────────────────────────────
 
-    /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`.
+    /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`,
+    /// `@router.api_route("/x", methods=[…])`.
     fn extract_route_decorator(&mut self, decorator: Node<'_>, decorated: Node<'_>) {
         let mut cursor = decorator.walk();
         let Some(call) = decorator.named_children(&mut cursor).next() else {
@@ -1296,8 +1405,9 @@ impl Walker<'_> {
             let mut c = a.walk();
             a.named_children(&mut c)
                 .find(|n| n.kind() != "keyword_argument")
+                .or_else(|| self.path_keyword(a, &property))
         }) else {
-            return; // no positional path argument: nothing to observe
+            return; // no path argument: nothing to observe
         };
 
         // `@app.get`, `@router.post`, `@bp.route`, … — a single receiver whose
@@ -1319,8 +1429,9 @@ impl Walker<'_> {
             return;
         }
 
-        let (style, methods) = if property == "route" {
-            // Methods live in a `methods=[…]` keyword argument.
+        let (style, methods) = if property == "route" || property == "api_route" {
+            // Methods live in a `methods=[…]` keyword argument. FastAPI's
+            // `api_route` is its counterpart of Flask's `route` (#196).
             (
                 RouteDeclarationStyle::RouteDecorator,
                 self.route_decorator_methods(arguments),
@@ -1346,6 +1457,29 @@ impl Walker<'_> {
         });
     }
 
+    /// The path passed by keyword, when it is not passed positionally (#196):
+    /// `rule=` for Flask's `route`, `path=` for `FastAPI`'s verb decorators
+    /// and `api_route`. Each is that decorator's own parameter name; the
+    /// other name is a call the framework rejects, and declares nothing. The
+    /// value is then held to the same evidence rule as a positional path.
+    fn path_keyword<'t>(&self, arguments: Node<'t>, property: &str) -> Option<Node<'t>> {
+        let keyword = match property {
+            "route" => "rule",
+            "api_route" => "path",
+            verb if HttpMethodHint::from_name(verb).is_some() => "path",
+            _ => return None,
+        };
+        let mut cursor = arguments.walk();
+        arguments
+            .named_children(&mut cursor)
+            .filter(|arg| arg.kind() == "keyword_argument")
+            .find(|arg| {
+                arg.child_by_field_name("name")
+                    .is_some_and(|n| self.text(n) == keyword)
+            })
+            .and_then(|arg| arg.child_by_field_name("value"))
+    }
+
     /// Is this argument a string literal that looks like a URL path?
     ///
     /// Deliberately narrow: a leading slash. A decorator argument that is a
@@ -1355,13 +1489,19 @@ impl Walker<'_> {
         if !matches!(node.kind(), "string" | "concatenated_string") {
             return false;
         }
-        string_content(node, self.source).starts_with('/')
+        literal_text(node, self.source).starts_with('/')
     }
 
     /// `methods=["GET", "POST"]` → the declared methods. Absent or non-literal
     /// stays empty: the source did not say (RULE 009). Flask implies GET for a
     /// bare `@app.route("/x")`, but that is framework semantics — inference,
     /// not observation.
+    ///
+    /// A list with any element that is not a single string literal naming an
+    /// HTTP method (`["GET", verb]`, `["GET", *EXTRA]`, `["GET", "BOGUS"]`,
+    /// `["GET" "POST", "PUT"]`) is unknown as a whole: reading only the
+    /// elements it can would claim the route serves fewer methods than it
+    /// may (#196).
     fn route_decorator_methods(&self, arguments: Option<Node<'_>>) -> Vec<HttpMethodHint> {
         let Some(args) = arguments else {
             return Vec::new();
@@ -1384,11 +1524,26 @@ impl Walker<'_> {
                 return Vec::new(); // a variable: unknown, not guessed
             }
             let mut list_cursor = value.walk();
-            return value
-                .named_children(&mut list_cursor)
-                .filter(|n| n.kind() == "string")
-                .filter_map(|n| HttpMethodHint::from_name(&string_content(n, self.source)))
-                .collect();
+            let mut methods = Vec::new();
+            for element in value.named_children(&mut list_cursor) {
+                if element.kind() == "comment" {
+                    continue;
+                }
+                // Adjacent literals in a method list are a joined name
+                // (`"GET" "POST"` is `GETPOST`), almost surely a missing
+                // comma: refused with the rest, not read.
+                let method = match (element.kind(), self.url_observation(element)) {
+                    ("string", UrlObservation::Literal { value }) => {
+                        HttpMethodHint::from_name(&value)
+                    }
+                    _ => None,
+                };
+                let Some(method) = method else {
+                    return Vec::new();
+                };
+                methods.push(method);
+            }
+            return methods;
         }
         Vec::new()
     }
@@ -1508,7 +1663,7 @@ impl Walker<'_> {
             "tuple" => first.named_child(0).unwrap_or(first),
             _ => first,
         };
-        let module = (first.kind() == "string").then_some(first);
+        let module = matches!(first.kind(), "string" | "concatenated_string").then_some(first);
         Some(match (module, first.kind()) {
             (Some(m), _) => match self.url_observation(m) {
                 UrlObservation::Literal { value } => IncludedUrlConf::Module { specifier: value },
@@ -1635,6 +1790,7 @@ impl Walker<'_> {
         if known_client && self.is_bare_word_literal(first) {
             return;
         }
+        self.record_expression_bindings(first);
 
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: None,
@@ -1653,9 +1809,37 @@ impl Walker<'_> {
         });
     }
 
+    /// Records a `lambda` parameter or comprehension target that binds a name
+    /// the URL reads (#172). Assignments, parameters and the other statement
+    /// targets are recorded where they are written; these two are not, since
+    /// a call's own name in them is [`bound_in_expression`]'s question.
+    fn record_expression_bindings(&mut self, url: Node<'_>) {
+        let mut stack = vec![url];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" {
+                let name = self.text(node);
+                if let Some(binding) = expression_binding(node, &name, self.source) {
+                    let span = span_of(binding);
+                    if !self
+                        .analysis
+                        .name_bindings
+                        .iter()
+                        .any(|b| b.name == name && b.span == span)
+                    {
+                        let owner = self.binding_owner(binding);
+                        self.push_binding(name, &owner, binding);
+                    }
+                }
+                continue;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+
     fn looks_like_path(&self, node: Node<'_>) -> bool {
         let head = match node.kind() {
-            "string" => match self.url_observation(node) {
+            "string" | "concatenated_string" => match self.url_observation(node) {
                 UrlObservation::Literal { value } => value,
                 UrlObservation::Template { parts } => match parts.first() {
                     Some(TemplatePart::Text { value }) => value.clone(),
@@ -1670,7 +1854,7 @@ impl Walker<'_> {
 
     /// A plain string literal containing no `/`: `"chat_ids"`, `""`.
     fn is_bare_word_literal(&self, node: Node<'_>) -> bool {
-        node.kind() == "string"
+        matches!(node.kind(), "string" | "concatenated_string")
             && matches!(
                 self.url_observation(node),
                 UrlObservation::Literal { value } if !value.contains('/')
@@ -1678,9 +1862,13 @@ impl Walker<'_> {
     }
 
     /// A string node as a URL/path observation; anything else stays dynamic.
+    ///
+    /// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
+    /// `/api/a/b`, and a piece that is an f-string makes the whole a template
+    /// with that piece's substitutions, as one f-string would.
     fn url_observation(&self, node: Node<'_>) -> UrlObservation {
         match node.kind() {
-            "string" => {
+            "string" | "concatenated_string" => {
                 let parts = template_parts(node, self.source);
                 if parts
                     .iter()
@@ -1689,7 +1877,7 @@ impl Walker<'_> {
                     UrlObservation::Template { parts }
                 } else {
                     UrlObservation::Literal {
-                        value: string_content(node, self.source),
+                        value: literal_text(node, self.source),
                     }
                 }
             }
@@ -1838,17 +2026,64 @@ fn anchored_literal_prefix(pattern: &str) -> Option<String> {
     (!regex).then(|| rest.to_owned())
 }
 
+/// The text of a string literal, or of adjacent literals (`"/api/" "x/"`),
+/// which Python joins into one string at compile time (#195). Substitutions
+/// contribute nothing, as in [`string_content`].
+fn literal_text(node: Node<'_>, source: &str) -> String {
+    if node.kind() != "concatenated_string" {
+        return string_content(node, source);
+    }
+    let mut out = String::new();
+    let mut cursor = node.walk();
+    for piece in node.named_children(&mut cursor) {
+        if piece.kind() == "string" {
+            out.push_str(&string_content(piece, source));
+        }
+    }
+    out
+}
+
 /// The content of a `string` node: fragments and escapes, quotes and prefix
 /// excluded. Substitutions contribute nothing (see [`template_parts`]).
+///
+/// Escape sequences stay as written, but an f-string's `{{` and `}}` are
+/// one brace each: that is f-string syntax, not an escape, and the value
+/// Python builds — the path `FastAPI` serves for `f"/items/{{item_id}}"` is
+/// `/items/{item_id}` — has the single brace (#216).
 fn string_content(node: Node<'_>, source: &str) -> String {
     let mut out = String::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if matches!(child.kind(), "string_content" | "escape_sequence") {
-            out.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+        match child.kind() {
+            "string_content" => push_content(child, source, &mut out),
+            "escape_sequence" => {
+                out.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+            }
+            _ => {}
         }
     }
     out
+}
+
+/// Appends a `string_content` node's text with each f-string brace escape
+/// (`{{`, `}}`) reduced to its brace. The grammar marks those only inside an
+/// f-string, so a plain string's `{{` is copied as the two braces it is.
+fn push_content(content: Node<'_>, source: &str, out: &mut String) {
+    let mut at = content.start_byte();
+    let mut cursor = content.walk();
+    for child in content.children(&mut cursor) {
+        if child.kind() == "escape_interpolation" {
+            out.push_str(source.get(at..child.start_byte()).unwrap_or_default());
+            // `{{` → `{`, `}}` → `}`.
+            out.push_str(
+                source
+                    .get(child.start_byte()..=child.start_byte())
+                    .unwrap_or_default(),
+            );
+            at = child.end_byte();
+        }
+    }
+    out.push_str(source.get(at..content.end_byte()).unwrap_or_default());
 }
 
 /// A string node's parts. An f-string yields interleaved text and expressions;
@@ -1857,19 +2092,42 @@ fn string_content(node: Node<'_>, source: &str) -> String {
 /// Expressions are preserved as source text with their span — never evaluated.
 /// `f"/orders/{order_id}"` stays `/orders/` + `order_id`, and turning that into
 /// a concrete path is M05's problem, not M02's.
+///
+/// Adjacent literals (`"/api/" f"{v}/"`) are one string to Python, so a
+/// `concatenated_string` yields one sequence of parts, text runs joined
+/// across the pieces (#195).
 fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
     let mut parts: Vec<TemplatePart> = Vec::new();
+    if node.kind() == "concatenated_string" {
+        let mut cursor = node.walk();
+        for piece in node.named_children(&mut cursor) {
+            if piece.kind() == "string" {
+                push_template_parts(piece, source, &mut parts);
+            }
+        }
+    } else {
+        push_template_parts(node, source, &mut parts);
+    }
+    parts
+}
+
+/// Appends one `string` node's parts to `parts`, joining its leading text to
+/// a text part already there.
+fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePart>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
             "string_content" | "escape_sequence" => {
-                let text = child.utf8_text(source.as_bytes()).unwrap_or_default();
-                if let Some(TemplatePart::Text { value }) = parts.last_mut() {
-                    value.push_str(text);
+                let mut text = String::new();
+                if child.kind() == "string_content" {
+                    push_content(child, source, &mut text);
                 } else {
-                    parts.push(TemplatePart::Text {
-                        value: text.to_owned(),
-                    });
+                    text.push_str(child.utf8_text(source.as_bytes()).unwrap_or_default());
+                }
+                if let Some(TemplatePart::Text { value }) = parts.last_mut() {
+                    value.push_str(&text);
+                } else {
+                    parts.push(TemplatePart::Text { value: text });
                 }
             }
             "interpolation" => {
@@ -1881,12 +2139,14 @@ fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
                     // rather than the bare name (ninth review, AA-01
                     // neighbour; tenth review, AB-01). Anything besides the
                     // braces and the expression is such a change.
+                    //
+                    // Exactly one brace comes off each side: a nested format
+                    // spec ends in its own `}`, and `x:>{10}` must keep it
+                    // (#216).
                     let text = if named.len() > 1 || child.child_count() > 3 {
                         let whole = text_of(child, source);
-                        whole
-                            .trim_start_matches('{')
-                            .trim_end_matches('}')
-                            .to_owned()
+                        let inner = whole.strip_prefix('{').unwrap_or(&whole);
+                        inner.strip_suffix('}').unwrap_or(inner).to_owned()
                     } else {
                         text_of(*expr, source)
                     };
@@ -1899,7 +2159,6 @@ fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
             _ => {}
         }
     }
-    parts
 }
 
 fn is_plus_operator(node: Node<'_>, source: &str) -> bool {

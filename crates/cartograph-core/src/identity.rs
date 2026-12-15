@@ -149,6 +149,40 @@ pub fn kind_token(kind: NodeKind) -> &'static str {
     }
 }
 
+/// Every node kind, in declaration order.
+///
+/// What lets a client read a kind back from the token a person typed — a
+/// `kind:name` symbol query — without a second spelling of the tokens. The
+/// test beside it matches on [`NodeKind`] with no wildcard arm, so a new kind
+/// does not compile until it is placed here.
+pub const NODE_KINDS: [NodeKind; 14] = [
+    NodeKind::Repository,
+    NodeKind::Package,
+    NodeKind::Directory,
+    NodeKind::File,
+    NodeKind::Module,
+    NodeKind::Class,
+    NodeKind::Function,
+    NodeKind::Method,
+    NodeKind::Variable,
+    NodeKind::Route,
+    NodeKind::Table,
+    NodeKind::Column,
+    NodeKind::ExternalService,
+    NodeKind::EnvVar,
+];
+
+/// The node kind whose [`kind_token`] is exactly `token`, if any.
+///
+/// Exact: `Table` is not `table`. A token is an identifier, and reading one
+/// loosely is how two spellings come to mean different things.
+#[must_use]
+pub fn kind_from_token(token: &str) -> Option<NodeKind> {
+    NODE_KINDS
+        .into_iter()
+        .find(|kind| kind_token(*kind) == token)
+}
+
 /// Appends one field, escaping the separator so the encoding stays injective.
 ///
 /// `%` first, then `|` — escaping the escape character before the character it
@@ -198,4 +232,37 @@ pub fn identity_parts(kind: NodeKind, name: &str, file: Option<&str>) -> NodeIde
         None => out.push_str("0|"),
     }
     NodeIdentity(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_node_kind_is_listed_once_and_read_back_from_its_token() {
+        // No wildcard arm: adding a kind fails to compile here until it has a
+        // place in `NODE_KINDS`.
+        let position = |kind: NodeKind| match kind {
+            NodeKind::Repository => 0,
+            NodeKind::Package => 1,
+            NodeKind::Directory => 2,
+            NodeKind::File => 3,
+            NodeKind::Module => 4,
+            NodeKind::Class => 5,
+            NodeKind::Function => 6,
+            NodeKind::Method => 7,
+            NodeKind::Variable => 8,
+            NodeKind::Route => 9,
+            NodeKind::Table => 10,
+            NodeKind::Column => 11,
+            NodeKind::ExternalService => 12,
+            NodeKind::EnvVar => 13,
+        };
+        for (index, kind) in NODE_KINDS.into_iter().enumerate() {
+            assert_eq!(position(kind), index);
+            assert_eq!(kind_from_token(kind_token(kind)), Some(kind));
+        }
+        assert_eq!(kind_from_token("Table"), None);
+        assert_eq!(kind_from_token("env var"), None);
+    }
 }

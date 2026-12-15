@@ -139,7 +139,9 @@ def main():
         },
         "records": records,
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    # A bare filename has no directory part to create (#211).
+    if os.path.dirname(args.out):
+        os.makedirs(os.path.dirname(args.out), exist_ok=True)
     json.dump(document, open(args.out, "w", encoding="utf-8"), indent=1, sort_keys=True)
     print(f"wrote {args.out} ({len(records)} records)", file=sys.stderr)
     return 0

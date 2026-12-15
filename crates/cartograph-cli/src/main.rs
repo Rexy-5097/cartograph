@@ -105,7 +105,8 @@ enum Command {
     /// its confidence, provenance, evidence and location. Where the chain
     /// stops, it says so rather than implying the path is complete.
     Trace {
-        /// The symbol to trace. Qualify as `file:name` to disambiguate.
+        /// The symbol to trace. Qualify as `file:name`, or `kind:name` for one
+        /// with no file (`table:Customer`), to disambiguate.
         #[arg(value_name = "SYMBOL")]
         symbol: String,
         /// Repository to analyse.
@@ -148,7 +149,8 @@ enum Command {
     /// best-supported route and one representative route per artefact. The
     /// inverse of `trace`, which walks outward.
     Blast {
-        /// The symbol to query. Qualify as `file:name` to disambiguate.
+        /// The symbol to query. Qualify as `file:name`, or `kind:name` for one
+        /// with no file (`table:Customer`), to disambiguate.
         #[arg(value_name = "SYMBOL")]
         symbol: String,
         /// Repository to analyse.
