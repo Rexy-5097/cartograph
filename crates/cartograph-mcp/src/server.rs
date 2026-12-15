@@ -165,11 +165,14 @@ impl ServerHandler for CartographServer {
             tool(
                 "trace",
                 "Follow one symbol's relationships outward, hop by hop, reporting the \
-                     evidence for each. Qualify an ambiguous name as `file:name`.",
+                     evidence for each. Qualify an ambiguous name as `file:name`, or as \
+                     `kind:name` (`table:Customer`) for an artefact with no file.",
                 schema(
                     &serde_json::json!({
                         "tree": string_arg(TREE_DESCRIPTION),
-                        "symbol": string_arg("The symbol to trace, optionally `file:name`."),
+                        "symbol": string_arg(
+                            "The symbol to trace, optionally `file:name` or `kind:name`.",
+                        ),
                         "max_depth": {
                             "type": "integer",
                             "minimum": 0,
@@ -188,7 +191,9 @@ impl ServerHandler for CartographServer {
                 schema(
                     &serde_json::json!({
                         "tree": string_arg(TREE_DESCRIPTION),
-                        "symbol": string_arg("The symbol that would change."),
+                        "symbol": string_arg(
+                            "The symbol that would change, optionally `file:name` or `kind:name`.",
+                        ),
                     }),
                     &["tree", "symbol"],
                 ),
