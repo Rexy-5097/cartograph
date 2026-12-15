@@ -506,8 +506,13 @@ A broader rule would be a new rule, `path-test/2`, not a change to this one.
 These figures re-derive from a clean checkout of InvenTree at `d96174c`. From
 its root, run `cartograph blast part/models.py:Part --json`, with and without
 `--exclude-tests`, and count the entries of `result.reached` and those whose
-`node.file` ends in `tests.py`. A change to what the analysis finds can move
-them; update them with it.
+`node.file` ends in `tests.py`. The CHANGELOG's other InvenTree figures come
+from the same root: `cartograph match . --json`, with and without
+`--exclude-tests`, gives the HTTP and ORM edge counts as `totals.edges` and
+`totals.orm_edges`, and
+`cartograph trace src/frontend/src/pages/stock/StockDetail.tsx:StockDetail --json`
+gives the most paths any symbol has (17), counted as the leaves of `steps`. A
+change to what the analysis finds can move them; update them with it.
 
 ### What strict mode actually keys on
 

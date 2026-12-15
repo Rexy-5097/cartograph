@@ -13,12 +13,13 @@ The CLI reference and the `--exclude-tests` entry below gave InvenTree
 `d96174c` figures no current build produces: `blast` of `part/models.py:Part`
 falling from 333 dependents to 93, 61 of them in `tests.py`, and `match` from
 2,129 to 894 ORM edges (#209). They now give what this build reports from the
-checkout's root: 323 dependents to 93, 62 of them in `tests.py`; 2,078 to 895
-ORM edges; and 42 to 29 HTTP edges, since axios bases set at run time are now
-refused. The CLI reference names the `blast` commands that re-derive them;
-the `match` figures are `totals.edges` and `totals.orm_edges` of
-`cartograph match . --json`, with and without the flag. The most
-paths any InvenTree trace has is now 17, not 18. Figures in entries below that
+checkout's root: 323 dependents to 93, 62 of them in `tests.py`, and 2,078 to
+895 ORM edges. The flag's HTTP figures were 75 to 62 edges before this round;
+they are now 42 to 29, because axios bases set at run time are refused (#175).
+The `trace` of `StockDetail` in `pages/stock/StockDetail.tsx`, the symbol with
+the most paths, now has 17 paths, not 18, and a walk over the whole `match`
+graph found no symbol with more. The CLI reference names the commands that
+re-derive every one of these figures. Figures in entries below that
 compare a run before a change with one after it were measured when that change
 was made, and later changes can move them.
 
