@@ -208,5 +208,182 @@ class WhereGitCannotListFiles(unittest.TestCase):
         self.assertIn("run the gates from a git checkout", problems[0])
 
 
+class NamesGitWouldQuote(unittest.TestCase):
+    """Tracked files whose names plain `git ls-files` prints C-quoted (#210).
+
+    With git's default `core.quotepath`, `café.txt` is listed as
+    `"caf\\303\\251.txt"`. Joined to the root, that path does not exist; the
+    read failed, came back empty, and the file was never scanned, so a token
+    in it passed QG-005 (and CI). Every case runs with the default setting
+    forced on, so a machine configured with `core.quotepath=off` cannot hide
+    the defect.
+    """
+
+    # The repository and helpers QG-005's own tests use, without inheriting
+    # (and so re-running) those tests.
+    write = Qg005.write
+    track = Qg005.track
+    problems = Qg005.problems
+    tearDown = Qg005.tearDown
+
+    def setUp(self):
+        Qg005.setUp(self)
+        subprocess.run(["git", "-C", self.repo, "config", "core.quotepath", "true"], check=True)
+
+    def test_a_token_in_a_non_ascii_name_is_reported(self):
+        self.track("café.txt", f"token = {github_classic_token()}\n")
+        self.track("plain.txt", f"token = {github_classic_token()}\n")
+        self.assertEqual(
+            sorted(self.problems()),
+            ["GitHub personal access token pattern in café.txt",
+             "GitHub personal access token pattern in plain.txt"])
+
+    def test_a_token_in_a_non_ascii_directory_is_reported(self):
+        self.track("文档/notes.md", f"token: {groq_key()}\n")
+        self.assertEqual(self.problems(), ["Groq API key pattern in 文档/notes.md"])
+
+    @unittest.skipIf(os.name == "nt", "Windows file names cannot hold these characters")
+    def test_names_with_quotes_tabs_backslashes_and_newlines_are_reported(self):
+        for rel in ['say "hi".txt', "tab\there.txt", "back\\slash.txt", "new\nline.txt"]:
+            with self.subTest(rel=rel):
+                self.track(rel, f"x = '{github_classic_token()}'\n")
+                self.assertEqual(
+                    self.problems(), [f"GitHub personal access token pattern in {rel}"])
+                subprocess.run(["git", "-C", self.repo, "rm", "-q", "--cached", "--", rel],
+                               check=True)
+
+    def test_tracked_files_lists_names_as_they_are_on_disk(self):
+        self.track("café.txt", "nothing here\n")
+        self.track("plain.txt", "nothing here\n")
+        self.assertEqual(sorted(G.tracked_files()), ["café.txt", "plain.txt"])
+        for rel in G.tracked_files():
+            self.assertTrue(os.path.isfile(os.path.join(self.repo, rel)), rel)
+
+    def test_a_tracked_file_that_cannot_be_read_fails_the_gate(self):
+        # Unreadable is not clean: the gate cannot say what is in a file it
+        # never read. A directory standing where git tracks a regular file is
+        # the portable way to make one; git does not call it deleted.
+        self.track("kept.txt", "nothing here\n")
+        blob = subprocess.run(["git", "-C", self.repo, "hash-object", "-w", "--stdin"],
+                              input=f"token = {github_classic_token()}\n".encode(),
+                              capture_output=True, check=True).stdout.decode().strip()
+        subprocess.run(["git", "-C", self.repo, "update-index", "--add", "--cacheinfo",
+                        f"100644,{blob},blocked.txt"], check=True)
+        os.makedirs(os.path.join(self.repo, "blocked.txt"))
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("cannot read tracked file blocked.txt"), problems)
+
+    def test_a_clean_file_with_a_non_ascii_name_passes(self):
+        self.track("café.txt", "nothing here\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_qg001_sees_a_sidecar_with_a_non_ascii_name(self):
+        # QG-001 reads the same list. A quoted name begins with `"`, so the
+        # `._` prefix test missed it.
+        self.track("._café.rs", b"\x00\x05\x16\x07")
+        with redirect_stdout(io.StringIO()):
+            G.qg001()
+        gate_id, _, problems = G.RESULTS.pop()
+        self.assertEqual(gate_id, "QG-001")
+        self.assertIn("1 AppleDouble sidecar file(s) tracked, e.g. ._café.rs", problems)
+
+
+class TrackedPathsWithoutFileContent(unittest.TestCase):
+    """Tracked paths that have no regular file content to open.
+
+    Reading every tracked path strictly (#210) must not fail on paths that
+    are legitimately not regular files: a submodule (gitlink), a symlink
+    (whose content in git is its link text), or a file deleted in the working
+    tree and not yet staged. Anything else unreadable still fails.
+    """
+
+    write = Qg005.write
+    track = Qg005.track
+    problems = Qg005.problems
+    tearDown = Qg005.tearDown
+
+    def setUp(self):
+        Qg005.setUp(self)
+
+    def index(self, mode, rel, content):
+        """Adds `rel` to the index with `mode`, without touching the tree."""
+        blob = subprocess.run(["git", "-C", self.repo, "hash-object", "-w", "--stdin"],
+                              input=content, capture_output=True, check=True)
+        sha = blob.stdout.decode().strip()
+        subprocess.run(["git", "-C", self.repo, "update-index", "--add", "--cacheinfo",
+                        f"{mode},{sha},{rel}"], check=True)
+
+    def link(self, rel, target, is_dir=False):
+        """A tracked symlink, as git checks it out on this machine: a real
+        link where it can make one, else (Windows, `core.symlinks=false`) a
+        plain file holding the link text."""
+        self.index("120000", rel, target.encode())
+        path = os.path.join(self.repo, rel)
+        try:
+            os.symlink(target, path, target_is_directory=is_dir)
+        except (OSError, NotImplementedError):
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(target)
+
+    def output_and_problems(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            G.qg005()
+        gate_id, _, problems = G.RESULTS.pop()
+        self.assertEqual(gate_id, "QG-005")
+        return out.getvalue(), problems
+
+    def test_a_submodule_is_not_read_as_a_file(self):
+        # Initialised or not, the gitlink's path is a directory; its files
+        # belong to another repository and are scanned there.
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        subprocess.run(["git", "-C", self.repo, "update-index", "--add", "--cacheinfo",
+                        f"160000,{commit},vendor/sm"], check=True)
+        os.makedirs(os.path.join(self.repo, "vendor", "sm"))
+        self.track("plain.txt", "nothing here\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_file_deleted_but_not_staged_is_noted_not_failed(self):
+        self.track("gone.txt", "nothing here\n")
+        self.track("kept.txt", "nothing here\n")
+        os.remove(os.path.join(self.repo, "gone.txt"))
+        out, problems = self.output_and_problems()
+        self.assertEqual(problems, [])
+        self.assertIn("gone.txt", out)
+        self.assertIn("deleted in the working tree", out)
+
+    def test_deletion_does_not_hide_the_other_files(self):
+        self.track("gone.txt", "nothing here\n")
+        self.track("leak.txt", f"token = {github_classic_token()}\n")
+        os.remove(os.path.join(self.repo, "gone.txt"))
+        self.assertEqual(self.problems(), ["GitHub personal access token pattern in leak.txt"])
+
+    def test_a_symlink_to_a_directory_passes(self):
+        os.makedirs(os.path.join(self.repo, "real"))
+        self.track("real/x.txt", "nothing here\n")
+        self.link("alias", "real", is_dir=True)
+        self.assertEqual(self.problems(), [])
+
+    def test_a_broken_symlink_passes(self):
+        self.link("dangling", "no/such/target")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_symlinks_link_text_is_scanned(self):
+        # The link text is the content git stores, so it is what is checked.
+        self.link("home", machine_path())
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("machine-specific path"), problems)
+        self.assertTrue(problems[0].endswith("in home"), problems)
+
+    def test_a_symlink_is_not_followed(self):
+        # The file it points at is scanned as itself; the link reports
+        # nothing of its own, so the token is reported once.
+        self.track("secret.txt", f"token = {github_classic_token()}\n")
+        self.link("alias.txt", "secret.txt")
+        self.assertEqual(self.problems(), ["GitHub personal access token pattern in secret.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()

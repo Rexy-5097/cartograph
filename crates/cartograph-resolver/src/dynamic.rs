@@ -84,25 +84,56 @@ pub type ExportedConstants = HashMap<String, HashMap<String, SymbolicValue>>;
 /// Slice 3. Only exported constants are collected: a file's private constants
 /// are not visible to its importers, and pretending otherwise would resolve
 /// values the importing module cannot actually see.
+///
+/// A Python module declares no exports: any module-level name can be imported
+/// by name, `__all__` or not. Its constant is collected when the module binds
+/// it exactly once, unconditionally, to a value fully known from the module
+/// alone — the same rules that decide it for a request in that module, with
+/// one more: a module-level `for`, tuple or `with` target, or a `global` in a
+/// function, also rebinds it, so it is left out (#221).
 #[must_use]
 pub fn collect_exported_constants(files: &[FileAnalysis]) -> ExportedConstants {
+    use cartograph_parser::model::{ExportStatus, SourceLanguage, SymbolKind};
     let mut out = ExportedConstants::new();
     for file in files {
         let scope = Scope::from_analysis(file);
+        let python = file.language == SourceLanguage::Python;
+        let rebound_in_module = |name: &str| {
+            file.name_bindings
+                .iter()
+                .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
+        };
         let mut exported = HashMap::new();
         for symbol in &file.symbols {
             if symbol.enclosing.is_some() {
                 continue;
             }
-            let is_exported = matches!(
-                symbol.export,
-                cartograph_parser::model::ExportStatus::Exported
-                    | cartograph_parser::model::ExportStatus::DefaultExported
-            );
+            // Column 1: anything further in is under an `if`, `try` or `with`
+            // and may not run.
+            let is_exported = if python {
+                symbol.kind == SymbolKind::Variable
+                    && symbol.span.start_column == 1
+                    && !rebound_in_module(&symbol.name)
+            } else {
+                matches!(
+                    symbol.export,
+                    ExportStatus::Exported | ExportStatus::DefaultExported
+                )
+            };
             if !is_exported {
                 continue;
             }
-            if let Some(value) = scope.get(&symbol.name) {
+            if python {
+                // Evaluated in the module's own scope, so a value built from
+                // the module's other constants (`API = BASE + "/v1"`) is
+                // known; anything still unknown is left out.
+                if scope.get(&symbol.name).is_some() {
+                    let value = evaluate_expression(&symbol.name, &scope);
+                    if value.is_fully_known() {
+                        exported.insert(symbol.name.clone(), value);
+                    }
+                }
+            } else if let Some(value) = scope.get(&symbol.name) {
                 exported.insert(symbol.name.clone(), value.clone());
             }
         }
@@ -118,15 +149,56 @@ pub fn collect_exported_constants(files: &[FileAnalysis]) -> ExportedConstants {
 /// Import specifiers are resolved against the exporting files by a restricted
 /// path join — relative specifiers only. A bare specifier (`"axios"`) names a
 /// package, not a project file, and is not followed.
+///
+/// A specifier naming emitted JavaScript (`./config.js`) is not followed here,
+/// because which JavaScript files exist is not known; see
+/// [`scope_for_file_in`].
 #[must_use]
 pub fn scope_for_file(file: &FileAnalysis, exported: &ExportedConstants) -> Scope {
+    scope_with_imports(file, exported, None)
+}
+
+/// [`scope_for_file`], also following a relative specifier that names the
+/// JavaScript a `TypeScript` source compiles to, as `node16`/`nodenext`
+/// resolution requires (`./config.js` for `config.ts`), the way `modules`
+/// resolves it, and a Python constant imported from another module of the
+/// project (see [`python_imports`]) (#221).
+#[must_use]
+pub fn scope_for_file_in(
+    file: &FileAnalysis,
+    exported: &ExportedConstants,
+    modules: &crate::ModuleIndex<'_>,
+) -> Scope {
+    scope_with_imports(file, exported, Some(modules))
+}
+
+fn scope_with_imports(
+    file: &FileAnalysis,
+    exported: &ExportedConstants,
+    modules: Option<&crate::ModuleIndex<'_>>,
+) -> Scope {
     let mut scope = Scope::from_analysis(file);
+
+    if file.language == cartograph_parser::model::SourceLanguage::Python {
+        if let Some(modules) = modules {
+            scope.extend_with_imports(python_imports(file, exported, modules));
+        }
+        return scope;
+    }
 
     for import in &file.imports {
         if !import.specifier.starts_with('.') {
             continue; // a package, not a project file
         }
-        let Some(target) = resolve_relative(&file.path, &import.specifier, exported) else {
+        // Only when the restricted join finds nothing, so an import that
+        // resolved before resolves to the same file now.
+        let Some(target) =
+            resolve_relative(&file.path, &import.specifier, exported).or_else(|| {
+                modules?
+                    .resolve_relative_module(&import.specifier, &file.path)
+                    .filter(|_| names_javascript(&import.specifier))
+            })
+        else {
             continue;
         };
         let Some(available) = exported.get(&target) else {
@@ -147,6 +219,57 @@ pub fn scope_for_file(file: &FileAnalysis, exported: &ExportedConstants) -> Scop
         scope.extend_with_imports(bindings);
     }
     scope
+}
+
+/// The constants a Python module imports by name from another module of the
+/// project, each bound under its local name (#221).
+///
+/// `from .config import API` and `from pkg.config import API as BASE` are
+/// followed only when every step is provable:
+///
+/// - the import is at module level and unconditional (column 1), and the file
+///   has no star import, which may bind the name again;
+/// - the name resolves, by [`crate::ModuleIndex::resolve_python`], to exactly
+///   one declaration in one project module, through at most the re-export
+///   hops import resolution follows; an unfound or ambiguous module, or two
+///   imports of the name that disagree, resolve to nothing;
+/// - that module's constant is in `exported`: bound once, unconditionally, to
+///   a fully known value ([`collect_exported_constants`]).
+///
+/// What the importing module does with the name is decided as for its own
+/// constants: a module-level assignment or definition of the name wins over
+/// the import ([`Scope::extend_with_imports`]), and a parameter or local of
+/// that name hides it where it is bound (#172).
+fn python_imports(
+    file: &FileAnalysis,
+    exported: &ExportedConstants,
+    modules: &crate::ModuleIndex<'_>,
+) -> Vec<(String, SymbolicValue)> {
+    if file
+        .imports
+        .iter()
+        .any(|import| import.namespace_name.as_deref() == Some("*"))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for import in file.imports.iter().filter(|i| i.span.start_column == 1) {
+        for named in &import.named {
+            let local = named.local.as_deref().unwrap_or(named.imported.as_str());
+            let crate::Resolution::Declared {
+                file: declaring,
+                name,
+                ..
+            } = modules.resolve_python(file, local)
+            else {
+                continue;
+            };
+            if let Some(value) = exported.get(&declaring).and_then(|names| names.get(&name)) {
+                out.push((local.to_owned(), value.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// Resolves a relative import specifier to a known file path.
@@ -181,6 +304,14 @@ fn resolve_relative(from: &str, specifier: &str, exported: &ExportedConstants) -
     ]
     .into_iter()
     .find(|candidate| exported.contains_key(candidate))
+}
+
+/// Whether a specifier ends in a JavaScript extension, the only form
+/// [`scope_for_file_in`] follows beyond [`resolve_relative`].
+fn names_javascript(specifier: &str) -> bool {
+    specifier
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| matches!(extension, "js" | "jsx" | "mjs" | "cjs"))
 }
 
 /// Resolves one HTTP call's URL against a scope.
@@ -483,11 +614,21 @@ fn unique_declaration<'a>(
     };
     let mut declarations = owner.symbols.iter().filter(|s| s.name == name);
     let decl = declarations.next()?;
+    // `export { name as alias }` exports the declaration under the alias, a
+    // symbol of the same kind and span (#193).
+    let exported = |d: &cartograph_parser::model::Symbol| {
+        owner.symbols.iter().any(|s| {
+            s.enclosing.is_none()
+                && s.kind == d.kind
+                && s.span == d.span
+                && s.export == ExportStatus::Exported
+        })
+    };
     if owner.status != ParseStatus::Complete
         || decl.kind != kind
         || decl.enclosing.is_some()
         || declarations.next().is_some()
-        || (owner.path != file.path && decl.export != ExportStatus::Exported)
+        || (owner.path != file.path && !exported(decl))
     {
         return None;
     }

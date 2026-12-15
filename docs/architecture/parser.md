@@ -125,6 +125,19 @@ calls (the global `fetch`, `axios.*`, known client verbs, any receiver bound by 
 import to axios's default or namespace export — `import Axios from 'axios'` —
 whatever its local name, path-like heuristic).
 
+An `export { a as b }` clause exports the name `b`, not `a` (#193). `b` is
+recorded as a symbol of its own, `exported`, with the kind, span and value of
+`a`'s module-scope declaration, which keeps the export status its own
+declaration and other clauses give it; the shared span is how a later stage
+finds the declaration behind the alias. So `parse --json` lists the
+declaration twice, once under each name, and its `symbols` count includes
+the alias. `export { a as default }` marks `a`
+`default-exported`, as `export default a` does. Nothing is recorded for an
+alias of a name the module does not declare (an imported one, say), for an
+alias the module already declares under that name, or for an alias written as
+a string (`export { a as "b-c" }`). `export { a as b } from "./m"` declares
+nothing and stays the forwarding import it is, with `b` as the bound name.
+
 `fetch(…)` is observed only when it is the global Fetch API. A binding named
 `fetch` in scope at the call shadows it, and the call is not observed: a
 module-level function, variable or class (including a `var` in a top-level

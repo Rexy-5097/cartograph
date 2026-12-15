@@ -126,6 +126,11 @@ pub struct ModuleIndex<'a> {
     /// Module aliases the project's build configuration declares, each with
     /// the directory its target is relative to.
     aliases: Vec<(String, String, String)>,
+    /// Repository-relative JavaScript files (`.js`, `.jsx`, `.mjs`, `.cjs`)
+    /// that exist but are not analysed. Only consulted for a specifier that
+    /// names one: `./config.js` is `config.ts` only when no `config.js` sits
+    /// beside it (#221). Empty unless the caller supplies it.
+    javascript: HashSet<String>,
 }
 
 /// How far a re-export chain is followed.
@@ -189,7 +194,25 @@ impl<'a> ModuleIndex<'a> {
             by_path,
             by_suffix,
             aliases,
+            javascript: HashSet::new(),
         }
+    }
+
+    /// The same index, told which JavaScript files exist beside the analysed
+    /// ones.
+    ///
+    /// Cartograph does not analyse JavaScript, so the index cannot see it.
+    /// Without this, a `.js` specifier whose `.ts` source exists resolves to
+    /// that source even when the named JavaScript file exists too, and which
+    /// of the two runs is then a guess.
+    #[must_use]
+    pub fn with_javascript_files<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.javascript = paths.into_iter().map(Into::into).collect();
+        self
     }
 
     /// The repository paths Python module resolution can match, sorted.
@@ -285,6 +308,24 @@ impl<'a> ModuleIndex<'a> {
     #[must_use]
     pub fn file(&self, path: &str) -> Option<&'a FileAnalysis> {
         self.by_path.get(path).copied()
+    }
+
+    /// The analysed module a `TypeScript` import specifier in `from` names:
+    /// a relative specifier, or a bare one a build configuration aliases, as
+    /// [`resolve_typescript`](Self::resolve_typescript) follows them. `None`
+    /// for a package or a file that was not analysed.
+    #[must_use]
+    pub fn imported_module(
+        &self,
+        from: &FileAnalysis,
+        specifier: &str,
+    ) -> Option<&'a FileAnalysis> {
+        let specifier = if specifier.starts_with('.') {
+            specifier.to_owned()
+        } else {
+            self.apply_alias(specifier, &from.path)?
+        };
+        self.file(&self.resolve_relative_module(&specifier, &from.path)?)
     }
 
     /// Resolves a Python name used in `from` to its declaration.
@@ -814,13 +855,15 @@ impl<'a> ModuleIndex<'a> {
             if let Some(symbol) = declaration_in(module, exported) {
                 return Resolution::Declared {
                     file: module.path.clone(),
-                    name: exported.to_owned(),
+                    name: aliased_declaration(module, symbol).name.clone(),
                     line: symbol.span.start_line,
                     route: format!("`import {{ {exported} }} from \"{}\"`", import.specifier),
                 };
             }
             let hop_taken = format!("`from \"{}\"`", import.specifier);
             return match self.follow_typescript(module, exported, hop + 1, deps) {
+                // Unreachable as written: `module` was just found not to
+                // declare the name. Kept total.
                 Resolution::Local { line } => Resolution::Declared {
                     file: module.path.clone(),
                     name: exported.to_owned(),
@@ -882,7 +925,7 @@ impl<'a> ModuleIndex<'a> {
             if let Some(symbol) = declaration_in(module, name) {
                 found.push(Resolution::Declared {
                     file: module.path.clone(),
-                    name: name.to_owned(),
+                    name: aliased_declaration(module, symbol).name.clone(),
                     line: symbol.span.start_line,
                     route: format!("`export * from \"{}\"`", import.specifier),
                 });
@@ -923,7 +966,9 @@ impl<'a> ModuleIndex<'a> {
     /// Resolves a relative `TypeScript` specifier to an analysed file.
     ///
     /// Extension and index resolution only — no `node_modules` walk, no
-    /// `tsconfig` path mapping, no conditional exports.
+    /// `tsconfig` path mapping, no conditional exports. A specifier naming the
+    /// emitted JavaScript, as `node16`/`nodenext` resolution requires, reaches
+    /// its `TypeScript` source by [`typescript_source_of`].
     #[must_use]
     pub fn resolve_relative_module(&self, specifier: &str, from: &str) -> Option<String> {
         // An aliased specifier is already repository-relative; only a `.`-led
@@ -957,13 +1002,21 @@ impl<'a> ModuleIndex<'a> {
         ]
         .into_iter()
         .find(|candidate| self.by_path.contains_key(candidate.as_str()))
+        .or_else(|| {
+            typescript_source_of(
+                &base,
+                |path| self.by_path.contains_key(path),
+                |path| self.javascript.contains(path),
+            )
+        })
     }
 
     /// Resolves a Python module specifier to an analysed file.
     ///
     /// Handles the three forms the corpus uses: an absolute dotted path, a
     /// relative path with leading dots, and a package resolved through its
-    /// `__init__.py`. Anything else is unresolved rather than approximated.
+    /// `__init__.py`. Anything else is unresolved rather than approximated,
+    /// and so is a module that has a package of the same name beside it.
     #[must_use]
     pub fn resolve_python_module(&self, specifier: &str, from: &str) -> Option<String> {
         let dots = specifier.len() - specifier.trim_start_matches('.').len();
@@ -994,6 +1047,28 @@ impl<'a> ModuleIndex<'a> {
             vec![format!("{base}.py"), format!("{base}/__init__.py")]
         };
 
+        // `cfg.py` beside a `cfg/` package: the two are one module name, and
+        // which one an import gets is decided by the import system (CPython
+        // takes the package), not by the order candidates are tried here.
+        // Taking `cfg.py` read the wrong file's values, so it is refused.
+        let package_dirs: HashSet<&str> = self
+            .by_suffix
+            .get(candidates[1].as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.strip_suffix("/__init__.py"))
+            .collect();
+        let shadowed = self
+            .by_suffix
+            .get(candidates[0].as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.strip_suffix(".py"))
+            .any(|module| package_dirs.contains(module));
+        if shadowed {
+            return None;
+        }
+
         let mut found: Vec<&str> = Vec::new();
         for candidate in &candidates {
             // `path == candidate` or `path` ends with `/candidate`.
@@ -1011,6 +1086,62 @@ impl<'a> ModuleIndex<'a> {
             _ => None,
         }
     }
+}
+
+/// The `TypeScript` source a specifier naming emitted JavaScript stands for.
+///
+/// Under `moduleResolution: node16` or `nodenext` a relative import must name
+/// the file that will run, `./config.js`, while the project holds
+/// `config.ts`; `TypeScript` maps the one to the other. Only that mapping is
+/// made here: `.js` to `.ts` or `.tsx`, `.jsx` to `.tsx`, `.mjs` to `.mts`,
+/// `.cjs` to `.cts` (#221).
+///
+/// `None` unless exactly one source exists and the named JavaScript file does
+/// not. With both, the import may run either, and with `config.ts` and
+/// `config.tsx` both present there are two candidates; neither is chosen.
+/// Called only when the specifier names no analysed file as written, so no
+/// import that resolved before resolves differently now.
+pub(crate) fn typescript_source_of(
+    base: &str,
+    analysed: impl Fn(&str) -> bool,
+    javascript: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let (stem, extension) = base.rsplit_once('.')?;
+    if stem.is_empty() || stem.ends_with('/') {
+        return None; // `./.js` names a dot-file, not a module
+    }
+    let sources: &[&str] = match extension {
+        "js" => &["ts", "tsx"],
+        "jsx" => &["tsx"],
+        "mjs" => &["mts"],
+        "cjs" => &["cts"],
+        _ => return None,
+    };
+    if javascript(base) {
+        return None;
+    }
+    let mut present = sources
+        .iter()
+        .map(|source| format!("{stem}.{source}"))
+        .filter(|candidate| analysed(candidate));
+    let only = present.next()?;
+    present.next().is_none().then_some(only)
+}
+
+/// The declaration an export alias stands for, or `symbol` itself.
+///
+/// The parser records `export { a as b }` as a symbol `b` with `a`'s kind and
+/// span: one declaration is otherwise never two symbols, so the first
+/// module-scope symbol of that kind and span is the declaration, and its name
+/// is the one its body, its requests and its graph node carry (#193).
+fn aliased_declaration<'f>(file: &'f FileAnalysis, symbol: &'f Symbol) -> &'f Symbol {
+    if file.language == SourceLanguage::Python {
+        return symbol;
+    }
+    file.symbols
+        .iter()
+        .find(|s| s.enclosing.is_none() && s.kind == symbol.kind && s.span == symbol.span)
+        .unwrap_or(symbol)
 }
 
 /// The import statement in `file` that binds `name`, if any.

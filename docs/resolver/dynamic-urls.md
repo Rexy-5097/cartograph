@@ -136,6 +136,42 @@ would assert what the importing module cannot see. Import resolution is a
 restricted relative-path join: no `node_modules` walk, no `tsconfig` aliases.
 An unresolved specifier contributes no bindings, so its constants stay unknown.
 
+A constant exported under an alias, `export { BASE as API_BASE }`, is visible
+as `API_BASE` and not as `BASE` (#193). A specifier naming emitted JavaScript,
+`import { API } from './config.js'`, reaches `config.ts` under the rule in
+[Import resolution](./imports.md): only when exactly one TypeScript source
+exists and the JavaScript file does not (#221). A barrel that re-exports a
+constant (`export { API } from './config'`) is not followed for its value.
+
+A Python module declares no exports: any module-level name can be imported by
+name. `from .config import API`, `from pkg.config import API` and their `as`
+forms bind the constant when every step is provable (#221):
+
+- the import is written at module level, outside any `if`, `try` or `with`,
+  and the importing module has no star import;
+- the name resolves through [Import resolution](./imports.md) to one
+  declaration in one project module, following at most the same four
+  re-export hops (`pkg/__init__.py` re-exporting `from .config import API`
+  counts as one); a module that matches no file or two, a module `cfg.py`
+  with a package `cfg/` beside it (Python imports the package, and which file
+  is meant is not decided here), or two imports of the name that disagree,
+  bind nothing;
+- that module assigns the name exactly once, at module level and
+  unconditionally, to a value fully known from the module alone (a literal,
+  or one built from its other such constants, `API = BASE + "/v1"`), and
+  binds it no other way: not again, not by an import or a later star import,
+  not as a module-level `for`, tuple or `with` target, and not through
+  `global` in a function.
+
+Only a name imported by name is followed. `import pkg.cfg as m` with
+`m.NAME`, or `from pkg import cfg` with `cfg.NAME`, reads an attribute of a
+module object, and stays unknown.
+
+The importing module's own bindings win as they do for its own constants: an
+assignment or definition of the name there refuses it, and a parameter or
+local of that name hides it in the function that binds it (#172). Anything
+else stays unknown, and a URL built from it stays `ClientPrefixUnresolved`.
+
 ## URL helpers over string enums
 
 A request whose URL is a project-local helper applied to a string enum member,

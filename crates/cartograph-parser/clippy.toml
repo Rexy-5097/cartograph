@@ -1,0 +1,6 @@
+# `Node::parent` searches down from the root, so a climb through it is
+# quadratic in depth and made parsing cubic (#214). Take parents through
+# `syntax::parent_of`, which the work-count tests count.
+disallowed-methods = [
+    { path = "tree_sitter::Node::parent", reason = "costs the node's depth; use syntax::parent_of, a bounded number of times" },
+]
