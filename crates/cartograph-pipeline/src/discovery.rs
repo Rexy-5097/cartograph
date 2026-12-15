@@ -141,6 +141,11 @@ pub struct Sources {
     /// without saying otherwise (#198). A build-named directory that cannot
     /// be listed is not here: [`SKIP_RULE`] skips it, and it is in `skipped`.
     pub unlistable: Vec<String>,
+    /// Repository-relative JavaScript files (`.js`, `.jsx`, `.mjs`, `.cjs`)
+    /// the walk passed, sorted. Never analysed. Kept so that an import of
+    /// `./config.js` is followed to `config.ts` only when no `config.js`
+    /// exists to be the file it runs (#221).
+    pub javascript: Vec<String>,
 }
 
 impl Sources {
@@ -151,6 +156,7 @@ impl Sources {
         self.skipped.sort();
         self.read_build_named.sort();
         self.unlistable.sort();
+        self.javascript.sort();
         // The walk collects every manifest in one list; the analysed folder's
         // own are the repository's, never a project inside it.
         let (mut root, mut nested): (Vec<String>, Vec<String>) =
@@ -285,6 +291,15 @@ fn has_javascript_twin(name: &str, files: &[String]) -> bool {
                         .iter()
                         .any(|js| extension.eq_ignore_ascii_case(js))
             })
+    })
+}
+
+/// A JavaScript file, by the extensions a `TypeScript` import can name in
+/// place of its source: `.js`, `.jsx`, `.mjs`, `.cjs`. Case-sensitive, as
+/// that mapping is.
+fn is_javascript(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty() && matches!(extension, "js" | "jsx" | "mjs" | "cjs")
     })
 }
 
@@ -446,6 +461,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             read_build_named: Vec::new(),
             manifests: ManifestInventory::default(),
             unlistable: Vec::new(),
+            javascript: Vec::new(),
         });
     }
 
@@ -463,6 +479,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         read_build_named: Vec::new(),
         manifests: ManifestInventory::default(),
         unlistable: Vec::new(),
+        javascript: Vec::new(),
     };
     walk(path, path, &mut sources)?;
     sources.sort();
@@ -590,6 +607,12 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.manifests
                     .project_manifests
+                    .push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        } else if is_javascript(name) {
+            // Recorded by path and never opened (#221).
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.javascript
                     .push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
@@ -1341,9 +1364,11 @@ mod tests {
                 ],
             },
             unlistable: vec!["web/pgdata".to_owned(), "data/postgres".to_owned()],
+            javascript: vec!["web/b.js".to_owned(), "web/a.mjs".to_owned()],
         };
         sources.sort();
         assert_eq!(sources.unlistable, ["data/postgres", "web/pgdata"]);
+        assert_eq!(sources.javascript, ["web/a.mjs", "web/b.js"]);
         // The walk collects every manifest in one list; sorting separates the
         // analysed folder's own from those of projects inside it.
         assert_eq!(sources.manifests.root_manifests, ["package.json"]);

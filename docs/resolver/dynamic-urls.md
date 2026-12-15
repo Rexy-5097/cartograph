@@ -136,6 +136,18 @@ would assert what the importing module cannot see. Import resolution is a
 restricted relative-path join: no `node_modules` walk, no `tsconfig` aliases.
 An unresolved specifier contributes no bindings, so its constants stay unknown.
 
+A constant exported under an alias, `export { BASE as API_BASE }`, is visible
+as `API_BASE` and not as `BASE` (#193). A specifier naming emitted JavaScript,
+`import { API } from './config.js'`, reaches `config.ts` under the rule in
+[Import resolution](./imports.md): only when exactly one TypeScript source
+exists and the JavaScript file does not (#221). A barrel that re-exports a
+constant (`export { API } from './config'`) is not followed for its value.
+
+Cross-file constants are TypeScript only. A Python module declares no exports
+(its symbols are `not-applicable`), so `from .config import API` binds nothing
+here and a URL built from it stays `ClientPrefixUnresolved`; only a constant
+the requesting module itself assigns is read (#221).
+
 ## URL helpers over string enums
 
 A request whose URL is a project-local helper applied to a string enum member,

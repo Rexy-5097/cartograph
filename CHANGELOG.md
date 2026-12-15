@@ -7,6 +7,23 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — aliased TypeScript exports and `.js` import specifiers are followed
+
+`export { BASE as API_BASE }` marked the local `BASE` as exported and recorded
+`API_BASE` nowhere, so a URL built from the imported `API_BASE` was refused as
+`ClientPrefixUnresolved` and a call to an aliased client wrapper got no `Call`
+edge (#193). The exported name is now a symbol of its own, bound to the local
+declaration, which is no longer exported under its own name;
+`export { a as default }` is `default-exported`, as `export default a` is; and
+a call through an import or export alias reaches the declaration under its own
+name. Separately, a relative import written with the emitted JavaScript's
+extension, `./config.js` under `node16`/`nodenext` resolution, resolved to
+nothing (#221). It now reaches `config.ts` (`.jsx` → `.tsx`, `.mjs` → `.mts`,
+`.cjs` → `.cts`) when exactly one such source exists and the JavaScript file
+does not; discovery records which JavaScript files exist for this, and both
+other cases are refused. Python cross-file constants remain unsupported, and
+the documentation now says so.
+
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
 Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django

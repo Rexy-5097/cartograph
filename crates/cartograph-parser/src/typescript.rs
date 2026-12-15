@@ -235,7 +235,7 @@ struct Walker<'a> {
     concat_depth: u32,
     /// `export { a, b as c }` / `export default ident` clauses, applied to
     /// module-scope symbols after the walk.
-    deferred_exports: Vec<(String, ExportStatus)>,
+    deferred_exports: Vec<DeferredExport>,
     /// How many declarations in the file bear each name; see
     /// [`declared_names`].
     declared_names: std::collections::HashMap<String, usize>,
@@ -1338,7 +1338,7 @@ impl Walker<'_> {
                     // `export default someName;` marks the earlier declaration.
                     "identifier" => {
                         self.deferred_exports
-                            .push((self.text(value), ExportStatus::DefaultExported));
+                            .push(DeferredExport::Default(self.text(value)));
                     }
                     // Anonymous defaults parse as *expressions*, not
                     // declarations; they still deserve a symbol, named
@@ -1374,22 +1374,39 @@ impl Walker<'_> {
             return;
         }
 
-        // `export { a, b as c }` — marks existing module-scope symbols.
+        // `export { a, b as c }` — marks existing module-scope symbols, and
+        // gives an aliased one its exported name (#193).
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            if child.kind() != "export_clause" {
+            if child.kind() == "export_clause" {
+                self.defer_export_clause(child);
+            }
+        }
+    }
+
+    /// Records what each specifier of a local `export { … }` clause exports.
+    fn defer_export_clause(&mut self, clause: Node<'_>) {
+        let mut cursor = clause.walk();
+        for spec in clause.named_children(&mut cursor) {
+            if spec.kind() != "export_specifier" {
                 continue;
             }
-            let mut clause_cursor = child.walk();
-            for spec in child.named_children(&mut clause_cursor) {
-                if spec.kind() != "export_specifier" {
-                    continue;
-                }
-                if let Some(name) = spec.child_by_field_name("name") {
-                    self.deferred_exports
-                        .push((self.text(name), ExportStatus::Exported));
-                }
-            }
+            let Some(name) = spec.child_by_field_name("name") else {
+                continue;
+            };
+            let local = self.text(name);
+            let deferred = match spec.child_by_field_name("alias") {
+                None => DeferredExport::Named(local),
+                Some(alias) => match self.text(alias) {
+                    exported if exported == local => DeferredExport::Named(local),
+                    exported if exported == "default" => DeferredExport::Default(local),
+                    // `export { a as "b-c" }` exports a name no identifier
+                    // can spell; nothing here reads it.
+                    _ if alias.kind() != "identifier" => continue,
+                    exported => DeferredExport::Alias { local, exported },
+                },
+            };
+            self.deferred_exports.push(deferred);
         }
     }
 
@@ -2362,17 +2379,81 @@ fn record_url_shadows(analysis: &mut FileAnalysis, shadows: Vec<(String, crate::
     analysis.name_bindings.extend(bindings);
 }
 
+/// A name an `export { … }` clause or `export default ident` exports, applied
+/// to the module-scope declarations once the walk has seen them all.
+enum DeferredExport {
+    /// `export { a }`: `a` is exported under its own name.
+    Named(String),
+    /// `export default a` and `export { a as default }`.
+    Default(String),
+    /// `export { a as b }`: `b` is exported, and `a` is not by this clause.
+    Alias {
+        /// The declaration's own name, `a`.
+        local: String,
+        /// The name importers use, `b`.
+        exported: String,
+    },
+}
+
 /// `export { a }` / `export default ident` applied after the walk.
-fn apply_deferred_exports(analysis: &mut FileAnalysis, deferred: &[(String, ExportStatus)]) {
-    for (name, status) in deferred {
+///
+/// `export { a as b }` exports the name `b`, which nothing declares: `a` is
+/// the declaration. An importer asks for `b`, so `b` is recorded as a symbol
+/// of its own, exported, with `a`'s kind, span and value; `a` keeps the export
+/// status its declaration and other clauses give it. Marking `a` exported
+/// instead reported a name the module does not export and left the one it
+/// does nowhere, so every import of it, a URL constant or a client wrapper,
+/// was lost (#193).
+///
+/// The shared span is what ties `b` to `a`: one declaration is never recorded
+/// as two symbols otherwise (destructuring is not recorded at all), so a
+/// later module-scope symbol of the same kind and span is an export alias of
+/// the first. An alias is not added when the module already declares a
+/// symbol named `b`: two declarations of one name would leave which one an
+/// importer means to a name lookup, and that is not an answer.
+fn apply_deferred_exports(analysis: &mut FileAnalysis, deferred: &[DeferredExport]) {
+    for export in deferred {
+        let (name, status) = match export {
+            DeferredExport::Named(name) => (name, ExportStatus::Exported),
+            DeferredExport::Default(name) => (name, ExportStatus::DefaultExported),
+            DeferredExport::Alias { .. } => continue,
+        };
         for symbol in &mut analysis.symbols {
             if symbol.enclosing.is_none()
                 && &symbol.name == name
                 && symbol.export == ExportStatus::NotExported
             {
-                symbol.export = *status;
+                symbol.export = status;
             }
         }
+    }
+    for export in deferred {
+        let DeferredExport::Alias { local, exported } = export else {
+            continue;
+        };
+        let module_scope = |symbol: &Symbol| symbol.enclosing.is_none();
+        if analysis
+            .symbols
+            .iter()
+            .any(|symbol| module_scope(symbol) && &symbol.name == exported)
+        {
+            continue;
+        }
+        // An object-literal method has no enclosing symbol either, but it is
+        // a property, not a binding the module could export.
+        let aliases: Vec<Symbol> = analysis
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                module_scope(symbol) && &symbol.name == local && symbol.kind != SymbolKind::Method
+            })
+            .map(|symbol| Symbol {
+                name: exported.clone(),
+                export: ExportStatus::Exported,
+                ..symbol.clone()
+            })
+            .collect();
+        analysis.symbols.extend(aliases);
     }
 }
 

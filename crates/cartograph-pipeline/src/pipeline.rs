@@ -29,7 +29,7 @@ use cartograph_resolver::{
     HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex,
     UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
     add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
-    normalize_route_declaration, resolve_url, scope_for_file, with_composed_prefix,
+    normalize_route_declaration, resolve_url, scope_for_file_in, with_composed_prefix,
     with_resolved_url,
 };
 use serde::Serialize;
@@ -416,6 +416,7 @@ fn analyse(
         files,
         manifests,
         unlistable,
+        javascript,
         ..
     } = sources;
 
@@ -487,7 +488,7 @@ fn analyse(
         mut totals,
         url_evaluations,
         client_call_edges,
-    } = resolve(&analyses, Some(state))?;
+    } = resolve(&analyses, &javascript, Some(state))?;
     let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
     unlistable_diagnostics(&unlistable, &mut diagnostics, &mut totals);
     // After the tally, which counts every observation read, so the filter can
@@ -712,8 +713,13 @@ struct Resolved {
 }
 
 /// Resolution and graph construction — the part that decides nothing itself.
+///
+/// `javascript` is the JavaScript files discovery passed, which are never
+/// analysed but decide whether an import naming one reaches its `TypeScript`
+/// source (#221).
 fn resolve(
     analyses: &[FileAnalysis],
+    javascript: &[String],
     state: Option<&mut IncrementalState>,
 ) -> Result<Resolved, CliError> {
     let mut totals = Totals::default();
@@ -721,7 +727,7 @@ fn resolve(
     // A route's served path is not the path its decorator states: the router
     // it is registered on may carry a prefix, and that router may itself be
     // included in another.
-    let modules = ModuleIndex::build(analyses);
+    let modules = ModuleIndex::build(analyses).with_javascript_files(javascript.iter().cloned());
     let routers = RouterIndex::build(analyses, &modules);
     // A Django URL-conf entry has no receiver; what mounts it is an
     // `include(...)` or a spread elsewhere.
@@ -735,7 +741,7 @@ fn resolve(
     let mut url_evaluations = Vec::new();
 
     for analysis in analyses {
-        let scope = scope_for_file(analysis, &exported);
+        let scope = scope_for_file_in(analysis, &exported, &modules);
 
         collect_routes(analysis, &routers, &urlconfs, &mut backend, &mut totals);
         collect_clients(

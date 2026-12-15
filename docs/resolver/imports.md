@@ -24,7 +24,9 @@ cannot tell them apart.
 | TypeScript | named | `import { X } from "./m"` |
 | TypeScript | default | `import X from "./m"` |
 | TypeScript | namespace | `import * as m from "./m"` |
-| TypeScript | re-export | `export { X } from "./m"`, `export * from "./m"` |
+| TypeScript | re-export | `export { X } from "./m"`, `export { X as Y } from "./m"`, `export * from "./m"` |
+| TypeScript | export alias | `export { loadItems as fetchItems }`: importing `fetchItems` reaches the declaration `loadItems` (#193) |
+| TypeScript | emitted extension | `import { X } from "./m.js"` reaches `m.ts` or `m.tsx` (`.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`), as `node16`/`nodenext` resolution writes it (#221) |
 | TypeScript | build alias | `resolve: { alias: { openapi: "/openapi-gen" } }` in a Vite configuration |
 
 A dotted Python path is matched as a path **suffix anchored at a separator**,
@@ -36,6 +38,19 @@ A TypeScript build alias governs only files beneath the configuration that
 declares it. Airflow has five Vite configurations, several declaring an alias
 named `src`; a global alias list resolves imports into the wrong project.
 
+A name reached through an alias, on either side, resolves to the declaration
+under the declaration's own name: a call to `fetchItems` after `import {
+loadItems as fetchItems }` or `export { loadItems as fetchItems }` is a call to
+`loadItems`, and that is the function a client-wrapper `CALL` edge reaches.
+
+A specifier naming emitted JavaScript is tried only when it names no analysed
+file as written, so it never changes where another import resolves. It reaches
+its TypeScript source only when exactly one source exists **and** the
+JavaScript file it names does not. Cartograph does not analyse JavaScript, but
+discovery records which JavaScript files exist for this: with `config.js`
+beside `config.ts`, the import may run either, and with `config.ts` and
+`config.tsx` both present it may mean either; both are refused.
+
 ## What refuses
 
 | Outcome | When |
@@ -43,6 +58,7 @@ named `src`; a global alias list resolves imports into the wrong project.
 | `Unresolved` | the module is not one the project contains — a third-party package, an unaliased bare specifier |
 | `Unresolved` | a dotted path matches two files in a monorepo |
 | `Unresolved` | a re-export chain exceeds four hops, or cycles |
+| `Unresolved` | a `.js`, `.jsx`, `.mjs` or `.cjs` specifier whose JavaScript file exists beside its TypeScript source, or that has two TypeScript sources (`.ts` and `.tsx`), or none |
 | `Ambiguous` | two barrel files export the same name |
 | `NotBound` | nothing in the file binds the name |
 

@@ -118,15 +118,48 @@ pub fn collect_exported_constants(files: &[FileAnalysis]) -> ExportedConstants {
 /// Import specifiers are resolved against the exporting files by a restricted
 /// path join — relative specifiers only. A bare specifier (`"axios"`) names a
 /// package, not a project file, and is not followed.
+///
+/// A specifier naming emitted JavaScript (`./config.js`) is not followed here,
+/// because which JavaScript files exist is not known; see
+/// [`scope_for_file_in`].
 #[must_use]
 pub fn scope_for_file(file: &FileAnalysis, exported: &ExportedConstants) -> Scope {
+    scope_with_imports(file, exported, None)
+}
+
+/// [`scope_for_file`], also following a relative specifier that names the
+/// JavaScript a `TypeScript` source compiles to, as `node16`/`nodenext`
+/// resolution requires (`./config.js` for `config.ts`), the way `modules`
+/// resolves it (#221).
+#[must_use]
+pub fn scope_for_file_in(
+    file: &FileAnalysis,
+    exported: &ExportedConstants,
+    modules: &crate::ModuleIndex<'_>,
+) -> Scope {
+    scope_with_imports(file, exported, Some(modules))
+}
+
+fn scope_with_imports(
+    file: &FileAnalysis,
+    exported: &ExportedConstants,
+    modules: Option<&crate::ModuleIndex<'_>>,
+) -> Scope {
     let mut scope = Scope::from_analysis(file);
 
     for import in &file.imports {
         if !import.specifier.starts_with('.') {
             continue; // a package, not a project file
         }
-        let Some(target) = resolve_relative(&file.path, &import.specifier, exported) else {
+        // Only when the restricted join finds nothing, so an import that
+        // resolved before resolves to the same file now.
+        let Some(target) =
+            resolve_relative(&file.path, &import.specifier, exported).or_else(|| {
+                modules?
+                    .resolve_relative_module(&import.specifier, &file.path)
+                    .filter(|_| names_javascript(&import.specifier))
+            })
+        else {
             continue;
         };
         let Some(available) = exported.get(&target) else {
@@ -181,6 +214,14 @@ fn resolve_relative(from: &str, specifier: &str, exported: &ExportedConstants) -
     ]
     .into_iter()
     .find(|candidate| exported.contains_key(candidate))
+}
+
+/// Whether a specifier ends in a JavaScript extension, the only form
+/// [`scope_for_file_in`] follows beyond [`resolve_relative`].
+fn names_javascript(specifier: &str) -> bool {
+    specifier
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| matches!(extension, "js" | "jsx" | "mjs" | "cjs"))
 }
 
 /// Resolves one HTTP call's URL against a scope.
@@ -483,11 +524,21 @@ fn unique_declaration<'a>(
     };
     let mut declarations = owner.symbols.iter().filter(|s| s.name == name);
     let decl = declarations.next()?;
+    // `export { name as alias }` exports the declaration under the alias, a
+    // symbol of the same kind and span (#193).
+    let exported = |d: &cartograph_parser::model::Symbol| {
+        owner.symbols.iter().any(|s| {
+            s.enclosing.is_none()
+                && s.kind == d.kind
+                && s.span == d.span
+                && s.export == ExportStatus::Exported
+        })
+    };
     if owner.status != ParseStatus::Complete
         || decl.kind != kind
         || decl.enclosing.is_some()
         || declarations.next().is_some()
-        || (owner.path != file.path && decl.export != ExportStatus::Exported)
+        || (owner.path != file.path && !exported(decl))
     {
         return None;
     }
