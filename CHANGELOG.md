@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — names re-exported by a star import are followed
+
+A package `__init__.py` that re-exports its modules with `from .order import *`
+was read as not exporting anything, so a model imported through it had no ORM
+access edges, a class whose base came through it was not a model, and a helper
+imported through it had no `Call` edge, all without a diagnostic (#190). A
+model whose base came from a star import in its own file was not a model
+either, and was reported as a candidate claiming Django's own `models.Model`
+was outside the analysed tree (#203). Both star imports are now followed when
+the star module is in the project and what it exports is known: the names its
+literal `__all__` lists, or, without one, every name not starting with `_`.
+Two star modules binding the name, a star import leaving the project, an
+`__all__` that is not read in full and a name bound more than once are
+refused. `__all__` is read only for names the module declares, so a name a
+star module re-exports and lists in `__all__` is now refused where the ORM's
+old star walk, which ignored `__all__`, followed it. Model discovery and the
+candidate check now resolve a base the same way, so a subclass of a project
+model is never reported as a candidate. A star import in the file that uses
+the name is unchanged. InvenTree's output is unchanged.
+
 ### Fixed — a `//host/path`, query-only or dot-segment client URL is no longer joined to a local route
 
 A client URL that begins with two slashes, `fetch('//two.example/orders')`,
