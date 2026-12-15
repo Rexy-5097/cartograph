@@ -3529,3 +3529,220 @@ class Tree(MPTTModel):
     )]);
     assert_eq!(candidate_names(&a), ["Dotted", "Labels"]);
 }
+
+// ── Star re-exports (#190, #203) ────────────────────────────────────
+
+const CORE_APPS: &str = "from django.apps import AppConfig
+class CoreConfig(AppConfig):
+    name = \"core\"
+";
+
+const TIMESTAMPED: &str = "from django.db import models
+
+class TimeStamped(models.Model):
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+";
+
+/// The models an access was attributed to, as `handler -> model`.
+fn accessed(a: &OrmAnalysis) -> Vec<String> {
+    let mut out: Vec<String> = a
+        .accesses
+        .iter()
+        .map(|x| format!("{} -> {}", x.handler.as_deref().unwrap_or("?"), x.model))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn a_model_re_exported_by_a_star_import_in_its_package_is_accessed() {
+    // #190 A: `Order` reached through `shop/models/__init__.py: from .order import *`.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        ("shop/models/__init__.py", "from .order import *\n"),
+        (
+            "shop/models/order.py",
+            "from django.db import models\n\nclass Order(models.Model):\n    total = models.IntegerField()\n",
+        ),
+        (
+            "blog/apps.py",
+            "from django.apps import AppConfig\nclass BlogConfig(AppConfig):\n    name = \"blog\"\n",
+        ),
+        ("blog/models/__init__.py", "from .post import Post\n"),
+        (
+            "blog/models/post.py",
+            "from django.db import models\n\nclass Post(models.Model):\n    title = models.CharField(max_length=3)\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Order\nfrom blog.models import Post\n\ndef v(request):\n    Post.objects.all()\n    return Order.objects.all()\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+    assert_eq!(accessed(&a), ["v -> Order", "v -> Post"]);
+}
+
+#[test]
+fn a_model_whose_base_is_re_exported_by_a_star_import_is_a_model() {
+    // #190 B: `from core.models import TimeStamped`, the package star-importing `.base`.
+    let a = orm(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", TIMESTAMPED),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models import TimeStamped\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Order\n\ndef v(request):\n    return Order.objects.all()\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+    assert_eq!(a.models["Order"].base, "TimeStamped");
+    assert!(
+        a.unresolved_candidates.is_empty(),
+        "{:?}",
+        a.unresolved_candidates
+    );
+    assert_eq!(accessed(&a), ["v -> Order"]);
+}
+
+#[test]
+fn a_model_whose_base_is_star_imported_in_its_own_file_is_a_model() {
+    // #203: `from core.models.base import *` then `class Order(TimeStamped)`.
+    // It was a candidate claiming Django's own `models.Model` was outside the
+    // analysed tree.
+    let a = orm(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", TIMESTAMPED),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models.base import *\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Order\n\ndef v(request):\n    return Order.objects.all()\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+    assert_eq!(a.models["Order"].base, "TimeStamped");
+    assert!(
+        a.unresolved_candidates.is_empty(),
+        "{:?}",
+        a.unresolved_candidates
+    );
+    assert_eq!(accessed(&a), ["v -> Order"]);
+    let (edges, _) = graph_of(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", TIMESTAMPED),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models.base import *\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+        (
+            "shop/views.py",
+            "from shop.models import Order\n\ndef v(request):\n    return Order.objects.all()\n",
+        ),
+    ]);
+    assert_eq!(edges, 2, "an orm-access edge and a queries edge");
+}
+
+#[test]
+fn a_star_imported_base_through_the_package_is_a_model() {
+    // #203 with the star import naming the package, as NetBox writes it.
+    let a = orm(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", TIMESTAMPED),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models import *\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+    assert!(
+        a.unresolved_candidates.is_empty(),
+        "{:?}",
+        a.unresolved_candidates
+    );
+}
+
+#[test]
+fn an_undecidable_star_imported_base_is_refused_and_not_called_outside_the_tree() {
+    // The star module's `__all__` is computed, so whether it exports
+    // `TimeStamped` is unknown: no model is claimed, and the class is not
+    // reported as a candidate whose base (Django's own `models.Model`) is
+    // outside the analysed tree.
+    let base = format!("__all__ = names()\n{TIMESTAMPED}");
+    let a = orm(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", base.as_str()),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models.base import *\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+    ]);
+    assert!(
+        !a.models.contains_key("Order"),
+        "{:?}",
+        a.models.get("Order")
+    );
+    assert!(
+        a.unresolved_candidates.iter().all(|c| c.name != "Order"),
+        "{:?}",
+        a.unresolved_candidates
+    );
+}
+
+#[test]
+fn a_star_imported_base_with_a_listing_dunder_all_is_a_model() {
+    let base = format!("__all__ = (\"TimeStamped\",)\n{TIMESTAMPED}");
+    let a = orm(&[
+        ("core/apps.py", CORE_APPS),
+        ("core/models/__init__.py", "from .base import *\n"),
+        ("core/models/base.py", base.as_str()),
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\nfrom core.models.base import *\n\nclass Order(TimeStamped):\n    total = models.IntegerField()\n",
+        ),
+    ]);
+    assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+#[test]
+fn a_star_re_exported_model_is_not_confused_with_a_namesake() {
+    // `blog/models/__init__.py` star-imports its own `Order`: an access
+    // through it is that model's, never `shop`'s.
+    let a = orm(&[
+        ("shop/apps.py", SHOP_APPS),
+        (
+            "shop/models.py",
+            "from django.db import models\n\nclass Order(models.Model):\n    pass\n",
+        ),
+        (
+            "blog/apps.py",
+            "from django.apps import AppConfig\nclass BlogConfig(AppConfig):\n    name = \"blog\"\n",
+        ),
+        ("blog/models/__init__.py", "from .order import *\n"),
+        ("blog/models/order.py", "class Order:\n    pass\n"),
+        (
+            "blog/views.py",
+            "from blog.models import Order\n\ndef v(request):\n    return Order.objects.all()\n",
+        ),
+    ]);
+    assert!(accessed(&a).is_empty(), "{:?}", accessed(&a));
+}

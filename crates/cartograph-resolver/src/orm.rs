@@ -686,11 +686,10 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
     }
     // `from netbox.models.features import *` then `class M(ChangeLoggingMixin)`:
     // the name is bound by the star import to whichever module declares it.
-    if !base.contains('.') && matches!(index.resolve_python(at, base), Resolution::NotBound) {
-        return match through_star_imports(index, at, base, 0, &mut HashSet::new()) {
-            Some((declared_in, name)) => BaseKind::Project(declared_in, name),
-            None => BaseKind::Unreadable,
-        };
+    match star_imported_base(index, at, base) {
+        StarBase::Class(declared_in, name) => return BaseKind::Project(declared_in, name),
+        StarBase::Unreadable => return BaseKind::Unreadable,
+        StarBase::NotStarImported => {}
     }
     let head = base.split('.').next().unwrap_or(base);
     match index.resolve_python(at, head) {
@@ -703,101 +702,64 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
     }
 }
 
-/// The class a star import binds `name` to, when exactly one module in the
-/// star chain declares it and every star import in the chain is in the
-/// project.
-///
-/// A star import that leaves the project could bind the name too, and two
-/// project modules that both declare it leave the answer to import order, so
-/// either case is `None`. A module that binds the name by a named import is
-/// followed through [`crate::handlers::resolve_reference`].
-fn through_star_imports(
-    index: &ModuleIndex<'_>,
-    at: &FileAnalysis,
-    name: &str,
-    depth: usize,
-    visited: &mut HashSet<String>,
-) -> Option<(String, String)> {
-    match star_binding(index, at, name, depth, visited) {
-        StarBinding::Class(file, declared) => Some((file, declared)),
-        StarBinding::Absent | StarBinding::Unknown => None,
-    }
-}
-
-/// What a module's star imports bind a name to.
-enum StarBinding {
-    /// Exactly one class, in the project.
+/// What a base bound only by a star import is.
+enum StarBase {
+    /// Not a bare name left unbound by the file's own declarations and named
+    /// imports: the question does not arise.
+    NotStarImported,
+    /// Exactly one class in the project.
     Class(String, String),
-    /// Nothing in the star chain binds the name.
-    Absent,
-    /// Something binds it that is not one readable class: a variable, an
-    /// import leaving the project, two candidates. It must not be ignored, or
-    /// another star module's class would win (third review, U-07).
-    Unknown,
+    /// Anything else: a star import leaving the project, two modules
+    /// declaring it, an `__all__` not read, a variable. It must not be
+    /// ignored, or another star module's class would win (third review, U-07).
+    Unreadable,
 }
 
-fn star_binding(
-    index: &ModuleIndex<'_>,
-    at: &FileAnalysis,
-    name: &str,
-    depth: usize,
-    visited: &mut HashSet<String>,
-) -> StarBinding {
-    if depth > 8 {
-        return StarBinding::Unknown;
-    }
-    if !visited.insert(at.path.clone()) {
-        return StarBinding::Absent;
-    }
-    let mut hits: Vec<(String, String)> = Vec::new();
-    for import in at
-        .imports
-        .iter()
-        .filter(|i| i.namespace_name.as_deref() == Some("*"))
+/// The class a base bound only by a star import in `at` is, through
+/// [`ModuleIndex::resolve_python_star`].
+fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> StarBase {
+    if base.contains('.')
+        || base == "object"
+        || !matches!(index.resolve_python(at, base), Resolution::NotBound)
     {
-        let Some(target) = index.resolve_python_module(&import.specifier, &at.path) else {
-            return StarBinding::Unknown; // a star import that leaves the project
-        };
-        let Some(module) = index.file(&target) else {
-            return StarBinding::Unknown;
-        };
-        let declared: Vec<&Symbol> = module
+        return StarBase::NotStarImported;
+    }
+    let Resolution::Declared { file, name, .. } = index.resolve_python_star(at, base) else {
+        return StarBase::Unreadable;
+    };
+    let is_class = index.file(&file).is_some_and(|declaring| {
+        declaring
             .symbols
             .iter()
-            .filter(|s| s.name == name && s.enclosing.is_none())
-            .collect();
-        let binds_by_name = module.imports.iter().any(|i| {
-            i.named
-                .iter()
-                .any(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name)
-        });
-        let hit = match declared.as_slice() {
-            [only] if only.kind == SymbolKind::Class && !binds_by_name => {
-                (target.clone(), name.to_owned())
-            }
-            [] if binds_by_name => match crate::handlers::resolve_reference(index, module, name) {
-                Some((file, declared_name, _, _)) => (file, declared_name),
-                None => return StarBinding::Unknown,
-            },
-            [] => match star_binding(index, module, name, depth + 1, visited) {
-                StarBinding::Class(file, declared_name) => (file, declared_name),
-                StarBinding::Absent => continue,
-                StarBinding::Unknown => return StarBinding::Unknown,
-            },
-            _ => return StarBinding::Unknown,
-        };
-        if !hits.contains(&hit) {
-            hits.push(hit);
-        }
+            .any(|s| s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name)
+    });
+    if is_class {
+        StarBase::Class(file, name)
+    } else {
+        StarBase::Unreadable
     }
-    match hits.len() {
-        0 => StarBinding::Absent,
-        1 => {
-            let (file, declared) = hits.remove(0);
-            StarBinding::Class(file, declared)
-        }
-        _ => StarBinding::Unknown,
-    }
+}
+
+/// The project class a base written in `at` resolves to: by its import, or
+/// through a star import (#203).
+///
+/// The same answer [`classify_base`] gives, so that whether a class is a
+/// model and whether it is a candidate whose base is outside the analysed
+/// tree are never decided by two resolvers that disagree. They did: the
+/// candidate walk followed a star import to a project model that model
+/// discovery could not reach, and reported Django's own `models.Model`,
+/// one class further on, as the base outside the tree.
+fn project_base(
+    index: &ModuleIndex<'_>,
+    at: &FileAnalysis,
+    base: &str,
+) -> Option<(String, String)> {
+    crate::handlers::resolve_reference(index, at, base)
+        .map(|(declared_in, name, _, _)| (declared_in, name))
+        .or_else(|| match star_imported_base(index, at, base) {
+            StarBase::Class(declared_in, name) => Some((declared_in, name)),
+            StarBase::NotStarImported | StarBase::Unreadable => None,
+        })
 }
 
 /// Bases of a model whose import leaves the project, other than Django's own
@@ -1103,8 +1065,9 @@ pub fn discover_models(file: &FileAnalysis) -> Vec<OrmModel> {
 ///
 /// `class Order(TimeStamped)` with `from .base import TimeStamped` is the
 /// ordinary Django layout: one abstract base, shared by every app. A class is
-/// a model when one of its bases *resolves*, through the file's own imports,
-/// to a class already known to be a model; it takes that model's flavour.
+/// a model when one of its bases *resolves*, through the file's own imports
+/// or a star import [`project_base`] can follow, to a class already known to
+/// be a model; it takes that model's flavour.
 /// The step repeats until nothing is added, so a chain of bases across
 /// several files is followed. A base that is merely *named* like a model, or
 /// whose import is ambiguous or leaves the project, makes nothing a model.
@@ -1139,10 +1102,7 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
                 let inherited = class.bases.iter().find_map(|base| {
                     let (declared_in, name) = resolved
                         .entry((file_index, base.clone()))
-                        .or_insert_with(|| {
-                            crate::handlers::resolve_reference(index, file, base)
-                                .map(|(declared_in, name, _, _)| (declared_in, name))
-                        })
+                        .or_insert_with(|| project_base(index, file, base))
                         .as_ref()?;
                     let flavor = known.get(&(declared_in.as_str(), name.as_str()))?;
                     Some((base.clone(), *flavor))
@@ -1259,10 +1219,7 @@ fn discover_unresolved_candidates(
                 let inherits = class.bases.iter().any(|base| {
                     resolved
                         .entry((file_index, base.clone()))
-                        .or_insert_with(|| {
-                            crate::handlers::resolve_reference(index, file, base)
-                                .map(|(declared_in, name, _, _)| (declared_in, name))
-                        })
+                        .or_insert_with(|| project_base(index, file, base))
                         .as_ref()
                         .is_some_and(|target| taken.contains(target))
                 });

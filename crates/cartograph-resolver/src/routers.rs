@@ -23,6 +23,13 @@
 //! project declares. Each produces [`PrefixResolution::Unresolved`] or
 //! [`PrefixResolution::Ambiguous`]. A settings default can supply a
 //! candidate for review, but an unresolved mount can never create an edge.
+//!
+//! An `include_router` this analysis cannot fully identify is never dropped
+//! (issue #189). Dropping it left the child looking like a root router, so
+//! its routes were matched, with a strong edge, at a path the application
+//! does not serve. An unidentified parent makes the child's prefix
+//! unresolved; an unidentified child makes every router the project never
+//! visibly mounts unresolved, because any one of them may be it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -134,10 +141,29 @@ type Mount = (RouterId, Option<String>, bool);
 /// How deep an inclusion chain may go before it is treated as a cycle.
 const MAX_INCLUSION_DEPTH: usize = 12;
 
+/// What [`compose`] reads: the routers and every mount recorded between them.
+struct Mounts {
+    declared: HashMap<RouterId, OwnPrefix>,
+    parents: HashMap<RouterId, Vec<Mount>>,
+    /// Inclusions of a router under a parent this analysis cannot identify,
+    /// counted per router.
+    unknown_parents: HashMap<RouterId, usize>,
+    /// The `FastAPI` applications. An application is never the child of an
+    /// `include_router`, so it is not suspected of being an unidentified one.
+    applications: HashSet<RouterId>,
+    /// Whether some `include_router` names a child this analysis cannot
+    /// identify, which may be any router not visibly mounted.
+    unidentified_child: bool,
+}
+
 /// Every router the project declares, and the prefix each composes to.
 pub struct RouterIndex {
     prefixes: HashMap<RouterId, PrefixResolution>,
     defaults: HashMap<RouterId, PrefixResolution>,
+    /// A decorator's receiver that names a router declared elsewhere, by the
+    /// file the decorator is in and the name it uses, mapped to the router
+    /// (issue #201).
+    receivers: HashMap<RouterId, RouterId>,
 }
 
 impl RouterIndex {
@@ -160,19 +186,38 @@ impl RouterIndex {
         // that file's imports, so `authenticated_router.include_router(
         // assets_router)` finds the assets_router declared in another module.
         let mut parents: HashMap<RouterId, Vec<Mount>> = HashMap::new();
+        let mut unknown_parents: HashMap<RouterId, usize> = HashMap::new();
+        // Included, but not built by a constructor recognised as a router.
+        let mut unrecognised: HashSet<RouterId> = HashSet::new();
+        let mut unidentified_child = false;
         for file in files {
             for inclusion in &file.router_inclusions {
-                let (Some(child), Some(parent)) = (
-                    resolve_router(modules, file, &inclusion.child, &declared),
-                    resolve_router(modules, file, &inclusion.parent, &declared),
-                ) else {
-                    continue; // a router this project does not declare
-                };
+                let child = locate(modules, file, &inclusion.child);
                 // A test app mounting a production router is not evidence
                 // about its deployed path. Do not mix these two contexts.
-                if is_test_path(&file.path) && !is_test_path(&child.0) {
+                let test_child = matches!(&child, Located::At(id) if is_test_path(&id.0));
+                if is_test_path(&file.path) && !test_child {
                     continue;
                 }
+                let child = match child {
+                    Located::At(id) if declared.contains_key(&id) => id,
+                    Located::At(id) => {
+                        unrecognised.insert(id);
+                        continue;
+                    }
+                    // A router from a package this project does not contain
+                    // serves no route this analysis observes.
+                    Located::External => continue,
+                    Located::Unknown => {
+                        unidentified_child = true;
+                        continue;
+                    }
+                };
+                let Some(parent) = resolve_router(modules, file, &inclusion.parent, &declared)
+                else {
+                    *unknown_parents.entry(child).or_default() += 1;
+                    continue;
+                };
                 if let Some(default) = inclusion
                     .prefix_attribute
                     .as_ref()
@@ -188,48 +233,72 @@ impl RouterIndex {
             }
         }
 
+        let mut mounts = Mounts {
+            declared,
+            parents,
+            unknown_parents,
+            applications: applications(files),
+            unidentified_child,
+        };
         let mut prefixes = HashMap::new();
-        for id in declared.keys() {
+        for id in mounts.declared.keys() {
             let mut seen = HashSet::new();
-            let resolution = compose(id, &declared, &parents, &mut seen, 0);
+            let resolution = compose(id, &mounts, &mut seen, 0);
             prefixes.insert(id.clone(), resolution);
+        }
+        // Mounted somewhere, so its routes are not served at their own paths,
+        // and its prefix is unknown because nothing declares one.
+        for id in unrecognised {
+            let reason = format!("`{}` is included but not built as a router", id.1);
+            prefixes.insert(id, PrefixResolution::Unresolved { reason });
         }
         // Recompose in a separate pass. Defaults can only provide review
         // candidates, never an eligible route or an accepted graph edge.
         let mut conditional = HashMap::new();
         if !defaults.is_empty() {
             for (id, default) in defaults {
-                if let Some([(_, prefix, unresolved)]) = parents.get_mut(&id).map(Vec::as_mut_slice)
+                if let Some([(_, prefix, unresolved)]) =
+                    mounts.parents.get_mut(&id).map(Vec::as_mut_slice)
                 {
                     *prefix = Some(default);
                     *unresolved = false;
                 }
             }
             for (id, known) in &prefixes {
-                if known.known().is_none() {
-                    let candidate = compose(id, &declared, &parents, &mut HashSet::new(), 0);
+                if known.known().is_none() && mounts.declared.contains_key(id) {
+                    let candidate = compose(id, &mounts, &mut HashSet::new(), 0);
                     if candidate.known().is_some() {
                         conditional.insert(id.clone(), candidate);
                     }
                 }
             }
         }
+
         Self {
+            receivers: imported_receivers(files, modules, &prefixes),
             prefixes,
             defaults: conditional,
         }
     }
 
-    /// The composed prefix for a route's receiver, declared in `file`.
+    /// The router a route's receiver in `file` names, by its declaration.
+    fn router_for(&self, file: &str, receiver: &str) -> RouterId {
+        let here = (file.to_owned(), receiver.to_owned());
+        self.receivers.get(&here).cloned().unwrap_or(here)
+    }
+
+    /// The composed prefix for a route's receiver, used in `file`.
+    ///
+    /// The receiver may be declared in `file` or imported into it.
     #[must_use]
     pub fn prefix_for(&self, file: &str, receiver: &str) -> Option<&PrefixResolution> {
-        self.prefixes.get(&(file.to_owned(), receiver.to_owned()))
+        self.prefixes.get(&self.router_for(file, receiver))
     }
 
     /// Prefix using a declared settings default, for refused candidates only.
     #[must_use]
     pub fn conditional_prefix(&self, file: &str, receiver: &str) -> Option<&PrefixResolution> {
-        self.defaults.get(&(file.to_owned(), receiver.to_owned()))
+        self.defaults.get(&self.router_for(file, receiver))
     }
 
     /// How many routers were indexed.
@@ -308,66 +377,192 @@ fn setting_default(
     })
 }
 
-/// Resolves a router name used in `file` to the router it refers to.
+/// The `FastAPI` applications the project declares.
+fn applications(files: &[FileAnalysis]) -> HashSet<RouterId> {
+    files
+        .iter()
+        .flat_map(|file| {
+            file.routers
+                .iter()
+                .filter(|r| r.constructor == "FastAPI")
+                .map(|r| (file.path.clone(), r.name.clone()))
+        })
+        .collect()
+}
+
+/// Decorators on a router imported from another module (issue #201).
 ///
-/// An imported router is looked up in its own module by the name that module
-/// declares it under, not the name it was imported as. With `from
-/// polar.customer.endpoints import router as customer_router`, the module
-/// declares `router`; asking it for `customer_router` found nothing, and the
-/// inclusion — and every prefix composed through it — was silently dropped.
+/// `from server.api.base import router`, then `@router.get(...)`: the route is
+/// the imported router's, and gets its mounts. Only a name that resolves to a
+/// router with a recorded prefix is mapped; any other receiver keeps the
+/// behaviour it had, which for a Flask application imported into a views
+/// module is its own path.
+fn imported_receivers(
+    files: &[FileAnalysis],
+    modules: &ModuleIndex<'_>,
+    prefixes: &HashMap<RouterId, PrefixResolution>,
+) -> HashMap<RouterId, RouterId> {
+    let mut receivers = HashMap::new();
+    for file in files.iter().filter(|f| crate::imports::is_python(f)) {
+        for receiver in file.routes.iter().filter_map(|r| r.receiver.as_ref()) {
+            let here = (file.path.clone(), receiver.clone());
+            if prefixes.contains_key(&here) || receivers.contains_key(&here) {
+                continue;
+            }
+            if let Located::At(id) = locate(modules, file, receiver) {
+                if id != here && prefixes.contains_key(&id) {
+                    receivers.insert(here, id);
+                }
+            }
+        }
+    }
+    receivers
+}
+
+/// Resolves a router name used in `file` to the declared router it refers to.
 fn resolve_router(
     modules: &ModuleIndex<'_>,
     file: &FileAnalysis,
     name: &str,
     declared: &HashMap<RouterId, OwnPrefix>,
 ) -> Option<RouterId> {
-    // from app.api.routes import users as accounts
-    // api_router.include_router(accounts.router)
-    if let Some((binding, attribute)) = name.split_once('.') {
-        if attribute.contains('.') || file.symbols.iter().any(|s| s.name == binding) {
-            return None;
-        }
-        let mut imports = file
-            .imports
-            .iter()
-            .flat_map(|i| i.named.iter().map(move |n| (i, n)))
-            .filter(|(_, n)| n.local.as_deref().unwrap_or(&n.imported) == binding);
-        let (import, named) = imports.next()?;
-        if imports.next().is_some() {
-            return None;
-        }
-        let join = if import.specifier.ends_with('.') {
-            ""
-        } else {
-            "."
-        };
-        let module = format!("{}{join}{}", import.specifier, named.imported);
-        let path = modules.resolve_python_module(&module, &file.path)?;
-        let id = (path, attribute.to_owned());
-        return declared.contains_key(&id).then_some(id);
+    match locate(modules, file, name) {
+        Located::At(id) if declared.contains_key(&id) => Some(id),
+        _ => None,
+    }
+}
+
+/// What a name at an inclusion site or on a decorator refers to.
+enum Located {
+    /// A module-level binding in a project file, named as that file names it.
+    /// It may or may not be a declared router.
+    At(RouterId),
+    /// A name imported from a module this project does not contain.
+    External,
+    /// Nothing this analysis can follow: a loop variable, a function-local
+    /// name, an attribute of an object, an ambiguous import.
+    Unknown,
+}
+
+/// Finds the binding a router name used in `file` refers to.
+///
+/// An imported router is looked up in its own module by the name that module
+/// declares it under, not the name it was imported as. With `from
+/// polar.customer.endpoints import router as customer_router`, the module
+/// declares `router`; asking it for `customer_router` found nothing, and the
+/// inclusion — and every prefix composed through it — was silently dropped.
+fn locate(modules: &ModuleIndex<'_>, file: &FileAnalysis, name: &str) -> Located {
+    if let Some((qualifier, attribute)) = name.rsplit_once('.') {
+        return locate_attribute(modules, file, qualifier, attribute);
     }
     let here = (file.path.clone(), name.to_owned());
-    if declared.contains_key(&here) {
-        return Some(here);
+    // The parser declares a router wherever it is built, a factory function
+    // included, and a function-local name is no symbol the import index sees.
+    if file.routers.iter().any(|r| r.name == name) {
+        return Located::At(here);
+    }
+    // The import that binds the name, when it is the only one. Its module not
+    // being in the project means the name is someone else's.
+    let mut imports = file
+        .imports
+        .iter()
+        .filter(|i| {
+            i.named
+                .iter()
+                .any(|n| n.local.as_deref().unwrap_or(&n.imported) == name)
+        })
+        .map(|i| modules.resolve_python_module(&i.specifier, &file.path));
+    let imported = imports.next();
+    if imports.next().is_none() && matches!(imported, Some(None)) {
+        return Located::External;
     }
     match modules.resolve_python(file, name) {
+        Resolution::Local { .. } => Located::At(here),
         Resolution::Declared {
             file: at,
             name: declared_as,
             ..
-        } => {
-            let there = (at, declared_as);
-            declared.contains_key(&there).then_some(there)
+        } => Located::At((at, declared_as)),
+        _ => Located::Unknown,
+    }
+}
+
+/// `module.router`, where `module` is bound by an import of a module.
+///
+/// ```text
+/// from app.api.routes import users as accounts     accounts.router
+/// import app.routes.items as items_mod             items_mod.router
+/// import app.routes.items                          app.routes.items.router
+/// ```
+fn locate_attribute(
+    modules: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    qualifier: &str,
+    attribute: &str,
+) -> Located {
+    let binding = qualifier.split('.').next().unwrap_or(qualifier);
+    // An attribute of an object, not of a module.
+    if file.symbols.iter().any(|s| s.name == binding) {
+        return Located::Unknown;
+    }
+    let mut modules_named = Vec::new();
+    for import in &file.imports {
+        // `from package import module as alias`, which binds one name.
+        for named in &import.named {
+            if named.local.as_deref().unwrap_or(&named.imported) == qualifier {
+                let join = if import.specifier.ends_with('.') {
+                    ""
+                } else {
+                    "."
+                };
+                modules_named.push((
+                    format!("{}{join}{}", import.specifier, named.imported),
+                    Some(import.specifier.as_str()),
+                ));
+            }
         }
-        _ => None,
+        // `import a.b.c as alias` binds the alias; `import a.b.c` binds `a`
+        // and is named in full.
+        if import.named.is_empty() && import.namespace_name.as_deref() != Some("*") {
+            let bound = import
+                .namespace_name
+                .as_deref()
+                .unwrap_or(&import.specifier);
+            if bound == qualifier {
+                modules_named.push((import.specifier.clone(), None));
+            }
+        }
+    }
+    let [(module, package)] = modules_named.as_slice() else {
+        // Bound by nothing, or by two imports: which one is meant is not known.
+        return Located::Unknown;
+    };
+    if let Some(path) = modules.resolve_python_module(module, &file.path) {
+        return Located::At((path, attribute.to_owned()));
+    }
+    // `from package import name` where `name` is not a module: an object
+    // inside a project module, whose attribute this analysis does not follow.
+    let in_project = package.map_or_else(
+        || {
+            module
+                .split('.')
+                .next()
+                .and_then(|top| modules.resolve_python_module(top, &file.path))
+                .is_some()
+        },
+        |package| modules.resolve_python_module(package, &file.path).is_some(),
+    );
+    if in_project {
+        Located::Unknown
+    } else {
+        Located::External
     }
 }
 
 /// Walks a router's inclusion chain outward, accumulating prefixes.
 fn compose(
     id: &RouterId,
-    declared: &HashMap<RouterId, OwnPrefix>,
-    parents: &HashMap<RouterId, Vec<Mount>>,
+    graph: &Mounts,
     seen: &mut HashSet<RouterId>,
     depth: usize,
 ) -> PrefixResolution {
@@ -377,7 +572,7 @@ fn compose(
         };
     }
 
-    let Some((own_prefix, own_unresolved)) = declared.get(id) else {
+    let Some((own_prefix, own_unresolved)) = graph.declared.get(id) else {
         return PrefixResolution::Unresolved {
             reason: "not a router this project declares".to_owned(),
         };
@@ -389,13 +584,30 @@ fn compose(
     }
 
     let own = own_prefix.clone().unwrap_or_default();
-    let mounts = parents.get(id).map(Vec::as_slice).unwrap_or_default();
+    let mounts = graph.parents.get(id).map(Vec::as_slice).unwrap_or_default();
+    let unknown_parents = graph.unknown_parents.get(id).copied().unwrap_or(0);
 
-    match mounts.len() {
+    match mounts.len() + unknown_parents {
+        // Possibly the router an unidentified `include_router` mounts.
+        0 if graph.unidentified_child && !graph.applications.contains(id) => {
+            PrefixResolution::Unresolved {
+                reason: format!(
+                    "`{}` is mounted nowhere this analysis can see, and the project \
+                     includes a router it cannot identify",
+                    id.1
+                ),
+            }
+        }
         // A root router: its own prefix is the whole prefix.
         0 => PrefixResolution::Known {
             prefix: own,
             chain: vec![id.1.clone()],
+        },
+        1 if unknown_parents == 1 => PrefixResolution::Unresolved {
+            reason: format!(
+                "`{}` is included by a parent this analysis cannot identify",
+                id.1
+            ),
         },
         1 => {
             let (parent, at_inclusion, inclusion_unresolved) = &mounts[0];
@@ -407,7 +619,7 @@ fn compose(
                     ),
                 };
             }
-            match compose(parent, declared, parents, seen, depth + 1) {
+            match compose(parent, graph, seen, depth + 1) {
                 PrefixResolution::Known {
                     prefix: outer,
                     mut chain,
