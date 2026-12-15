@@ -208,5 +208,82 @@ class WhereGitCannotListFiles(unittest.TestCase):
         self.assertIn("run the gates from a git checkout", problems[0])
 
 
+class NamesGitWouldQuote(unittest.TestCase):
+    """Tracked files whose names plain `git ls-files` prints C-quoted (#210).
+
+    With git's default `core.quotepath`, `café.txt` is listed as
+    `"caf\\303\\251.txt"`. Joined to the root, that path does not exist; the
+    read failed, came back empty, and the file was never scanned, so a token
+    in it passed QG-005 (and CI). Every case runs with the default setting
+    forced on, so a machine configured with `core.quotepath=off` cannot hide
+    the defect.
+    """
+
+    # The repository and helpers QG-005's own tests use, without inheriting
+    # (and so re-running) those tests.
+    write = Qg005.write
+    track = Qg005.track
+    problems = Qg005.problems
+    tearDown = Qg005.tearDown
+
+    def setUp(self):
+        Qg005.setUp(self)
+        subprocess.run(["git", "-C", self.repo, "config", "core.quotepath", "true"], check=True)
+
+    def test_a_token_in_a_non_ascii_name_is_reported(self):
+        self.track("café.txt", f"token = {github_classic_token()}\n")
+        self.track("plain.txt", f"token = {github_classic_token()}\n")
+        self.assertEqual(
+            sorted(self.problems()),
+            ["GitHub personal access token pattern in café.txt",
+             "GitHub personal access token pattern in plain.txt"])
+
+    def test_a_token_in_a_non_ascii_directory_is_reported(self):
+        self.track("文档/notes.md", f"token: {groq_key()}\n")
+        self.assertEqual(self.problems(), ["Groq API key pattern in 文档/notes.md"])
+
+    @unittest.skipIf(os.name == "nt", "Windows file names cannot hold these characters")
+    def test_names_with_quotes_tabs_backslashes_and_newlines_are_reported(self):
+        for rel in ['say "hi".txt', "tab\there.txt", "back\\slash.txt", "new\nline.txt"]:
+            with self.subTest(rel=rel):
+                self.track(rel, f"x = '{github_classic_token()}'\n")
+                self.assertEqual(
+                    self.problems(), [f"GitHub personal access token pattern in {rel}"])
+                subprocess.run(["git", "-C", self.repo, "rm", "-q", "--cached", "--", rel],
+                               check=True)
+
+    def test_tracked_files_lists_names_as_they_are_on_disk(self):
+        self.track("café.txt", "nothing here\n")
+        self.track("plain.txt", "nothing here\n")
+        self.assertEqual(sorted(G.tracked_files()), ["café.txt", "plain.txt"])
+        for rel in G.tracked_files():
+            self.assertTrue(os.path.isfile(os.path.join(self.repo, rel)), rel)
+
+    def test_a_tracked_file_that_cannot_be_read_fails_the_gate(self):
+        # Unreadable is not clean: the gate cannot say what is in a file it
+        # never read. A tracked file deleted from the working tree is the
+        # portable way to make one.
+        self.track("gone.txt", f"token = {github_classic_token()}\n")
+        self.track("kept.txt", "nothing here\n")
+        os.remove(os.path.join(self.repo, "gone.txt"))
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("cannot read tracked file gone.txt"), problems)
+
+    def test_a_clean_file_with_a_non_ascii_name_passes(self):
+        self.track("café.txt", "nothing here\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_qg001_sees_a_sidecar_with_a_non_ascii_name(self):
+        # QG-001 reads the same list. A quoted name begins with `"`, so the
+        # `._` prefix test missed it.
+        self.track("._café.rs", b"\x00\x05\x16\x07")
+        with redirect_stdout(io.StringIO()):
+            G.qg001()
+        gate_id, _, problems = G.RESULTS.pop()
+        self.assertEqual(gate_id, "QG-001")
+        self.assertIn("1 AppleDouble sidecar file(s) tracked, e.g. ._café.rs", problems)
+
+
 if __name__ == "__main__":
     unittest.main()

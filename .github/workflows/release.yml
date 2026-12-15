@@ -173,14 +173,20 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      # Only for the checksum script. Checkout empties the workspace, so it
+      # comes before the download.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artefacts
+      # Each line names the archive bare, as the release page serves it, so
+      # `sha256sum -c` works beside a download (#213). The script refuses to
+      # write a list it cannot verify that way. CI runs it over a simulated
+      # layout: .github/scripts/release-checksums.test.js.
       - name: Checksums
         run: |
-          cd artefacts
-          find . -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec sha256sum {} \; > SHA256SUMS
-          cat SHA256SUMS
+          bash .github/scripts/release-checksums.sh artefacts
+          cat artefacts/SHA256SUMS
       - name: Attach
         uses: softprops/action-gh-release@v2
         with:

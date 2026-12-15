@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the secret scan reads every tracked name, and release checksums verify downloads
+
+QG-005 listed tracked files with plain `git ls-files`, which C-quotes names
+holding non-ASCII bytes, quotes, backslashes or tabs, so such a file was never
+opened and a token in it passed the gate and CI (#210). The gates now list files
+with `git ls-files -z`, and a tracked file QG-005 cannot read fails the gate
+instead of reading as empty. Separately, the release's `SHA256SUMS` named each
+archive under the artifact directory it was downloaded into, so
+`sha256sum -c SHA256SUMS` beside an archive downloaded from the release page
+verified nothing (#213). Each line now names the archive bare, as the release
+page serves it; the publish job refuses a list it cannot verify that way, and CI
+checks the script over a simulated release layout.
+
 ### Fixed — a base named `Base` is read by what it is, and stubs declare no models
 
 Any base spelled `Base` was taken for SQLAlchemy's declarative base, so Django

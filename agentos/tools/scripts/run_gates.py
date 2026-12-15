@@ -77,15 +77,24 @@ def tracked_files():
     Raises when git cannot list them, so the gate that asked fails. Outside a
     checkout git exits non-zero with nothing on stdout, and reading that as an
     empty list let QG-001, QG-005 and QG-006 pass having checked nothing.
+
+    Listed with `-z`, NUL-separated and read as bytes. Plain `git ls-files`
+    C-quotes any name holding a non-ASCII byte, a double quote, a backslash,
+    a tab or a newline (`café.txt` becomes `"caf\\303\\251.txt"`) under git's
+    default `core.quotepath`; joined to the root, that path does not exist, so
+    QG-005 never read the file and a token in it passed (#210). `-z` turns
+    quoting off. The bytes are decoded as the file system's own names
+    (`os.fsdecode`), not the console's code page, so they open as listed.
     """
-    r = run(["git", "ls-files"])
+    r = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, timeout=1200)
     if r.returncode != 0:
-        detail = (r.stderr.strip().splitlines() or ["no message"])[0]
+        stderr = r.stderr.decode("utf-8", errors="replace")
+        detail = (stderr.strip().splitlines() or ["no message"])[0]
         raise RuntimeError(
             f"`git ls-files` exited {r.returncode} ({detail}); "
             "run the gates from a git checkout"
         )
-    return [line for line in r.stdout.splitlines() if line]
+    return [os.fsdecode(name) for name in r.stdout.split(b"\0") if name]
 
 
 @gate("QG-001", "Repository integrity")
@@ -162,7 +171,17 @@ def qg005():
         # went stale as the desktop, the docs site and the npm wrapper arrived,
         # and left 128 tracked TypeScript, JavaScript, Vue, HTML and CSS files
         # unread.
-        text = read_text(os.path.join(ROOT, f))
+        #
+        # Read strictly: `read_text` returns "" for a file it cannot open,
+        # which is right for a gate probing optional files and wrong here,
+        # where empty means clean. A tracked file this gate cannot read is a
+        # file it has not checked, so the gate fails (#210).
+        try:
+            with open(os.path.join(ROOT, f), "rb") as fh:
+                text = fh.read().decode("utf-8", errors="ignore")
+        except OSError as e:
+            problems.append(f"cannot read tracked file {f}: {e.strerror or e}")
+            continue
         for pat, label in SECRET_PATTERNS:
             if pat.search(text):
                 problems.append(f"{label} pattern in {f}")
