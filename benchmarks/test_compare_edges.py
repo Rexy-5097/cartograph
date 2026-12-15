@@ -367,5 +367,46 @@ class BadInput(unittest.TestCase):
         self.assertIn("DIFFERENT", out)
 
 
+
+class AgainstM08NeedsOnlyEdges(unittest.TestCase):
+    """`--m08` compares only the graph's edges, so only they are required."""
+
+    setUp = CommandLine.setUp
+    write = CommandLine.write
+    run_main = BadInput.run_main
+
+    def dataset(self, document):
+        return self.write("dataset.json", {"records": [
+            {"repository": "posthog", "kind": e["kind"], "at": f"{e['file']}:{e['line']}",
+             "edge": e["id"], "confidence": round(e["confidence"], 6),
+             "provenance": e["provenance"]} for e in document["graph"]["edges"]]})
+
+    def test_a_graph_only_document_still_compares(self):
+        document = run_document()
+        dataset = self.dataset(document)
+        graph_only = {"graph": {"edges": document["graph"]["edges"]}}
+        status, out, err = self.run_main(self.write("graph-only.json", graph_only),
+                                         "--m08", dataset, "--repository", "posthog")
+        self.assertEqual((status, err), (0, ""))
+        self.assertTrue(out.strip().endswith("identical"))
+
+    def test_an_edge_missing_a_compared_field_is_still_bad_input(self):
+        document = run_document()
+        dataset = self.dataset(document)
+        del document["graph"]["edges"][0]["confidence"]
+        bad = self.write("bad.json", {"graph": document["graph"]})
+        status, out, err = self.run_main(bad, "--m08", dataset, "--repository", "posthog")
+        self.assertEqual((status, out), (2, ""))
+        self.assertIn(bad, err)
+        self.assertIn("confidence", err)
+
+    def test_a_document_without_a_graph_is_still_bad_input(self):
+        dataset = self.dataset(run_document())
+        bad = self.write("wrongshape.json", {"matches": []})
+        status, _, err = self.run_main(bad, "--m08", dataset, "--repository", "posthog")
+        self.assertEqual(status, 2)
+        self.assertIn("graph", err)
+
+
 if __name__ == "__main__":
     unittest.main()

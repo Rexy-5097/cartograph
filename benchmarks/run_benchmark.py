@@ -250,6 +250,13 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
+    # Checked before anything runs: a missing binary otherwise surfaced as a
+    # traceback from `version`, or, under GNU time, as a failed run that
+    # `measure` would then repeat without it.
+    if not os.path.isfile(args.binary):
+        print(f"run_benchmark.py: --binary {args.binary}: no such file", file=sys.stderr)
+        return 2
+
     with open(args.corpus, encoding="utf-8") as handle:
         corpus = json.load(handle)
 

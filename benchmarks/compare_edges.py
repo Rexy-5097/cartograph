@@ -174,11 +174,20 @@ def well_formed(path, read):
         raise BadInput(f"{path}: malformed: {exc}") from exc
 
 
-def load_match(path):
-    """A `match --json` document, refused unless every field compared is there."""
+def load_match(path, against_dataset=False):
+    """A `match --json` document, refused unless every field compared is there.
+
+    Against the M08 dataset only the graph's edges are compared, so only they
+    are required there: a document without `matches` or node identities
+    compared before and still does.
+    """
+    if against_dataset:
+        document = load(path, ("graph",))
+        well_formed(path, lambda: edges_of_match(document, M08_CONFIDENCE_PLACES, numbered=True))
+        return document
     document = load(path, ("graph", "matches"))
     well_formed(path, lambda: (
-        edges_of_match(document, M08_CONFIDENCE_PLACES, numbered=True, endpoints=True),
+        edges_of_match(document, numbered=True, endpoints=True),
         calls_of_match(document)))
     return document
 
@@ -205,7 +214,7 @@ def main(argv=None):
         parser.error("give either a second document, or --m08 with --repository")
 
     try:
-        left = load_match(args.left)
+        left = load_match(args.left, against_dataset=bool(args.m08))
         if args.m08:
             dataset = load_dataset(args.m08, args.repository)
         else:

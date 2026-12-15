@@ -207,5 +207,44 @@ class CommandLine(unittest.TestCase):
         self.assertEqual([(r["name"], r["status"]) for r in rows], [("demo", "ANALYSIS_FAILED")])
 
 
+
+class MissingBinary(unittest.TestCase):
+    """A `--binary` that does not exist is refused before anything runs."""
+
+    def test_a_missing_binary_is_one_error_line_and_nothing_runs(self):
+        tmp = tempfile.mkdtemp(prefix="cartograph benchmark ")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        corpus = os.path.join(tmp, "corpus.json")
+        with open(corpus, "w", encoding="utf-8") as handle:
+            json.dump({"repositories": [{"name": "demo", "repository": "x",
+                                         "commit": "0" * 40, "analysis_root": "."}]}, handle)
+        missing = os.path.join(tmp, "no-such-cartograph")
+        out = os.path.join(tmp, "r.json")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "run_benchmark.py"), "--corpus", corpus,
+             "--binary", missing, "--mirror", tmp, "--raw", os.path.join(tmp, "raw"),
+             "--pass-number", "1", "--out", out],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        lines = proc.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, proc.stderr)
+        self.assertIn(missing, lines[0])
+        self.assertFalse(os.path.exists(out))
+
+    def test_no_timer_or_analysis_runs_for_a_missing_binary(self):
+        fake = FakeRun(timer=(0, GNU_TIME))
+        argv = ["run_benchmark.py", "--binary", os.path.join(HERE, "no-such-cartograph"),
+                "--mirror", HERE, "--raw", HERE, "--pass-number", "1", "--out", "r.json"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(R.subprocess, "run", fake), \
+                mock.patch.object(sys, "stderr", new_callable=lambda: open(os.devnull, "w")):
+            try:
+                status = R.main()
+            finally:
+                sys.stderr.close()
+        self.assertEqual(status, 2)
+        self.assertEqual(fake.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

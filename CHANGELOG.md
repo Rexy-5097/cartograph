@@ -7,7 +7,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed — benchmark scripts no longer pass, crash or misreport on bad input
+### Fixed — benchmark scripts fail unreadable checkouts, run off macOS and refuse bad input
 
 The M08 integrity check "every repository is at its pinned commit" skipped any
 checkout git could not read, so a run against a missing or wrong `--mirror`
