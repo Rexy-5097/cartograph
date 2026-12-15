@@ -300,7 +300,8 @@ pub enum UnsupportedReason {
     /// (`${BASE}/orders`), or a `+` chain whose leading identifier or property
     /// is unknown (`BASE + "/orders"`; `buildBase() + "/orders"` is
     /// [`Self::ClientPathNotCanonical`]). M05's constant propagation is what
-    /// unlocks these.
+    /// unlocks these. Also a written path sent on an axios base that is not
+    /// known for the call (`NormalizationNote::AxiosBaseUnresolved`, #218).
     ClientPrefixUnresolved,
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.
@@ -546,6 +547,13 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     // no observation supports.
     if client.path.authority.is_some() {
         return Some(UnsupportedReason::ClientTargetsAbsoluteHost);
+    }
+    // The path was written; the axios base it is sent on is not known (#218).
+    if client
+        .notes
+        .contains(&NormalizationNote::AxiosBaseUnresolved)
+    {
+        return Some(UnsupportedReason::ClientPrefixUnresolved);
     }
     None
 }
