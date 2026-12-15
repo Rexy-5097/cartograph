@@ -55,7 +55,11 @@ observations. On the client side, in TypeScript and TSX:
 - axios called as a function, `axios(url, config)`, under any import name;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
-  read, because frontend router tables use it.
+  read, because frontend router tables use it. Only a config-first call is
+  read: a positional URL, literal or not, is never replaced by an object's
+  `url` (`axios.post(url, data, config)`, `fetch(url, init)`, #173), and a
+  `method` is the object's last effective value, or none when a later spread
+  or a computed key may replace it (#174).
 
 An Express- or Hono-style registration such as `app.get('/x', handler)` is
 recognised only so that it is **not** mistaken for a client request; it is not
@@ -64,7 +68,10 @@ extracted as a route.
 On the server side, in Python:
 
 - FastAPI and Flask decorators with a literal path — `@app.get("/x")`,
-  `@router.post(...)`, `@bp.route("/x", methods=[...])`;
+  `@router.post(...)`, `@bp.route("/x", methods=[...])`,
+  `@router.api_route("/x", methods=[...])`, with the path positional or
+  passed as `path=` (Flask's `route`: `rule=`), and written as one literal or as
+  adjacent ones (`"/api/a/" "b"`);
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`
   mountings, which compose the path a route is actually served on;
