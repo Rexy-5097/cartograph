@@ -46,7 +46,11 @@ def remove_tree(path):
     # git writes its objects read-only, which `rmtree` refuses on Windows.
     for here, _, files in os.walk(path):
         for name in files:
-            os.chmod(os.path.join(here, name), stat.S_IREAD | stat.S_IWRITE)
+            target = os.path.join(here, name)
+            # `chmod` follows a link: a dangling one has nothing to make
+            # writable, and `rmtree` removes the link itself.
+            if not os.path.islink(target):
+                os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
     shutil.rmtree(path)
 
 
