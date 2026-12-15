@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a trailing slash chooses between routes that differ only by it
+
+A backend that declared a route in both slash forms — `@router.get("")`
+stacked on `@router.get("/")`, a common way to avoid FastAPI's redirect — made
+every call to it `Ambiguous`, because the matcher ranked `/api/items` and
+`/api/items/` equally whichever form the client sent (#200). As FastAPI, Django
+and Flask do, the route whose trailing slash agrees with the client's is now
+chosen, when the two are declared in the same file with the same methods and
+the same segments; routes that differ in anything else still tie, and the
+slash never adds a candidate. The text output of `match` also states why a
+result is ambiguous: it said "N equally plausible routes" for every one,
+counting every candidate, so a single candidate reached through an unknown
+value read "1 equally plausible routes" (#220). It now counts only the tied
+routes, and names missing evidence when that is the reason. The `--json`
+output is unchanged.
+
 ### Fixed — Python route paths and request URLs are read as Python writes them
 
 A route path or request URL split over adjacent literals (`"/api/a/" "b"`) was

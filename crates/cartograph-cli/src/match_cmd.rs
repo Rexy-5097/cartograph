@@ -22,6 +22,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use cartograph_resolver::matching::AmbiguityReason;
 use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, UnsupportedReason};
 use serde::Serialize;
 
@@ -345,6 +346,32 @@ fn render_text(analysis: &Analysis) -> String {
     out
 }
 
+/// Why an ambiguous result produced no edge, in words (#220).
+///
+/// Only a tie is "equally plausible", and it counts the tied routes alone: a
+/// weaker candidate listed beside them is not one of them, and a single
+/// candidate is never a tie.
+fn ambiguity_text(result: &MatchResult) -> String {
+    let total = result.candidates.len();
+    match result.ambiguity() {
+        Some(AmbiguityReason::Tied(tied)) if tied < total => {
+            format!("{tied} equally plausible routes of {total} candidates")
+        }
+        Some(AmbiguityReason::Tied(tied)) => format!("{tied} equally plausible routes"),
+        Some(AmbiguityReason::UnknownValueAgainstLiteral) => "no discriminating evidence: \
+            an unknown client value would have to equal a literal route segment"
+            .to_owned(),
+        Some(AmbiguityReason::NoDiscriminatingStaticSegment) => "no discriminating evidence: \
+            the best route shares no static segment with the call"
+            .to_owned(),
+        Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's `int` converter \
+            does not accept this literal, and a rival route remains"
+            .to_owned(),
+        // A reason this renderer does not know yet: state the count, not a tie.
+        _ => format!("{total} candidate{}", if total == 1 { "" } else { "s" }),
+    }
+}
+
 /// One block per client observation: what it is, and what was decided.
 fn render_decisions(out: &mut String, analysis: &Analysis) {
     for result in &analysis.results {
@@ -386,8 +413,8 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
             MatchStatus::Ambiguous => {
                 let _ = writeln!(
                     out,
-                    "    ↓ AMBIGUOUS — {} equally plausible routes, no edge produced",
-                    result.candidates.len()
+                    "    ↓ AMBIGUOUS — {}, no edge produced",
+                    ambiguity_text(result)
                 );
                 for candidate in &result.candidates {
                     let _ = writeln!(
