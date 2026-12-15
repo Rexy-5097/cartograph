@@ -40,7 +40,7 @@ use crate::model::{
     StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
     UrlObservation,
 };
-use crate::syntax::{request_span, span_of, text_of};
+use crate::syntax::{parent_of, request_span, span_of, text_of};
 
 /// Per-file cap on recorded diagnostics; matches the TypeScript extractor.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -117,6 +117,8 @@ impl PythonExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             exported_names: Vec::new(),
+            frames: Vec::new(),
+            binders: std::collections::HashMap::new(),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
@@ -135,39 +137,74 @@ impl PythonExtractor {
     }
 }
 
-/// Whether a `lambda` parameter or a comprehension target around `call`
-/// binds the callee's name, or the root of its chain (issue #163).
+/// Whether a node of this kind is one of the [`Walker::frames`]: an enclosing
+/// node a scope question about a call or a binding looks at.
 ///
-/// `[f() for f in handlers]` and `lambda f: f()` call whatever `f` is bound
-/// to there, not a function of that name declared elsewhere. The search stops
-/// at the nearest `def` or `class`: what binds the name beyond that is a
-/// [`NameBinding`]'s question. Every `for` clause of a comprehension counts,
-/// the first one's iterable included, which can only refuse more.
-fn bound_in_expression(call: Node<'_>, callee: &Callee, source: &str) -> bool {
-    let root = match callee {
-        Callee::Identifier { name } => name.as_str(),
-        Callee::Member { object, .. } => match object.first() {
-            Some(first) => first.as_str(),
-            None => return false,
-        },
-    };
-    expression_binding(call, root, source).is_some()
+/// Those questions used to climb every ancestor with `Node::parent()`, which
+/// tree-sitter answers by searching down from the root. A call `n` levels
+/// deep cost `n` lookups of `n` steps each, and a file of nested calls cubic
+/// time (issue #214). The walker now keeps the enclosing nodes of these kinds
+/// as it descends, and the questions read that list instead.
+fn is_frame(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_definition"
+            | "class_definition"
+            | "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+    )
 }
 
-/// The identifier by which a `lambda` parameter or a comprehension target
-/// around `at`, inside its nearest `def` or `class`, binds `root`; see
-/// [`bound_in_expression`].
-fn expression_binding<'t>(at: Node<'t>, root: &str, source: &str) -> Option<Node<'t>> {
-    let binds = |target: Node<'t>| {
+/// The frame a node opens for its subtree, if any. A decorated function or
+/// class is walked from its `decorated_definition`, which never visits the
+/// definition itself, so the definition is that node's frame.
+fn frame_opened_by(node: Node<'_>) -> Option<Node<'_>> {
+    if is_frame(node.kind()) {
+        return Some(node);
+    }
+    if node.kind() == "decorated_definition" {
+        return node
+            .child_by_field_name("definition")
+            .filter(|definition| is_frame(definition.kind()));
+    }
+    None
+}
+
+/// The identifiers a `lambda`'s parameters or a comprehension's `for`
+/// targets bind, in the order a search for one name meets them: the first
+/// entry with a name is the identifier that binds it there (issue #163).
+///
+/// A parameter's default value binds nothing. Every `for` clause of a
+/// comprehension counts, the first one's iterable included, which can only
+/// refuse more. Any other frame binds nothing here.
+fn frame_binders<'t>(frame: Node<'t>, source: &str) -> Vec<(String, Node<'t>)> {
+    let targets: Vec<Node<'t>> = match frame.kind() {
+        "lambda" => frame
+            .child_by_field_name("parameters")
+            .into_iter()
+            .collect(),
+        "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
+        | "generator_expression" => {
+            let mut cursor = frame.walk();
+            frame
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == "for_in_clause")
+                .filter_map(|clause| clause.child_by_field_name("left"))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut binders = Vec::new();
+    for target in targets {
         let mut stack = vec![target];
         while let Some(node) = stack.pop() {
             match node.kind() {
-                "identifier" => {
-                    if text_of(node, source) == root {
-                        return Some(node);
-                    }
-                }
-                // A parameter's default value binds nothing.
+                "identifier" => binders.push((text_of(node, source), node)),
                 "default_parameter" => stack.extend(node.child_by_field_name("name")),
                 "keyword_separator" | "positional_separator" => {}
                 _ => {
@@ -176,72 +213,47 @@ fn expression_binding<'t>(at: Node<'t>, root: &str, source: &str) -> Option<Node
                 }
             }
         }
-        None
-    };
-    let mut current = at.parent();
-    while let Some(node) = current {
-        match node.kind() {
-            "function_definition" | "class_definition" | "module" => return None,
-            "lambda" => {
-                if let Some(binding) = node.child_by_field_name("parameters").and_then(binds) {
-                    return Some(binding);
-                }
-            }
-            "list_comprehension"
-            | "set_comprehension"
-            | "dictionary_comprehension"
-            | "generator_expression" => {
-                let mut cursor = node.walk();
-                let clauses: Vec<_> = node
-                    .named_children(&mut cursor)
-                    .filter(|n| n.kind() == "for_in_clause")
-                    .collect();
-                if let Some(binding) = clauses
-                    .into_iter()
-                    .find_map(|clause| clause.child_by_field_name("left").and_then(binds))
-                {
-                    return Some(binding);
-                }
-            }
-            _ => {}
-        }
-        current = node.parent();
     }
-    None
+    binders
 }
 
-/// Whether a `lambda` body or a generator expression around `call`, inside
-/// its nearest `def` or `class`, holds it (issue #163).
+/// Whether `frame` itself decides that what it holds at `at` runs later
+/// (`Some(true)`), at once (`Some(false)`), or leaves it to the frames
+/// around it (`None`); see [`Walker::deferred`].
 ///
-/// `def v(): return (lambda: load())` and `def v(): return (load() for _ in x)`
-/// make no call to `load` themselves: the call runs only if the caller of `v`
-/// invokes the lambda or iterates the generator. A generator's first iterable
-/// is evaluated where it is written, and so is a `lambda`'s parameter
-/// default; a list, set or dict comprehension runs at once.
-fn deferred(call: Node<'_>) -> bool {
+/// `at` is the call, or any node between the frame and the call: siblings in
+/// a syntax tree do not overlap, so either lies in the same child of the
+/// frame.
+fn defers(frame: Node<'_>, at: Node<'_>) -> Option<bool> {
     let within = |outer: Option<Node<'_>>| {
-        outer
-            .is_some_and(|o| o.start_byte() <= call.start_byte() && call.end_byte() <= o.end_byte())
+        outer.is_some_and(|o| o.start_byte() <= at.start_byte() && at.end_byte() <= o.end_byte())
     };
-    let mut current = call.parent();
-    while let Some(node) = current {
-        match node.kind() {
-            "function_definition" | "class_definition" | "module" => return false,
-            "lambda" if within(node.child_by_field_name("body")) => return true,
-            "generator_expression" => {
-                let mut cursor = node.walk();
-                let first = node
-                    .named_children(&mut cursor)
-                    .find(|n| n.kind() == "for_in_clause");
-                if !within(first.and_then(|clause| clause.child_by_field_name("right"))) {
-                    return true;
-                }
-            }
-            _ => {}
+    match frame.kind() {
+        "function_definition" | "class_definition" => Some(false),
+        "lambda" if within(frame.child_by_field_name("body")) => Some(true),
+        "generator_expression" => {
+            let mut cursor = frame.walk();
+            let first = frame
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "for_in_clause");
+            (!within(first.and_then(|clause| clause.child_by_field_name("right")))).then_some(true)
         }
-        current = node.parent();
+        _ => None,
     }
-    false
+}
+
+/// One of the [`Walker::frames`], with what the scope questions need from it
+/// and from the frames below it, worked out once when it opens (#214).
+struct Frame<'t> {
+    node: Node<'t>,
+    /// What this frame binds; see [`frame_binders`].
+    binders: Vec<(String, Node<'t>)>,
+    /// The nearest `def` or `class` frame, this one included.
+    definition: Option<usize>,
+    /// The nearest `def`, `class` or `lambda` frame, this one included.
+    boundary: Option<usize>,
+    /// Whether the frames below this one make what it holds run later.
+    deferred_below: bool,
 }
 
 /// Drops the bindings no call in the file goes through: they cannot change
@@ -330,6 +342,11 @@ struct Walker<'a> {
     concat_depth: u32,
     /// Names listed in a module-level `__all__`.
     exported_names: Vec<String>,
+    /// The ancestors of the node being visited that [`is_frame`] accepts,
+    /// outermost first: every ancestor a scope question reads (#214).
+    frames: Vec<Frame<'a>>,
+    /// For each name, the frames that bind it, by index, innermost last.
+    binders: std::collections::HashMap<String, Vec<usize>>,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -352,17 +369,25 @@ enum Step<'t> {
     LeaveScope,
     /// Close a `+` chain already recorded as one concatenation.
     LeaveConcat,
+    /// Close the frame a node opened; see [`frame_opened_by`].
+    LeaveFrame,
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
     /// Walks the tree under `root` in pre-order, without recursion.
-    fn walk(&mut self, root: Node<'_>) {
+    fn walk(&mut self, root: Node<'a>) {
         let mut stack = vec![Step::Visit(root)];
         let mut next = Vec::new();
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(node) => {
                     self.visit(node, &mut next);
+                    // Everything `visit` scheduled is below the frame, so it
+                    // opens now and closes after the last of it.
+                    if let Some(frame) = frame_opened_by(node) {
+                        self.open_frame(frame);
+                        next.push(Step::LeaveFrame);
+                    }
                     // `next` is in execution order; the stack runs last-first.
                     stack.extend(next.drain(..).rev());
                 }
@@ -375,12 +400,115 @@ impl Walker<'_> {
                     self.scope.pop();
                 }
                 Step::LeaveConcat => self.concat_depth -= 1,
+                Step::LeaveFrame => self.close_frame(),
             }
         }
     }
 
+    /// Opens a frame above the current ones, answering once what each
+    /// scope question needs from the frames below it.
+    fn open_frame(&mut self, node: Node<'a>) {
+        let index = self.frames.len();
+        let below = self.frames.last();
+        let kind = node.kind();
+        let definition = if matches!(kind, "function_definition" | "class_definition") {
+            Some(index)
+        } else {
+            below.and_then(|f| f.definition)
+        };
+        let boundary = if matches!(kind, "function_definition" | "class_definition" | "lambda") {
+            Some(index)
+        } else {
+            below.and_then(|f| f.boundary)
+        };
+        let deferred_below =
+            below.is_some_and(|f| defers(f.node, node).unwrap_or(f.deferred_below));
+        let binders = frame_binders(node, self.source);
+        for (name, _) in &binders {
+            let frames = self.binders.entry(name.clone()).or_default();
+            if frames.last() != Some(&index) {
+                frames.push(index);
+            }
+        }
+        self.frames.push(Frame {
+            node,
+            binders,
+            definition,
+            boundary,
+            deferred_below,
+        });
+    }
+
+    fn close_frame(&mut self) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        let index = self.frames.len();
+        for (name, _) in &frame.binders {
+            if let Some(frames) = self.binders.get_mut(name) {
+                if frames.last() == Some(&index) {
+                    frames.pop();
+                }
+                if frames.is_empty() {
+                    self.binders.remove(name);
+                }
+            }
+        }
+    }
+
+    /// The identifier by which a `lambda` parameter or a comprehension
+    /// target around the node being visited, inside its nearest `def` or
+    /// `class`, binds `root` (issue #163).
+    ///
+    /// `[f() for f in handlers]` and `lambda f: f()` call whatever `f` is
+    /// bound to there, not a function of that name declared elsewhere. What
+    /// binds the name beyond the nearest `def` or `class` is a
+    /// [`NameBinding`]'s question.
+    fn expression_binding(&self, root: &str) -> Option<Node<'a>> {
+        count_frame_read();
+        let index = *self.binders.get(root)?.last()?;
+        let definition = self.frames.last().and_then(|f| f.definition);
+        if definition.is_some_and(|d| d > index) {
+            return None;
+        }
+        self.frames[index]
+            .binders
+            .iter()
+            .find(|(name, _)| name == root)
+            .map(|(_, node)| *node)
+    }
+
+    /// Whether the callee's name, or the root of its chain, is bound by a
+    /// `lambda` or comprehension around the call; see
+    /// [`Self::expression_binding`].
+    fn bound_in_expression(&self, callee: &Callee) -> bool {
+        let root = match callee {
+            Callee::Identifier { name } => name.as_str(),
+            Callee::Member { object, .. } => match object.first() {
+                Some(first) => first.as_str(),
+                None => return false,
+            },
+        };
+        self.expression_binding(root).is_some()
+    }
+
+    /// Whether a `lambda` body or a generator expression around `call`,
+    /// inside its nearest `def` or `class`, holds it (issue #163).
+    ///
+    /// `def v(): return (lambda: load())` and `def v(): return (load() for _ in x)`
+    /// make no call to `load` themselves: the call runs only if the caller of
+    /// `v` invokes the lambda or iterates the generator. A generator's first
+    /// iterable is evaluated where it is written, and so is a `lambda`'s
+    /// parameter default; a list, set or dict comprehension runs at once.
+    fn deferred(&self, call: Node<'_>) -> bool {
+        count_frame_read();
+        self.frames
+            .last()
+            .is_some_and(|f| defers(f.node, call).unwrap_or(f.deferred_below))
+    }
+
     /// Extracts from one node and schedules, in order, what follows it.
-    fn visit<'t>(&mut self, node: Node<'t>, next: &mut Vec<Step<'t>>) {
+    fn visit(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         match node.kind() {
             "import_statement" | "import_from_statement" => {
                 self.extract_import(node);
@@ -619,7 +747,7 @@ impl Walker<'_> {
 
     // ── Name bindings (issue #167) ───────────────────────────────────
 
-    /// The scope a binding at `node` belongs to.
+    /// The scope a binding in the node being visited belongs to.
     ///
     /// The nearest enclosing `def` or `class` decides. A name bound in a class
     /// body is a class attribute: it is not a local of the function around the
@@ -627,26 +755,33 @@ impl Walker<'_> {
     /// lambdas are looked through, so a binding in one is credited to the
     /// function around it — wider than Python's own scope, which can only hide
     /// more accesses, never claim one.
-    fn binding_owner(&self, node: Node<'_>) -> Owner {
-        let mut current = node.parent();
-        while let Some(owner) = current {
-            let opened = |owner: Node<'_>| {
-                // The walker opened this definition's scope, unless it had no
-                // name to open it with. Then the binding is treated as
-                // visible file-wide.
-                owner
-                    .child_by_field_name("name")
-                    .map(|n| self.text(n))
-                    .filter(|n| self.scope.last() == Some(n))
-            };
-            match owner.kind() {
-                "function_definition" => return opened(owner).map_or(Owner::File, Owner::Function),
-                "class_definition" => return opened(owner).map_or(Owner::File, Owner::Class),
-                "module" => return Owner::File,
-                _ => current = owner.parent(),
-            }
+    fn binding_owner(&self) -> Owner {
+        count_frame_read();
+        let definition = self
+            .frames
+            .last()
+            .and_then(|f| f.definition)
+            .map(|d| self.frames[d].node);
+        self.owner(definition)
+    }
+
+    /// The [`Owner`] a `def` or `class` makes of what binds in it; `None`
+    /// is the module.
+    fn owner(&self, definition: Option<Node<'_>>) -> Owner {
+        let Some(owner) = definition else {
+            return Owner::File;
+        };
+        // The walker opened this definition's scope, unless it had no name
+        // to open it with. Then the binding is treated as visible file-wide.
+        let opened = owner
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .filter(|n| self.scope.last() == Some(n));
+        match owner.kind() {
+            "function_definition" => opened.map_or(Owner::File, Owner::Function),
+            "class_definition" => opened.map_or(Owner::File, Owner::Class),
+            _ => Owner::File,
         }
-        Owner::File
     }
 
     fn push_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
@@ -669,7 +804,7 @@ impl Walker<'_> {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
-        let owner = self.binding_owner(node);
+        let owner = self.binding_owner();
         let already_a_variable = left.kind() == "identifier"
             && !matches!(owner, Owner::Function(_))
             && (self.scope.is_empty() || Self::is_class_attribute(node));
@@ -681,7 +816,7 @@ impl Walker<'_> {
     /// The names bound by the target in one field of `node`.
     fn record_target_field(&mut self, node: Node<'_>, field: &str) {
         if let Some(target) = node.child_by_field_name(field) {
-            let owner = self.binding_owner(node);
+            let owner = self.binding_owner();
             self.record_targets(target, &owner);
         }
     }
@@ -721,7 +856,7 @@ impl Walker<'_> {
     /// compared against, the class of a class pattern is looked up, and the
     /// wildcard `_` binds nothing.
     fn record_case_captures(&mut self, clause: Node<'_>) {
-        let owner = self.binding_owner(clause);
+        let owner = self.binding_owner();
         let mut cursor = clause.walk();
         let mut stack: Vec<Node<'_>> = clause
             .named_children(&mut cursor)
@@ -731,7 +866,7 @@ impl Walker<'_> {
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "dotted_name" => {
-                    let is_class = node.parent().is_some_and(|p| p.kind() == "class_pattern");
+                    let is_class = parent_of(node).is_some_and(|p| p.kind() == "class_pattern");
                     if !is_class && node.named_child_count() == 1 {
                         captures.extend(node.named_child(0));
                     }
@@ -763,7 +898,7 @@ impl Walker<'_> {
     /// `global Part` in a function: what the function then assigns rebinds
     /// the module's name, which every function in the file sees.
     fn record_global(&mut self, node: Node<'_>) {
-        if !matches!(self.binding_owner(node), Owner::Function(_)) {
+        if !matches!(self.binding_owner(), Owner::Function(_)) {
             return; // outside a function `global` binds nothing new
         }
         let mut cursor = node.walk();
@@ -817,7 +952,7 @@ impl Walker<'_> {
         let mut current = node;
         // Walk out of the statement wrapper, then the block, to the owner.
         for _ in 0..3 {
-            let Some(parent) = current.parent() else {
+            let Some(parent) = parent_of(current) else {
                 return false;
             };
             if parent.kind() == "class_definition" {
@@ -828,32 +963,27 @@ impl Walker<'_> {
         false
     }
 
-    /// Is this assignment in a class body, below a compound statement such as
-    /// `if` or `try`, and not inside a function?
-    fn is_conditional_class_attribute(node: Node<'_>) -> bool {
-        let mut current = node;
-        while let Some(parent) = current.parent() {
-            match parent.kind() {
-                "class_definition" => return true,
-                "function_definition" | "lambda" | "module" => return false,
-                _ => current = parent,
-            }
-        }
-        false
+    /// Is the assignment being visited in a class body, below a compound
+    /// statement such as `if` or `try`, and not inside a function?
+    fn is_conditional_class_attribute(&self) -> bool {
+        count_frame_read();
+        self.frames
+            .last()
+            .and_then(|f| f.boundary)
+            .is_some_and(|b| self.frames[b].node.kind() == "class_definition")
     }
 
     /// Is this definition's immediate parent a class body?
     fn in_class_body(node: Node<'_>) -> bool {
         let mut current = node;
         // Step over a wrapping decorated_definition.
-        if let Some(parent) = current.parent() {
+        if let Some(parent) = parent_of(current) {
             if parent.kind() == "decorated_definition" {
                 current = parent;
             }
         }
-        current
-            .parent()
-            .and_then(|b| b.parent())
+        parent_of(current)
+            .and_then(parent_of)
             .is_some_and(|p| p.kind() == "class_definition")
     }
 
@@ -880,7 +1010,7 @@ impl Walker<'_> {
             // may set it keeps a base class's queryset from being claimed for
             // this one (issue #126). A value-decided option is recorded the
             // same way, valueless, so it is refused rather than read as unset.
-            if Self::is_conditional_class_attribute(node) {
+            if self.is_conditional_class_attribute() {
                 if let Some(left) = node.child_by_field_name("left") {
                     if left.kind() == "identifier" {
                         let name = self.text(left);
@@ -966,7 +1096,7 @@ impl Walker<'_> {
     /// value, like [`Self::record_unread_options`]. Nothing else a walrus
     /// binds is recorded.
     fn extract_named_expression(&mut self, node: Node<'_>) {
-        if self.scope.is_empty() || !Self::is_conditional_class_attribute(node) {
+        if self.scope.is_empty() || !self.is_conditional_class_attribute() {
             return;
         }
         if let Some(name) = node.child_by_field_name("name") {
@@ -980,7 +1110,7 @@ impl Walker<'_> {
     /// option and is recorded with no value.
     fn extract_augmented_assignment(&mut self, node: Node<'_>) {
         if !self.scope.is_empty() {
-            if Self::is_conditional_class_attribute(node) {
+            if self.is_conditional_class_attribute() {
                 if let Some(left) = node.child_by_field_name("left") {
                     self.record_unread_options(left, node);
                 }
@@ -1094,7 +1224,7 @@ impl Walker<'_> {
         }
     }
 
-    fn extract_call(&mut self, node: Node<'_>) {
+    fn extract_call(&mut self, node: Node<'a>) {
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
@@ -1147,8 +1277,8 @@ impl Walker<'_> {
         });
 
         self.analysis.calls.push(CallSite {
-            bound_in_expression: bound_in_expression(node, &callee, self.source),
-            deferred: deferred(node),
+            bound_in_expression: self.bound_in_expression(&callee),
+            deferred: self.deferred(node),
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.
@@ -1761,7 +1891,7 @@ impl Walker<'_> {
 
     // ── HTTP observations ────────────────────────────────────────────
 
-    fn observe_http(&mut self, callee: &Callee, arguments: Option<Node<'_>>, call: Node<'_>) {
+    fn observe_http(&mut self, callee: &Callee, arguments: Option<Node<'a>>, call: Node<'_>) {
         let Callee::Member { object, property } = callee else {
             return; // bare `get(...)` is not evidence of an HTTP client
         };
@@ -1813,13 +1943,37 @@ impl Walker<'_> {
     /// Records a `lambda` parameter or comprehension target that binds a name
     /// the URL reads (#172). Assignments, parameters and the other statement
     /// targets are recorded where they are written; these two are not, since
-    /// a call's own name in them is [`bound_in_expression`]'s question.
-    fn record_expression_bindings(&mut self, url: Node<'_>) {
-        let mut stack = vec![url];
-        while let Some(node) = stack.pop() {
+    /// a call's own name in them is [`Self::bound_in_expression`]'s question.
+    ///
+    /// The request call is the node being visited, so an identifier's frames
+    /// are the ones inside the URL, kept as this search descends, then the
+    /// walker's own.
+    fn record_expression_bindings(&mut self, url: Node<'a>) {
+        // Each node with the number of URL frames around it.
+        let mut stack = vec![(url, 0)];
+        let mut inner: Vec<(Node<'a>, Vec<(String, Node<'a>)>)> = Vec::new();
+        while let Some((node, depth)) = stack.pop() {
+            inner.truncate(depth);
             if node.kind() == "identifier" {
                 let name = self.text(node);
-                if let Some(binding) = expression_binding(node, &name, self.source) {
+                // The URL's frames, innermost first, then the walker's.
+                let mut definition = None;
+                let mut binding = None;
+                for (frame, binders) in inner.iter().rev() {
+                    count_frame_read();
+                    if matches!(frame.kind(), "function_definition" | "class_definition") {
+                        definition = Some(*frame);
+                        break;
+                    }
+                    binding = binders.iter().find(|(n, _)| *n == name).map(|(_, b)| *b);
+                    if binding.is_some() {
+                        break;
+                    }
+                }
+                if definition.is_none() && binding.is_none() {
+                    binding = self.expression_binding(&name);
+                }
+                if let Some(binding) = binding {
                     let span = span_of(binding);
                     if !self
                         .analysis
@@ -1827,14 +1981,28 @@ impl Walker<'_> {
                         .iter()
                         .any(|b| b.name == name && b.span == span)
                     {
-                        let owner = self.binding_owner(binding);
+                        // The binding's owner is the nearest `def` or
+                        // `class` around the identifier: none is nearer than
+                        // the binder, or the search would have stopped.
+                        let inner_definition =
+                            inner.iter().rev().map(|(frame, _)| *frame).find(|f| {
+                                matches!(f.kind(), "function_definition" | "class_definition")
+                            });
+                        let owner = match inner_definition {
+                            Some(definition) => self.owner(Some(definition)),
+                            None => self.binding_owner(),
+                        };
                         self.push_binding(name, &owner, binding);
                     }
                 }
                 continue;
             }
+            if is_frame(node.kind()) {
+                inner.push((node, frame_binders(node, self.source)));
+            }
             let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
+            let depth = inner.len();
+            stack.extend(node.named_children(&mut cursor).map(|child| (child, depth)));
         }
     }
 
@@ -2253,4 +2421,150 @@ fn unwrap_python_value(mut node: Node<'_>) -> Node<'_> {
         node = inner;
     }
     node
+}
+
+// Counts the frames the scope questions read, so a test can check that the
+// work grows with the nesting rather than with its square or cube (issue
+// #214). Nothing outside tests.
+#[cfg(test)]
+thread_local! {
+    static FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_frame_read() {
+    #[cfg(test)]
+    FRAMES_READ.with(|v| v.set(v.get() + 1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames and parents read, calls recorded and deferred calls
+    /// extracting `source`.
+    fn work(source: &str) -> (usize, usize, usize) {
+        let mut extractor = PythonExtractor::new().expect("grammar loads");
+        FRAMES_READ.with(|v| v.set(0));
+        crate::syntax::PARENT_LOOKUPS.with(|v| v.set(0));
+        let analysis = extractor.extract("nested.py", source);
+        let deferred = analysis.calls.iter().filter(|c| c.deferred).count();
+        (
+            FRAMES_READ.with(std::cell::Cell::get)
+                + crate::syntax::PARENT_LOOKUPS.with(std::cell::Cell::get),
+            analysis.calls.len(),
+            deferred,
+        )
+    }
+
+    /// The shapes of issue #214, `n` calls deep: `f(f(…f(1)…))`, a `+`
+    /// chain of `n` calls, and the nested calls under a lambda, a
+    /// comprehension and a walrus in a function, so every scope question
+    /// has frames to read; then `n` list comprehensions and `n` generators,
+    /// each in the iterable of the next, so the frames themselves nest.
+    fn nested(n: usize) -> String {
+        let deep = format!("{}1{}", "f(".repeat(n), ")".repeat(n));
+        let chain: Vec<String> = (0..n).map(|i| format!("g({i})")).collect();
+        let mut lists = String::from("[1]");
+        let mut generators = String::from("(1,)");
+        for _ in 0..n {
+            lists = format!("[f(i) for i in {lists}]");
+            generators = format!("(f(i) for i in {generators})");
+        }
+        format!(
+            "x = {deep}\ny = {}\n\ndef v(items):\n    return lambda h: [(w := {deep}) for i in items]\n\
+             l = {lists}\ng = {generators}\n",
+            chain.join(" + ")
+        )
+    }
+
+    #[test]
+    fn scope_work_grows_with_the_nesting_not_with_its_square() {
+        let (small, small_calls, small_deferred) = work(&nested(200));
+        let (large, large_calls, large_deferred) = work(&nested(400));
+        assert_eq!(small_calls, 5 * 200);
+        assert_eq!(large_calls, 5 * 400);
+        // The calls in the lambda's body run only when it is called, and a
+        // generator's only when it is iterated.
+        assert_eq!(small_deferred, 2 * 200);
+        assert_eq!(large_deferred, 2 * 400);
+        // Doubling the depth doubles the work; an ancestor climb per call
+        // quadruples it at least.
+        assert!(
+            large * 10 <= small * 25,
+            "{small} frames read at depth 200, {large} at depth 400"
+        );
+    }
+
+    /// Each call as `callee@line bound deferred`, each name binding as
+    /// `name@line function class`, and each module or class variable.
+    fn scope_facts(source: &str) -> Vec<String> {
+        let mut extractor = PythonExtractor::new().expect("grammar loads");
+        let analysis = extractor.extract("scopes.py", source);
+        let calls = analysis.calls.iter().map(|c| {
+            format!(
+                "call {}@{} {} {}",
+                c.callee, c.span.start_line, c.bound_in_expression, c.deferred
+            )
+        });
+        let bindings = analysis.name_bindings.iter().map(|b| {
+            format!(
+                "bind {}@{} {:?} {:?}",
+                b.name, b.span.start_line, b.function, b.class
+            )
+        });
+        let variables = analysis
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Variable)
+            .map(|s| format!("var {}@{} {:?}", s.name, s.span.start_line, s.enclosing));
+        calls.chain(bindings).chain(variables).collect()
+    }
+
+    #[test]
+    fn the_frames_answer_what_the_ancestors_did() {
+        // A decorated method's lambda, comprehension and generator; a lambda
+        // default; a walrus under `if` in a class body; binders inside a
+        // request's URL; and calls after each frame has closed.
+        let source = "\
+u = '/u'
+p = '/p'
+class C:
+    @staticmethod
+    def m(items):
+        a = lambda f: f()
+        b = [g() for g in items]
+        c = (h() for _ in load(items))
+        d = lambda k=k(): k
+        run = d
+        return run()
+    if flag:
+        (abstract := True), (e := d)
+    e()
+
+def v(urls):
+    return [requests.get('/a/' + u) for u in urls], requests.get((lambda p: p)('/b/' + q))
+f()
+";
+        let expected = [
+            "call f@6 true true",
+            "call g@7 true false",
+            "call h@8 false true",
+            "call load@8 false false",
+            "call k@9 true false",
+            "call run@11 false false",
+            "call e@14 false false",
+            "call requests.get@17 false false",
+            "call requests.get@17 false false",
+            "call f@18 false false",
+            "bind run@10 Some(\"m\") None",
+            "bind e@13 None Some(\"C\")",
+            "bind u@17 Some(\"v\") None",
+            "bind p@17 Some(\"v\") None",
+            "var u@1 None",
+            "var p@2 None",
+            "var abstract@13 Some(\"C\")",
+        ];
+        assert_eq!(scope_facts(source), expected);
+    }
 }

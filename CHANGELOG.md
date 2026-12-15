@@ -7,6 +7,23 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — deeply nested calls no longer make parsing hang
+
+Parsing a Python file took time that grew with the cube of how deeply calls
+nest in one expression, and so did a TypeScript expression of many `fetch`
+calls joined by `+`: 500 nested Python calls took 31 seconds, 400 `fetch`
+terms 4 seconds (#214). Each call's scope questions (a `lambda` or
+comprehension that binds its name, whether it runs later, a local that
+shadows `fetch`) climbed every ancestor with a lookup that itself searches down
+from the root. The Python walker now keeps the enclosing definitions, lambdas
+and comprehensions as it descends, with what each binds, and the TypeScript
+extractor reads each node's parent once and remembers what every ancestor
+binds. The issue's files (up to 500 nested calls, 400 `+` terms) now parse in
+about a quarter of a second, and nested calls or comprehensions thousands deep
+in well under a second. A `+` chain thousands of terms long is still slow,
+for a separate reason. Output is unchanged. Parent lookups now go through one
+counted helper, and clippy rejects a direct `Node::parent` in the parser.
+
 ### Fixed — an axios base that cannot be proven for the call is refused, with the path it wrote
 
 A request on an axios instance imported from another module was matched as if
