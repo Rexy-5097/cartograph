@@ -62,6 +62,58 @@ const ROUTE_DECORATOR_OBJECTS: [&str; 4] = ["app", "router", "api", "blueprint"]
 /// unset because no assignment was seen.
 const VALUE_DECIDED_OPTIONS: [&str; 2] = ["abstract", "proxy"];
 
+/// Deepest indentation nesting the Python extractor hands to tree-sitter.
+///
+/// tree-sitter-python's external scanner serialises its indent stack into a
+/// 1024-byte buffer: two bytes per level plus one byte per open string
+/// delimiter. At 511 levels with one open string delimiter the state is 1025
+/// bytes and the runtime's assertion aborts the process (issue #258).
+/// Refusing deeper files keeps a repository walk alive: even with the
+/// scanner's 255-delimiter cap, 256 levels need only 2 + 255 + 512 = 769
+/// bytes.
+const MAX_INDENT_DEPTH: usize = 256;
+
+/// The deepest indentation nesting in `source`, when it exceeds `limit`.
+///
+/// Tracks an indentation stack the way Python's parser does: a non-blank,
+/// non-comment line opens a level when its indentation is deeper than the
+/// open one and closes levels until it matches an earlier one. Spaces count
+/// one column, tabs eight, and `\r`/`\f` reset the count, matching the
+/// scanner's own measure. Lines inside multiline strings count as code, so
+/// the result is an upper bound on the scanner's indent stack: refusing a
+/// file that would have parsed is safe, while missing one that aborts is not.
+fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
+    let mut stack: Vec<u32> = vec![0];
+    let mut deepest = 0usize;
+    for line in source.lines() {
+        let mut width: u32 = 0;
+        let mut start = line.len();
+        for (idx, ch) in line.char_indices() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += 8,
+                '\r' | '\u{0c}' => width = 0,
+                _ => {
+                    start = idx;
+                    break;
+                }
+            }
+        }
+        let code = &line[start..];
+        if code.is_empty() || code.starts_with('#') {
+            continue;
+        }
+        while stack.len() > 1 && stack.last().copied().unwrap_or(0) > width {
+            stack.pop();
+        }
+        if width > stack.last().copied().unwrap_or(0) {
+            stack.push(width);
+            deepest = deepest.max(stack.len() - 1);
+        }
+    }
+    (deepest > limit).then_some(deepest)
+}
+
 pub(crate) struct PythonExtractor {
     parser: Parser,
 }
@@ -100,6 +152,19 @@ impl PythonExtractor {
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
+
+        if let Some(depth) = indentation_depth_over(source, MAX_INDENT_DEPTH) {
+            analysis.status = ParseStatus::Failed;
+            analysis.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                kind: DiagnosticKind::NestingTooDeep,
+                message: format!(
+                    "indentation nesting depth {depth} exceeds the parser limit of {MAX_INDENT_DEPTH} levels"
+                ),
+                span: None,
+            });
+            return analysis;
+        }
 
         let Some(tree) = self.parser.parse(source, None) else {
             analysis.status = ParseStatus::Failed;

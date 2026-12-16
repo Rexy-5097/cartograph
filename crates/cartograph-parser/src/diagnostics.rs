@@ -40,6 +40,10 @@ pub enum DiagnosticKind {
     NotUtf8,
     /// The file could not be read.
     Unreadable,
+    /// The file's indentation nests deeper than the Python extractor will
+    /// parse; the grammar's scanner would overflow its state buffer and
+    /// abort the process (issue #258).
+    NestingTooDeep,
     /// More diagnostics occurred than the per-file cap; the rest were dropped.
     Truncated,
 }

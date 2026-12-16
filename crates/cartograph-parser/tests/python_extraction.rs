@@ -1494,3 +1494,53 @@ fn a_call_in_a_lambda_body_or_a_generator_is_marked_deferred() {
         ]
     );
 }
+
+// ── Indentation depth guard (issue #258) ───────────────────────────
+
+/// A Python file whose indentation nests `depth` blocks deep, with a string
+/// literal in the innermost block: the shape that aborted the process at 511
+/// levels in issue #258.
+fn nested_python_with_a_string_literal(depth: usize) -> String {
+    let mut source = String::new();
+    for level in 0..depth {
+        source.push_str(&" ".repeat(level));
+        source.push_str("if x:\n");
+    }
+    source.push_str(&" ".repeat(depth));
+    source.push_str("x = 'a'\n");
+    source
+}
+
+#[test]
+fn deeply_nested_python_with_a_string_literal_fails_softly_instead_of_aborting() {
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep.py", &nested_python_with_a_string_literal(511))
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(
+        analysis.diagnostics[0].severity,
+        cartograph_parser::diagnostics::Severity::Error
+    );
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(
+        analysis.diagnostics[0].message.contains("indentation"),
+        "unexpected message: {:?}",
+        analysis.diagnostics[0].message
+    );
+    assert!(analysis.symbols.is_empty() && analysis.routes.is_empty());
+}
+
+#[test]
+fn python_nesting_up_to_the_guard_limit_still_parses() {
+    let source = nested_python_with_a_string_literal(256);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("at_limit.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}

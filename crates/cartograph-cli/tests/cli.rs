@@ -2355,3 +2355,56 @@ fn version_json_is_the_documented_exception_to_the_envelope() {
         "the CLI reference does not describe `version --json`: {section}"
     );
 }
+
+/// Issue #258: a Python file nested 511 blocks deep with a string literal
+/// aborted the process inside the tree-sitter Python scanner. It is now a
+/// failed file with a diagnostic, and the rest of the repository is still
+/// analysed and printed as one JSON document.
+#[test]
+fn deeply_nested_python_is_a_failed_file_not_an_abort_in_json_output() {
+    struct Tree(std::path::PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tree = Tree(
+        std::env::temp_dir().join(format!("cartograph-cli-deep-python-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&tree.0);
+    let mut deep = String::new();
+    for level in 0..511 {
+        deep.push_str(&" ".repeat(level));
+        deep.push_str("if x:\n");
+    }
+    deep.push_str(&" ".repeat(511));
+    deep.push_str("x = 'a'\n");
+    for (file, source) in [
+        (
+            "main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n\
+             @app.get(\"/users\")\ndef list_users():\n    return []\n",
+        ),
+        ("deep.py", deep.as_str()),
+    ] {
+        let path = tree.0.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&tree.0)
+        .output()
+        .expect("binary runs");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout is one JSON document");
+    assert_eq!(value["totals"]["files_failed"], 1, "{value:#}");
+    assert_eq!(value["totals"]["backend_routes"], 1, "{value:#}");
+    assert_eq!(value["diagnostics"][0]["file"], "deep.py", "{value:#}");
+    assert_eq!(
+        value["diagnostics"][0]["kind"], "NestingTooDeep",
+        "{value:#}"
+    );
+    assert_eq!(value["errors"], serde_json::json!([]), "{value:#}");
+}
