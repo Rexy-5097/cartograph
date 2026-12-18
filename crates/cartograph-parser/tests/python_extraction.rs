@@ -1544,3 +1544,52 @@ fn python_nesting_up_to_the_guard_limit_still_parses() {
     assert_eq!(analysis.status, ParseStatus::Complete);
     assert!(analysis.diagnostics.is_empty());
 }
+
+/// Like `nested_python_with_a_string_literal`, but with a triple-quoted
+/// string at `string_depth` whose interior and closing delimiter start at
+/// column 0. Those continuation lines do not close indentation blocks.
+fn nested_python_with_multiline_string(depth: usize, string_depth: usize) -> String {
+    let mut source = String::new();
+    for level in 0..depth {
+        if level == string_depth {
+            let indent = " ".repeat(level);
+            source.push_str(&indent);
+            source.push_str("doc = \"\"\"\npayload\n\"\"\"\n");
+        }
+        source.push_str(&" ".repeat(level));
+        source.push_str("if x:\n");
+    }
+    source.push_str(&" ".repeat(depth));
+    source.push_str("x = 'a'\n");
+    source
+}
+
+#[test]
+fn deeply_nested_python_with_an_unindented_multiline_string_is_still_caught() {
+    let source = nested_python_with_multiline_string(511, 256);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(
+        analysis.diagnostics[0].message.contains("indentation"),
+        "unexpected message: {:?}",
+        analysis.diagnostics[0].message
+    );
+}
+
+#[test]
+fn python_nesting_at_the_guard_limit_with_a_multiline_string_still_parses() {
+    let source = nested_python_with_multiline_string(256, 128);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("at_limit_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}

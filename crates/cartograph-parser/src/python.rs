@@ -79,12 +79,15 @@ const MAX_INDENT_DEPTH: usize = 256;
 /// non-comment line opens a level when its indentation is deeper than the
 /// open one and closes levels until it matches an earlier one. Spaces count
 /// one column, tabs eight, and `\r`/`\f` reset the count, matching the
-/// scanner's own measure. Lines inside multiline strings count as code, so
-/// the result is an upper bound on the scanner's indent stack: refusing a
-/// file that would have parsed is safe, while missing one that aborts is not.
+/// scanner's own measure. Lines inside triple-quoted strings and inside
+/// bracket or backslash continuations do not produce indentation tokens, so
+/// they neither open nor close levels in the stack.
 fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
     let mut stack: Vec<u32> = vec![0];
     let mut deepest = 0usize;
+    let mut multiline_quote: Option<char> = None;
+    let mut bracket_depth = 0usize;
+    let mut backslash_continuation = false;
     for line in source.lines() {
         let mut width: u32 = 0;
         let mut start = line.len();
@@ -100,16 +103,70 @@ fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
             }
         }
         let code = &line[start..];
-        if code.is_empty() || code.starts_with('#') {
-            continue;
+        let continuation = multiline_quote.is_some() || bracket_depth > 0 || backslash_continuation;
+        if !continuation && !code.is_empty() && !code.starts_with('#') {
+            while stack.len() > 1 && stack.last().copied().unwrap_or(0) > width {
+                stack.pop();
+            }
+            if width > stack.last().copied().unwrap_or(0) {
+                stack.push(width);
+                deepest = deepest.max(stack.len() - 1);
+            }
         }
-        while stack.len() > 1 && stack.last().copied().unwrap_or(0) > width {
-            stack.pop();
+
+        // Update the string, bracket and explicit-continuation state for the
+        // next physical line. Comments and string contents do not open
+        // brackets or continue lines.
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut trailing_backslash = false;
+        while i < chars.len() {
+            if let Some(quote) = multiline_quote {
+                if chars[i] == '\\' {
+                    i += 2;
+                } else if chars[i] == quote
+                    && chars.get(i + 1) == Some(&quote)
+                    && chars.get(i + 2) == Some(&quote)
+                {
+                    multiline_quote = None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = chars[i];
+            if ch == '#' {
+                break;
+            }
+            if ch == '"' || ch == '\'' {
+                if chars.get(i + 1) == Some(&ch) && chars.get(i + 2) == Some(&ch) {
+                    multiline_quote = Some(ch);
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\\' {
+                            i += 2;
+                        } else if chars[i] == ch {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            match ch {
+                '(' | '[' | '{' => bracket_depth += 1,
+                ')' | ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
+                '\\' if i + 1 == chars.len() => trailing_backslash = true,
+                _ => {}
+            }
+            i += 1;
         }
-        if width > stack.last().copied().unwrap_or(0) {
-            stack.push(width);
-            deepest = deepest.max(stack.len() - 1);
-        }
+        backslash_continuation = trailing_backslash;
     }
     (deepest > limit).then_some(deepest)
 }
