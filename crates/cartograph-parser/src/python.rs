@@ -82,6 +82,7 @@ const MAX_INDENT_DEPTH: usize = 256;
 /// scanner's own measure. Lines inside strings, f-string replacement fields
 /// and bracket or backslash continuations do not produce indentation tokens,
 /// so they neither open nor close levels in the stack.
+#[allow(clippy::too_many_lines)] // One line-level scanner; splitting hides its state machine.
 fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
     #[derive(Clone, Copy)]
     enum Frame {
@@ -141,7 +142,7 @@ fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
             {
                 let ch = chars[i];
                 if ch == '\\' {
-                    if fstring && matches!(chars.get(i + 1), Some('{') | Some('}')) {
+                    if fstring && matches!(chars.get(i + 1), Some('{' | '}')) {
                         // A backslash does not escape a replacement-field brace:
                         // f"\{x}" is a backslash, then {x}. Consume only the
                         // backslash so the brace is handled on the next step.
