@@ -79,15 +79,257 @@ const MAX_INDENT_DEPTH: usize = 256;
 /// non-comment line opens a level when its indentation is deeper than the
 /// open one and closes levels until it matches an earlier one. Spaces count
 /// one column, tabs eight, and `\r`/`\f` reset the count, matching the
-/// scanner's own measure. Lines inside triple-quoted strings and inside
-/// bracket or backslash continuations do not produce indentation tokens, so
-/// they neither open nor close levels in the stack.
+/// scanner's own measure. Lines inside strings, f-string replacement fields
+/// and bracket or backslash continuations do not produce indentation tokens,
+/// so they neither open nor close levels in the stack.
 fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum Frame {
+        Str {
+            quote: char,
+            triple: bool,
+            fstring: bool,
+        },
+        Expr {
+            brackets: usize,
+            format_spec: bool,
+        },
+    }
+
     let mut stack: Vec<u32> = vec![0];
     let mut deepest = 0usize;
-    let mut multiline_quote: Option<char> = None;
+    let mut frames: Vec<Frame> = Vec::new();
     let mut bracket_depth = 0usize;
     let mut backslash_continuation = false;
+    for raw_line in source.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut width: u32 = 0;
+        let mut start = line.len();
+        for (idx, ch) in line.char_indices() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += 8,
+                '\r' | '\u{0c}' => width = 0,
+                _ => {
+                    start = idx;
+                    break;
+                }
+            }
+        }
+        let code = &line[start..];
+        let continuation = !frames.is_empty() || bracket_depth > 0 || backslash_continuation;
+        if !continuation && !code.is_empty() && !code.starts_with('#') {
+            while stack.len() > 1 && stack.last().copied().unwrap_or(0) > width {
+                stack.pop();
+            }
+            if width > stack.last().copied().unwrap_or(0) {
+                stack.push(width);
+                deepest = deepest.max(stack.len() - 1);
+            }
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut trailing_backslash = false;
+        let mut escaped_newline = false;
+        while i < chars.len() {
+            if let Some(Frame::Str {
+                quote,
+                triple,
+                fstring,
+            }) = frames.last().copied()
+            {
+                let ch = chars[i];
+                if ch == '\\' {
+                    if fstring && matches!(chars.get(i + 1), Some('{') | Some('}')) {
+                        // A backslash does not escape a replacement-field brace:
+                        // f"\{x}" is a backslash, then {x}. Consume only the
+                        // backslash so the brace is handled on the next step.
+                        i += 1;
+                    } else if i + 1 >= chars.len() {
+                        escaped_newline = true;
+                        i += 1;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                if triple
+                    && ch == quote
+                    && chars.get(i + 1) == Some(&quote)
+                    && chars.get(i + 2) == Some(&quote)
+                {
+                    frames.pop();
+                    i += 3;
+                    continue;
+                }
+                if !triple && ch == quote {
+                    frames.pop();
+                    i += 1;
+                    continue;
+                }
+                if fstring && ch == '{' {
+                    if chars.get(i + 1) == Some(&'{') {
+                        i += 2;
+                    } else {
+                        frames.push(Frame::Expr {
+                            brackets: 0,
+                            format_spec: false,
+                        });
+                        i += 1;
+                    }
+                    continue;
+                }
+                if fstring && ch == '}' {
+                    if chars.get(i + 1) == Some(&'}') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            let (in_expr, expr_brackets, in_format_spec) = match frames.last() {
+                Some(Frame::Expr {
+                    brackets,
+                    format_spec,
+                }) => (true, *brackets, *format_spec),
+                _ => (false, 0, false),
+            };
+            let ch = chars[i];
+            if in_format_spec {
+                // Inside a format spec only braces are structural: `{` opens
+                // a nested replacement field and `}` closes the field. Text,
+                // quotes and `#` are format-spec characters, not Python code.
+                match ch {
+                    '{' => {
+                        frames.push(Frame::Expr {
+                            brackets: 0,
+                            format_spec: false,
+                        });
+                        i += 1;
+                    }
+                    '}' => {
+                        frames.pop();
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if ch == '#' {
+                break;
+            }
+            if ch == '"' || ch == '\'' {
+                let quote = ch;
+                let triple = chars.get(i + 1) == Some(&quote) && chars.get(i + 2) == Some(&quote);
+                frames.push(Frame::Str {
+                    quote,
+                    triple,
+                    fstring: false,
+                });
+                i += if triple { 3 } else { 1 };
+                continue;
+            }
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                let token_start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let len = i - token_start;
+                let prefix = if len == 1 {
+                    match chars[token_start].to_ascii_lowercase() {
+                        'r' | 'u' | 'b' => Some(false),
+                        'f' => Some(true),
+                        _ => None,
+                    }
+                } else if len == 2 {
+                    let a = chars[token_start].to_ascii_lowercase();
+                    let b = chars[token_start + 1].to_ascii_lowercase();
+                    match (a, b) {
+                        ('b', 'r') | ('r', 'b') => Some(false),
+                        ('f', 'r') | ('r', 'f') => Some(true),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(fstring) = prefix {
+                    if let Some(&quote @ ('"' | '\'')) = chars.get(i) {
+                        let triple =
+                            chars.get(i + 1) == Some(&quote) && chars.get(i + 2) == Some(&quote);
+                        frames.push(Frame::Str {
+                            quote,
+                            triple,
+                            fstring,
+                        });
+                        i += if triple { 3 } else { 1 };
+                    }
+                }
+                continue;
+            }
+            if in_expr {
+                match ch {
+                    '(' | '[' | '{' => {
+                        if let Some(Frame::Expr { brackets, .. }) = frames.last_mut() {
+                            *brackets += 1;
+                        }
+                    }
+                    ')' | ']' => {
+                        if let Some(Frame::Expr { brackets, .. }) = frames.last_mut() {
+                            *brackets = brackets.saturating_sub(1);
+                        }
+                    }
+                    '}' => {
+                        if expr_brackets > 0 {
+                            if let Some(Frame::Expr { brackets, .. }) = frames.last_mut() {
+                                *brackets = brackets.saturating_sub(1);
+                            }
+                        } else {
+                            frames.pop();
+                        }
+                    }
+                    ':' if expr_brackets == 0 => {
+                        if let Some(Frame::Expr { format_spec, .. }) = frames.last_mut() {
+                            *format_spec = true;
+                        }
+                    }
+                    '\\' if i + 1 == chars.len() => trailing_backslash = true,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                '(' | '[' | '{' => bracket_depth += 1,
+                ')' | ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
+                '\\' if i + 1 == chars.len() => trailing_backslash = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        if !escaped_newline {
+            while matches!(frames.last(), Some(Frame::Str { triple: false, .. })) {
+                frames.pop();
+            }
+        }
+        backslash_continuation = trailing_backslash;
+    }
+    if !frames.is_empty() {
+        // An unterminated string or replacement field is invalid Python. Do
+        // not let the lexer state suppress indentation measurement for the
+        // rest of the file; fall back to a plain indentation count.
+        return raw_indentation_depth_over(source, limit);
+    }
+    (deepest > limit).then_some(deepest)
+}
+
+fn raw_indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
+    let mut stack: Vec<u32> = vec![0];
+    let mut deepest = 0usize;
     for line in source.lines() {
         let mut width: u32 = 0;
         let mut start = line.len();
@@ -103,8 +345,7 @@ fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
             }
         }
         let code = &line[start..];
-        let continuation = multiline_quote.is_some() || bracket_depth > 0 || backslash_continuation;
-        if !continuation && !code.is_empty() && !code.starts_with('#') {
+        if !code.is_empty() && !code.starts_with('#') {
             while stack.len() > 1 && stack.last().copied().unwrap_or(0) > width {
                 stack.pop();
             }
@@ -113,60 +354,6 @@ fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
                 deepest = deepest.max(stack.len() - 1);
             }
         }
-
-        // Update the string, bracket and explicit-continuation state for the
-        // next physical line. Comments and string contents do not open
-        // brackets or continue lines.
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        let mut trailing_backslash = false;
-        while i < chars.len() {
-            if let Some(quote) = multiline_quote {
-                if chars[i] == '\\' {
-                    i += 2;
-                } else if chars[i] == quote
-                    && chars.get(i + 1) == Some(&quote)
-                    && chars.get(i + 2) == Some(&quote)
-                {
-                    multiline_quote = None;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            let ch = chars[i];
-            if ch == '#' {
-                break;
-            }
-            if ch == '"' || ch == '\'' {
-                if chars.get(i + 1) == Some(&ch) && chars.get(i + 2) == Some(&ch) {
-                    multiline_quote = Some(ch);
-                    i += 3;
-                } else {
-                    i += 1;
-                    while i < chars.len() {
-                        if chars[i] == '\\' {
-                            i += 2;
-                        } else if chars[i] == ch {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                continue;
-            }
-            match ch {
-                '(' | '[' | '{' => bracket_depth += 1,
-                ')' | ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
-                '\\' if i + 1 == chars.len() => trailing_backslash = true,
-                _ => {}
-            }
-            i += 1;
-        }
-        backslash_continuation = trailing_backslash;
     }
     (deepest > limit).then_some(deepest)
 }

@@ -1593,3 +1593,41 @@ fn python_nesting_at_the_guard_limit_with_a_multiline_string_still_parses() {
     assert_eq!(analysis.status, ParseStatus::Complete);
     assert!(analysis.diagnostics.is_empty());
 }
+
+/// A Python 3.12 f-string whose replacement field reuses the outer quote
+/// character (`f"{text.replace("(", "")}"`) must lex cleanly: an unbalanced
+/// bracket from a misread nested string would let the scanner overflow again.
+#[test]
+fn deeply_nested_python_after_nested_fstring_quotes_is_still_caught() {
+    let mut source = String::from("value = f\"{text.replace(\"(\", \"\")}\"\n");
+    source.push_str(&nested_python_with_a_string_literal(511));
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep_fstring.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(analysis.diagnostics[0].message.contains("indentation"));
+}
+
+/// A top-level triple-quoted f-string containing a nested triple-quoted
+/// string in its replacement field and deeply indented content lines has no
+/// Python blocks: its content lines must not be measured as indentation.
+#[test]
+fn shallow_multiline_fstring_with_nested_triple_quote_is_not_deep() {
+    let mut source = String::from("f\"\"\"{\"\"\"#\"\"\"}\n");
+    for level in 1..=257 {
+        source.push_str(&" ".repeat(level));
+        source.push_str("content\n");
+    }
+    source.push_str("\"\"\"\n");
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("shallow_fstring.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}
