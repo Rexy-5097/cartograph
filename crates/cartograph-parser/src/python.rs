@@ -321,8 +321,10 @@ fn indentation_depth_over(source: &str, limit: usize) -> Option<usize> {
     if !frames.is_empty() {
         // An unterminated string or replacement field is invalid Python. Do
         // not let the lexer state suppress indentation measurement for the
-        // rest of the file; fall back to a plain indentation count.
-        return raw_indentation_depth_over(source, limit);
+        // rest of the file; fall back to a plain indentation count, but keep
+        // any deeper nesting already observed by the lexical pass.
+        let observed = deepest.max(raw_indentation_depth_over(source, limit).unwrap_or(0));
+        return (observed > limit).then_some(observed);
     }
     (deepest > limit).then_some(deepest)
 }

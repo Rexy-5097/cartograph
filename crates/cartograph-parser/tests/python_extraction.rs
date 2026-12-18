@@ -1631,3 +1631,21 @@ fn shallow_multiline_fstring_with_nested_triple_quote_is_not_deep() {
     assert_eq!(analysis.status, ParseStatus::Complete);
     assert!(analysis.diagnostics.is_empty());
 }
+
+/// An unterminated triple-quoted literal at EOF must not discard the
+/// lexical pass's measured depth: a syntax error at EOF cannot let the
+/// overflowing prefix reach the scanner.
+#[test]
+fn unterminated_multiline_string_keeps_measured_depth() {
+    let mut source = nested_python_with_multiline_string(511, 256);
+    source.push_str("\"\"\"\n");
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("unterminated_deep_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(analysis.diagnostics[0].message.contains("indentation"));
+}
