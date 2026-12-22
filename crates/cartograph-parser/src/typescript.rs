@@ -145,6 +145,7 @@ impl TypeScriptExtractor {
             type_checking_blocks: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            clients: crate::clients::ClientFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -188,6 +189,8 @@ impl TypeScriptExtractor {
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
         record_url_shadows(&mut analysis, url_shadows);
+        let requests = analysis.http_calls.iter().map(|call| call.span).collect();
+        analysis.clients = crate::typescript_clients::client_facts(root, source, &requests);
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -987,7 +990,7 @@ fn is_handler_argument(node: &Node<'_>) -> bool {
 /// Every location recorded for a request goes through this, the URL-builder
 /// fact's included: the resolver joins that fact to its request by span, so
 /// the two must agree.
-fn request_location(call: Node<'_>) -> crate::model::Span {
+pub(crate) fn request_location(call: Node<'_>) -> crate::model::Span {
     let method = call
         .child_by_field_name("function")
         .filter(|callee| callee.kind() == "member_expression")
@@ -2755,7 +2758,7 @@ fn config_method(stated: StatedMethod, property: Option<&str>) -> Option<HttpMet
 }
 
 /// The content of a `string` node (fragments and escapes, quotes excluded).
-fn string_content(node: Node<'_>, source: &str) -> String {
+pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
     let mut out = String::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -2767,7 +2770,7 @@ fn string_content(node: Node<'_>, source: &str) -> String {
 }
 
 /// The parts of a `template_string` node, in source order.
-fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
+pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
     let mut parts = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {

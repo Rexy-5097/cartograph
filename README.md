@@ -193,7 +193,9 @@ Cartograph works in three steps. None of them uses AI.
   literal `baseURL` (or none) on an instance created once, which no module
   writes, intercepts or passes on, is composed with the request path, also
   when the instance is imported; any other base is refused rather than
-  guessed;
+  guessed. The same goes for the base of an httpx, aiohttp, openapi-fetch, ky,
+  got or wretch client, wherever Cartograph can follow the client to
+  [what built it](docs/resolver/client-bases.md);
 - queries written as `session.query(Model)` or raw SQL.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).

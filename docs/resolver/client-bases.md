@@ -1,0 +1,103 @@
+# Client base URLs
+
+`client.get("/user")` says where on the server a request goes, not which
+server. A client built as `httpx.Client(base_url="https://api.github.com")`
+sends it to GitHub, and one built as `createClient({ baseUrl: "/api/v1" })`
+sends `/users` to `/api/v1/users`. Cartograph follows the receiver of each
+request to what built it and reads the base there (#247, #248).
+
+Axios instances created once at module scope have rules of their own, in
+[Known limitations](README.md#known-limitations): their base can be changed
+through `defaults`, so every module that touches the instance is read.
+
+## What a base does to a request
+
+| The client | The request |
+|---|---|
+| has no base (`httpx.Client()`, `ky.get(…)`, `base_url=None`), or nothing shows that it has one | is read at the path it wrote |
+| has one literal local base, `/api/v1` | is composed: `GET /api/v1/users`. The edge's evidence says `client base URL composed with request path` |
+| has one literal absolute base | is composed to an absolute URL and refused as `ClientTargetsAbsoluteHost`, even when the host is this service |
+| has a base that is not known | keeps its path behind an unknown prefix, `GET /{*}/users`, and is refused as `ClientPrefixUnresolved` |
+
+A base counts as literal when it is a string, or a module-level constant that
+[constant propagation](dynamic-urls.md) resolves, imported ones included. An
+environment value, a settings attribute, a parameter, or a fallback
+(`process.env.API ?? '/api/v1'`) is not known. Neither is the base of a client
+that is given another later (`client.base_url = …`, in any module), or that may
+have been built in two ways with different bases.
+
+A URL that names its own host (`client.get("https://…")`) ignores the base.
+
+## Which clients are known
+
+| Library | Built by | How it joins |
+|---|---|---|
+| httpx | `httpx.Client`, `httpx.AsyncClient` | with one `/` between base and path |
+| aiohttp, requests-toolbelt | `aiohttp.ClientSession`, `sessions.BaseUrlSession` | as a link: `/users` replaces the base's own path |
+| Starlette, FastAPI | `TestClient(app)` | see below |
+| openapi-fetch | `createClient({ baseUrl })` | as text |
+| ky | `ky.create`, `ky.extend`, with `prefixUrl` or `prefix` | with one `/` |
+| got | `got.extend({ prefixUrl })` | with one `/` |
+| wretch | `wretch(base)` | as text |
+
+They are known by the import they come from, whatever the local name. A client
+of any other library or class that is visibly given a base (`base_url=`,
+`baseUrl`, `baseURL` or `prefixUrl`, or a positional argument for a project
+class's `base_url` parameter) is refused, because how it joins the two is not
+known. So is a client wrapped in a call that is not followed, as in
+`closing(httpx.Client(base_url=…))`.
+
+These also make a base unknown:
+
+- a spread or a variable as the options of `createClient`, `ky.create` or
+  `got.extend`, and `**options` given to an httpx client with no `base_url`;
+- ky's `baseUrl` option, which is resolved against the page;
+- `client.use(…)` on an openapi-fetch client that has a base, and `hooks` given
+  to a ky or got client that has one: either may rewrite the request;
+- a base in the request's own options, `client.GET("/users", { baseUrl })`.
+
+## Clients that call the application itself
+
+`TestClient(app)`, `httpx.AsyncClient(app=app, base_url="http://test")` and
+`httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")`
+never contact the host in the base. They hand the request to the application
+object in the same process, so the request is read at its path, and a path in
+the base (`http://test/api/v1`) is composed. A `TestClient` whose base has a
+path is refused instead: Starlette has joined the two in different ways in
+different versions.
+
+## How a client is followed
+
+- a name in the function, the functions around it, or the module; in Python
+  code inside `with … as client`, the client that statement opens;
+- `self.client` and `this.client`, wherever the class or a project base class
+  sets them, properties included, also on an object of the class (`gh.client`);
+- a class that extends an httpx client, by its `super().__init__(base_url=…)`;
+- what a project function returns or yields;
+- a parameter: the pytest fixture it names, in the file, a `conftest.py` above
+  it, or a module that these star-import or name in `pytest_plugins`;
+  `Depends(factory)`; otherwise what the calls to the function pass
+  for it. When none of these says, a parameter or attribute annotated as an
+  httpx or aiohttp client has an unknown base, since such a client cannot send
+  a bare path without one;
+- a property of an object literal (`{ users: createClient({ baseUrl }) }`);
+- imports, re-exports, and star imports of project modules.
+
+## Known limitations
+
+- **A client that cannot be followed is read as if it had no base.** One kept
+  in `app.state` or taken out of a list still matches at the path it wrote. Refusing all of them would lose
+  every test client that comes from a plugin.
+- **`normalize` does not read these bases.** It prints each path as the call
+  wrote it; `match` and the graph use the base.
+- **A project class's own request method is not read.** `self.get("/user")` on
+  a class that joins a hard-coded base inside `get` is matched at `/user`.
+- **Clients of `@hey-api` packages are read at the path of the specification**
+  they are generated from, whatever `baseUrl` their configuration holds.
+- **Which calls are requests is unchanged.** `client.request("GET", url)` and
+  `client.stream("GET", url)` are not observed, nor is a call made directly on
+  a constructor's result, and `billing.get("users")` on a ky client is observed
+  only when the client is named `client`, `http`, `api` or `axios`, or the path
+  starts with `/`.
+- **An axios instance built anywhere but at module scope** (in a function, or as
+  a class field) is refused when it has a `baseURL`, not composed.

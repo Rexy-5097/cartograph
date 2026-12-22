@@ -167,6 +167,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub axios: AxiosFacts,
+    /// What the file says about the clients its requests go through, for the
+    /// base URL each is sent on — see [`crate::clients`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub clients: crate::clients::ClientFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -756,6 +761,12 @@ pub enum RequestContext {
     AxiosBase(String),
     /// A configured client whose base cannot be determined safely.
     AxiosBaseUnresolved,
+    /// Any other client library's base, a local path or an absolute URL, that
+    /// the resolver found in front of this request (#247, #248). The
+    /// extractor never states it.
+    ClientBase(String),
+    /// Such a client is built with a base that is not known here.
+    ClientBaseUnresolved,
 }
 
 /// A syntactically HTTP-looking call site.

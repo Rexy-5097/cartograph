@@ -36,6 +36,7 @@ produces no edge.
 | Router prefix composition | `routers.rs` | [routers.md](routers.md) |
 | Import resolution | `imports.rs` | [imports.md](imports.md) |
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
+| The base URL a request's client adds | `axios.rs`, `clients.rs` | [client-bases.md](client-bases.md) |
 | Client wrapper tracing: `Call` edges | `client_trace.rs` | [client-tracing.md](client-tracing.md) |
 | Python helper calls: `Call` edges to an ORM access | `python_calls.rs` | [python-calls.md](python-calls.md) |
 | Per-file cache for ORM access resolution, keyed on what each resolution read | `access_cache.rs`, `dependencies.rs` | [ADR-0014](../adr/ADR-0014-m10-scope-reconciliation.md) |
@@ -180,13 +181,18 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   `axios.interceptors`, `axios` passed on), every request on the library and
   on instances created without a `baseURL` (#175). Such a request keeps the
   path it wrote behind an unknown prefix (`GET /{*}/api/orders`) and is
-  refused as `ClientPrefixUnresolved` (#218). An instance built by a factory
-  in a module that does not itself import axios is not recognised.
+  refused as `ClientPrefixUnresolved` (#218).
+- **Other clients' bases are read where the client can be followed.** The base
+  of an httpx, aiohttp, openapi-fetch, ky, got or wretch client is composed
+  when it is a literal, and the request refused when it is not. A client that
+  cannot be followed to what built it is read as if it had no base (#247,
+  #248; [client-bases.md](client-bases.md)).
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
-- **A client URL with an absolute host never matches**, even when it addresses
-  this service, and two services in one repository declaring the same route are
-  reported as ambiguous rather than told apart.
+- **A client URL with an absolute host never matches**, whether the call or its
+  client's base names the host, even when it addresses this service, and two
+  services in one repository declaring the same route are reported as ambiguous
+  rather than told apart.
 - **Resolution is syntactic and import-based.** No language server is
   consulted.
 

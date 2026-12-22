@@ -636,7 +636,10 @@ fn collect_routes(
 fn collect_clients(
     analysis: &FileAnalysis,
     modules: &ModuleIndex<'_>,
-    axios: &cartograph_resolver::AxiosBases<'_>,
+    (axios, bases): (
+        &cartograph_resolver::AxiosBases<'_>,
+        &cartograph_resolver::ClientBases<'_>,
+    ),
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
     url_evaluations: &mut Vec<UrlEvaluation>,
@@ -664,6 +667,11 @@ fn collect_clients(
         // one some module may change (#175).
         if let Some(context) = axios.context(analysis, call) {
             effective.request_context = context;
+        }
+        // Any other client's base, or an axios one that reading leaves out:
+        // an instance built elsewhere than at module scope (#247, #248).
+        if effective.request_context.is_none() {
+            effective.request_context = bases.context(analysis, call, &effective.url);
         }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
         if enum_path {
@@ -744,6 +752,9 @@ fn resolve(
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
     let axios = cartograph_resolver::AxiosBases::build(analyses, &modules);
+    // And so may any other client's: `httpx.Client(base_url=…)` in a factory
+    // or a fixture, `createClient({ baseUrl })` in a shared module.
+    let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -756,7 +767,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            &axios,
+            (&axios, &bases),
             &scope,
             &mut clients,
             &mut url_evaluations,

@@ -215,6 +215,11 @@ pub enum NormalizationNote {
     EnumUrlBuilder,
     /// Configured base path or call-specific override is not safely known.
     AxiosBaseUnresolved,
+    /// The base URL another client library is built with, combined with the
+    /// path the call writes (#247, #248).
+    ClientBaseComposed,
+    /// Such a client has a base that is not known here.
+    ClientBaseUnresolved,
     /// A query string was separated from the path and kept as metadata.
     QuerySeparated,
     /// A fragment was separated from the path.

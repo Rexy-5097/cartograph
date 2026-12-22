@@ -97,6 +97,7 @@ impl PythonExtractor {
             type_checking_blocks: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            clients: crate::clients::ClientFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -124,6 +125,8 @@ impl PythonExtractor {
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
+        let requests = analysis.http_calls.iter().map(|call| call.span).collect();
+        analysis.clients = crate::python_clients::client_facts(root, source, &requests);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         collect_error_diagnostics(root, &mut analysis);
@@ -2046,30 +2049,8 @@ impl<'a> Walker<'a> {
             )
     }
 
-    /// A string node as a URL/path observation; anything else stays dynamic.
-    ///
-    /// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
-    /// `/api/a/b`, and a piece that is an f-string makes the whole a template
-    /// with that piece's substitutions, as one f-string would.
     fn url_observation(&self, node: Node<'_>) -> UrlObservation {
-        match node.kind() {
-            "string" | "concatenated_string" => {
-                let parts = template_parts(node, self.source);
-                if parts
-                    .iter()
-                    .any(|p| matches!(p, TemplatePart::Expression { .. }))
-                {
-                    UrlObservation::Template { parts }
-                } else {
-                    UrlObservation::Literal {
-                        value: literal_text(node, self.source),
-                    }
-                }
-            }
-            _ => UrlObservation::Dynamic {
-                source: self.text(node),
-            },
-        }
+        url_observation(node, self.source)
     }
 
     // ── Strings ──────────────────────────────────────────────────────
@@ -2163,6 +2144,32 @@ impl<'a> Walker<'a> {
 }
 
 // ── Free helpers ────────────────────────────────────────────────────
+
+/// A string node as a URL/path observation; anything else stays dynamic.
+///
+/// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
+/// `/api/a/b`, and a piece that is an f-string makes the whole a template
+/// with that piece's substitutions, as one f-string would.
+pub(crate) fn url_observation(node: Node<'_>, source: &str) -> UrlObservation {
+    match node.kind() {
+        "string" | "concatenated_string" => {
+            let parts = template_parts(node, source);
+            if parts
+                .iter()
+                .any(|p| matches!(p, TemplatePart::Expression { .. }))
+            {
+                UrlObservation::Template { parts }
+            } else {
+                UrlObservation::Literal {
+                    value: literal_text(node, source),
+                }
+            }
+        }
+        _ => UrlObservation::Dynamic {
+            source: text_of(node, source),
+        },
+    }
+}
 
 /// Whether an attribute chain starts with a spread, `*a.b.c`: how
 /// tree-sitter-python reads the only element of `[*a.b.c]`.
@@ -2346,7 +2353,7 @@ fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePar
     }
 }
 
-fn is_plus_operator(node: Node<'_>, source: &str) -> bool {
+pub(crate) fn is_plus_operator(node: Node<'_>, source: &str) -> bool {
     node.kind() == "binary_operator"
         && node
             .child_by_field_name("operator")

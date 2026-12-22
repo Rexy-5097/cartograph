@@ -813,9 +813,12 @@ fn python_analysis_round_trips_through_json() {
         "django_urls.py",
         "strings.py",
     ] {
-        let analysis = analyze(fixture);
+        let mut analysis = analyze(fixture);
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
+        // The client facts (#247) are `#[serde(skip)]`, for the resolver to
+        // read; every serialised field must still round-trip.
+        analysis.clients = cartograph_parser::clients::ClientFacts::default();
         assert_eq!(analysis, back, "round trip lost information for {fixture}");
     }
 }
