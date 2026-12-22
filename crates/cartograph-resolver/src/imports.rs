@@ -1173,10 +1173,7 @@ impl<'a> ModuleIndex<'a> {
     /// Adds the declarations `name` may have, as seen in `file`.
     fn reach(&self, file: &FileAnalysis, name: &str, hop: usize, found: &mut Reached) {
         if declaration_in(file, name).is_some() {
-            let declaration = (file.path.clone(), name.to_owned());
-            if !found.name.declarations.contains(&declaration) {
-                found.name.declarations.push(declaration);
-            }
+            found.add((file.path.clone(), name.to_owned()));
             return;
         }
         if hop >= MAX_REEXPORT_HOPS {
@@ -1192,13 +1189,13 @@ impl<'a> ModuleIndex<'a> {
                 }
             }
         }
-        if !bound
-            && file
-                .imports
-                .iter()
-                .any(|import| import.namespace_name.as_deref() == Some("*"))
-        {
-            found.name.complete = false;
+        if bound {
+            return;
+        }
+        match self.resolve_python_star(file, name) {
+            Resolution::Declared { file, name, .. } => found.add((file, name)),
+            Resolution::NotBound => {}
+            _ => found.name.complete = false,
         }
     }
 
@@ -1254,7 +1251,8 @@ pub struct AmbiguousName {
     /// contributes none: importing it from there would fail.
     pub declarations: Vec<(String, String)>,
     /// Whether that is all of them. `false` when a matching file may bind the
-    /// name in a way that is not followed: a star import, or a longer chain.
+    /// name in a way that is not followed: a star import of something not
+    /// readable, or a longer chain.
     pub complete: bool,
 }
 
@@ -1262,6 +1260,14 @@ pub struct AmbiguousName {
 struct Reached {
     name: AmbiguousName,
     ambiguous: bool,
+}
+
+impl Reached {
+    fn add(&mut self, declaration: (String, String)) {
+        if !self.name.declarations.contains(&declaration) {
+            self.name.declarations.push(declaration);
+        }
+    }
 }
 
 impl Default for Reached {

@@ -3002,10 +3002,8 @@ mod profile {
         for analysis in analyses {
             let scope = scope_for_file(analysis, &exported);
             for route in &analysis.routes {
-                let composed = route
-                    .receiver
-                    .as_ref()
-                    .and_then(|r| routers.prefix_for(&analysis.path, r))
+                let composed = routers
+                    .prefix_for_route(&analysis.path, route)
                     .and_then(|resolution| with_composed_prefix(route, resolution))
                     .or_else(|| urlconfs.served(&analysis.path, route));
                 if composed.is_some() {

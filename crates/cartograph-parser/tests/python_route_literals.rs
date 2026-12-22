@@ -204,6 +204,36 @@ fn a_mount_prefix_of_adjacent_literals_is_read() {
     assert!(items.prefix_unresolved);
 }
 
+/// An inclusion is recorded whatever its child is (#251), and an expression's
+/// arguments, which may hold a credential, are not copied into the document.
+#[test]
+fn an_inclusion_whose_child_is_no_name_is_recorded_without_its_text() {
+    let analysis = analyze_source(
+        "app.include_router(router=items.router)\napp.include_router(build('s3cret', deps))\napp.include_router(TABLE['s3cret'])\napp.include_router()\n",
+    );
+    let children: Vec<_> = analysis
+        .router_inclusions
+        .iter()
+        .map(|i| i.child.as_str())
+        .collect();
+    assert_eq!(children, ["items.router", "build()", "(expression)"]);
+    let document = serde_json::to_string(&analysis.router_inclusions).expect("serialises");
+    assert!(!document.contains("s3cret"), "{document}");
+}
+
+#[test]
+fn routers_built_in_functions_and_on_self_are_declared() {
+    let analysis = analyze_source(
+        "def build():\n    r = APIRouter(prefix='/a')\nclass S:\n    def __init__(self):\n        self.router = APIRouter(prefix='/b')\n        self.x.router = APIRouter()\n        other.router = APIRouter()\n",
+    );
+    let routers: Vec<_> = analysis
+        .routers
+        .iter()
+        .map(|r| (r.name.as_str(), r.prefix.as_deref()))
+        .collect();
+    assert_eq!(routers, [("r", Some("/a")), ("self.router", Some("/b"))]);
+}
+
 // ── #196: `path=` keyword and `api_route` ───────────────────────────
 
 const ISSUE_196: &str = r#"

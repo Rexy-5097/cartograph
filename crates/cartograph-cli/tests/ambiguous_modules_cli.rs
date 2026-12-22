@@ -206,6 +206,227 @@ fn a_router_from_outside_the_project_still_refuses_nothing() {
     assert_eq!(totals(&fastapi(main, &[RIVALS[0]], OWN)), (1, 0));
 }
 
+// ── Re-exported and factory-built routers (#250, #251) ───────────────
+
+/// `/items` on a router, reached from `app/main.py` through `app.api`.
+const VIEWS: (&str, &str) = ("app/views.py", ROUTES);
+/// A router no inclusion can mean, which no inclusion names either.
+const PROBE: (&str, &str) = (
+    "app/probe.py",
+    "from fastapi import APIRouter\nprobe = APIRouter()\n\n@probe.get(\"/health\")\ndef health():\n    return []\n",
+);
+const HEALTH: &str = "export async function health() { return fetch(\"/health\"); }\n";
+const API_RIVALS: [(&str, &str); 2] = [
+    ("examples/basic/app/api/__init__.py", ""),
+    ("examples/basic/app/api.py", ""),
+];
+const MAKE: &str = "from fastapi import APIRouter\n\ndef make():\n    r = APIRouter()\n\n    @r.get(\"/items\")\n    def list_items():\n        return []\n\n    return r\n";
+
+fn main_with(import: &str, child: &str) -> String {
+    format!(
+        "from fastapi import FastAPI\n{import}\napp = FastAPI()\napp.include_router({child}, prefix=\"/api\")\n"
+    )
+}
+
+/// `app/api.py` holding `api`, beside the router in `app/views.py` if it names
+/// one.
+fn through_api(main: &str, api: &str, rival: Option<(&str, &str)>, client: &str) -> Tree {
+    let mut files = vec![
+        ("app/__init__.py", ""),
+        ("app/main.py", main),
+        ("app/api.py", api),
+        PROBE,
+        ("web/api.ts", client),
+    ];
+    files.extend(rival);
+    files.extend(api.contains("views").then_some(VIEWS));
+    Tree::new("through-api", &files)
+}
+
+/// Composed while `app.api` is one file; refused, without refusing any other
+/// router, when it is two.
+fn composes_until_ambiguous(main: &str, api: &str) {
+    let case = format!("{main}\n{api}");
+    assert_eq!(
+        totals(&through_api(main, api, None, MOUNTED)).0,
+        1,
+        "{case}"
+    );
+    assert_eq!(totals(&through_api(main, api, None, OWN)).0, 0, "{case}");
+    for rival in API_RIVALS {
+        for client in [OWN, MOUNTED] {
+            let (edges, unresolved) = totals(&through_api(main, api, Some(rival), client));
+            assert_eq!(edges, 0, "{case}\nbeside {}: {client}", rival.0);
+            assert!(unresolved > 0, "{case}\nbeside {}", rival.0);
+        }
+        let probe = totals(&through_api(main, api, Some(rival), HEALTH));
+        assert_eq!(probe.0, 1, "{case}\nbeside {}: /health", rival.0);
+    }
+}
+
+#[test]
+fn a_re_exported_router_reached_through_an_ambiguous_import_is_refused() {
+    for api in [
+        "from .views import router\n",
+        "from .views import *\n",
+        "from . import views\nrouter = views.router\n",
+    ] {
+        for (import, child) in [
+            ("from app.api import router", "router"),
+            ("from app import api", "api.router"),
+            ("import app.api as a", "a.router"),
+        ] {
+            composes_until_ambiguous(&main_with(import, child), api);
+        }
+    }
+}
+
+#[test]
+fn a_factory_built_router_reached_through_an_ambiguous_import_is_refused() {
+    for main in [
+        main_with("from app.api import make", "make()"),
+        main_with("from app import api", "api.make()"),
+        main_with("from app.api import make\nr = make()", "r"),
+        "from fastapi import FastAPI\nfrom app.api import make\n\ndef create_app():\n    app = FastAPI()\n    app.include_router(make(), prefix=\"/api\")\n    return app\n".to_owned(),
+    ] {
+        composes_until_ambiguous(&main, MAKE);
+    }
+    // The helper hands back a module's router.
+    composes_until_ambiguous(
+        &main_with("from app.api import get", "get()"),
+        "from .views import router\n\ndef get():\n    return router\n",
+    );
+    // The inclusion is in a factory, the import inside it too.
+    composes_until_ambiguous(
+        "from fastapi import FastAPI\n\ndef create_app():\n    from app.api import router\n    app = FastAPI()\n    app.include_router(router, prefix=\"/api\")\n    return app\n",
+        "from .views import router\n",
+    );
+}
+
+#[test]
+fn a_router_an_ambiguous_import_hands_to_a_call_is_refused() {
+    for (import, child, api) in [
+        (
+            "from vendor import versioned\nfrom app.api import router",
+            "versioned(router)",
+            "from .views import router\n",
+        ),
+        (
+            "from vendor import versioned\nfrom app import api",
+            "versioned(api.router)",
+            "from .views import router\n",
+        ),
+        (
+            "from app.api import build",
+            "build()",
+            "from vendor import VersionedRouter\nfrom .views import router\n\ndef build():\n    return VersionedRouter(router)\n",
+        ),
+        (
+            "from app.api import wrapped",
+            "wrapped",
+            "from vendor import versioned\nfrom .views import router\nwrapped = versioned(router)\n",
+        ),
+        (
+            "from vendor import versioned\nfrom app.api import ROUTERS",
+            "versioned(ROUTERS)",
+            "from .views import router\nROUTERS = [router]\n",
+        ),
+    ] {
+        let main = main_with(import, child);
+        for rival in API_RIVALS {
+            assert_eq!(
+                totals(&through_api(&main, api, Some(rival), OWN)),
+                (0, 1),
+                "{main}\n{api}\nbeside {}",
+                rival.0
+            );
+            assert_eq!(
+                totals(&through_api(&main, api, Some(rival), HEALTH)).0,
+                1,
+                "{main}\n{api}\nbeside {}: /health",
+                rival.0
+            );
+        }
+    }
+}
+
+#[test]
+fn a_re_exported_or_factory_built_router_keeps_the_mount_that_is_seen() {
+    let again = "from app.api import router as again\napp.include_router(again, prefix=\"/v2\")\n";
+    let main = main_with("from .api import router", "router") + again;
+    let api = "from .views import router\n";
+    let tree = through_api(&main, api, Some(API_RIVALS[0]), MOUNTED);
+    assert_eq!(totals(&tree).0, 1);
+
+    let again = "from app.api import make as again\napp.include_router(again(), prefix=\"/v2\")\n";
+    let main = main_with("from .api import make", "make()") + again;
+    let tree = through_api(&main, MAKE, Some(API_RIVALS[0]), MOUNTED);
+    assert_eq!(totals(&tree).0, 1);
+}
+
+#[test]
+fn an_ambiguous_mount_with_no_prefix_keeps_a_re_export_and_not_a_factorys_router() {
+    // `app/views.py` is served at `/items` whether this mounts it or not. The
+    // router `make` builds is served only if this is the `make` called.
+    let head = "from fastapi import FastAPI\nfrom app import api\napp = FastAPI()\n";
+    for (child, api, edges) in [
+        ("api.router", "from .views import router\n", 1),
+        ("api.make()", MAKE, 0),
+    ] {
+        let main = format!("{head}app.include_router({child})\n");
+        assert_eq!(totals(&through_api(&main, api, None, OWN)).0, 1, "{child}");
+        let tree = through_api(&main, api, Some(API_RIVALS[0]), OWN);
+        assert_eq!(totals(&tree), (edges, 1 - edges), "{child}");
+    }
+}
+
+#[test]
+fn a_route_on_a_re_exported_or_built_router_of_an_ambiguous_module_is_refused() {
+    let client = "export async function more() { return fetch(\"/more\"); }\n";
+    let main = main_with("from .api import router\nfrom . import more", "router");
+    for (api, more) in [
+        (
+            "from .views import router\n",
+            "from app.api import router\n",
+        ),
+        (
+            "from fastapi import APIRouter\n\ndef make():\n    return APIRouter()\n\nrouter = make()\n",
+            "from app.api import make\nrouter = make()\n",
+        ),
+    ] {
+        let tree = through_api(&main, api, Some(API_RIVALS[0]), client);
+        tree.write(
+            "app/more.py",
+            &format!("{more}\n@router.get(\"/more\")\ndef more():\n    return []\n"),
+        );
+        let (edges, unresolved) = totals(&tree);
+        assert_eq!(edges, 0, "{more}");
+        assert!(unresolved > 0, "{more}");
+    }
+}
+
+#[test]
+fn a_route_on_an_ambiguously_imported_application_keeps_its_path() {
+    // Whichever of the two it is, an application has no prefix.
+    let server = "from fastapi import FastAPI\napp = FastAPI()\n";
+    let client = "export async function more() { return fetch(\"/more\"); }\n";
+    for receiver in ["app", "app.router"] {
+        let route = format!(
+            "from server import app\n\n@{receiver}.get(\"/more\")\ndef more():\n    return []\n"
+        );
+        let tree = Tree::new(
+            "application",
+            &[
+                ("one/server.py", server),
+                ("two/server.py", server),
+                ("routes/more.py", &route),
+                ("web/api.ts", client),
+            ],
+        );
+        assert_eq!(totals(&tree), (1, 0), "{receiver}");
+    }
+}
+
 // ── Django ──────────────────────────────────────────────────────────
 
 const URLS: &str = "from django.urls import path\nfrom . import views\nurlpatterns = [path(\"items/\", views.list_items)]\n";
