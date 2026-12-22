@@ -36,12 +36,12 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation,
-    HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport, ParseStatus,
-    RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding, RouterBindingSource,
-    RouterDeclaration, RouterInclusion, RouterParameter, RouterReference, RouterReturn,
-    RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock,
-    UrlConfInclusion, UrlObservation,
+    AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding,
+    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter, RouterReference,
+    RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
+    TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{parent_of, request_span, span_of, text_of};
 
@@ -96,6 +96,7 @@ impl PythonExtractor {
             url_facts: Vec::new(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
+            dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
@@ -127,14 +128,19 @@ impl PythonExtractor {
             returns: Vec::new(),
             router_parameters: Vec::new(),
             parameters: Vec::new(),
-            calls_with_arguments: Vec::new(),
+            calls: Vec::new(),
             values: Vec::new(),
+            name_kinds: ["identifier", "attribute"]
+                .map(|kind| root.language().id_for_node_kind(kind, true)),
+            call_kind: root.language().id_for_node_kind("call", true),
+            keyword_kind: root.language().id_for_node_kind("keyword_argument", true),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
         walker.keep_router_facts();
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
+        analysis.dunder_all = exported;
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -145,21 +151,6 @@ impl PythonExtractor {
             analysis.status = ParseStatus::CompleteWithErrors;
         }
         analysis
-    }
-}
-
-/// Whether `child`, a name or an attribute chain directly under `parent`, is
-/// used there as a value: not called, bound, looked into or part of a type.
-fn is_value_of(parent: Node<'_>, child: Node<'_>) -> bool {
-    if !matches!(child.kind(), "identifier" | "attribute") {
-        return false;
-    }
-    let first = || parent.named_child(0) == Some(child);
-    match parent.kind() {
-        "attribute" | "type" | "dotted_name" | "class_definition" | "lambda_parameters" => false,
-        "call" | "assignment" | "keyword_argument" | "named_expression" | "for_statement"
-        | "for_in_clause" => !first(),
-        _ => true,
     }
 }
 
@@ -396,10 +387,18 @@ struct Walker<'a> {
     router_parameters: Vec<crate::model::Span>,
     /// Every parameter that takes one argument.
     parameters: Vec<RouterParameter>,
-    /// Every call with arguments.
-    calls_with_arguments: Vec<Node<'a>>,
-    /// Every name and attribute chain used as a value; see [`is_value_of`].
+    /// Every call that passes something, with its callee and arguments.
+    calls: Vec<[Node<'a>; 3]>,
+    /// Every name and attribute chain used as a value; see
+    /// [`Walker::keep_values`].
     values: Vec<Node<'a>>,
+    /// The grammar's numbers for `identifier` and `attribute`. Asked of every
+    /// node in a file, where comparing the kind's name costs far more.
+    name_kinds: [u16; 2],
+    /// Likewise for `call`.
+    call_kind: u16,
+    /// Likewise for `keyword_argument`.
+    keyword_kind: u16,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -444,18 +443,54 @@ impl<'a> Walker<'a> {
                     // `next` is in execution order; the stack runs last-first.
                     stack.extend(next.drain(..).rev());
                 }
+                // Most nodes are leaves, and a cursor is an allocation.
+                Step::Children(node) if node.named_child_count() == 0 => {}
                 Step::Children(node) => {
                     let mut cursor = node.walk();
                     let children: Vec<_> = node.named_children(&mut cursor).collect();
-                    self.values
-                        .extend(children.iter().filter(|child| is_value_of(node, **child)));
-                    stack.extend(children.into_iter().rev().map(Step::Visit));
+                    self.keep_values(node, &children);
+                    self.keep_call(node, &children);
+                    // A plain name has nothing to extract and nothing below it.
+                    let [name, _] = self.name_kinds;
+                    let below = children.into_iter().rev();
+                    stack.extend(below.filter(|c| c.kind_id() != name).map(Step::Visit));
                 }
                 Step::LeaveScope => {
                     self.scope.pop();
                 }
                 Step::LeaveConcat => self.concat_depth -= 1,
                 Step::LeaveFrame => self.close_frame(),
+            }
+        }
+    }
+
+    /// Keeps the names and attribute chains among the `children` of `parent`
+    /// that are used there as values: not called, bound, looked into or part
+    /// of a type.
+    fn keep_values(&mut self, parent: Node<'a>, children: &[Node<'a>]) {
+        let is_name = |child: &&Node<'_>| self.name_kinds.contains(&child.kind_id());
+        if !children.iter().any(|child| is_name(&child)) {
+            return;
+        }
+        let values = match parent.kind() {
+            "attribute" | "type" | "dotted_name" | "class_definition" | "lambda_parameters" => &[],
+            "call" | "assignment" | "keyword_argument" | "named_expression" | "for_statement"
+            | "for_in_clause" => &children[1..],
+            _ => children,
+        };
+        self.values.extend(values.iter().filter(is_name));
+    }
+
+    /// Keeps `node` when it is a call with an argument. Its `children` are at
+    /// hand here; looking them up by field again costs more than the rest.
+    fn keep_call(&mut self, node: Node<'a>, children: &[Node<'a>]) {
+        if node.kind_id() != self.call_kind {
+            return;
+        }
+        if let [callee, .., arguments] = children {
+            // Not `()`.
+            if arguments.byte_range().len() > 2 {
+                self.calls.push([node, *callee, *arguments]);
             }
         }
     }
@@ -621,6 +656,11 @@ impl<'a> Walker<'a> {
 
     fn text(&self, node: Node<'_>) -> String {
         text_of(node, self.source)
+    }
+
+    /// [`Self::text`], not copied.
+    fn slice(&self, node: Node<'_>) -> &'a str {
+        self.source.get(node.byte_range()).unwrap_or_default()
     }
 
     // ── Imports ──────────────────────────────────────────────────────
@@ -803,6 +843,10 @@ impl<'a> Walker<'a> {
         let name = self.text(name_node);
         let bases = self.class_bases(node);
         self.push_symbol_with_bases(SymbolKind::Class, &name, false, decorators, bases, node);
+        let other_bases = self.other_bases(node);
+        if let Some(symbol) = self.analysis.symbols.last_mut() {
+            symbol.other_bases = other_bases;
+        }
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -914,8 +958,8 @@ impl<'a> Walker<'a> {
             .collect();
         let hands_out_router =
             |value: Node<'_>| match (value.kind(), value.child_by_field_name("function")) {
-                ("call", Some(function)) => self.text(function).ends_with("Router"),
-                ("identifier" | "attribute", _) => self.text(value).ends_with("router"),
+                ("call", Some(function)) => self.slice(function).ends_with("Router"),
+                ("identifier" | "attribute", _) => self.slice(value).ends_with("router"),
                 _ => false,
             };
         let uses_routers = !self.analysis.routers.is_empty()
@@ -925,12 +969,27 @@ impl<'a> Walker<'a> {
                 .iter()
                 .filter_map(|(_, value)| *value)
                 .any(hands_out_router);
+        let values = std::mem::take(&mut self.values);
+        let calls = std::mem::take(&mut self.calls);
         let imported = self.imported_names();
-        self.analysis.router_facts.referenced = self.references(uses_routers, &imported);
-        let passed: Vec<_> = std::mem::take(&mut self.calls_with_arguments)
+        let referenced = self.references(&values, uses_routers, &imported);
+        // Which calls may pass one is told from where the names that count are,
+        // without looking into each call.
+        let telling = places(&values, |node| is_named_as_a_router(self.slice(node)));
+        let from_imports = places(&values, |node| {
+            imported.contains(first_name(self.slice(node)))
+        });
+        let passed: Vec<_> = calls
             .into_iter()
+            .filter(|[_, callee, arguments]| {
+                uses_routers
+                    || holds_one(&telling, *arguments)
+                    || (holds_one(&from_imports, *arguments)
+                        && imported.contains(first_name(self.slice(*callee))))
+            })
             .filter_map(|call| self.passed(call, uses_routers, &imported))
             .collect();
+        self.analysis.router_facts.referenced = referenced;
         if !uses_routers && passed.is_empty() {
             return;
         }
@@ -973,46 +1032,43 @@ impl<'a> Walker<'a> {
     /// `imported`; unless `any` is wanted.
     fn passed(
         &self,
-        call: Node<'_>,
+        [call, callee, list]: [Node<'_>; 3],
         any: bool,
-        imported: &std::collections::HashSet<String>,
+        imported: &std::collections::HashSet<&str>,
     ) -> Option<RouterArguments> {
-        let arguments = call.child_by_field_name("arguments")?;
+        // `f(x for x in y)`: the argument is the generator itself.
+        if list.named_child_count() == 0 || list.kind() != "argument_list" {
+            return None;
+        }
+        let mut cursor = list.walk();
+        let arguments: Vec<_> = list
+            .named_children(&mut cursor)
+            .filter(|a| a.kind() != "comment")
+            .collect();
+        let is_name = |node: Node<'_>| self.name_kinds.contains(&node.kind_id());
+        let from_import = |text: &str| imported.contains(text.split('.').next().unwrap_or(text));
+        let calls_import = !any && is_name(callee) && from_import(self.slice(callee));
+        let named_so = |argument: &Node<'_>| {
+            let value = if is_name(*argument) {
+                *argument
+            } else {
+                match argument.child_by_field_name("value") {
+                    Some(value) if is_name(value) => value,
+                    _ => return false,
+                }
+            };
+            let text = self.slice(value);
+            is_named_as_a_router(text) || (calls_import && from_import(text))
+        };
+        if !any && !arguments.iter().any(named_so) {
+            return None;
+        }
         let mut passed = RouterArguments {
             call: span_of(call),
             positional: Vec::new(),
             keywords: Vec::new(),
             unpacked: false,
         };
-        // `f(x for x in y)`: the argument is the generator itself.
-        if arguments.kind() != "argument_list" {
-            return None;
-        }
-        let mut cursor = arguments.walk();
-        let arguments: Vec<_> = arguments
-            .named_children(&mut cursor)
-            .filter(|a| a.kind() != "comment")
-            .collect();
-        let from_import = |text: &str| imported.contains(text.split('.').next().unwrap_or(text));
-        let calls_import = !any
-            && call.child_by_field_name("function").is_some_and(|f| {
-                matches!(f.kind(), "identifier" | "attribute") && from_import(&self.text(f))
-            });
-        let named_so = |argument: &Node<'_>| {
-            let value = argument.child_by_field_name("value").unwrap_or(*argument);
-            matches!(value.kind(), "identifier" | "attribute") && {
-                let text = self.text(value);
-                let last = text.rsplit('.').next().unwrap_or(&text);
-                matches!(last, "app" | "application" | "api")
-                    || last.ends_with("router")
-                    || last.ends_with("_app")
-                    || last.ends_with("_api")
-                    || (calls_import && from_import(&text))
-            }
-        };
-        if !any && !arguments.iter().any(named_so) {
-            return None;
-        }
         for argument in arguments {
             match argument.kind() {
                 "list_splat" | "dictionary_splat" => passed.unpacked = true,
@@ -1029,7 +1085,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The names the file's imports bind; `a` for `import a.b`.
-    fn imported_names(&self) -> std::collections::HashSet<String> {
+    fn imported_names(&self) -> std::collections::HashSet<&str> {
         self.analysis
             .imports
             .iter()
@@ -1043,30 +1099,26 @@ impl<'a> Walker<'a> {
                     .map(|n| n.local.as_deref().unwrap_or(&n.imported))
                     .chain(import.named.is_empty().then_some(module))
             })
-            .map(str::to_owned)
             .collect()
     }
 
-    /// The names used as values that may be a function's: those the file
+    /// The names among `values` that may be a function's: those the file
     /// imports or, when `any` is wanted, all.
     fn references(
-        &mut self,
+        &self,
+        values: &[Node<'_>],
         any: bool,
-        imported: &std::collections::HashSet<String>,
+        imported: &std::collections::HashSet<&str>,
     ) -> Vec<RouterReference> {
-        let values = std::mem::take(&mut self.values);
         values
-            .into_iter()
+            .iter()
+            .filter(|node| any || imported.contains(first_name(self.slice(**node))))
             .filter_map(|node| {
-                let name = self.dotted(node)?;
-                let mut parts = name.split('.');
-                let root = parts.next().unwrap_or(&name);
-                let last = parts.next_back().unwrap_or(root);
-                let wanted =
-                    !last.starts_with(char::is_uppercase) && (any || imported.contains(root));
-                wanted.then(|| RouterReference {
+                let name = self.dotted(*node)?;
+                let last = name.rsplit('.').next().unwrap_or(&name);
+                (!last.starts_with(char::is_uppercase)).then(|| RouterReference {
                     name: name.clone(),
-                    span: span_of(node),
+                    span: span_of(*node),
                 })
             })
             .collect()
@@ -1115,26 +1167,45 @@ impl<'a> Walker<'a> {
         ))
     }
 
-    /// Every name and unbroken attribute chain under `node`, in no order. A
+    /// Every name and unbroken attribute chain under `node`, last first. A
     /// keyword argument's keyword is not one.
     fn names_in(&self, node: Node<'_>) -> Vec<String> {
         let mut names = Vec::new();
-        let mut stack = vec![node];
-        while let Some(node) = stack.pop() {
-            if let Some(name) = self.dotted(node) {
-                names.push(name);
-            } else if node.kind() == "keyword_argument" {
-                stack.extend(node.child_by_field_name("value"));
-            } else {
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
+        // One cursor for the whole subtree: asking each node for its children
+        // costs several times as much.
+        let mut cursor = node.walk();
+        loop {
+            let name = self.dotted(cursor.node());
+            let looked_into = name.is_none();
+            names.extend(name);
+            if looked_into {
+                let keyword = cursor.node().kind_id() == self.keyword_kind;
+                if cursor.goto_first_child() {
+                    // From the keyword to the `=` after it.
+                    if keyword {
+                        cursor.goto_next_sibling();
+                    }
+                    continue;
+                }
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    names.reverse();
+                    return names;
+                }
             }
         }
-        names
     }
 
     /// A name or an unbroken attribute chain, dotted.
     fn dotted(&self, node: Node<'_>) -> Option<String> {
+        if !self.name_kinds.contains(&node.kind_id()) {
+            return None;
+        }
+        let text = self.slice(node);
+        if is_plain_chain(text) {
+            return Some(text.to_owned());
+        }
         Some(match self.callee_shape(node)? {
             Callee::Identifier { name } => name,
             Callee::Member { object, property } => format!("{}.{property}", object.join(".")),
@@ -1352,6 +1423,10 @@ impl<'a> Walker<'a> {
             // the path in their decorator (issues #189 and #251).
             if let Some(name) = node
                 .child_by_field_name("left")
+                .filter(|_| {
+                    let right = node.child_by_field_name("right");
+                    right.is_some_and(|right| right.kind() == "call")
+                })
                 .and_then(|left| self.dotted(left))
                 .filter(|name| {
                     name.split_once('.')
@@ -1399,7 +1474,7 @@ impl<'a> Walker<'a> {
                 self.extract_urlpatterns_spreads(right);
             }
         }
-        if name == "__all__" {
+        if name == "__all__" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
                 self.collect_dunder_all(right);
             }
@@ -1418,6 +1493,7 @@ impl<'a> Walker<'a> {
                 "false" => Some(false),
                 _ => None,
             };
+            symbol.assigned = assigned_value(value, self.source);
         }
     }
 
@@ -1510,6 +1586,32 @@ impl<'a> Walker<'a> {
             .collect()
     }
 
+    /// The superclasses [`Self::class_bases`] leaves out: calls, subscripts
+    /// and other expressions. A keyword argument is no base, but a metaclass
+    /// other than `ABCMeta` makes the class as a base would.
+    fn other_bases(&self, node: Node<'_>) -> Vec<Option<Callee>> {
+        let Some(args) = node.child_by_field_name("superclasses") else {
+            return Vec::new();
+        };
+        let mut cursor = args.walk();
+        args.named_children(&mut cursor)
+            .filter(|c| match c.kind() {
+                "identifier" | "attribute" | "comment" => false,
+                "keyword_argument" => {
+                    let part = |field| c.child_by_field_name(field).map(|n| self.text(n));
+                    part("name").as_deref() == Some("metaclass")
+                        && !matches!(part("value").as_deref(), Some("ABCMeta" | "abc.ABCMeta"))
+                }
+                _ => true,
+            })
+            .map(|c| {
+                c.child_by_field_name("function")
+                    .filter(|_| c.kind() == "call")
+                    .and_then(|function| self.callee_shape(function))
+            })
+            .collect()
+    }
+
     fn push_symbol(
         &mut self,
         kind: SymbolKind,
@@ -1543,6 +1645,8 @@ impl<'a> Walker<'a> {
             span: span_of(node),
             value_span: None,
             value_bool: None,
+            assigned: None,
+            other_bases: Vec::new(),
         });
     }
 
@@ -1580,12 +1684,6 @@ impl<'a> Walker<'a> {
     }
 
     fn extract_call(&mut self, node: Node<'a>) {
-        if node
-            .child_by_field_name("arguments")
-            .is_some_and(|a| a.named_child_count() > 0)
-        {
-            self.calls_with_arguments.push(node);
-        }
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
@@ -2787,6 +2885,115 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
             message: format!("more than {DIAGNOSTIC_CAP} diagnostics; remainder dropped"),
             span: None,
         });
+    }
+}
+
+/// The text of a plain dotted name, `a` or `a.b.c`: `None` when any part is a
+/// call, a subscript or anything else that is not a name.
+fn dotted_name(node: Node<'_>, source: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current = node;
+    while current.kind() == "attribute" {
+        parts.push(&source[current.child_by_field_name("attribute")?.byte_range()]);
+        current = current.child_by_field_name("object")?;
+    }
+    if current.kind() != "identifier" {
+        return None;
+    }
+    parts.push(&source[current.byte_range()]);
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+/// Whether a name or attribute chain is one a router or an application goes by.
+fn is_named_as_a_router(text: &str) -> bool {
+    let last = text.rsplit('.').next().unwrap_or(text);
+    matches!(last, "app" | "application" | "api")
+        || last.ends_with("router")
+        || last.ends_with("_app")
+        || last.ends_with("_api")
+}
+
+/// Where those of `nodes` that are `wanted` start, in order.
+fn places<'t>(nodes: &[Node<'t>], wanted: impl Fn(Node<'t>) -> bool) -> Vec<usize> {
+    let wanted = nodes.iter().filter(|node| wanted(**node));
+    let mut places: Vec<usize> = wanted.map(Node::start_byte).collect();
+    places.sort_unstable();
+    places
+}
+
+/// Whether one of `places`, in order, is inside `node`.
+fn holds_one(places: &[usize], node: Node<'_>) -> bool {
+    let range = node.byte_range();
+    let next = places.partition_point(|at| *at < range.start);
+    places.get(next).is_some_and(|at| *at < range.end)
+}
+
+/// Whether `text`, an attribute's, is plainly names joined by dots, so that it
+/// is itself the dotted name. One that is not may still be, `a . b`.
+fn is_plain_chain(text: &str) -> bool {
+    let is_name = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with(|c: char| c.is_ascii_digit())
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    text.split('.').all(is_name) && !matches!(first_name(text), "None" | "True" | "False")
+}
+
+/// The name a chain written `text` starts with: `a` of `a.b`. Empty when it
+/// starts with none, as `"".b` does.
+fn first_name(text: &str) -> &str {
+    let end = text.find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_'));
+    &text[..end.unwrap_or(text.len())]
+}
+
+/// The names a value is made of, when that is all it is: see
+/// [`AssignedValue`].
+fn assigned_value(node: Node<'_>, source: &str) -> Option<AssignedValue> {
+    let node = unwrap_python_value(node);
+    match node.kind() {
+        "none" => Some(AssignedValue::Name {
+            name: "None".to_owned(),
+        }),
+        // `a if condition else b`: the condition is the middle child.
+        "conditional_expression" => {
+            let mut cursor = node.walk();
+            let parts: Vec<Node<'_>> = node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect();
+            let [one, _, other] = parts.as_slice() else {
+                return None;
+            };
+            Some(AssignedValue::Choice {
+                values: vec![
+                    assigned_value(*one, source)?,
+                    assigned_value(*other, source)?,
+                ],
+            })
+        }
+        "call" => {
+            let function = dotted_name(node.child_by_field_name("function")?, source)?;
+            if function.rsplit('.').next() != Some("cast") {
+                return None;
+            }
+            let arguments = node.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let given: Vec<Node<'_>> = arguments
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect();
+            match given.as_slice() {
+                [kind, value] if !matches!(kind.kind(), "keyword_argument" | "list_splat") => {
+                    Some(AssignedValue::Cast {
+                        function,
+                        value: Box::new(assigned_value(*value, source)?),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => dotted_name(node, source).map(|name| AssignedValue::Name { name }),
     }
 }
 

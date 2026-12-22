@@ -162,6 +162,11 @@ pub struct FileAnalysis {
     /// [`calls`](Self::calls) leaves out — see [`ChainedCall`].
     #[serde(skip)]
     pub chained_calls: Vec<ChainedCall>,
+    /// Python only: the names a literal `__all__` lists, whether the module
+    /// declares them, which [`Symbol::export`] records too, or imports them
+    /// (#255). Not serialised, like [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub dunder_all: Vec<String>,
     /// TypeScript only: what decides an axios request's base URL beyond this
     /// file — see [`AxiosFacts`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -530,6 +535,47 @@ pub struct Symbol {
     /// model, and reading the assignment alone refused its table (issue #161).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_bool: Option<bool>,
+    /// For a Python variable whose value is made of names, which ones: see
+    /// [`AssignedValue`]. `None` for any other value, and for TypeScript,
+    /// where nothing reads it yet.
+    ///
+    /// Recorded because an assignment is one of the ways a base class gets
+    /// its name, and what it is can only be read from what it was assigned
+    /// (#255). Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub assigned: Option<AssignedValue>,
+    /// Python only: one entry for each base class that is not a name or a
+    /// dotted name, which [`bases`](Self::bases) leaves out. For a call,
+    /// `declarative_base()`, what it calls; `None` for anything else,
+    /// `Generic[T]`, and for a metaclass that is not `ABCMeta`. Without them
+    /// a class deriving from a call reads as one with no base (#255). Not
+    /// serialised either.
+    #[serde(skip)]
+    pub other_bases: Vec<Option<Callee>>,
+}
+
+/// The value of a Python assignment, as far as it is made of names.
+/// Parentheses and an annotation are looked through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignedValue {
+    /// `Base`, `db.Model` or `None`.
+    Name {
+        /// The name, as written but without whitespace.
+        name: String,
+    },
+    /// `a if condition else b`: either.
+    Choice {
+        /// The two values.
+        values: Vec<AssignedValue>,
+    },
+    /// `cast(T, value)` or `<module>.cast(T, value)`. Whether the function is
+    /// `typing.cast` is for the reader to check against the file's imports.
+    Cast {
+        /// The function called, as written.
+        function: String,
+        /// The second argument.
+        value: Box<AssignedValue>,
+    },
 }
 
 /// The callee shape of a call site, as written.

@@ -516,11 +516,20 @@ struct Names<'a> {
     functions: OnceCell<HashSet<&'a str>>,
     /// Every use of a function, by the name it is declared under. Sorted out
     /// when a route is first found on a parameter.
-    uses: OnceCell<HashMap<&'a str, Vec<Use<'a>>>>,
+    uses: OnceCell<Uses<'a>>,
     /// The routers each parameter is given, once worked out.
     given: RefCell<HashMap<RouterId, Given>>,
     /// What each use of a method is on, by its file and place.
     objects: RefCell<HashMap<(&'a str, Span), Object<'a>>>,
+}
+
+/// Every [`Use`], by what it may be of.
+#[derive(Default)]
+struct Uses<'a> {
+    by_name: HashMap<&'a str, Vec<Use<'a>>>,
+    /// Those in a function that defines the name itself, by file, function
+    /// and name: `add` in each of many factories is another function.
+    nested: HashMap<(&'a str, Span, &'a str), Vec<Use<'a>>>,
 }
 
 /// A use of something that may be a function.
@@ -814,8 +823,12 @@ struct FileScopes<'a> {
     classes: Nesting,
     bindings: HashMap<&'a str, HashMap<Option<Span>, Vec<&'a RouterBinding>>>,
     globals: HashSet<(Span, &'a str)>,
+    /// Every function and method, by where it is.
+    symbols: HashMap<Span, &'a Symbol>,
     /// Functions and classes defined in a function.
     defined: HashSet<(Span, &'a str)>,
+    /// How many symbols of any kind a function declares under each name.
+    declared: HashMap<(Span, &'a str), usize>,
     /// Names imported in a function.
     imported: HashSet<(Span, &'a str)>,
     returns: HashMap<Span, Vec<&'a RouterReturn>>,
@@ -848,18 +861,25 @@ impl<'a> FileScopes<'a> {
                     .push(binding),
             }
         }
+        let mut symbols = HashMap::new();
         let mut defined = HashSet::new();
+        let mut declared = HashMap::new();
         let mut module: HashMap<&str, Option<&Symbol>> = HashMap::new();
         for symbol in &file.symbols {
+            if is_function(symbol.kind) {
+                symbols.entry(symbol.span).or_insert(symbol);
+            }
             if symbol.enclosing.is_none() {
                 module
                     .entry(&symbol.name)
                     .and_modify(|only| *only = None)
                     .or_insert(Some(symbol));
-            } else if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Class) {
-                if let Some(function) = function_of(symbol.span) {
-                    defined.insert((function, symbol.name.as_str()));
+            } else if let Some(function) = function_of(symbol.span) {
+                let here = (function, symbol.name.as_str());
+                if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Class) {
+                    defined.insert(here);
                 }
+                *declared.entry(here).or_default() += 1;
             }
         }
         let mut imported = HashSet::new();
@@ -884,7 +904,9 @@ impl<'a> FileScopes<'a> {
             functions,
             bindings,
             globals,
+            symbols,
             defined,
+            declared,
             imported,
             returns,
             parameters: file
@@ -1849,7 +1871,9 @@ impl<'a> Names<'a> {
         // Until it is known: a function that hands the parameter back to
         // itself says nothing of what it is.
         self.given.borrow_mut().insert(id.clone(), unread.clone());
-        let function = file.symbols.iter().find(|s| Some(s.span) == id.scope);
+        let function = id
+            .scope
+            .and_then(|span| self.scopes(file).symbols.get(&span).copied());
         let given = function.map_or(unread, |function| {
             self.passed_to(file, function, &binding.name, position)
         });
@@ -1875,7 +1899,15 @@ impl<'a> Names<'a> {
             SymbolKind::Method => position.and_then(|p| p.checked_sub(1)),
             _ => position,
         };
-        let uses = self.uses().get(function.name.as_str());
+        let name_of = function.name.as_str();
+        let uses = match self.function_of(file, function.span) {
+            // One declared in a function is only seen there.
+            Some(around) if function.kind != SymbolKind::Method => {
+                let place = (file.path.as_str(), around, name_of);
+                self.uses().nested.get(&place)
+            }
+            _ => self.uses().by_name.get(name_of),
+        };
         for used in uses.into_iter().flatten() {
             // A test's own application says nothing about the deployed one.
             if is_test_path(&used.file.path) && !is_test_path(&file.path) {
@@ -1969,12 +2001,11 @@ impl<'a> Names<'a> {
             }
             Bound::Local(id, None) if used.file.path == file.path => {
                 let here = id.scope.is_some() && id.scope == around && id.name == function.name;
-                let declared = file.symbols.iter().filter(|s| {
-                    s.name == function.name && self.function_of(file, s.span) == around
-                });
-                match declared.count() {
+                let place = around.map(|f| (f, function.name.as_str()));
+                let declared = place.and_then(|p| self.scopes(file).declared.get(&p));
+                match declared {
                     _ if !here => Same::No,
-                    1 if self.scopes(file).bindings(around, name).is_empty() => Same::Yes,
+                    Some(1) if self.scopes(file).bindings(around, name).is_empty() => Same::Yes,
                     _ => Same::Unsure,
                 }
             }
@@ -2037,9 +2068,9 @@ impl<'a> Names<'a> {
 
     /// Every call and every other mention of a function, by the name the
     /// function is declared under.
-    fn uses(&self) -> &HashMap<&'a str, Vec<Use<'a>>> {
+    fn uses(&self) -> &Uses<'a> {
         self.uses.get_or_init(|| {
-            let mut uses: HashMap<&str, Vec<Use<'_>>> = HashMap::new();
+            let mut uses = Uses::default();
             for file in self.files.iter().filter(|f| crate::imports::is_python(f)) {
                 // `from crud import add as attach`: `attach` is `add`.
                 let renamed: HashMap<&str, &str> = file
@@ -2049,8 +2080,21 @@ impl<'a> Names<'a> {
                     .filter_map(|n| Some((n.local.as_deref()?, n.imported.as_str())))
                     .collect();
                 let declared_as = |name: &'a str| renamed.get(name).copied().unwrap_or(name);
+                // Only a parameter that is kept is ever asked about.
+                let asked = !file.router_facts.parameters.is_empty();
+                let scopes = asked.then(|| self.scopes(file));
                 let mut add = |name: &'a str, at: Span, how: UseOf<'a>| {
-                    uses.entry(name).or_default().push(Use { file, at, how });
+                    let this = Use { file, at, how };
+                    uses.by_name.entry(name).or_default().push(this);
+                    let Some(scopes) = scopes else {
+                        return;
+                    };
+                    for function in scopes.functions.around(at) {
+                        if scopes.defined.contains(&(function, name)) {
+                            let place = (file.path.as_str(), function, name);
+                            uses.nested.entry(place).or_default().push(this);
+                        }
+                    }
                 };
                 for call in &file.calls {
                     let name = match &call.callee {
@@ -2447,6 +2491,42 @@ mod tests {
         assert!(
             large <= small * 5,
             "{small} spans compared for 100 functions, {large} for 400"
+        );
+    }
+
+    /// Spans compared indexing `n` factories that each define `add`, hand it
+    /// the application and serve a route on its parameter.
+    fn work_of_nested(n: usize) -> usize {
+        let mut source = String::from("from fastapi import FastAPI\napp = FastAPI()\n");
+        for i in 0..n {
+            source.push_str("def make_");
+            source.push_str(&i.to_string());
+            source.push_str(
+                "():\n    def add(router):\n        @router.get('/a')\n        def a(): ...\n    add(app)\n",
+            );
+        }
+        let file = cartograph_parser::Analyzer::new()
+            .expect("grammars load")
+            .analyze_source("app/main.py", &source)
+            .expect("the source parses");
+        let files = [file];
+        let modules = ModuleIndex::build(&files);
+        SPANS_COMPARED.with(|v| v.set(0));
+        let index = RouterIndex::build(&files, &modules);
+        for route in &files[0].routes {
+            let mut prefixes = index.prefixes_for_route("app/main.py", route);
+            assert_eq!(prefixes.next().and_then(PrefixResolution::known), Some(""));
+        }
+        SPANS_COMPARED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_name_many_factories_define_is_not_compared_across_them() {
+        let (small, large) = (work_of_nested(100), work_of_nested(400));
+        assert!(small > 0);
+        assert!(
+            large <= small * 5,
+            "{small} spans compared for 100 factories, {large} for 400"
         );
     }
 }

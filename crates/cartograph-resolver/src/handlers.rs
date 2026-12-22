@@ -479,7 +479,7 @@ fn declares(file: &FileAnalysis, name: &str) -> bool {
 }
 
 /// `shop` + `views` is `shop.views`; `.` + `views` is `.views`.
-fn join_specifier(specifier: &str, name: &str) -> String {
+pub(crate) fn join_specifier(specifier: &str, name: &str) -> String {
     if specifier.ends_with('.') || specifier.is_empty() {
         format!("{specifier}{name}")
     } else {
