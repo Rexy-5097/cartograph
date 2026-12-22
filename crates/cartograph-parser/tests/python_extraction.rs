@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
-    Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf, ParseStatus,
-    RouteDeclarationStyle, RouteObservation, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, UrlObservation,
+    AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
+    Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -814,6 +814,8 @@ fn python_analysis_round_trips_through_json() {
         "strings.py",
     ] {
         let mut analysis = analyze(fixture);
+        // For the resolver only, and not in the document.
+        analysis.router_facts = RouterFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to
@@ -1204,6 +1206,60 @@ fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
     assert!(json.get("value_bool").is_none(), "{json}");
     let json = serde_json::to_value(find(&analysis, "b")).unwrap();
     assert_eq!(json["value_bool"], serde_json::json!(false));
+}
+
+// ── Issue #255: what a base class's name is bound to ─────────────────
+
+#[test]
+fn a_variable_records_the_names_its_value_can_be() {
+    let analysis = analyze_source(
+        "A = db.Model\nB = Base\nC: type = (db . Model)\nD = E = a.b.c\nF = make()\nG = make().Model\nH = bases[0]\nI = \"db.Model\"\nJ = True\nK = x or y\nL = None\nM = a.b if c else object\nN = a.b if c else f()\nO = t.cast(Any, db.Model)\nP = cast(Any)\nQ = cast(typ=Any, val=x)\n",
+    );
+    let name = |text: &str| AssignedValue::Name {
+        name: text.to_owned(),
+    };
+    let value = |variable: &str| find(&analysis, variable).assigned.clone();
+    assert_eq!(value("A"), Some(name("db.Model")));
+    assert_eq!(value("B"), Some(name("Base")));
+    assert_eq!(value("C"), Some(name("db.Model")));
+    assert_eq!(value("D"), Some(name("a.b.c")));
+    assert_eq!(value("L"), Some(name("None")));
+    assert_eq!(
+        value("M"),
+        Some(AssignedValue::Choice {
+            values: vec![name("a.b"), name("object")]
+        })
+    );
+    assert_eq!(
+        value("O"),
+        Some(AssignedValue::Cast {
+            function: "t.cast".to_owned(),
+            value: Box::new(name("db.Model"))
+        })
+    );
+    for variable in ["F", "G", "H", "I", "J", "K", "N", "P", "Q"] {
+        assert_eq!(value(variable), None, "`{variable}` is not a name");
+    }
+    // The `parse --json` document does not change.
+    let json = serde_json::to_value(find(&analysis, "A")).unwrap();
+    assert!(json.get("assigned").is_none(), "{json}");
+}
+
+#[test]
+fn bases_that_are_not_names_and_dunder_all_are_recorded_for_the_resolver() {
+    let analysis = analyze_source(
+        "from m import X\n__all__ = [\"X\", 'Y']\nclass A(B, make(), G[T], metaclass=M):\n    pass\n",
+    );
+    let class = find(&analysis, "A");
+    assert_eq!(class.bases, vec!["B"]);
+    let make = Callee::Identifier {
+        name: "make".to_owned(),
+    };
+    assert_eq!(class.other_bases, vec![Some(make), None]);
+    assert_eq!(analysis.dunder_all, vec!["X", "Y"]);
+    let json = serde_json::to_value(&analysis).unwrap();
+    assert!(json.get("dunder_all").is_none(), "{json}");
+    assert!(json["symbols"][1].get("other_bases").is_none(), "{json}");
 }
 
 #[test]

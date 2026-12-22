@@ -6,7 +6,7 @@ sends it to GitHub, and one built as `createClient({ baseUrl: "/api/v1" })`
 sends `/users` to `/api/v1/users`. Cartograph follows the receiver of each
 request to what built it and reads the base there (#247, #248).
 
-Axios instances created once at module scope have rules of their own, in
+Axios instances have rules of their own, which are asked first, in
 [Known limitations](README.md#known-limitations): their base can be changed
 through `defaults`, so every module that touches the instance is read.
 
@@ -129,4 +129,5 @@ function returns as a string is known, and keeps the match.
   only when the client is named `client`, `http`, `api` or `axios`, or the path
   starts with `/`.
 - **An axios instance built anywhere but at module scope** (in a function, or as
-  a class field) is refused when it has a `baseURL`, not composed.
+  a class field), or passed to the function that uses it, is refused when it has
+  a `baseURL`, not composed.

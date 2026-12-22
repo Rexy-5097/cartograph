@@ -115,12 +115,16 @@ pub mod evaluator;
 pub mod handlers;
 pub mod imports;
 pub mod matching;
+mod model_base;
 pub mod normalize;
 pub mod orm;
+pub mod packages;
 pub mod python_calls;
 pub mod routers;
 pub mod symbolic;
 pub mod urlconf;
+
+mod receivers;
 
 pub use access_cache::{
     AccessCache, AccessCacheError, AccessCacheStats, GlobalFingerprints, RecomputeHook,
@@ -142,7 +146,7 @@ pub use dynamic::{
 pub use edge::{add_edge_for_match, add_edge_for_match_with};
 pub use evaluator::{Scope, evaluate_expression, evaluate_string_fact};
 pub use handlers::{HandlerDeclaration, HandlerIndex};
-pub use imports::{ModuleIndex, Resolution};
+pub use imports::{AmbiguousName, ModuleIndex, PythonModule, Resolution};
 pub use matching::{
     Candidate, MatchReason, MatchResult, MatchStatus, MethodCompatibility, PathCompatibility,
     RouteIndex, UnsupportedReason, match_client, priors,
@@ -153,6 +157,7 @@ pub use orm::{
     OrmFlavor, OrmModel, PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set,
     discover_accesses, discover_accesses_tracked, discover_models,
 };
+pub use packages::{Followed, ProjectConfig};
 pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use symbolic::SymbolicValue;

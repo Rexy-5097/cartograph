@@ -25,10 +25,10 @@
 //! base_url="http://test")`) sends nothing to the host its base names, so only
 //! the base's path counts.
 //!
-//! Axios instances bound once at module scope are
-//! [`AxiosBases`](crate::AxiosBases)' to decide, which also tracks what
-//! changes their `defaults`. One built anywhere else is refused here when it
-//! has a base.
+//! Axios instances are [`AxiosBases`](crate::AxiosBases)' to decide, which
+//! also tracks what changes their `defaults`. Only a request it says nothing
+//! of is asked about here, such as one on a parameter an instance is passed
+//! for. It is refused when the instance has a base, and never composed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

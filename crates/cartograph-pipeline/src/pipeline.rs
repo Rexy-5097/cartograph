@@ -26,8 +26,8 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
-    HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex,
-    UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
+    HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig, RouteIndex,
+    RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
     add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
     normalize_route_declaration, resolve_url, scope_for_file_in, with_composed_prefix,
     with_resolved_url,
@@ -417,6 +417,7 @@ fn analyse(
         manifests,
         unlistable,
         javascript,
+        module_config,
         ..
     } = sources;
 
@@ -488,7 +489,12 @@ fn analyse(
         mut totals,
         url_evaluations,
         client_call_edges,
-    } = resolve(&analyses, &javascript, Some(state))?;
+    } = resolve(
+        &analyses,
+        &javascript,
+        read_project_config(root.clone(), module_config),
+        Some(state),
+    )?;
     let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
     unlistable_diagnostics(&unlistable, &mut diagnostics, &mut totals);
     // After the tally, which counts every observation read, so the filter can
@@ -590,16 +596,11 @@ fn collect_routes(
     totals: &mut Totals,
 ) {
     for route in &analysis.routes {
-        let mount = route
-            .receiver
-            .as_ref()
-            .and_then(|r| routers.prefix_for(&analysis.path, r));
+        let mount = routers.prefix_for_route(&analysis.path, route);
         if mount.is_some_and(|m| m.known().is_none()) {
             totals.unresolved_mounts += 1;
-            let conditional = route
-                .receiver
-                .as_ref()
-                .and_then(|r| routers.conditional_prefix(&analysis.path, r))
+            let conditional = routers
+                .conditional_prefix_for_route(&analysis.path, route)
                 .and_then(|m| with_composed_prefix(route, m));
             let mut candidate = normalize_route_declaration(
                 conditional.as_ref().unwrap_or(route),
@@ -633,11 +634,11 @@ fn collect_routes(
     }
 }
 
-fn collect_clients(
-    analysis: &FileAnalysis,
+fn collect_clients<'a>(
+    analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
     (axios, bases): (
-        &cartograph_resolver::AxiosBases<'_>,
+        &cartograph_resolver::AxiosBases<'a>,
         &cartograph_resolver::ClientBases<'_>,
     ),
     scope: &cartograph_resolver::Scope,
@@ -664,13 +665,12 @@ fn collect_clients(
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
         // An axios base another module decides: an imported instance's, or
-        // one some module may change (#175).
+        // one some module may change (#175). What that says of a request, that
+        // it has no base included, is final. What nothing axios says may be
+        // on any other client's base (#247, #248).
         if let Some(context) = axios.context(analysis, call) {
             effective.request_context = context;
-        }
-        // Any other client's base, or an axios one that reading leaves out:
-        // an instance built elsewhere than at module scope (#247, #248).
-        if effective.request_context.is_none() {
+        } else if effective.request_context.is_none() {
             effective.request_context = bases.context(analysis, call, &effective.url);
         }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
@@ -726,14 +726,37 @@ struct Resolved {
     client_call_edges: HashSet<EdgeId>,
 }
 
+/// Reads the files that say what the project's imports name (#249), when
+/// called.
+///
+/// Read again on every run that needs them, like the list of files itself: they decide only
+/// resolution, which no cache holds. One that cannot be read is passed on as
+/// such, so what it would have said is unknown rather than absent.
+fn read_project_config(
+    root: std::path::PathBuf,
+    files: Vec<String>,
+) -> impl FnOnce() -> ProjectConfig + 'static {
+    move || {
+        ProjectConfig::build(files.into_iter().map(|path| {
+            let contents = std::fs::read_to_string(root.join(&path)).ok();
+            if contents.is_none() {
+                tracing::warn!(file = %path, "module configuration cannot be read");
+            }
+            (path, contents)
+        }))
+    }
+}
+
 /// Resolution and graph construction — the part that decides nothing itself.
 ///
 /// `javascript` is the JavaScript files discovery passed, which are never
 /// analysed but decide whether an import naming one reaches its `TypeScript`
-/// source (#221).
+/// source (#221). `config` is what the project's module configuration says of
+/// an import that is not relative (#249), read only if one has to be followed.
 fn resolve(
     analyses: &[FileAnalysis],
     javascript: &[String],
+    config: impl FnOnce() -> ProjectConfig + 'static,
     state: Option<&mut IncrementalState>,
 ) -> Result<Resolved, CliError> {
     let mut totals = Totals::default();
@@ -741,7 +764,9 @@ fn resolve(
     // A route's served path is not the path its decorator states: the router
     // it is registered on may carry a prefix, and that router may itself be
     // included in another.
-    let modules = ModuleIndex::build(analyses).with_javascript_files(javascript.iter().cloned());
+    let modules = ModuleIndex::build(analyses)
+        .with_javascript_files(javascript.iter().cloned())
+        .with_project_config(config);
     let routers = RouterIndex::build(analyses, &modules);
     // A Django URL-conf entry has no receiver; what mounts it is an
     // `include(...)` or a spread elsewhere.

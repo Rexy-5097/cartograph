@@ -162,6 +162,11 @@ pub struct FileAnalysis {
     /// [`calls`](Self::calls) leaves out — see [`ChainedCall`].
     #[serde(skip)]
     pub chained_calls: Vec<ChainedCall>,
+    /// Python only: the names a literal `__all__` lists, whether the module
+    /// declares them, which [`Symbol::export`] records too, or imports them
+    /// (#255). Not serialised, like [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub dunder_all: Vec<String>,
     /// TypeScript only: what decides an axios request's base URL beyond this
     /// file — see [`AxiosFacts`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -172,8 +177,136 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub clients: crate::clients::ClientFacts,
+    /// TypeScript only: what the module's names hold, as far as deciding what
+    /// a member call on one reaches — see [`ReceiverFacts`]. Not serialised,
+    /// like [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub receivers: ReceiverFacts,
+    /// Python only: what the module binds for whoever imports from it — see
+    /// [`ModuleFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub module_facts: ModuleFacts,
+    /// Python only: what else decides which router a name refers to; see
+    /// [`RouterFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub router_facts: RouterFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What a Python module binds, asked by a module that imports from it (#252).
+///
+/// [`FileAnalysis::name_bindings`] keeps only names a call in the same file
+/// goes through, and in a package's `__init__.py` usually none does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleFacts {
+    /// Every module-scope binding no [`Symbol`] records: a tuple, `for`,
+    /// `with`, `except`, `case` or `:=` target, and a `global` in a function.
+    pub bindings: Vec<NameBinding>,
+    /// Whether [`FileAnalysis::dunder_all`] is all of `__all__`: the list or
+    /// tuple assigned to it holds plain string literals and nothing else.
+    pub dunder_all_is_whole: bool,
+}
+
+/// What a file says about the values its module-scope names hold, so that a
+/// call `api.get(…)` can be followed to the member `get` *of `api`* (#252).
+///
+/// A member's name alone says nothing: `client.get(…)` on an axios instance
+/// is no call to a function of the module that happens to be called `get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiverFacts {
+    /// Each top-level class, and each top-level variable the file never
+    /// reassigns whose value is one of the forms [`ValueShape`] reads. A name that is not here holds
+    /// something whose members are not known, or a function.
+    pub held: Vec<HeldValue>,
+    /// Assignments to a member of a module-scope name, or of `this`,
+    /// anywhere in the file: after `api.get = other`, what `api` was created
+    /// with no longer says what `api.get` is.
+    pub writes: Vec<MemberWrite>,
+}
+
+/// A module-scope name and what it holds; see [`ReceiverFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldValue {
+    /// The declared name.
+    pub name: String,
+    /// Its value.
+    pub value: ValueShape,
+}
+
+/// An assignment to a member; see [`ReceiverFacts::writes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberWrite {
+    /// The target as a property chain: `["api", "get"]`, `["this", "get"]`.
+    /// The last is `*` for a computed member (`api[name] = …`).
+    pub path: Vec<String>,
+    /// Where the assignment is.
+    pub span: Span,
+    /// What a plain assignment that is a statement of the module's top level,
+    /// and so always runs, assigns. `None` for any other.
+    pub value: Option<ValueShape>,
+}
+
+/// What a value is, read from its syntax with parentheses, type assertions
+/// and `Object.freeze(…)` looked through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueShape {
+    /// A method or a property function. The span is its [`Symbol`]'s, when
+    /// one was recorded for it.
+    Function(Span),
+    /// Another name's value, as a property chain: `get`, `users.list`.
+    Reference(Vec<String>),
+    /// `new Service(…)`, with the class as a property chain.
+    Instance(Vec<String>),
+    /// An object literal's members, in source order.
+    Object(Vec<ObjectMember>),
+    /// A class.
+    Class(ClassShape),
+    /// Anything else: a call's result, a literal, a getter's value.
+    Unknown,
+}
+
+/// One entry of an object literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectMember {
+    /// `name: value`, `name` or `name() { … }`.
+    Property {
+        /// The key.
+        name: String,
+        /// Its value.
+        value: ValueShape,
+    },
+    /// `...value`.
+    Spread(ValueShape),
+    /// A computed key, which may be any name.
+    Computed,
+}
+
+/// A class as a receiver; see [`ValueShape::Class`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassShape {
+    /// What it extends, if anything.
+    pub base: Option<Box<ValueShape>>,
+    /// Its methods and fields with a body or a declaration of their own.
+    pub members: Vec<ClassMember>,
+    /// Whether a computed key may declare any name.
+    pub computed: bool,
+    /// The whole class.
+    pub span: Span,
+}
+
+/// A method or field of a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassMember {
+    /// Its name.
+    pub name: String,
+    /// Whether it belongs to the class itself rather than to its instances.
+    pub is_static: bool,
+    /// What it holds. A field holding a function is
+    /// [`ValueShape::Unknown`]: no symbol is recorded for it.
+    pub value: ValueShape,
 }
 
 /// The body of an `if TYPE_CHECKING:` (or `if typing.TYPE_CHECKING:`) block.
@@ -231,6 +364,15 @@ pub struct AxiosFacts {
     /// returned or destructured. The library's own binding is
     /// [`library_unsettled`](Self::library_unsettled) instead.
     pub unsettled: Vec<String>,
+    /// Those of [`unsettled`](Self::unsettled) that are only copied, spread
+    /// into an object: that may keep an instance, and changes no config.
+    pub only_spread: Vec<String>,
+    /// Exported names that no other fact speaks of: a default export written in
+    /// place, `export const { api } = …`, `export namespace api`.
+    pub other_exports: Vec<String>,
+    /// The constants another object could be created from; see
+    /// [`AxiosConfig`].
+    pub configs: Vec<AxiosConfig>,
     /// The same for the library's own binding (`axios.defaults.baseURL = …`,
     /// `axios.interceptors…`): it reaches every module's requests on the
     /// library and on instances created without a `baseURL`.
@@ -238,6 +380,111 @@ pub struct AxiosFacts {
     /// The HTTP calls made through a module-scope binding, with that binding:
     /// what the resolver needs to decide the base the call is sent on.
     pub requests: Vec<AxiosRequest>,
+    /// The module-scope declarations whose code uses a name that may lead to
+    /// an instance, sorted by name; see [`AxiosValue`].
+    pub values: Vec<AxiosValue>,
+}
+
+/// What the code of one module-scope declaration uses, for deciding whether a
+/// request through it may be sent on an instance's base (#246).
+///
+/// `const api = createApi('/v2')` and `const request = config =>
+/// service(config)` are not instances this reading can name, but the code
+/// behind them reaches one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosValue {
+    /// The declaration's name, or `default` for a default export.
+    pub name: String,
+    /// Another declaration of this file it stands for: the one exported under
+    /// this name, or the class of `new Http()`.
+    pub of: Option<String>,
+    /// The module-scope names its code uses: declarations, instances and
+    /// imports of this file, the library's own binding left out.
+    pub uses: Vec<AxiosUse>,
+    /// Whether it uses the library itself, whose requests take the base of
+    /// `axios.defaults`.
+    pub library: bool,
+    /// Whether it gives the library a base: it creates an instance with one
+    /// that is not provably empty, or uses the library and names `baseURL`.
+    pub based: bool,
+    /// The function whose result it holds, `createApi` for
+    /// `const api = createApi('/v2')`.
+    pub made_by: Option<String>,
+    /// The functions it can be called through, and where each passes what it
+    /// is given.
+    pub members: Vec<AxiosMember>,
+    /// Whether it holds anything other than functions, which may keep what a
+    /// call gives it: a queue, a map, a class's fields.
+    pub data: bool,
+}
+
+/// A module-scope name some code uses; see [`AxiosValue::uses`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AxiosUse {
+    /// The name.
+    pub name: String,
+    /// The members read from it, `["getToken"]` for `store.getToken()`. Only
+    /// for a namespace import; empty for the whole of what the name is.
+    pub path: Vec<String>,
+}
+
+/// A function of an [`AxiosValue`], and where the URL it is given goes.
+///
+/// `async get(url) { const r = await fetch(url); if (r.status === 401)
+/// onExpired(); return r; }` passes it to `fetch` alone, so what `onExpired`
+/// does with an instance is not about this request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosMember {
+    /// The property it is called through; empty when the declaration itself is
+    /// the function.
+    pub name: String,
+    /// The calls that are given one of its parameters.
+    pub passes: Vec<AxiosPass>,
+    /// Its parameters, as bits, that it may leave outside itself
+    /// (`this.url = url`): what sends them then is not known from its calls.
+    pub keeps: u32,
+    /// Whether it passes one to the library itself.
+    pub library: bool,
+    /// Whether it gives the library a base; see [`AxiosValue::based`].
+    pub based: bool,
+}
+
+/// One call an [`AxiosMember`] passes a parameter to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AxiosPass {
+    /// The module-scope name called, or the declaration's own for a call on
+    /// `this`.
+    pub to: String,
+    /// The members it is called through: `["get"]` in `service.get(url)`.
+    pub path: Vec<String>,
+    /// For each argument, the parameters it may hold, as bits.
+    pub positions: Vec<u32>,
+    /// Whether anything `to` leads to may be what is called, as for the
+    /// result of `pick()` in `pick().get(url)`; `positions` then has one
+    /// entry.
+    pub whole: bool,
+}
+
+/// A module-scope `const` holding an object literal whose effect on a base is
+/// fully readable, and which this file only reads: what
+/// `axios.create(config)` in this file or another takes its base from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosConfig {
+    /// The constant's name, or the one it is exported under.
+    pub name: String,
+    /// What it says of the base, in order; empty when it names none.
+    pub parts: Vec<AxiosConfigPart>,
+}
+
+/// One entry of a config that says, or may say, which base is used. The last
+/// that states one wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxiosConfigPart {
+    /// `baseURL: '/v2'`.
+    Base(String),
+    /// All of another constant, `...common` or `common` itself, by its name in
+    /// this file: an imported one, for the resolver to read.
+    Of(String),
 }
 
 /// A binding to an axios instance; see [`AxiosFacts`].
@@ -256,8 +503,11 @@ pub enum AxiosBinding {
     /// with the base its requests are sent on as far as this file can tell:
     /// `Some("")` for none, `None` when not known.
     Created {
-        /// The creation base, or `None` when it is not provable.
+        /// The creation base, or `None` when this file cannot prove it.
         base: Option<String>,
+        /// What the base is read from when only an imported constant is
+        /// missing; empty otherwise.
+        config: Vec<AxiosConfigPart>,
     },
     /// `export default api` or `export { api as client }`: the same instance
     /// under another exported name.
@@ -271,19 +521,32 @@ pub enum AxiosBinding {
         /// The binding copied.
         of: String,
     },
+    /// `require('./http').default`, or what `import('./http')` gives: a value
+    /// another module exports, which may be an instance. A request through it
+    /// is never composed.
+    Loaded {
+        /// The module's specifier.
+        specifier: String,
+        /// The members read from the module; empty for the module itself.
+        path: Vec<String>,
+    },
 }
 
 /// An HTTP call made through a module-scope binding; see [`AxiosFacts`].
+// Independent facts of one call, not a state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxiosRequest {
     /// The call, as [`HttpCallObservation::span`].
     pub span: Span,
     /// The binding the request goes through: `api` in `api.get(…)`, `ns` in
-    /// `ns.api.get(…)`.
+    /// `ns.api.get(…)`. For a local made by a function (`const api =
+    /// useApi()`), that function; for an instance no module-scope name holds,
+    /// `this`, which names no binding.
     pub receiver: String,
-    /// For a namespace import, the member called on: `api` in
-    /// `ns.api.get(…)`.
-    pub member: Option<String>,
+    /// The members it is called through, the method last: `["api", "get"]` in
+    /// `ns.api.get(…)`, and none in `api({ url })` (#246).
+    pub path: Vec<String>,
     /// Whether the base it is sent on comes from the library's defaults: a
     /// request on the library itself (`axios.get(…)`, `axios(…)`), or on an
     /// instance this file created without a `baseURL` of its own.
@@ -291,6 +554,13 @@ pub struct AxiosRequest {
     /// Whether the call's own config may set its base (`{ baseURL }`, or a
     /// spread that could carry one).
     pub config_base: bool,
+    /// Whether what is called is something calling the binding returned: the
+    /// binding is a factory.
+    pub made: bool,
+    /// Whether the call observed is only evidence of a request on the binding
+    /// if that is an instance: `service(build({ url }))`, where `build` may
+    /// send the request itself, or `service(options, { url })`.
+    pub indirect: bool,
 }
 
 /// Restricted URL expressions. No JS is executed to collect these.
@@ -402,7 +672,9 @@ pub struct Import {
     /// `import X from "m"` — the default binding, if present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_name: Option<String>,
-    /// `import * as ns from "m"` — the namespace binding, if present.
+    /// `import * as ns from "m"` — the namespace binding, if present; also
+    /// the name `export * as ns from "m"` exports, and `*` for
+    /// `export * from "m"` and Python's `from m import *`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace_name: Option<String>,
     /// `import { a, b as c } from "m"` — named bindings.
@@ -530,6 +802,46 @@ pub struct Symbol {
     /// model, and reading the assignment alone refused its table (issue #161).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_bool: Option<bool>,
+    /// For a Python variable whose value is made of names, which ones: see
+    /// [`AssignedValue`]. `None` for any other value, and for TypeScript,
+    /// where nothing reads it yet.
+    ///
+    /// Recorded because an assignment is one of the ways a base class gets
+    /// its name, and what it is can only be read from what it was assigned
+    /// (#255). Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub assigned: Option<AssignedValue>,
+    /// Python only: one entry for each base class that is not a name or a
+    /// dotted name, which [`bases`](Self::bases) leaves out. For a call,
+    /// `declarative_base()`, what it calls; `None` for anything else,
+    /// `Generic[T]`. Without them a class deriving from a call reads as one
+    /// with no base (#255). Not serialised either.
+    #[serde(skip)]
+    pub other_bases: Vec<Option<Callee>>,
+}
+
+/// The value of a Python assignment, as far as it is made of names.
+/// Parentheses and an annotation are looked through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignedValue {
+    /// `Base`, `db.Model` or `None`.
+    Name {
+        /// The name, as written but without whitespace.
+        name: String,
+    },
+    /// `a if condition else b`: either.
+    Choice {
+        /// The two values.
+        values: Vec<AssignedValue>,
+    },
+    /// `cast(T, value)` or `<module>.cast(T, value)`. Whether the function is
+    /// `typing.cast` is for the reader to check against the file's imports.
+    Cast {
+        /// The function called, as written.
+        function: String,
+        /// The second argument.
+        value: Box<AssignedValue>,
+    },
 }
 
 /// The callee shape of a call site, as written.
@@ -589,6 +901,13 @@ pub struct CallSite {
     /// list, set or dict comprehension, which runs at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
+    /// TypeScript only: where the callee's name, or the root of its chain, is
+    /// bound between the call and the module (a parameter, a local, a
+    /// `catch` or loop target), for a name the module's top level also binds.
+    /// The call reaches this binding, not the module's (#252). Not
+    /// serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub local_binding: Option<Span>,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.
@@ -866,7 +1185,9 @@ pub struct ModuleAlias {
 /// anywhere, and under what path, is a separate fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterDeclaration {
-    /// The variable the router was bound to.
+    /// The variable the router was bound to; `self.router` for one a method
+    /// stores on its instance. The function it is local to, if any, is the
+    /// innermost one around [`span`](Self::span).
     pub name: String,
     /// The `prefix=` argument, when it is a string literal.
     ///
@@ -880,6 +1201,10 @@ pub struct RouterDeclaration {
     pub prefix_unresolved: bool,
     /// The constructor as written — `APIRouter`, `AirflowRouter`.
     pub constructor: String,
+    /// Every name and attribute chain in the constructor's arguments. One may
+    /// be a router this one wraps: `VersionedRouter(items.router)`.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
     /// Where the declaration is.
     pub span: Span,
 }
@@ -954,8 +1279,13 @@ pub struct RouterInclusion {
     pub prefix_attribute: Option<(String, String)>,
     /// The router being mounted into.
     pub parent: String,
-    /// The router being mounted.
+    /// The router being mounted, as written when it is a name or an
+    /// attribute. A call is reduced to its callee (`get_router()`), and any
+    /// other expression to `(expression)`.
     pub child: String,
+    /// The same argument, as far as it can be followed.
+    #[serde(skip)]
+    pub child_value: RouterValue,
     /// A `prefix=` stated at the inclusion site, when it is a literal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
@@ -963,6 +1293,87 @@ pub struct RouterInclusion {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
     /// Where the inclusion is.
+    pub span: Span,
+}
+
+/// An expression that may produce a router, as far as its syntax says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouterValue {
+    /// A name or an unbroken attribute chain: `router`, `items.router`.
+    Name(String),
+    /// A call of one: `get_router()`, `items.build(deps)`.
+    Call {
+        /// The callee, dotted.
+        callee: String,
+        /// Every name and attribute chain in the arguments, which the result
+        /// may be or hold (`versioned(items.router)`).
+        arguments: Vec<String>,
+    },
+    /// An attribute of a call's result: `ItemController().router`.
+    CallAttribute {
+        /// The callee, dotted.
+        callee: String,
+        /// The names in the call's arguments, as for [`Call`](Self::Call).
+        arguments: Vec<String>,
+        /// The attribute.
+        attribute: String,
+    },
+    /// Anything else, with every name and attribute chain in it: a list, a
+    /// subscript, a conditional, a literal.
+    Expression(Vec<String>),
+}
+
+impl Default for RouterValue {
+    fn default() -> Self {
+        Self::Expression(Vec::new())
+    }
+}
+
+/// What decides which router a name refers to, beyond the declarations and
+/// inclusions themselves (#250, #251).
+///
+/// Module-level assignments are kept for every file, because another may
+/// import what they bind; the rest for files that declare, include, return or
+/// decorate with a router.
+/// The function each fact belongs to is the innermost one around its span.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouterFacts {
+    /// Names bound in functions, and names assigned at module scope.
+    pub bindings: Vec<RouterBinding>,
+    /// What functions return, one entry per `return` with a value.
+    pub returns: Vec<RouterReturn>,
+}
+
+/// One binding of a name; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterBinding {
+    /// The name bound.
+    pub name: String,
+    /// The identifier that binds it.
+    pub span: Span,
+    /// What binds it.
+    pub source: RouterBindingSource,
+}
+
+/// What a [`RouterBinding`] binds its name to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouterBindingSource {
+    /// `child = users`.
+    Assigned(RouterValue),
+    /// A parameter whose annotation names a router class.
+    RouterParameter,
+    /// `global app`: the function's `app` is the module's.
+    Global,
+    /// Any other parameter, a loop variable, a `with` or tuple target.
+    Unread,
+}
+
+/// One `return` statement; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterReturn {
+    /// What is returned.
+    pub value: RouterValue,
+    /// The statement.
     pub span: Span,
 }
 

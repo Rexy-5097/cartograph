@@ -1293,6 +1293,36 @@ fn a_typescript_client_is_followed_to_where_it_is_built() {
                 &[UNKNOWN],
             ),
             (
+                "an axios instance passed in, inherited or memoised",
+                &[
+                    (
+                        "load.ts",
+                        "export function load(client: any) { return client.get('/users'); }\n",
+                    ),
+                    (
+                        "base.ts",
+                        "import axios from 'axios';\nimport { load } from './load';\nconst http = axios.create({ baseURL: '/api/v1' });\nload(http);\nexport class Base { protected http = axios.create({ baseURL: '/api/v1' }); }\n",
+                    ),
+                    (
+                        "a.ts",
+                        "import { Base } from './base';\nexport class Users extends Base {\n  all() { return this.http.get('/users'); }\n}\n",
+                    ),
+                    (
+                        "b.ts",
+                        "import axios from 'axios';\nimport { useMemo } from 'react';\nexport function V() {\n  const api = useMemo(() => axios.create({ baseURL: '/api/v1' }), []);\n  return api.get('/users');\n}\n",
+                    ),
+                ],
+                &[UNKNOWN, UNKNOWN, UNKNOWN],
+            ),
+            (
+                "an axios instance with no base, passed in",
+                &[(
+                    "a.ts",
+                    "import axios from 'axios';\nconst http = axios.create({ timeout: 5 });\nfunction load(client: any) { return client.get('/users'); }\nload(http);\n",
+                )],
+                &[BARE],
+            ),
+            (
                 "an axios instance not bound at module scope",
                 &[(
                     "c.ts",

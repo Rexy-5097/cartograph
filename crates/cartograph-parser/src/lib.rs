@@ -42,6 +42,7 @@ pub mod model;
 
 mod python;
 mod python_clients;
+mod receivers;
 mod syntax;
 mod typescript;
 mod typescript_clients;
@@ -192,9 +193,13 @@ fn failed_analysis(
         url_facts: Vec::new(),
         name_bindings: Vec::new(),
         type_checking_blocks: Vec::new(),
+        dunder_all: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
         clients: clients::ClientFacts::default(),
+        receivers: crate::model::ReceiverFacts::default(),
+        module_facts: crate::model::ModuleFacts::default(),
+        router_facts: crate::model::RouterFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

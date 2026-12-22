@@ -83,8 +83,45 @@ alias reaches the declaration under its own name: `fetchItems()` after
 `export { loadItems as fetchItems }`, is a `Call` edge to `loadItems`, the
 function whose body issues the request (#193).
 
+**A member call reaches a member of its receiver.** `client.get(url)` on an
+axios instance is not a call to a function of the module that happens to be
+called `get` (#252). What `api.x()` calls is known when `api` is:
+
+| `api` is | `api.x()` reaches |
+|---|---|
+| a namespace: `import * as api from "./api"`, or a name re-exported by `export * as api from "./api"` | what that module exports as `x` |
+| a class | its static method `x`, or that of a class it extends |
+| a variable holding `new Service()` | the class's method `x`, or that of a class it extends |
+| a variable holding an object literal | the function written as `x` in it, or the one it names: `{ x }`, `{ x: load }`, `{ x: orders.list }`, `{ ...orders }` |
+| a variable holding another of these by name | the same |
+
+Each step of a longer chain is read the same way, so `api.orders.list()`
+follows `const api = { orders }` to `orders`. The variable is one at the top
+level of its module: a `const`, or a `let` or `var` that nothing in the file
+reassigns. Type assertions and `Object.freeze(…)` are looked through, and
+`client?.get()` is read as `client.get()`.
+
+A member that an object literal or a declared function lacks is also known
+when one statement at the module's top level gives it, `const api = {};
+api.list = list`, and nothing else in the file assigns to it.
+
 ## What refuses
 
+- A member call on any other receiver: what a call returned
+  (`axios.create()`, a factory function), a function, a variable the file
+  reassigns, `this`, or a parameter. So is a member the receiver does not
+  have, a class field or a getter, and one that may be replaced: by a later
+  spread or a computed key, or by an assignment written as `api.get = other`,
+  in the file that declares the receiver or the file that calls it, or as
+  `this.get = other` in the class. `api[key] = other`, `(api as any).get =
+  other` and `api!.get = other` count as such. Rebinding a method to itself,
+  `this.get = this.get.bind(this)`, replaces nothing, and an assignment to a
+  parameter or a local that shares the receiver's name is to another object.
+- A member call that takes more than 100 names to follow: an object literal
+  of 110 spreads, say.
+- A call whose name, or whose receiver's name, a parameter or a local hides
+  where the call is made: `load()` in `function Page({ load }) { … }` is not
+  the imported `load`.
 - A call whose callee resolves to nothing, to a package, or ambiguously.
 - A call whose enclosing function is unknown — an edge needs both ends.
 - A call to a name declared more than once in its file, such as `createUser`
@@ -106,7 +143,23 @@ Python functions reach a model through helpers in the same way, and those
 calls are resolved by the same discipline: see
 [Python helper calls](python-calls.md).
 
-## Known limit
+## Known limits
+
+A receiver is followed only when its value is written at the top level of a
+module. These are true calls that get no edge:
+
+- an object a factory function returns: `const api = createApi()`;
+- a class field assigned in the constructor: `this.orders = new Orders()`;
+- an instance held by a local inside a function, or by a `let` that is given
+  it after its declaration;
+- a module loaded with `require`, and a computed member, `api['get']()`.
+
+Some replacements of a member are not seen, and the edge still names the
+member as declared: an assignment in a third file, neither the receiver's nor
+the caller's; one through another name for the object (`const alias = api;
+alias.get = other`), through `this` in an object literal's own method, or by
+destructuring (`[api.get] = [other]`); and `delete api.get`,
+`Object.defineProperty(api, …)` and `Object.assign(api, …)`.
 
 A route registered with a named handler — `router.get('/items', handleItems)` —
 is still indistinguishable from a client call with a configuration argument.
