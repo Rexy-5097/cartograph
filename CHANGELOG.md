@@ -7,6 +7,50 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a member call is followed through its receiver, not by the member's name
+
+`client.get(url)` on an axios instance got a 0.90 `Call` edge to an unrelated
+function called `get` in the file that declares `client` (#252): the trace
+resolved the receiver's name to a file and then looked the member up there by
+name. It now follows what the receiver holds. A namespace import's member is
+what the module exports, a class's is its static method, and an instance's or
+an object literal's, held by a top-level variable nothing reassigns, is the one
+the class or the literal states, through inheritance, nesting, spreads and other
+names, or the one a single top-level `api.list = list` gives it. A receiver
+with several possible values (`a ?? new Api()`, `on ? new Api() : null`, a
+`let` or a class field assigned later, what the `return`s of a factory or of
+`Api.getInstance()` give) is followed when all of them lead to one function.
+Where a function's declared return type stands in for a value that cannot be
+read, the edge's evidence states that assumption.
+Any other receiver, and a member the file reassigns, gets no edge. A plain or a
+member call whose name a parameter or a local hides no longer reaches the
+module's binding of that name either.
+
+Calls through `import * as api`, through `export * as api from`, which was
+read as `export *`, to an instance whose class is in another file, and to a
+function an object holds under another key (`{ list: fetchOrders }`) are now
+followed. Edges that rested on the name alone are gone even where they
+happened to be right: an object that `Object.assign`, `reactive`, a wrapper or
+a container returns, one kept on a global (`globalThis.api ?? new Api()`), and
+one with an unread spread after the member.
+
+### Fixed — a name a Python package binds is not read as its submodule
+
+`from app import client` was read as the module `app/client.py` even where
+`app/__init__.py` binds `client` itself (`client = Client()`,
+`client, other = make()`, a star import that exports it), so
+`client.load()` got a `Call` edge to a function `load` of that module: the
+Python form of #252. The attribute is what the import takes, so the reference
+is now refused, for the Python call trace, for URL conf handlers
+(`views.list_orders`) and for ORM models named through a module. A package
+that imports the submodule itself, `from . import client`, is unaffected, as is
+one that names it only for a type checker. Where two services each have a
+package `app`, the one the importing file reaches decides, and a submodule only
+the other has is no longer taken. Where only a star import from
+outside the project could bind the name (`from decimal import *` in
+`app/__init__.py`), the submodule is still taken and the edge's evidence
+states what that assumes.
+
 ### Fixed — a base named `Model` is read by what it is bound to
 
 Any class with a bare `Model` base was taken for an ORM model, so a Keras
@@ -59,13 +103,16 @@ nothing. Separately, an absolute import that matched a module in one service
 and a package in another, `svc_a/app/services.py` and
 `svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
 edge at 0.90 between services that share no code (#254). Where several files
-match, the importing file's own place now decides: its own topmost package,
-then the directory that package is in, then the one directory further up that
-holds the module. For a file in no package, its own directory counts as one of
-those. Each service reaches its own `app.services`, and a copy under `tests/`,
-`docs/` or `vendor/` unsettles nothing. An import of the file's own package is
-never followed into another tree, even when only that tree has the module. When
-every match is in a tree that does not hold the importing file, or two
+match, the importing file's own place now decides: the directory its own
+topmost package is in, then the one directory further up that holds the module.
+For a file in no package, its own directory counts as one of those. Each
+service reaches its own `app.services`, and a copy under `tests/`, `docs/` or
+`vendor/` unsettles nothing. When the package `app` beside the importing file's
+own, or that package itself, lacks `app.helpers`, the one of a service the file
+is not in is not taken, even when it is the only one, and a router or URL conf
+there is refused, not matched at its own path. One further up still is:
+`tests/app/test_h.py` reaches the application's `app/helpers.py`. When every
+match is in a tree that does not hold the importing file, or two
 directories that do hold one, the import is refused. A module inside the
 package that matches is not a rival: `from plugin import registry` reaches
 `plugin/__init__.py`, where it used to take `plugin/plugin.py`. An import

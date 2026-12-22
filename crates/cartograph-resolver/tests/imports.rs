@@ -961,6 +961,121 @@ fn an_import_of_the_importers_own_package_stays_in_that_package() {
     ]);
 }
 
+/// `app` is loaded from the importing file's own root, and has no `helpers`:
+/// that of a tree the file is not in is not what the import gets, and is
+/// still not a name from outside the project.
+#[test]
+fn a_module_the_importers_own_root_lacks_is_not_taken_from_another_tree() {
+    let elsewhere: &[&[&str]] = &[
+        &["svc_a/app/helpers.py"],
+        &["svc_a/app/helpers/__init__.py"],
+        &["svc_a/app/helpers.py", "svc_c/app/helpers/__init__.py"],
+    ];
+    let place = |matching: &[&str], from: &str, inits: &[&str], module: &str| {
+        let paths: Vec<&str> = [matching, inits, &[from]].concat();
+        let files: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "")).collect();
+        ModuleIndex::build(&analyze(&files)).python_module(module, from)
+    };
+    let refused =
+        |paths: &[&str]| PythonModule::Ambiguous(paths.iter().map(|p| (*p).to_owned()).collect());
+    for matching in elsewhere {
+        for (from, inits) in [
+            ("svc_b/app/views.py", &["svc_b/app/__init__.py"][..]),
+            (
+                "svc_b/app/api/v1.py",
+                &["svc_b/app/__init__.py", "svc_b/app/api/__init__.py"],
+            ),
+            (
+                "svc_b/pkg/use.py",
+                &["svc_b/app/__init__.py", "svc_b/pkg/__init__.py"],
+            ),
+            ("svc_b/run.py", &["svc_b/app/__init__.py"]),
+        ] {
+            assert_eq!(
+                place(matching, from, inits, "app.helpers"),
+                refused(matching),
+                "{from} {matching:?}"
+            );
+        }
+        // Without the `__init__.py`, `app` may be both directories.
+        let namespace = place(matching, "svc_b/app/views.py", &[], "app.helpers");
+        assert_eq!(
+            namespace == refused(matching),
+            matching.len() > 1,
+            "{matching:?}"
+        );
+    }
+    // Nothing matches: the module is not the project's.
+    assert_eq!(
+        place(
+            &[],
+            "svc_b/app/views.py",
+            &["svc_b/app/__init__.py"],
+            "app.x"
+        ),
+        PythonModule::Outside
+    );
+}
+
+/// `tests/app/__init__.py` makes `tests/app` the file's own package `app`, but
+/// tests run from the directory above, whose `app` is the one imported.
+#[test]
+fn a_module_the_importers_own_package_lacks_may_be_further_up() {
+    check_placed(&[
+        (
+            "tests/ mirroring the application",
+            &["app/__init__.py", "app/helpers.py", "tests/app/__init__.py"],
+            "tests/app/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "beside a copy in another tree",
+            &[
+                "app/helpers.py",
+                "tests/app/__init__.py",
+                "examples/app/helpers.py",
+            ],
+            "tests/app/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "a sibling of the package",
+            &[
+                "app/helpers.py",
+                "tests/app/__init__.py",
+                "tests/pkg/__init__.py",
+            ],
+            "tests/pkg/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "in one service of several",
+            &[
+                "svc_a/app/helpers.py",
+                "svc_b/app/helpers.py",
+                "svc_b/tests/app/__init__.py",
+            ],
+            "svc_b/tests/app/test_h.py",
+            "app.helpers",
+            Some("svc_b/app/helpers.py"),
+        ),
+        (
+            "two further up",
+            &[
+                "app/helpers.py",
+                "svc/app/helpers.py",
+                "svc/tests/app/__init__.py",
+            ],
+            "svc/tests/app/test_h.py",
+            "app.helpers",
+            None,
+        ),
+    ]);
+}
+
 #[test]
 fn a_package_that_extends_its_path_may_have_modules_in_another_tree() {
     // Airflow: every provider's distribution holds a part of `airflow`.

@@ -23,7 +23,7 @@ cannot tell them apart.
 | Python | star re-export | a module imported for a name that it binds only through `from .order import *` (see below) |
 | TypeScript | named | `import { X } from "./m"` |
 | TypeScript | default | `import X from "./m"` |
-| TypeScript | namespace | `import * as m from "./m"` |
+| TypeScript | namespace | `import * as m from "./m"`, and `export * as m from "./m"` for an importer of `m`: the module itself, whose member `m.x` is what `./m` exports as `x` (#252) |
 | TypeScript | re-export | `export { X } from "./m"`, `export { X as Y } from "./m"`, `export * from "./m"` |
 | TypeScript | export alias | `export { loadItems as fetchItems }`: importing `fetchItems` reaches the declaration `loadItems` (#193) |
 | TypeScript | emitted extension | `import { X } from "./m.js"` reaches `m.ts` or `m.tsx` (`.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`), as `node16`/`nodenext` resolution writes it (#221) |
@@ -38,27 +38,33 @@ a package (`app/services/__init__.py`) are both counted (#254).
 Where several files match, the importing file's own place decides, by the
 first of these that applies:
 
-1. The import names the importing file's own topmost package, the highest
-   directory above it with an unbroken run of `__init__.py`. That package is
-   the one already loaded: in `svc_b/app/views.py`, `app.services` is
-   `svc_b/app/services`, never `svc_a`'s. This holds for a single match too, so
-   a module the package lacks is not taken from a copy of it under `examples/`.
-   A package whose `__init__.py` assigns `__path__` or calls
-   `declare_namespace` may have modules in other trees, and is not held to
-   this.
-2. The directory that package is in holds the module. For a file in no
-   package, its own directory does and no directory further up does. When both
-   do, `app/config.py` and `config.py` for `app/main.py`, the first is meant if
-   the file is run as a script and the second if it is run from the root, so
-   the import is refused. A file that itself imports relatively (`from .x
-   import y`) is in a package even without an `__init__.py`, so its own
-   directory does not count.
-3. Exactly one directory further up holds it, not counting one that is itself
+1. The directory its topmost package is in, the highest directory above it with
+   an unbroken run of `__init__.py`, holds the module. In
+   `svc_b/app/views.py`, `app.services` is `svc_b/app/services`, never
+   `svc_a`'s. For a file in no package, its own directory holds it and no
+   directory further up does. When both do, `app/config.py` and `config.py` for
+   `app/main.py`, the first is meant if the file is run as a script and the
+   second if it is run from the root, so the import is refused. A file that
+   itself imports relatively (`from .x import y`) is in a package even without
+   an `__init__.py`, so its own directory does not count.
+2. Exactly one directory further up holds it, not counting one that is itself
    a package. In `services/api/scripts/seed.py`, `app.db` is
-   `services/api/app/db.py`, not `services/worker`'s.
+   `services/api/app/db.py`, not `services/worker`'s. In
+   `tests/app/test_h.py`, with a `tests/app/__init__.py`, `app.helpers` is
+   `app/helpers.py` when `tests/app/` has no `helpers`.
 
 Otherwise the import is refused: every match is in a tree that does not hold
-the importing file, or two directories that do each hold one. A module inside
+the importing file, or two directories that do each hold one.
+
+A single match is taken wherever it is, with one exception. Where the directory
+of the first rule has the package the import names, with an `__init__.py`, that
+package is the one loaded, and a module it lacks is not taken from a tree that
+does not hold the importing file: `app.helpers` in `svc_b/app/views.py` or
+`svc_b/pkg/use.py` is not `svc_a/app/helpers.py` when `svc_b/app/` has no
+`helpers`. A package whose `__init__.py` assigns `__path__` or calls
+`declare_namespace` may have modules in other trees, and is not held to this.
+
+A module inside
 the only package that matches does not count: `plugin/plugin.py` inside
 `plugin/__init__.py` is `plugin.plugin`.
 
@@ -97,7 +103,7 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 |---|---|
 | `Unresolved` | the module is not one the project contains — a third-party package, an unaliased bare specifier |
 | `Unresolved` | an absolute dotted path matches two files, whether modules or packages, and the importing file's place does not decide between them: `from app.services import f` in `tools/run.py`, with `svc_a/app/services.py` and `svc_b/app/services/__init__.py`. A `src/` beside the importing file's directory is a tree like any other, so a test in `tests/` is refused when `src/app/db.py` and `examples/app/db.py` both match |
-| `Unresolved` | an absolute import of the importing file's own package names a module that package does not have |
+| `Unresolved` | an absolute import names a module that the package beside the importing file's own, or that package itself, does not have, and only a tree without the importing file has one |
 | `Unresolved` | a relative import whose path is not an analysed `.py` file: a missing module, a `.pyi` stub alone, a directory without an `__init__.py`, or more dots than directories |
 | `Unresolved` | a Python module `cfg.py` has a package `cfg/__init__.py` beside it: Python imports the package, and the two are not told apart here (#221 review) |
 | `Unresolved` | a re-export chain exceeds four hops, or cycles |
@@ -105,11 +111,11 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 | `Ambiguous` | two barrel files export the same name |
 | `NotBound` | nothing in the file binds the name |
 
-A name whose import matches several project files is refused with a different
-reason from one whose module the project does not contain, and the resolvers
-treat the two differently. A router or URL conf from outside the project serves
-no route Cartograph observes; an ambiguous one may be any of the matching files,
-so none of those is left looking unmounted ([routers.md](routers.md),
+A name whose import matches several project files, or only one in another tree,
+is refused with a different reason from one whose module the project does not
+contain, and the resolvers treat the two differently. A router or URL conf from
+outside the project serves no route Cartograph observes; a refused one may be
+any of the matching files, so none of those is left looking unmounted ([routers.md](routers.md),
 [urlconf.md](urlconf.md)).
 
 `NotBound` is deliberately **not** a refusal. A star import, a conditional

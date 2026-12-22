@@ -47,11 +47,13 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    FileAnalysis, RouteDeclarationStyle, SourceLanguage, Symbol, SymbolKind,
+    Callee, FileAnalysis, RouteDeclarationStyle, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{ModuleIndex, PythonModule, Resolution};
+use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
+use crate::orm::checker_only;
+use crate::urlconf::contains;
 
 /// The declaration a URL-conf entry's handler reference names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,8 +206,28 @@ fn resolve(
         file,
         name,
         line,
-        route,
+        route: route.to_string(),
     })
+}
+
+/// How a reference was followed, and what following it took for granted.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Route {
+    how: String,
+    /// What the project's files cannot show, as a clause of the evidence:
+    /// ``assumes `from decimal import *` in app/__init__.py (outside the
+    /// project) does not define `client` ``.
+    pub(crate) assumes: Option<String>,
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.how)?;
+        match &self.assumes {
+            Some(assumes) => write!(f, " [{assumes}]"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Follows a dotted Python reference written in `from` to the one
@@ -220,7 +242,7 @@ pub(crate) fn resolve_reference(
     modules: &ModuleIndex<'_>,
     from: &FileAnalysis,
     target: &str,
-) -> Option<(String, String, u32, String)> {
+) -> Option<(String, String, u32, Route)> {
     resolve_reference_tracked(modules, from, target, &mut ResolutionContext::new())
 }
 
@@ -231,7 +253,7 @@ pub(crate) fn resolve_reference_tracked(
     from: &FileAnalysis,
     target: &str,
     deps: &mut ResolutionContext,
-) -> Option<(String, String, u32, String)> {
+) -> Option<(String, String, u32, Route)> {
     if !is_dotted_name(target) {
         return None;
     }
@@ -243,14 +265,17 @@ pub(crate) fn resolve_reference_tracked(
                 from.path.clone(),
                 target.to_owned(),
                 line,
-                "declared in the URL conf".to_owned(),
+                Route {
+                    how: "declared in the URL conf".to_owned(),
+                    assumes: None,
+                },
             ),
             Resolution::Declared {
                 file,
                 name,
                 line,
-                route,
-            } => (file, name, line, route),
+                route: how,
+            } => (file, name, line, Route { how, assumes: None }),
             _ => return None,
         },
         // `module.name`: find the module, then the name inside it.
@@ -259,17 +284,20 @@ pub(crate) fn resolve_reference_tracked(
             // specifier to a file through the repository's Python paths.
             deps.record_file(&from.path);
             deps.record_path_set();
-            let (module_path, how) = module_file(modules, from, module_reference)?;
+            let (module_path, route) = module_file(modules, from, module_reference, deps)?;
             deps.record_file(&module_path);
             let module = modules.file(&module_path)?;
             match modules.resolve_python_tracked(module, attribute, deps) {
-                Resolution::Local { line } => (module_path, attribute.to_owned(), line, how),
+                Resolution::Local { line } => (module_path, attribute.to_owned(), line, route),
                 Resolution::Declared {
                     file,
                     name,
                     line,
-                    route,
-                } => (file, name, line, format!("{how} then {route}")),
+                    route: then,
+                } => {
+                    let how = format!("{} then {then}", route.how);
+                    (file, name, line, Route { how, ..route })
+                }
                 _ => return None,
             }
         }
@@ -280,12 +308,16 @@ pub(crate) fn resolve_reference_tracked(
 ///
 /// Exactly one binding must lead to exactly one file. Two imports that both
 /// explain the reference, or a specifier matching several files, leave the
-/// question open and the answer is `None`.
+/// question open and the answer is `None`. So does `from app import client`
+/// where `app` itself binds `client`: an attribute of the package comes before
+/// the submodule `app/client.py` (#252). Where only a star import from outside
+/// the project could bind it, the submodule is taken and the route says so.
 fn module_file(
     modules: &ModuleIndex<'_>,
     from: &FileAnalysis,
     reference: &str,
-) -> Option<(String, String)> {
+    deps: &mut ResolutionContext,
+) -> Option<(String, Route)> {
     let (head, tail) = reference
         .split_once('.')
         .map_or((reference, ""), |(head, tail)| (head, tail));
@@ -302,9 +334,10 @@ fn module_file(
         }
     };
 
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found: Vec<(String, Route)> = Vec::new();
     for import in &from.imports {
-        let mut candidates: Vec<(String, String)> = Vec::new();
+        let mut candidates: Vec<(String, Route)> = Vec::new();
+        let plain = |how| Route { how, assumes: None };
 
         // `import shop.views` — the reference is the specifier itself.
         if import.named.is_empty()
@@ -313,22 +346,36 @@ fn module_file(
         {
             candidates.push((
                 import.specifier.clone(),
-                format!("`import {}`", import.specifier),
+                plain(format!("`import {}`", import.specifier)),
             ));
         }
         // `import shop.views as v`
         if import.namespace_name.as_deref() == Some(head) && head != "*" {
             candidates.push((
                 with_tail(import.specifier.clone()),
-                format!("`import {} as {head}`", import.specifier),
+                plain(format!("`import {} as {head}`", import.specifier)),
             ));
         }
         // `from shop import views`, `from . import views as v`
         for named in &import.named {
             if named.local.as_deref().unwrap_or(named.imported.as_str()) == head {
+                let mut stars = Vec::new();
+                if package_binds(
+                    modules,
+                    from,
+                    &import.specifier,
+                    &named.imported,
+                    &mut stars,
+                    deps,
+                ) {
+                    return None;
+                }
                 candidates.push((
                     with_tail(join_specifier(&import.specifier, &named.imported)),
-                    format!("`from {} import {}`", import.specifier, named.imported),
+                    Route {
+                        how: format!("`from {} import {}`", import.specifier, named.imported),
+                        assumes: assumption(&stars, &named.imported),
+                    },
                 ));
             }
         }
@@ -350,6 +397,190 @@ fn module_file(
     match found.len() {
         1 => found.pop(),
         _ => None,
+    }
+}
+
+/// What taking the submodule `name` takes for granted of `stars`, the star
+/// imports from outside the project that could bind it.
+fn assumption(stars: &[String], name: &str) -> Option<String> {
+    let verb = match stars.len() {
+        0 => return None,
+        1 => "does",
+        _ => "do",
+    };
+    Some(format!(
+        "assumes {} (outside the project) {verb} not define `{name}`",
+        stars.join(" and ")
+    ))
+}
+
+/// Whether the package `specifier` names, imported in `from`, may bind `name`
+/// to something other than its own submodule of that name, as far as the
+/// project shows, or is loaded without having that submodule. Star imports from
+/// outside the project that may bind it are added to `stars`.
+///
+/// `from app import client` takes the attribute `client` of `app` if it has
+/// one, and `client = Client()` in `app/__init__.py` gives it one. The module
+/// `app/client.py` is then not what the name means, however well it fits.
+fn package_binds(
+    modules: &ModuleIndex<'_>,
+    from: &FileAnalysis,
+    specifier: &str,
+    name: &str,
+    stars: &mut Vec<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let packages = match modules.python_module(specifier, &from.path) {
+        PythonModule::File(path) => vec![path],
+        // Which of them is meant is not known, so any may decide (#254).
+        PythonModule::Ambiguous(paths) => paths,
+        // A directory without `__init__.py` binds nothing.
+        PythonModule::Outside => return false,
+    };
+    let dotted = join_specifier(specifier, name);
+    let submodule = modules.resolve_python_module(&dotted, &from.path);
+    let question = Attribute {
+        name,
+        submodule: submodule.as_deref(),
+    };
+    packages
+        .iter()
+        .filter_map(|path| modules.file(path))
+        .any(|package| {
+            binds_at_run_time(
+                modules,
+                package,
+                &question,
+                stars,
+                &mut HashSet::new(),
+                deps,
+            )
+        })
+        || matches!((packages.as_slice(), &submodule), ([package], Some(submodule))
+            if modules.in_another_tree((specifier, package), (&dotted, submodule), &from.path))
+}
+
+/// The attribute [`binds_at_run_time`] asks about, and the file of the
+/// package's submodule of that name.
+struct Attribute<'q> {
+    name: &'q str,
+    submodule: Option<&'q str>,
+}
+
+/// Whether running `module` binds the attribute at its top level to something
+/// other than the submodule, as far as the project shows.
+///
+/// What only a type checker sees binds nothing: an annotation without a value
+/// (`client: Client`), and the body of `if TYPE_CHECKING:`. Nor does what a
+/// function or a class binds for itself. A star import binds what the star
+/// module exports: the names its literal `__all__` lists, or else whatever
+/// that module binds. One from outside the project may bind any name, and is
+/// added to `stars` for the caller to state.
+fn binds_at_run_time(
+    modules: &ModuleIndex<'_>,
+    module: &FileAnalysis,
+    attribute: &Attribute<'_>,
+    stars: &mut Vec<String>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let Attribute { name, submodule } = *attribute;
+    deps.record_file(&module.path);
+    if !visited.insert(module.path.clone()) {
+        return false; // a cycle adds nothing new
+    }
+    let runs = |span: Span| !checker_only(module, span);
+    let declared = module.symbols.iter().any(|s| {
+        s.name == name
+            && s.enclosing.is_none()
+            && (s.kind != SymbolKind::Variable || s.value_span.is_some())
+            && runs(s.span)
+    });
+    let bound = module
+        .module_facts
+        .bindings
+        .iter()
+        .any(|b| b.name == name && runs(b.span));
+    if declared || bound {
+        return true;
+    }
+    let is_submodule = |specifier: &str| {
+        submodule.is_some()
+            && modules
+                .resolve_python_module(specifier, &module.path)
+                .as_deref()
+                == submodule
+    };
+    let own_imports = module.imports.iter().filter(|import| {
+        runs(import.span)
+            && !module.symbols.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                ) && contains(s.span, import.span)
+            })
+    });
+    for import in own_imports {
+        if import.namespace_name.as_deref() == Some("*") {
+            let star = match modules.python_module(&import.specifier, &module.path) {
+                PythonModule::File(path) => modules.file(&path),
+                PythonModule::Ambiguous(_) => None,
+                PythonModule::Outside => {
+                    let star = format!("`from {} import *` in {}", import.specifier, module.path);
+                    if !stars.contains(&star) {
+                        stars.push(star);
+                    }
+                    continue;
+                }
+            };
+            let Some(star) = star else {
+                return true; // one of several files: which is not known
+            };
+            if star_exports(modules, star, attribute, stars, visited, deps) {
+                return true;
+            }
+        } else if import_binds(import, name) {
+            let named = import
+                .named
+                .iter()
+                .find(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name);
+            let to_submodule = match (named, &import.namespace_name) {
+                (Some(named), _) => {
+                    is_submodule(&join_specifier(&import.specifier, &named.imported))
+                }
+                (None, Some(_)) => is_submodule(&import.specifier),
+                // `import client` is the top-level module of that name.
+                (None, None) => false,
+            };
+            if !to_submodule {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `from <star> import *` may bind `name`; see [`binds_at_run_time`].
+fn star_exports(
+    modules: &ModuleIndex<'_>,
+    star: &FileAnalysis,
+    attribute: &Attribute<'_>,
+    stars: &mut Vec<String>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let name = attribute.name;
+    deps.record_file(&star.path);
+    // `__all__.extend(…)` adds names the literal does not list.
+    let extended = star.calls.iter().any(|call| {
+        matches!(&call.callee, Callee::Member { object, .. }
+            if object.first().is_some_and(|root| root == "__all__"))
+    });
+    match dunder_all(star) {
+        DunderAll::Single if star.dunder_all.iter().any(|listed| listed == name) => true,
+        DunderAll::Single if star.module_facts.dunder_all_is_whole && !extended => false,
+        DunderAll::Absent if name.starts_with('_') => false,
+        _ => binds_at_run_time(modules, star, attribute, stars, visited, deps),
     }
 }
 

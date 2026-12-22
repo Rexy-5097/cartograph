@@ -172,6 +172,16 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub axios: AxiosFacts,
+    /// TypeScript only: what the module's names hold, as far as deciding what
+    /// a member call on one reaches — see [`ReceiverFacts`]. Not serialised,
+    /// like [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub receivers: ReceiverFacts,
+    /// Python only: what the module binds for whoever imports from it — see
+    /// [`ModuleFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub module_facts: ModuleFacts,
     /// Python only: what else decides which router a name refers to; see
     /// [`RouterFacts`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -179,6 +189,173 @@ pub struct FileAnalysis {
     pub router_facts: RouterFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What a Python module binds, asked by a module that imports from it (#252).
+///
+/// [`FileAnalysis::name_bindings`] keeps only names a call in the same file
+/// goes through, and in a package's `__init__.py` usually none does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleFacts {
+    /// Every module-scope binding no [`Symbol`] records: a tuple, `for`,
+    /// `with`, `except`, `case` or `:=` target, and a `global` in a function.
+    pub bindings: Vec<NameBinding>,
+    /// Whether [`FileAnalysis::dunder_all`] is all of `__all__`: the list or
+    /// tuple assigned to it holds plain string literals and nothing else.
+    pub dunder_all_is_whole: bool,
+}
+
+/// What a file says about the values its module-scope names hold, so that a
+/// call `api.get(…)` can be followed to the member `get` *of `api`* (#252).
+///
+/// A member's name alone says nothing: `client.get(…)` on an axios instance
+/// is no call to a function of the module that happens to be called `get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiverFacts {
+    /// Each top-level class whose name is given nothing else, and each
+    /// top-level variable every value of which is one of the forms
+    /// [`ValueShape`] reads. A name that is not here holds something whose
+    /// members are not known, or a function.
+    pub held: Vec<HeldValue>,
+    /// What calling a function of the file gives, where its body says.
+    pub results: Vec<FunctionResult>,
+    /// Assignments to a member of a module-scope name, or of `this`,
+    /// anywhere in the file: after `api.get = other`, what `api` was created
+    /// with no longer says what `api.get` is.
+    pub writes: Vec<MemberWrite>,
+}
+
+/// A module-scope name and what it holds; see [`ReceiverFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldValue {
+    /// The declared name.
+    pub name: String,
+    /// Its value.
+    pub value: ValueShape,
+}
+
+/// An assignment to a member; see [`ReceiverFacts::writes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberWrite {
+    /// The target as a property chain: `["api", "get"]`, `["this", "get"]`.
+    /// The last is `*` for a computed member (`api[name] = …`).
+    pub path: Vec<String>,
+    /// Where the assignment is.
+    pub span: Span,
+    /// What it assigns: [`ValueShape::Unknown`] for `+=` and the like, and
+    /// for a value that uses a name not the module's own.
+    pub value: ValueShape,
+    /// Whether it is a plain assignment that is a statement of the module's
+    /// top level, and so always runs.
+    pub always_runs: bool,
+    /// Whose member it is when the target starts with `this`, and is written
+    /// where `this` is known: in a method, a field or a static block of a
+    /// class, and the arrow functions in them.
+    pub this: Option<ThisClass>,
+}
+
+/// The class `this` belongs to; see [`MemberWrite::this`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThisClass {
+    /// The whole class, as in [`ClassShape::span`].
+    pub class: Span,
+    /// Whether `this` is the class itself rather than an instance.
+    pub is_static: bool,
+}
+
+/// What a call of a function gives: the value of each `return` in its body.
+///
+/// Recorded for a top-level function, a static method and a getter of a
+/// top-level class. An async function or a generator gives something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionResult {
+    /// The module-scope name, or `None` for a method.
+    pub name: Option<String>,
+    /// The method's [`Symbol`] span, as in [`ValueShape::Function`].
+    pub span: Span,
+    /// The value of each `return`, once.
+    pub returns: Vec<ValueShape>,
+    /// The class the return type names, when it names one type (besides
+    /// `null` and `undefined`). Without it, no value is
+    /// [`ValueShape::Unknown`].
+    pub declared: Option<String>,
+    /// Each expression returned that is read as [`ValueShape::Unknown`], as
+    /// written but on one line and without a call's arguments.
+    pub unread: Vec<String>,
+    /// Whether a value depends on `this` being the class that declares the
+    /// method, which a subclass it is called through is not.
+    pub uses_this: bool,
+}
+
+/// What a value is, read from its syntax with parentheses, type assertions
+/// and `Object.freeze(…)` looked through. An assignment is what it assigns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueShape {
+    /// A method or a property function. The span is its [`Symbol`]'s, when
+    /// one was recorded for it.
+    Function(Span),
+    /// Another name's value, as a property chain: `get`, `users.list`.
+    Reference(Vec<String>),
+    /// `new Service(…)`, with the class as a property chain.
+    Instance(Vec<String>),
+    /// An object literal's members, in source order.
+    Object(Vec<ObjectMember>),
+    /// A class.
+    Class(ClassShape),
+    /// What calling the function a property chain names gives:
+    /// `Api.getInstance()`.
+    Call(Vec<String>),
+    /// What reading a getter gives, by its [`FunctionResult`]'s span.
+    Getter(Span),
+    /// One of several: `a ?? b`, `a || b`, `c ? a : b`, or each value a
+    /// variable is given.
+    OneOf(Vec<ValueShape>),
+    /// `null`, `undefined` or `false`: no member can be called on it.
+    Nothing,
+    /// Anything else.
+    Unknown,
+}
+
+/// One entry of an object literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectMember {
+    /// `name: value`, `name` or `name() { … }`.
+    Property {
+        /// The key.
+        name: String,
+        /// Its value.
+        value: ValueShape,
+    },
+    /// `...value`.
+    Spread(ValueShape),
+    /// A computed key, which may be any name.
+    Computed,
+}
+
+/// A class as a receiver; see [`ValueShape::Class`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassShape {
+    /// What it extends, if anything.
+    pub base: Option<Box<ValueShape>>,
+    /// Its methods and fields with a body or a declaration of their own.
+    pub members: Vec<ClassMember>,
+    /// Whether a computed key may declare any name.
+    pub computed: bool,
+    /// The whole class.
+    pub span: Span,
+}
+
+/// A method or field of a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassMember {
+    /// Its name.
+    pub name: String,
+    /// Whether it belongs to the class itself rather than to its instances.
+    pub is_static: bool,
+    /// What it is declared with. A field holding a function is
+    /// [`ValueShape::Unknown`]: no symbol is recorded for it. So is what a
+    /// constructor's parameter property (`private api: Api`) is given.
+    pub value: ValueShape,
 }
 
 /// The body of an `if TYPE_CHECKING:` (or `if typing.TYPE_CHECKING:`) block.
@@ -407,7 +584,9 @@ pub struct Import {
     /// `import X from "m"` — the default binding, if present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_name: Option<String>,
-    /// `import * as ns from "m"` — the namespace binding, if present.
+    /// `import * as ns from "m"` — the namespace binding, if present; also
+    /// the name `export * as ns from "m"` exports, and `*` for
+    /// `export * from "m"` and Python's `from m import *`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace_name: Option<String>,
     /// `import { a, b as c } from "m"` — named bindings.
@@ -635,6 +814,13 @@ pub struct CallSite {
     /// list, set or dict comprehension, which runs at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
+    /// TypeScript only: where the callee's name, or the root of its chain, is
+    /// bound between the call and the module (a parameter, a local, a
+    /// `catch` or loop target), for a name the module's top level also binds.
+    /// The call reaches this binding, not the module's (#252). Not
+    /// serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub local_binding: Option<Span>,
     /// What is being called, as written.
     pub callee: Callee,
     /// `new Foo(…)` rather than `foo(…)`.

@@ -1091,6 +1091,49 @@ fn a_class_whose_base_matches_two_project_files_is_a_candidate_that_says_so() {
 }
 
 #[test]
+fn a_class_whose_base_only_another_service_has_is_a_candidate_that_says_so() {
+    let source = |binding: &str, base: &str| {
+        format!("from django.db import models\n{binding}\n\nclass Order({base}):\n{FIELD}")
+    };
+    for (binding, base) in [
+        ("from core.base import Stamped", "Stamped"),
+        ("from core import base", "base.Stamped"),
+        ("import core.base as b", "b.Stamped"),
+    ] {
+        let source = source(binding, base);
+        for from in ["svc_b/core/models.py", "svc_b/shop/models.py"] {
+            let a = orm(&[
+                ("svc_a/core/__init__.py", ""),
+                ("svc_a/core/base.py", ABSTRACT),
+                ("svc_b/core/__init__.py", ""),
+                ("svc_b/shop/__init__.py", ""),
+                (from, source.as_str()),
+            ]);
+            assert!(!a.models.contains_key("Order"), "{from}: {binding}");
+            let reason = format!(
+                "base `{base}` is imported from `core.base`, which matches only a file in another \
+                 directory tree of this project, so whether the class is a model, and its table, \
+                 are unknown"
+            );
+            assert_eq!(
+                candidates(&a),
+                vec![("Order", OrmFlavor::Django, reason.as_str())],
+                "{from}: {binding}"
+            );
+        }
+        // The application's base, from a test package of the same name.
+        let a = orm(&[
+            ("core/__init__.py", ""),
+            ("core/base.py", ABSTRACT),
+            ("tests/core/__init__.py", ""),
+            ("tests/core/models.py", source.as_str()),
+        ]);
+        assert_eq!(a.models["Order"].flavor, OrmFlavor::Django, "{binding}");
+        assert!(candidates(&a).is_empty(), "{binding}");
+    }
+}
+
+#[test]
 fn a_base_that_is_one_project_file_is_still_a_model() {
     let source = format!(
         "from django.db import models\nfrom svc_a.core.base import Stamped\n\nclass Order(Stamped):\n{FIELD}"

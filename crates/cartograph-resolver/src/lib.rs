@@ -122,6 +122,8 @@ pub mod routers;
 pub mod symbolic;
 pub mod urlconf;
 
+mod receivers;
+
 pub use access_cache::{
     AccessCache, AccessCacheError, AccessCacheStats, GlobalFingerprints, RecomputeHook,
 };

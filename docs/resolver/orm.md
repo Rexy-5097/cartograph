@@ -187,6 +187,13 @@ number of files (`class Order(TimeStamped)` with
 is by import, never by name: a base that merely shares a model's name, an
 ambiguous import and an import that leaves the project make nothing a model;
 the last two may leave a candidate ([below](#a-base-outside-the-analysed-tree-162)).
+Nor does `base.Stamped` after `from core import base` where `core/__init__.py`
+assigns `base` itself, which hides the module `core/base.py` (#252). Where
+only a star import from outside the project could, the base is read, and the
+edges of the model and of the models inheriting from it state the assumption,
+``assumes `from decimal import *` in core/__init__.py (outside the project)
+does not define `base` ``. An access through a class-level `queryset` states
+it too, for the model's module and for those of the classes it inherits from.
 A star import is followed under the rules of
 [import resolution](imports.md): in the package the base is imported from
 (`core/models/__init__.py: from .base import *`, #190) and in the model's own
@@ -270,6 +277,10 @@ is the one that is ambiguous, however many re-exports lie before it:
 
 > base `Stamped` is imported from `core.base`, which matches more than one file
 > in this project, so whether the class is a model, and its table, are unknown
+
+A base that only another service's `core/base.py` could be, while the importing
+file's own `core/` lacks it, is reported the same way: it `matches only a file
+in another directory tree of this project`.
 
 A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
 says nothing a model says and is not reported, while a subclass declaring a

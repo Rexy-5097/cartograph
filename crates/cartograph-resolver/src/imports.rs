@@ -25,7 +25,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{
+    Callee, ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind,
+};
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
 
@@ -51,6 +53,13 @@ pub enum Resolution {
     Local {
         /// Line the declaration starts on.
         line: u32,
+    },
+    /// A `TypeScript` namespace: the name is the module object of
+    /// `import * as m from "./m"` or `export * as m from "./m"`, not a
+    /// declaration. What `m.x` is, [`ModuleIndex::typescript_export`] says.
+    Module {
+        /// Repository-relative file of the module.
+        file: String,
     },
     /// More than one declaration is equally plausible.
     ///
@@ -101,6 +110,7 @@ impl Resolution {
                 format!("declared at {file}:{line} via {route}")
             }
             Self::Local { line } => format!("declared in the same file at line {line}"),
+            Self::Module { file } => format!("the module {file}"),
             Self::Ambiguous { candidates } => {
                 format!("ambiguous: declared in {}", candidates.join(", "))
             }
@@ -414,10 +424,10 @@ impl<'a> ModuleIndex<'a> {
             PythonModule::File(target) => target,
             // Worded apart: callers read "not a module this project contains"
             // as a base class or router from somebody else's package.
-            PythonModule::Ambiguous(_) => {
+            PythonModule::Ambiguous(paths) => {
                 return Resolution::Unresolved {
                     module: import.specifier.clone(),
-                    reason: "matches more than one file in this project".to_owned(),
+                    reason: why_refused(&paths).to_owned(),
                 };
             }
             PythonModule::Outside => {
@@ -799,6 +809,25 @@ impl<'a> ModuleIndex<'a> {
         self.follow_typescript(from, name, 0, deps)
     }
 
+    /// What a `TypeScript` module exports as `name`: what `m.name` is after
+    /// `import * as m`.
+    ///
+    /// A declaration the module does not export is not an answer, and neither
+    /// is one it re-exports under another name.
+    #[must_use]
+    pub fn typescript_export(&self, module: &FileAnalysis, name: &str) -> Resolution {
+        match declaration_in(module, name) {
+            Some(symbol) if symbol.export == ExportStatus::NotExported => Resolution::NotBound,
+            Some(symbol) => Resolution::Declared {
+                file: module.path.clone(),
+                name: aliased_declaration(module, symbol).name.clone(),
+                line: symbol.span.start_line,
+                route: format!("the export `{name}`"),
+            },
+            None => self.follow_typescript(module, name, 1, &mut ResolutionContext::new()),
+        }
+    }
+
     fn follow_typescript(
         &self,
         from: &FileAnalysis,
@@ -829,8 +858,9 @@ impl<'a> ModuleIndex<'a> {
             } else if import.default_name.as_deref() == Some(name) {
                 "default"
             } else if import.namespace_name.as_deref() == Some(name) {
-                // `import * as m from "./m"` binds the module, not a symbol.
-                name
+                // `import * as m from "./m"` binds the module, not a symbol:
+                // `m.get()` calls what `./m` exports as `get` (#252).
+                "*"
             } else {
                 continue;
             };
@@ -869,6 +899,11 @@ impl<'a> ModuleIndex<'a> {
                     reason: "resolved to a file that was not analysed".to_owned(),
                 };
             };
+            if exported == "*" {
+                return Resolution::Module {
+                    file: module.path.clone(),
+                };
+            }
             if let Some(symbol) = declaration_in(module, exported) {
                 return Resolution::Declared {
                     file: module.path.clone(),
@@ -950,7 +985,7 @@ impl<'a> ModuleIndex<'a> {
             }
             if hop + 1 < MAX_REEXPORT_HOPS {
                 match self.follow_typescript(module, name, hop + 1, deps) {
-                    r @ Resolution::Declared { .. } => found.push(r),
+                    r @ (Resolution::Declared { .. } | Resolution::Module { .. }) => found.push(r),
                     Resolution::Local { line } => found.push(Resolution::Declared {
                         file: module.path.clone(),
                         name: name.to_owned(),
@@ -967,7 +1002,11 @@ impl<'a> ModuleIndex<'a> {
             _ => {
                 let mut candidates: Vec<String> = found
                     .iter()
-                    .filter_map(|r| r.declared_in().map(ToOwned::to_owned))
+                    .filter_map(|r| match r {
+                        // Not the same answer as a declaration in that file.
+                        Resolution::Module { file } => Some(format!("{file} (the module)")),
+                        _ => r.declared_in().map(ToOwned::to_owned),
+                    })
                     .collect();
                 candidates.sort();
                 candidates.dedup();
@@ -1072,11 +1111,11 @@ impl<'a> ModuleIndex<'a> {
         let matching = |form: &str| self.by_suffix.get(form).map_or(&[][..], Vec::as_slice);
         let (modules, packages) = (matching(module), matching(package));
         let mut found: Vec<&str> = packages.to_vec();
-        let matched = found.len() + modules.len();
-        if matched == 0 {
+        let matches: Vec<&str> = packages.iter().chain(modules).copied().collect();
+        if matches.is_empty() {
             return PythonModule::Outside;
         }
-        if let Some(placed) = self.placed_by_importer(rest, &forms, from, matched) {
+        if let Some(placed) = self.placed_by_importer(rest, &forms, from, &matches) {
             return placed;
         }
         // `plugin/plugin.py` does not compete with the package `plugin/` it is
@@ -1095,18 +1134,19 @@ impl<'a> ModuleIndex<'a> {
     }
 
     /// The module an absolute import in `from` names, when where `from` is
-    /// decides it. `matched` is how many files match anywhere.
+    /// decides it. `matches` is every file that matches anywhere.
     ///
     /// In order:
     ///
-    /// 1. An import of the importing file's own topmost package is of the
-    ///    package already loaded, so the module is in it or does not exist.
-    /// 2. The directory that package is in is on the path. For a file in no
-    ///    package, its own directory is when it is run as a script and one
-    ///    further up when it is not, so its own decides only when none
-    ///    further up holds the module.
-    /// 3. Exactly one directory further up holds the module. Where two do,
+    /// 1. The directory the importing file's topmost package is in is on the
+    ///    path. For a file in no package, its own directory is when it is run
+    ///    as a script and one further up when it is not, so its own decides
+    ///    only when none further up holds the module.
+    /// 2. Exactly one directory further up holds the module. Where two do,
     ///    nothing says which is the source root.
+    /// 3. Only trees that do not hold the importing file have the module.
+    ///    Where the directory of the first rule has the package it is to be
+    ///    in, that package is the one loaded, and none of them is meant.
     ///
     /// A tree that does not hold the importing file is never preferred, and
     /// one that does is preferred to it.
@@ -1115,13 +1155,12 @@ impl<'a> ModuleIndex<'a> {
         rest: &str,
         forms: &[String; 2],
         from: &str,
-        matched: usize,
+        matches: &[&str],
     ) -> Option<PythonModule> {
-        let first = rest.split('.').next().unwrap_or(rest);
-        // One match is the answer unless the first rule says otherwise, and
-        // that needs the importing file under a directory of that name.
-        if matched == 1 && !from.split('/').any(|segment| segment == first) {
-            return None;
+        let holds_importer =
+            |path: &str| root_of(path, forms).is_some_and(|root| from.starts_with(root));
+        if matches!(matches, [only] if holds_importer(only)) {
+            return None; // the only match, and nothing against it
         }
         let own = &from[..from.rfind('/').map_or(0, |at| at + 1)];
         let topmost = std::iter::successors(Some(own), |dir| Some(directory_above(dir)))
@@ -1135,22 +1174,12 @@ impl<'a> ModuleIndex<'a> {
                 .map(|(path, _)| *path)
                 .collect()
         };
-        if let Some(package) = topmost {
-            if package[root.len()..].trim_end_matches('/') == first && !self.extends_path(package) {
-                return Some(PythonModule::one_of(held(root)));
-            }
-        }
-        if matched == 1 {
-            return None;
-        }
         // A file that imports relatively is in a package, with or without an
         // `__init__.py`, so its own directory is not on the path.
-        let mut here = Vec::new();
-        if topmost.is_some() || !self.imports_relatively(from) {
-            here = held(root);
-            if topmost.is_some() && !here.is_empty() {
-                return Some(PythonModule::one_of(here));
-            }
+        let root_counts = topmost.is_some() || !self.imports_relatively(from);
+        let here = if root_counts { held(root) } else { Vec::new() };
+        if topmost.is_some() && !here.is_empty() {
+            return Some(PythonModule::one_of(here));
         }
         let beside = !here.is_empty();
         let mut above = here;
@@ -1164,7 +1193,14 @@ impl<'a> ModuleIndex<'a> {
                 above.extend(held(dir));
             }
         }
-        (!above.is_empty()).then(|| PythonModule::one_of(above))
+        if !above.is_empty() {
+            return Some(PythonModule::one_of(above));
+        }
+        let first = rest.split('.').next().unwrap_or(rest);
+        let package = format!("{root}{first}/");
+        let loaded = root_counts && self.is_package(&package) && !self.extends_path(&package);
+        (loaded && !matches.iter().any(|path| holds_importer(path)))
+            .then(|| PythonModule::refused(matches))
     }
 
     /// Whether `directory`, empty or ending in `/`, has an `__init__.py`. The
@@ -1181,6 +1217,29 @@ impl<'a> ModuleIndex<'a> {
     fn extends_path(&self, directory: &str) -> bool {
         self.file(&format!("{directory}__init__.py"))
             .is_some_and(init_extends_path)
+    }
+
+    /// Whether the file found for `submodule` is in a tree that does not hold
+    /// the importing file `from`, while the one found for the package it is
+    /// imported from is in one that does. That package is then the one loaded,
+    /// and the submodule is not in it. Each is a dotted name and its file.
+    pub(crate) fn in_another_tree(
+        &self,
+        (package, package_file): (&str, &str),
+        (submodule, submodule_file): (&str, &str),
+        from: &str,
+    ) -> bool {
+        let Some(directory) = package_file.strip_suffix("__init__.py") else {
+            return false;
+        };
+        let holds_importer = |name: &str, path: &str| {
+            root_of(path, &python_module_files(&name.replace('.', "/")))
+                .map(|root| from.starts_with(root))
+        };
+        !submodule_file.starts_with(directory)
+            && holds_importer(package, package_file) == Some(true)
+            && holds_importer(submodule, submodule_file) == Some(false)
+            && !self.extends_path(directory)
     }
 
     fn imports_relatively(&self, path: &str) -> bool {
@@ -1227,7 +1286,7 @@ impl<'a> ModuleIndex<'a> {
     }
 
     /// What `name`, used in `from`, may refer to when an import it is reached
-    /// through matches more than one project file.
+    /// through matches more than one project file, or only one it cannot mean.
     ///
     /// `None` when no import on the way is ambiguous: the name is then either
     /// resolved by [`resolve_python`](Self::resolve_python) or not bound in
@@ -1302,6 +1361,7 @@ impl<'a> ModuleIndex<'a> {
             PythonModule::Ambiguous(paths) => {
                 if found.name.module.is_empty() {
                     specifier.clone_into(&mut found.name.module);
+                    found.name.reason = why_refused(&paths);
                 }
                 paths
             }
@@ -1318,13 +1378,22 @@ pub enum PythonModule {
     /// Exactly one file in the project.
     File(String),
     /// More than one file in the project, sorted. The import means one of
-    /// them, or, when none is on its path, something else.
+    /// them, or, when none is on its path, something else. A single one is in
+    /// a tree the importing file is not in, while the package it should be in
+    /// is loaded from the file's own.
     Ambiguous(Vec<String>),
     /// No file in the project.
     Outside,
 }
 
 impl PythonModule {
+    /// The files of an import that is not shown to mean any of them.
+    fn refused(files: &[&str]) -> Self {
+        let mut paths: Vec<String> = files.iter().map(|path| (*path).to_owned()).collect();
+        paths.sort();
+        Self::Ambiguous(paths)
+    }
+
     fn one_of(found: Vec<&str>) -> Self {
         let mut paths: Vec<String> = found.into_iter().map(str::to_owned).collect();
         paths.sort();
@@ -1336,13 +1405,24 @@ impl PythonModule {
     }
 }
 
+/// Why an import of one of `paths` is refused, said of its module.
+fn why_refused(paths: &[String]) -> &'static str {
+    if paths.len() == 1 {
+        "matches only a file in another directory tree of this project"
+    } else {
+        "matches more than one file in this project"
+    }
+}
+
 /// The declarations a name may refer to, from
 /// [`ModuleIndex::ambiguous_python`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmbiguousName {
-    /// The first import on the way that matches more than one file, as it is
+    /// The first import on the way that is refused for what it matches, as it is
     /// written there.
     pub module: String,
+    /// Why that import is refused, said of its module.
+    pub reason: &'static str,
     /// The file and name of each. A matching file that does not bind the name
     /// contributes none: importing it from there would fail.
     pub declarations: Vec<(String, String)>,
@@ -1371,6 +1451,7 @@ impl Default for Reached {
         Self {
             name: AmbiguousName {
                 module: String::new(),
+                reason: "",
                 declarations: Vec::new(),
                 complete: true,
             },
@@ -1432,6 +1513,13 @@ fn init_extends_path(init: &FileAnalysis) -> bool {
 /// package's `__init__.py`.
 fn python_module_files(base: &str) -> [String; 2] {
     [format!("{base}.py"), format!("{base}/__init__.py")]
+}
+
+/// The directory a module file is found from, given the two forms of its name.
+fn root_of<'p>(path: &'p str, forms: &[String; 2]) -> Option<&'p str> {
+    forms
+        .iter()
+        .find_map(|form| path.strip_suffix(form.as_str()))
 }
 
 /// The `TypeScript` source a specifier naming emitted JavaScript stands for.
@@ -1505,7 +1593,7 @@ fn python_import_binding<'f>(
 
 /// Whether one import statement binds `name`: by a named import, as a module
 /// alias, or as the top-level package of a plain `import a.b`.
-fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
+pub(crate) fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
     import
         .named
         .iter()
@@ -1519,7 +1607,7 @@ fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
 /// How a module declares `__all__`, which decides what a star import of it
 /// binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DunderAll {
+pub(crate) enum DunderAll {
     /// No `__all__`: every module-level name not starting with `_`.
     Absent,
     /// One unconditional module-level assignment. When it is a literal list
@@ -1529,7 +1617,7 @@ enum DunderAll {
     Unreadable,
 }
 
-fn dunder_all(module: &FileAnalysis) -> DunderAll {
+pub(crate) fn dunder_all(module: &FileAnalysis) -> DunderAll {
     let mut assigned = module
         .symbols
         .iter()

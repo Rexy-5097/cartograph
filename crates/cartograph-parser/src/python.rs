@@ -99,6 +99,8 @@ impl PythonExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            receivers: crate::model::ReceiverFacts::default(),
+            module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
@@ -893,7 +895,23 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Records a binding a statement makes, for the module's importers too
+    /// when it is the module's own.
     fn push_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
+        if matches!(owner, Owner::File) {
+            self.analysis.module_facts.bindings.push(NameBinding {
+                name: name.clone(),
+                function: None,
+                class: None,
+                span: span_of(node),
+            });
+        }
+        self.push_local_binding(name, owner, node);
+    }
+
+    /// [`Self::push_binding`], for a binding of an expression's own: a
+    /// comprehension at module scope leaves its target bound to nothing.
+    fn push_local_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
         let (function, class) = match owner {
             Owner::File => (None, None),
             Owner::Function(f) => (Some(f.clone()), None),
@@ -1559,19 +1577,28 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Notes the names a literal `__all__` lists, and whether they are all it
+    /// lists: `['a', *other]` and `[NAME]` hold more than can be read here.
     fn collect_dunder_all(&mut self, node: Node<'_>) {
-        if !matches!(node.kind(), "list" | "tuple") {
-            return;
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if child.kind() == "string" {
-                let value = string_content(child, self.source);
-                if !value.is_empty() {
-                    self.exported_names.push(value);
+        let mut whole = matches!(node.kind(), "list" | "tuple");
+        if whole {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "string" {
+                    let value = string_content(child, self.source);
+                    if !value.is_empty() {
+                        self.exported_names.push(value);
+                    }
+                    let mut cursor = child.walk();
+                    whole &= !child
+                        .named_children(&mut cursor)
+                        .any(|part| part.kind() == "interpolation");
+                } else {
+                    whole &= child.kind() == "comment";
                 }
             }
         }
+        self.analysis.module_facts.dunder_all_is_whole = whole;
     }
 
     /// The base classes named in a class declaration's argument list.
@@ -1738,6 +1765,7 @@ impl<'a> Walker<'a> {
         self.analysis.calls.push(CallSite {
             bound_in_expression: self.bound_in_expression(&callee),
             deferred: self.deferred(node),
+            local_binding: None, // `name_bindings` answers this for Python
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.
@@ -2479,7 +2507,7 @@ impl<'a> Walker<'a> {
                             Some(definition) => self.owner(Some(definition)),
                             None => self.binding_owner(),
                         };
-                        self.push_binding(name, &owner, binding);
+                        self.push_local_binding(name, &owner, binding);
                     }
                 }
                 continue;
