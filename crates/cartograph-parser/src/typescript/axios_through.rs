@@ -17,7 +17,8 @@ use super::{
 use crate::model::Span;
 use crate::syntax::span_of;
 
-/// How many expressions are read for one request. Locals may name each other.
+/// How many expressions are read for one request, and values kept for one
+/// field. Locals may name each other.
 const MAX_READ: usize = 64;
 
 /// The binding a request goes through.
@@ -255,7 +256,13 @@ impl Walker<'_> {
             let targets = self.targets_behind(value, &[]);
             if !targets.is_empty() {
                 let key = (span_of(outline.nodes[class]), self.text(name));
-                fields.entry(key).or_default().extend(targets);
+                // Every request on the field is one on each of them.
+                let known = fields.entry(key).or_default();
+                for target in targets {
+                    if known.len() < MAX_READ && !known.contains(&target) {
+                        known.push(target);
+                    }
+                }
             }
         }
         self.axios_through = fields;
