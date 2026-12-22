@@ -38,9 +38,10 @@ use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
     HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterBinding, RouterBindingSource,
-    RouterDeclaration, RouterInclusion, RouterReturn, RouterValue, SourceLanguage, StringFact,
-    Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding,
+    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter, RouterReference,
+    RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
+    TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{parent_of, request_span, span_of, text_of};
 
@@ -126,6 +127,9 @@ impl PythonExtractor {
             assigned: Vec::new(),
             returns: Vec::new(),
             router_parameters: Vec::new(),
+            parameters: Vec::new(),
+            calls_with_arguments: Vec::new(),
+            values: Vec::new(),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
@@ -143,6 +147,21 @@ impl PythonExtractor {
             analysis.status = ParseStatus::CompleteWithErrors;
         }
         analysis
+    }
+}
+
+/// Whether `child`, a name or an attribute chain directly under `parent`, is
+/// used there as a value: not called, bound, looked into or part of a type.
+fn is_value_of(parent: Node<'_>, child: Node<'_>) -> bool {
+    if !matches!(child.kind(), "identifier" | "attribute") {
+        return false;
+    }
+    let first = || parent.named_child(0) == Some(child);
+    match parent.kind() {
+        "attribute" | "type" | "dotted_name" | "class_definition" | "lambda_parameters" => false,
+        "call" | "assignment" | "keyword_argument" | "named_expression" | "for_statement"
+        | "for_in_clause" => !first(),
+        _ => true,
     }
 }
 
@@ -377,6 +396,12 @@ struct Walker<'a> {
     returns: Vec<Node<'a>>,
     /// The parameters whose annotation names a router class.
     router_parameters: Vec<crate::model::Span>,
+    /// Every parameter that takes one argument.
+    parameters: Vec<RouterParameter>,
+    /// Every call with arguments.
+    calls_with_arguments: Vec<Node<'a>>,
+    /// Every name and attribute chain used as a value; see [`is_value_of`].
+    values: Vec<Node<'a>>,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -424,6 +449,8 @@ impl<'a> Walker<'a> {
                 Step::Children(node) => {
                     let mut cursor = node.walk();
                     let children: Vec<_> = node.named_children(&mut cursor).collect();
+                    self.values
+                        .extend(children.iter().filter(|child| is_value_of(node, **child)));
                     stack.extend(children.into_iter().rev().map(Step::Visit));
                 }
                 Step::LeaveScope => {
@@ -904,9 +931,17 @@ impl<'a> Walker<'a> {
                 .iter()
                 .filter_map(|(_, value)| *value)
                 .any(hands_out_router);
-        if !uses_routers {
+        let imported = self.imported_names();
+        self.analysis.router_facts.referenced = self.references(uses_routers, &imported);
+        let passed: Vec<_> = std::mem::take(&mut self.calls_with_arguments)
+            .into_iter()
+            .filter_map(|call| self.passed(call, uses_routers, &imported))
+            .collect();
+        if !uses_routers && passed.is_empty() {
             return;
         }
+        self.analysis.router_facts.passed = passed;
+        self.analysis.router_facts.parameters = std::mem::take(&mut self.parameters);
         let returns = returned
             .into_iter()
             .map(|(statement, value)| RouterReturn {
@@ -937,6 +972,110 @@ impl<'a> Walker<'a> {
         }
         self.analysis.router_facts.returns = returns;
         self.analysis.router_facts.bindings.extend(bindings);
+    }
+
+    /// What `call` passes. `None` when nothing it passes is named as a router
+    /// or an application, or is, like the function, one of the names in
+    /// `imported`; unless `any` is wanted.
+    fn passed(
+        &self,
+        call: Node<'_>,
+        any: bool,
+        imported: &std::collections::HashSet<String>,
+    ) -> Option<RouterArguments> {
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut passed = RouterArguments {
+            call: span_of(call),
+            positional: Vec::new(),
+            keywords: Vec::new(),
+            unpacked: false,
+        };
+        // `f(x for x in y)`: the argument is the generator itself.
+        if arguments.kind() != "argument_list" {
+            return None;
+        }
+        let mut cursor = arguments.walk();
+        let arguments: Vec<_> = arguments
+            .named_children(&mut cursor)
+            .filter(|a| a.kind() != "comment")
+            .collect();
+        let from_import = |text: &str| imported.contains(text.split('.').next().unwrap_or(text));
+        let calls_import = !any
+            && call.child_by_field_name("function").is_some_and(|f| {
+                matches!(f.kind(), "identifier" | "attribute") && from_import(&self.text(f))
+            });
+        let named_so = |argument: &Node<'_>| {
+            let value = argument.child_by_field_name("value").unwrap_or(*argument);
+            matches!(value.kind(), "identifier" | "attribute") && {
+                let text = self.text(value);
+                let last = text.rsplit('.').next().unwrap_or(&text);
+                matches!(last, "app" | "application" | "api")
+                    || last.ends_with("router")
+                    || last.ends_with("_app")
+                    || last.ends_with("_api")
+                    || (calls_import && from_import(&text))
+            }
+        };
+        if !any && !arguments.iter().any(named_so) {
+            return None;
+        }
+        for argument in arguments {
+            match argument.kind() {
+                "list_splat" | "dictionary_splat" => passed.unpacked = true,
+                "keyword_argument" => {
+                    let name = argument.child_by_field_name("name")?;
+                    let value = argument.child_by_field_name("value")?;
+                    let value = self.router_value(value);
+                    passed.keywords.push((self.text(name), value));
+                }
+                _ => passed.positional.push(self.router_value(argument)),
+            }
+        }
+        Some(passed)
+    }
+
+    /// The names the file's imports bind; `a` for `import a.b`.
+    fn imported_names(&self) -> std::collections::HashSet<String> {
+        self.analysis
+            .imports
+            .iter()
+            .flat_map(|import| {
+                let module = import.namespace_name.as_deref().unwrap_or_else(|| {
+                    let specifier = import.specifier.as_str();
+                    specifier.split('.').next().unwrap_or(specifier)
+                });
+                let named = import.named.iter();
+                named
+                    .map(|n| n.local.as_deref().unwrap_or(&n.imported))
+                    .chain(import.named.is_empty().then_some(module))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The names used as values that may be a function's: those the file
+    /// imports or, when `any` is wanted, all.
+    fn references(
+        &mut self,
+        any: bool,
+        imported: &std::collections::HashSet<String>,
+    ) -> Vec<RouterReference> {
+        let values = std::mem::take(&mut self.values);
+        values
+            .into_iter()
+            .filter_map(|node| {
+                let name = self.dotted(node)?;
+                let mut parts = name.split('.');
+                let root = parts.next().unwrap_or(&name);
+                let last = parts.next_back().unwrap_or(root);
+                let wanted =
+                    !last.starts_with(char::is_uppercase) && (any || imported.contains(root));
+                wanted.then(|| RouterReference {
+                    name: name.clone(),
+                    span: span_of(node),
+                })
+            })
+            .collect()
     }
 
     /// How far an expression that may produce a router can be followed.
@@ -1114,6 +1253,8 @@ impl<'a> Walker<'a> {
         };
         let mut cursor = parameters.walk();
         let parameters: Vec<_> = parameters.named_children(&mut cursor).collect();
+        // How many positional arguments come before; `None` after a `*`.
+        let mut before = Some(0);
         for parameter in parameters {
             let mut target = match parameter.kind() {
                 "default_parameter" | "typed_default_parameter" => {
@@ -1123,12 +1264,24 @@ impl<'a> Walker<'a> {
                 "typed_parameter" => parameter.named_child(0),
                 _ => Some(parameter),
             };
+            let mut takes_one = true;
             while let Some(splat) = target
                 .filter(|t| matches!(t.kind(), "list_splat_pattern" | "dictionary_splat_pattern"))
             {
                 target = splat.named_child(0);
+                takes_one = false;
+            }
+            if !takes_one || parameter.kind() == "keyword_separator" {
+                before = None;
             }
             if let Some(identifier) = target.filter(|t| t.kind() == "identifier") {
+                if takes_one {
+                    self.parameters.push(RouterParameter {
+                        span: span_of(identifier),
+                        position: before,
+                    });
+                    before = before.map(|n| n + 1);
+                }
                 // `r: APIRouter`, `r: "APIRouter"`, `r: APIRouter | None`.
                 if parameter.child_by_field_name("type").is_some_and(|t| {
                     self.text(t)
@@ -1462,6 +1615,12 @@ impl<'a> Walker<'a> {
     }
 
     fn extract_call(&mut self, node: Node<'a>) {
+        if node
+            .child_by_field_name("arguments")
+            .is_some_and(|a| a.named_child_count() > 0)
+        {
+            self.calls_with_arguments.push(node);
+        }
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };

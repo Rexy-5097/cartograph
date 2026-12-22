@@ -1078,13 +1078,20 @@ mod differential {
             .any(|e| e.contains("OrmAccess"))
     }
 
-    /// [`orm_access`] with the import written from a source root. Only an
-    /// absolute import can collide with a path elsewhere: a relative one
-    /// names one path (#253).
+    /// [`orm_access`] with an absolute import written in another tree. Only
+    /// such an import can collide with a path elsewhere: a relative one names
+    /// one path (#253), and one written in `server/` prefers `server/`'s own.
     fn absolute_orm_access(repo: &Repo) {
-        orm_access(repo);
         repo.write(
-            "app/handlers.py",
+            "server/app/models.py",
+            "from sqlalchemy.orm import DeclarativeBase\n\
+             class Base(DeclarativeBase):\n\
+             \x20   pass\n\
+             class Order(Base):\n\
+             \x20   __tablename__ = 'orders'\n",
+        )
+        .write(
+            "jobs/handlers.py",
             "from app.models import Order\n\
              def create_order(name):\n\
              \x20   o = Order(name=name)\n\
@@ -1188,6 +1195,36 @@ mod differential {
         repo.delete("other/app/models/__init__.py");
         assert!(has_access_edge(&repo.incremental(&mut cache).graph));
         repo.assert_incremental_matches_clean(&mut cache, "package elsewhere removed");
+    }
+
+    /// An import of the importing file's own package is not moved by a path
+    /// elsewhere, and whether another tree may hold part of that package is
+    /// read from its `__init__.py`: that file's contents decide an edge of a
+    /// file that did not change.
+    #[test]
+    fn a_package_that_starts_to_extend_its_path_gains_the_edge_into_another_tree() {
+        let repo = Repo::new("extended-path");
+        absolute_orm_access(&repo);
+        repo.write("jobs/app/__init__.py", "").write(
+            "jobs/app/handlers.py",
+            "from app.models import Order\n\
+             def make_order(name):\n\
+             \x20   return Order(name=name)\n",
+        );
+        repo.delete("jobs/handlers.py");
+        let mut cache = IncrementalState::new();
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+
+        repo.write(
+            "jobs/app/__init__.py",
+            "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n",
+        );
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "path extended");
+
+        repo.write("jobs/app/__init__.py", "");
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "path no longer extended");
     }
 
     /// Python module resolution never consults module aliases —
@@ -1523,9 +1560,16 @@ mod access_cache {
     #[test]
     fn a_path_collision_invalidates_and_its_removal_restores() {
         let repo = Repo::new("path-set");
-        chain(&repo);
-        // Absolute: only such an import can match a path elsewhere (#253).
-        repo.write("app/mid.py", "from app.models import Order\n");
+        // Absolute, from another tree: only such an import can be confused
+        // with a path elsewhere (#253).
+        repo.write("server/app/models.py", MODELS)
+            .write("jobs/mid.py", "from app.models import Order\n")
+            .write(
+                "jobs/handlers.py",
+                "from .mid import Order\n\
+                 def make():\n\
+                 \x20   return Order(x=1)\n",
+            );
         let mut state = IncrementalState::new();
         let before = canonical(&repo.run(&mut state).graph);
         assert!(
@@ -3003,7 +3047,8 @@ mod profile {
             let scope = scope_for_file(analysis, &exported);
             for route in &analysis.routes {
                 let composed = routers
-                    .prefix_for_route(&analysis.path, route)
+                    .prefixes_for_route(&analysis.path, route)
+                    .next()
                     .and_then(|resolution| with_composed_prefix(route, resolution))
                     .or_else(|| urlconfs.served(&analysis.path, route));
                 if composed.is_some() {

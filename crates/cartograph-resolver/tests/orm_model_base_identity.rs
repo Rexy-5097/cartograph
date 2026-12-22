@@ -1202,6 +1202,52 @@ fn an_ambiguous_model_or_declarative_base_is_reported_as_ambiguous() {
     }
 }
 
+/// A second `core/base.py` leaves a class a model when the importing file's
+/// place says which one is meant, and a candidate when it does not.
+#[test]
+fn the_importing_files_place_decides_a_base_that_several_files_match() {
+    let models = "from core.base import Stamped\n\nclass Order(Stamped):\n    pass\n";
+    let with = |paths: &[&str], from: &str| {
+        let bases = paths.iter().map(|path| (*path, ABSTRACT));
+        orm(&bases.chain([(from, models)]).collect::<Vec<_>>())
+    };
+    for (paths, from) in [
+        // A copy beside the real tree.
+        (["core/base.py", "docs/core/base.py"], "shop/models.py"),
+        // Each service has its own.
+        (
+            ["svc_a/core/base.py", "svc_b/core/base.py"],
+            "svc_b/shop/models.py",
+        ),
+        // Beside the importing file only.
+        (["shop/core/base.py", "docs/core/base.py"], "shop/models.py"),
+    ] {
+        let a = with(&paths, from);
+        assert_eq!(a.models["Order"].flavor, OrmFlavor::Django, "{paths:?}");
+        assert!(candidates(&a).is_empty(), "{paths:?}");
+    }
+    let reason = ambiguous_reason("Stamped", "core.base");
+    for (paths, from) in [
+        // In trees that do not hold the importing file.
+        (
+            ["svc_a/core/base.py", "svc_b/core/base.py"],
+            "shop/models.py",
+        ),
+        // Two directories above it.
+        (["core/base.py", "svc/core/base.py"], "svc/shop/models.py"),
+        // Beside it and above it.
+        (["core/base.py", "shop/core/base.py"], "shop/models.py"),
+    ] {
+        let a = with(&paths, from);
+        assert!(!a.models.contains_key("Order"), "{paths:?}");
+        assert_eq!(
+            candidates(&a),
+            vec![("Order", OrmFlavor::Django, reason.as_str())],
+            "{paths:?}"
+        );
+    }
+}
+
 #[test]
 fn a_base_star_imported_from_a_module_that_lists_it_in_dunder_all_is_followed() {
     let files = |all: &str| {

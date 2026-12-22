@@ -262,9 +262,11 @@ base outside the tree explains it:
 | inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)`, reported as the same ORM's unless it says otherwise itself | |
 | a base whose import matches several project files, in one of which it is a model, a candidate or a declarative base | `class Order(Stamped): pass`, where two directories hold a `core/base.py` and `Stamped` is a model in either | the same class when `Stamped` is an ordinary class in both |
 
-A base whose module matches several project files is said to do so, not to be
-outside the tree, and the module named is the one that is ambiguous, however
-many re-exports lie before it:
+A module matches several project files here only when the importing file's own
+place does not say which is meant ([import resolution](imports.md)): a copy of
+`core/` under `docs/` leaves `shop/models.py` its own `core.base`. A base whose
+module does is said to do so, not to be outside the tree, and the module named
+is the one that is ambiguous, however many re-exports lie before it:
 
 > base `Stamped` is imported from `core.base`, which matches more than one file
 > in this project, so whether the class is a model, and its table, are unknown
