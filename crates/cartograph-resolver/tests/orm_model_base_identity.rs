@@ -1336,3 +1336,10 @@ fn models_of_other_python_orms_are_not_recognised() {
         assert_no_row(source, &[apps]);
     }
 }
+
+#[test]
+fn issue_255_a_tablename_under_a_keras_model_is_a_candidate_and_no_model() {
+    assert_candidate(&row_with_tablename("from keras import Model"), &[]);
+    let plain = row_in(&row_with_tablename("class Model:\n    pass"), &[]);
+    assert!(plain.models.is_empty() && plain.unresolved_candidates.is_empty());
+}

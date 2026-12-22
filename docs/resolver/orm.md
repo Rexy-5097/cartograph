@@ -116,7 +116,10 @@ one too.
 - a name from Django's or SQLAlchemy's own modules that is not a model base,
   such as `Manager`.
 
-Such a class is no model, whatever it declares, and is left out.
+A class under such a base is no model, whatever it declares, and is left out.
+Only one that says something a model says, such as a `__tablename__` under
+Keras' `Model`, is still an unresolved candidate, when the base comes from
+outside the project ([below](#a-base-outside-the-analysed-tree-162)).
 
 **What else is refused is reported.** A class whose base is written `Model`,
 `models.Model` or `db.Model`, that names no table and is not taken for a model,
