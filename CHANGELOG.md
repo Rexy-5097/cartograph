@@ -38,7 +38,10 @@ Python form of #252. The attribute is what the import takes, so the reference
 is now refused, for the Python call trace, for URL conf handlers
 (`views.list_orders`) and for ORM models named through a module. A package
 that imports the submodule itself, `from . import client`, is unaffected, as is
-one that names it only for a type checker.
+one that names it only for a type checker. Where only a star import from
+outside the project could bind the name (`from decimal import *` in
+`app/__init__.py`), the submodule is still taken and the edge's evidence
+states what that assumes.
 
 ### Fixed — a base named `Model` is read by what it is bound to
 

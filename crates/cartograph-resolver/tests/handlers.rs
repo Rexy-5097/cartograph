@@ -892,6 +892,9 @@ fn a_view_module_the_package_rebinds_is_refused() {
         ("views = build_views()\n", false),
         ("from .registry import views\n", false),
         ("views, other = build_views()\n", false),
+        ("from decimal import *\n", true),
+        ("from decimal import *\nviews = build_views()\n", false),
+        ("from .registry import *\nfrom decimal import *\n", false),
         ("views: object\n", true),
         (
             "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .registry import views\n",

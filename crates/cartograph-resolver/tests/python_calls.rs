@@ -640,9 +640,9 @@ fn a_name_the_package_binds_is_not_its_submodule() {
         ("from .listing import *\n", false),
         ("from .extended import *\n", false),
         ("from .private import *\n", true),
-        // Outside the project: it may bind the name.
-        ("from toolkit import *\n", false),
-        ("from .outside import *\n", false),
+        // Outside the project: it is assumed not to bind the name.
+        ("from toolkit import *\n", true),
+        ("from .outside import *\n", true),
         ("from .outside_listed import *\n", true),
     ] {
         for views in [absolute, relative] {
