@@ -157,14 +157,14 @@ fn following_an_import_records_the_path_set_dependency() {
 fn a_colliding_path_changes_the_result_with_no_content_change() {
     let without = &[
         (
-            "app/handlers.py",
-            "from .models import Order\ndef make():\n    return Order()\n",
+            "jobs/handlers.py",
+            "from app.models import Order\ndef make():\n    return Order()\n",
         ),
-        ("app/models.py", "class Order:\n    pass\n"),
+        ("server/app/models.py", "class Order:\n    pass\n"),
     ];
-    let (before, deps_before) = resolve_tracked(without, "app/handlers.py", "Order");
+    let (before, deps_before) = resolve_tracked(without, "jobs/handlers.py", "Order");
     assert!(
-        matches!(&before, Resolution::Declared { file, .. } if file == "app/models.py"),
+        matches!(&before, Resolution::Declared { file, .. } if file == "server/app/models.py"),
         "precondition: it must resolve first, got {before:?}"
     );
     assert!(deps_before.consults_path_set());
@@ -173,13 +173,13 @@ fn a_colliding_path_changes_the_result_with_no_content_change() {
     // and its contents are inert.
     let with = &[
         (
-            "app/handlers.py",
-            "from .models import Order\ndef make():\n    return Order()\n",
+            "jobs/handlers.py",
+            "from app.models import Order\ndef make():\n    return Order()\n",
         ),
-        ("app/models.py", "class Order:\n    pass\n"),
+        ("server/app/models.py", "class Order:\n    pass\n"),
         ("vendor/app/models.py", "VERSION = 1\n"),
     ];
-    let (after, _) = resolve_tracked(with, "app/handlers.py", "Order");
+    let (after, _) = resolve_tracked(with, "jobs/handlers.py", "Order");
     assert!(
         matches!(after, Resolution::Unresolved { .. }),
         "two candidate paths must resolve to nothing, got {after:?}"
@@ -1235,13 +1235,13 @@ fn pyi_stubs_are_absent_from_the_python_path_set() {
 fn a_colliding_python_path_moves_the_fingerprint_and_the_resolution() {
     let before_files: &[(&str, &str)] = &[
         (
-            "app/h.py",
-            "from .m import Order\ndef f():\n    return Order()\n",
+            "jobs/h.py",
+            "from app.m import Order\ndef f():\n    return Order()\n",
         ),
-        ("app/m.py", "class Order:\n    pass\n"),
+        ("server/app/m.py", "class Order:\n    pass\n"),
     ];
     let (_, before) = path_set(before_files);
-    let (r_before, _) = resolve_tracked(before_files, "app/h.py", "Order");
+    let (r_before, _) = resolve_tracked(before_files, "jobs/h.py", "Order");
     assert!(
         matches!(r_before, Resolution::Declared { .. }),
         "precondition: exactly one candidate must match first"
@@ -1249,14 +1249,14 @@ fn a_colliding_python_path_moves_the_fingerprint_and_the_resolution() {
 
     let after_files: &[(&str, &str)] = &[
         (
-            "app/h.py",
-            "from .m import Order\ndef f():\n    return Order()\n",
+            "jobs/h.py",
+            "from app.m import Order\ndef f():\n    return Order()\n",
         ),
-        ("app/m.py", "class Order:\n    pass\n"),
+        ("server/app/m.py", "class Order:\n    pass\n"),
         ("vendor/app/m.py", "VERSION = 1\n"),
     ];
     let (_, after) = path_set(after_files);
-    let (r_after, _) = resolve_tracked(after_files, "app/h.py", "Order");
+    let (r_after, _) = resolve_tracked(after_files, "jobs/h.py", "Order");
 
     assert_ne!(
         before, after,

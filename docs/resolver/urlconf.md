@@ -78,7 +78,8 @@ exact. Any other regex is not interpreted.
 | `Unresolved` | the mount's pattern is not a plain string, or is a regex other than an anchored literal |
 | `Unresolved` | mounts cycle, or nest deeper than twelve |
 | `Ambiguous` | a module or list is mounted in more than one place, under prefixes that differ |
-| — | the target cannot be found: DRF's `router.urls`, an attribute of an object, a call such as `include(api.get_urls())`, a dotted path that matches no file or several |
+| `Unresolved` | the target matches more than one project file, with [nothing to decide between them](imports.md#what-resolves), and this module or list is one of them and is not certainly mounted elsewhere. An include that adds nothing to the path (an empty prefix, at the root) leaves it placed as written |
+| — | the target cannot be found: DRF's `router.urls`, an attribute of an object, a call such as `include(api.get_urls())`, a dotted path that matches no file |
 
 Every refusal leaves the entry **exactly as written**, as in
 [routers.md](routers.md). A `re_path` entry whose pattern holds a regex
@@ -149,9 +150,9 @@ Known limits:
 
 - A module that binds `urlpatterns` and is mounted only by something this
   analysis cannot follow (an unrecognised mount callable such as the legacy
-  `url()`, an `include(...)` of a call, a dotted path that matches several
-  files) is still treated as a possible root, because nothing distinguishes it
-  from the root URL conf. Its entries are joined as placed.
+  `url()`, an `include(...)` of a call) is still treated as a possible root,
+  because nothing distinguishes it from the root URL conf. Its entries are
+  joined as placed.
 - The check is per module, not per list. A list in a module that can be a root,
   or in a mounted module, takes that module's placement even when nothing
   mounts the list itself.

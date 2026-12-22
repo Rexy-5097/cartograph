@@ -189,3 +189,114 @@ fn a_shadowed_or_doubly_declared_helper_is_not_followed() {
         );
     }
 }
+
+/// A Django model `name` stored in `table`.
+fn django_model(name: &str, table: &str) -> String {
+    format!(
+        "from django.db import models\n\nclass {name}(models.Model):\n    class Meta:\n        db_table = \"{table}\"\n"
+    )
+}
+
+#[test]
+fn a_relative_import_is_not_bound_to_a_copy_of_the_package_elsewhere() {
+    // Issue #253: `examples/shop` holds a second `shop`.
+    for urls in [
+        "from django.urls import path\nfrom . import views\nurlpatterns = [path(\"invoices/\", views.invoice_list)]\n",
+        "from django.urls import path\nfrom . import views as v\nurlpatterns = [path(\"invoices/\", v.invoice_list)]\n",
+        "from django.urls import path\nfrom .views import invoice_list\nurlpatterns = [path(\"invoices/\", invoice_list)]\n",
+    ] {
+        let tree = Tree::new("relative-copy");
+        tree.write("shop/__init__.py", "");
+        tree.write("shop/models.py", &django_model("Invoice", "invoices"));
+        tree.write("shop/urls.py", urls);
+        tree.write(
+            "shop/views/__init__.py",
+            "from .billing import invoice_list\n",
+        );
+        tree.write(
+            "shop/views/billing.py",
+            "from ..models import Invoice\n\ndef invoice_list(request):\n    return Invoice.objects.all()\n",
+        );
+        tree.write("examples/shop/__init__.py", "");
+        tree.write("examples/shop/models.py", &django_model("Order", "orders"));
+        tree.write(
+            "examples/shop/views.py",
+            "from .models import Order\n\ndef invoice_list(request):\n    return Order.objects.all()\n",
+        );
+        tree.write(
+            "web/api.ts",
+            "export async function loadInvoices() {\n  return fetch(\"/invoices/\");\n}\n",
+        );
+        let trace = tree.json(&["trace", "loadInvoices"]);
+        // One step per hop, each holding the next: a single path.
+        let mut reached = Vec::new();
+        let mut steps = &trace["result"]["steps"];
+        while let Some([step]) = steps.as_array().map(Vec::as_slice) {
+            reached.push(step["to"]["name"].as_str().expect("a name"));
+            steps = &step["next"];
+        }
+        assert_eq!(
+            reached,
+            ["invoice_list", "Invoice", "invoices"],
+            "{urls}: {trace}"
+        );
+        assert_eq!(
+            trace["result"]["steps"][0]["to"]["file"], "shop/views/billing.py",
+            "{trace}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_import_reaches_the_importers_own_service_only() {
+    // Issue #254: `app.services` is a module in one service, a package in the
+    // other. Every spelling of the import is followed to the importer's own.
+    for view in [
+        "from app.services import load_orders\n\ndef invoice_list(request):\n    return load_orders()\n",
+        "import app.services\n\ndef invoice_list(request):\n    return app.services.load_orders()\n",
+        "import app.services as s\n\ndef invoice_list(request):\n    return s.load_orders()\n",
+        "from app import services\n\ndef invoice_list(request):\n    return services.load_orders()\n",
+    ] {
+        let tree = Tree::new("module-and-package");
+        for service in ["svc_a", "svc_b"] {
+            tree.write(&format!("{service}/app/__init__.py"), "");
+        }
+        tree.write("svc_a/app/models.py", &django_model("Order", "orders"));
+        tree.write(
+            "svc_a/app/services.py",
+            "from .models import Order\n\ndef load_orders():\n    return Order.objects.all()\n",
+        );
+        tree.write("svc_b/app/views.py", view);
+        // Before the package exists `svc_b`'s `app` has no `services`, and
+        // `svc_a`'s is not what the import means.
+        let alone = tree.json(&["trace", "invoice_list"]);
+        assert_eq!(
+            alone["errors"][0]["code"], "symbol-not-found",
+            "{view}: {alone}"
+        );
+
+        tree.write("svc_b/app/models.py", &django_model("Invoice", "invoices"));
+        tree.write(
+            "svc_b/app/services/__init__.py",
+            "from .billing import load_orders\n",
+        );
+        tree.write(
+            "svc_b/app/services/billing.py",
+            "from ..models import Invoice\n\ndef load_orders():\n    return Invoice.objects.all()\n",
+        );
+        let trace = tree.json(&["trace", "invoice_list"])["result"].to_string();
+        assert!(trace.contains("\"reaches_table\":true"), "{view}: {trace}");
+        assert!(trace.contains("svc_b/app/services/billing.py"), "{trace}");
+        assert!(!trace.contains("svc_a"), "{view}: {trace}");
+        // Without an `__init__.py` anywhere the service is still its own tree.
+        for service in ["svc_a", "svc_b"] {
+            std::fs::remove_file(tree.root.join(service).join("app/__init__.py")).expect("delete");
+        }
+        let trace = tree.json(&["trace", "invoice_list"])["result"].to_string();
+        assert!(trace.contains("\"reaches_table\":true"), "{view}: {trace}");
+        assert!(!trace.contains("svc_a"), "{view}: {trace}");
+        // The relative imports inside each service still reach its own table.
+        let blast = tree.json(&["blast", "table:invoices"]).to_string();
+        assert!(blast.contains("svc_b/app/services/billing.py"), "{blast}");
+    }
+}

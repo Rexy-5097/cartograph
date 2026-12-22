@@ -1078,9 +1078,30 @@ mod differential {
             .any(|e| e.contains("OrmAccess"))
     }
 
+    /// [`orm_access`] with an absolute import written in another tree. Only
+    /// such an import can collide with a path elsewhere: a relative one names
+    /// one path (#253), and one written in `server/` prefers `server/`'s own.
+    fn absolute_orm_access(repo: &Repo) {
+        repo.write(
+            "server/app/models.py",
+            "from sqlalchemy.orm import DeclarativeBase\n\
+             class Base(DeclarativeBase):\n\
+             \x20   pass\n\
+             class Order(Base):\n\
+             \x20   __tablename__ = 'orders'\n",
+        )
+        .write(
+            "jobs/handlers.py",
+            "from app.models import Order\n\
+             def create_order(name):\n\
+             \x20   o = Order(name=name)\n\
+             \x20   return o\n",
+        );
+    }
+
     /// Python module resolution scans **file paths**, so a file whose path
     /// collides as a suffix makes the import ambiguous — even when its
-    /// contents are inert. Adding `pkg/app/models.py` makes `from .models
+    /// contents are inert. Adding `pkg/app/models.py` makes `from app.models
     /// import Order` resolve to two candidates, and `resolve_python_module`
     /// answers `None` rather than choose. The access edge disappears.
     ///
@@ -1090,7 +1111,7 @@ mod differential {
     #[test]
     fn a_path_collision_removes_an_access_edge_without_touching_any_content() {
         let repo = Repo::new("path-collision");
-        orm_access(&repo);
+        absolute_orm_access(&repo);
         let mut cache = IncrementalState::new();
         let before = repo.incremental(&mut cache);
         assert!(
@@ -1115,7 +1136,7 @@ mod differential {
     #[test]
     fn removing_a_path_collision_restores_the_access_edge() {
         let repo = Repo::new("path-collision-undo");
-        orm_access(&repo);
+        absolute_orm_access(&repo);
         repo.write("pkg/app/models.py", "VERSION = 1\n");
         let mut cache = IncrementalState::new();
         let collided = repo.incremental(&mut cache);
@@ -1133,6 +1154,77 @@ mod differential {
             canonical(&after.graph).edges
         );
         repo.assert_incremental_matches_clean(&mut cache, "module path collision removed");
+    }
+
+    /// A relative import names one path, so a path elsewhere that ends the
+    /// same way leaves it alone (#253). A package of the same name beside the
+    /// module still withdraws the edge, and each step agrees with a clean run.
+    #[test]
+    fn a_relative_import_is_moved_only_by_a_path_beside_it() {
+        let repo = Repo::new("relative-collision");
+        orm_access(&repo);
+        let mut cache = IncrementalState::new();
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+
+        repo.write("pkg/app/models.py", "VERSION = 1\n");
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "same ending elsewhere");
+
+        repo.write("app/models/__init__.py", "VERSION = 1\n");
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "package beside the module");
+
+        repo.delete("app/models/__init__.py");
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "package removed");
+    }
+
+    /// A package in another service is a second match for a module's dotted
+    /// name (#254): creating it withdraws the edge, deleting it restores it.
+    #[test]
+    fn a_package_elsewhere_withdraws_an_absolute_import_of_a_module() {
+        let repo = Repo::new("package-collision");
+        absolute_orm_access(&repo);
+        let mut cache = IncrementalState::new();
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+
+        repo.write("other/app/models/__init__.py", "VERSION = 1\n");
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "package elsewhere created");
+
+        repo.delete("other/app/models/__init__.py");
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "package elsewhere removed");
+    }
+
+    /// An import of the importing file's own package is not moved by a path
+    /// elsewhere, and whether another tree may hold part of that package is
+    /// read from its `__init__.py`: that file's contents decide an edge of a
+    /// file that did not change.
+    #[test]
+    fn a_package_that_starts_to_extend_its_path_gains_the_edge_into_another_tree() {
+        let repo = Repo::new("extended-path");
+        absolute_orm_access(&repo);
+        repo.write("jobs/app/__init__.py", "").write(
+            "jobs/app/handlers.py",
+            "from app.models import Order\n\
+             def make_order(name):\n\
+             \x20   return Order(name=name)\n",
+        );
+        repo.delete("jobs/handlers.py");
+        let mut cache = IncrementalState::new();
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+
+        repo.write(
+            "jobs/app/__init__.py",
+            "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n",
+        );
+        assert!(has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "path extended");
+
+        repo.write("jobs/app/__init__.py", "");
+        assert!(!has_access_edge(&repo.incremental(&mut cache).graph));
+        repo.assert_incremental_matches_clean(&mut cache, "path no longer extended");
     }
 
     /// Python module resolution never consults module aliases —
@@ -1468,7 +1560,16 @@ mod access_cache {
     #[test]
     fn a_path_collision_invalidates_and_its_removal_restores() {
         let repo = Repo::new("path-set");
-        chain(&repo);
+        // Absolute, from another tree: only such an import can be confused
+        // with a path elsewhere (#253).
+        repo.write("server/app/models.py", MODELS)
+            .write("jobs/mid.py", "from app.models import Order\n")
+            .write(
+                "jobs/handlers.py",
+                "from .mid import Order\n\
+                 def make():\n\
+                 \x20   return Order(x=1)\n",
+            );
         let mut state = IncrementalState::new();
         let before = canonical(&repo.run(&mut state).graph);
         assert!(
@@ -2946,7 +3047,8 @@ mod profile {
             let scope = scope_for_file(analysis, &exported);
             for route in &analysis.routes {
                 let composed = routers
-                    .prefix_for_route(&analysis.path, route)
+                    .prefixes_for_route(&analysis.path, route)
+                    .next()
                     .and_then(|resolution| with_composed_prefix(route, resolution))
                     .or_else(|| urlconfs.served(&analysis.path, route));
                 if composed.is_some() {

@@ -589,8 +589,14 @@ fn collect_routes(
     backend: &mut Vec<cartograph_resolver::CanonicalRoute>,
     totals: &mut Totals,
 ) {
-    for route in &analysis.routes {
-        let mount = routers.prefix_for_route(&analysis.path, route);
+    // A decorator on a parameter serves one path for each router its function
+    // is called with.
+    let served = analysis.routes.iter().flat_map(|route| {
+        let mut mounts = routers.prefixes_for_route(&analysis.path, route);
+        let first = mounts.next();
+        std::iter::once((route, first)).chain(mounts.map(move |mount| (route, Some(mount))))
+    });
+    for (route, mount) in served {
         if mount.is_some_and(|m| m.known().is_none()) {
             totals.unresolved_mounts += 1;
             let conditional = routers

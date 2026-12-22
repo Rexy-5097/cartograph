@@ -140,7 +140,7 @@ pub use dynamic::{
 pub use edge::{add_edge_for_match, add_edge_for_match_with};
 pub use evaluator::{Scope, evaluate_expression, evaluate_string_fact};
 pub use handlers::{HandlerDeclaration, HandlerIndex};
-pub use imports::{ModuleIndex, Resolution};
+pub use imports::{AmbiguousName, ModuleIndex, PythonModule, Resolution};
 pub use matching::{
     Candidate, MatchReason, MatchResult, MatchStatus, MethodCompatibility, PathCompatibility,
     RouteIndex, UnsupportedReason, match_client, priors,

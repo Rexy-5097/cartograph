@@ -29,10 +29,45 @@ cannot tell them apart.
 | TypeScript | emitted extension | `import { X } from "./m.js"` reaches `m.ts` or `m.tsx` (`.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`), as `node16`/`nodenext` resolution writes it (#221) |
 | TypeScript | build alias | `resolve: { alias: { openapi: "/openapi-gen" } }` in a Vite configuration |
 
-A dotted Python path is matched as a path **suffix anchored at a separator**,
-because a project may be rooted under any number of source directories —
-`backend/`, `src/`, `airflow-core/src/`. `ics.models` therefore cannot be
-satisfied by `analytics/models.py`.
+An absolute dotted Python path is matched as a path **suffix anchored at a
+separator**, because a project may be rooted under any number of source
+directories — `backend/`, `src/`, `airflow-core/src/`. `ics.models` therefore
+cannot be satisfied by `analytics/models.py`. A module (`app/services.py`) and
+a package (`app/services/__init__.py`) are both counted (#254).
+
+Where several files match, the importing file's own place decides, by the
+first of these that applies:
+
+1. The import names the importing file's own topmost package, the highest
+   directory above it with an unbroken run of `__init__.py`. That package is
+   the one already loaded: in `svc_b/app/views.py`, `app.services` is
+   `svc_b/app/services`, never `svc_a`'s. This holds for a single match too, so
+   a module the package lacks is not taken from a copy of it under `examples/`.
+   A package whose `__init__.py` assigns `__path__` or calls
+   `declare_namespace` may have modules in other trees, and is not held to
+   this.
+2. The directory that package is in holds the module. For a file in no
+   package, its own directory does and no directory further up does. When both
+   do, `app/config.py` and `config.py` for `app/main.py`, the first is meant if
+   the file is run as a script and the second if it is run from the root, so
+   the import is refused. A file that itself imports relatively (`from .x
+   import y`) is in a package even without an `__init__.py`, so its own
+   directory does not count.
+3. Exactly one directory further up holds it, not counting one that is itself
+   a package. In `services/api/scripts/seed.py`, `app.db` is
+   `services/api/app/db.py`, not `services/worker`'s.
+
+Otherwise the import is refused: every match is in a tree that does not hold
+the importing file, or two directories that do each hold one. A module inside
+the only package that matches does not count: `plugin/plugin.py` inside
+`plugin/__init__.py` is `plugin.plugin`.
+
+A relative Python import names one path, counted from the importing file's own
+directory, and only that path is looked up (#253). `from . import views` in
+`shop/urls.py` is never `examples/shop/views.py`; when `shop/` holds no such
+module, the import is unresolved. One dot is the directory the file is in, for
+an `__init__.py` too, and `from . import x` reads that directory's
+`__init__.py`, never a `shop.py` beside `shop/`.
 
 A TypeScript build alias governs only files beneath the configuration that
 declares it. Airflow has five Vite configurations, several declaring an alias
@@ -61,12 +96,21 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 | Outcome | When |
 |---|---|
 | `Unresolved` | the module is not one the project contains — a third-party package, an unaliased bare specifier |
-| `Unresolved` | a dotted path matches two files in a monorepo |
+| `Unresolved` | an absolute dotted path matches two files, whether modules or packages, and the importing file's place does not decide between them: `from app.services import f` in `tools/run.py`, with `svc_a/app/services.py` and `svc_b/app/services/__init__.py`. A `src/` beside the importing file's directory is a tree like any other, so a test in `tests/` is refused when `src/app/db.py` and `examples/app/db.py` both match |
+| `Unresolved` | an absolute import of the importing file's own package names a module that package does not have |
+| `Unresolved` | a relative import whose path is not an analysed `.py` file: a missing module, a `.pyi` stub alone, a directory without an `__init__.py`, or more dots than directories |
 | `Unresolved` | a Python module `cfg.py` has a package `cfg/__init__.py` beside it: Python imports the package, and the two are not told apart here (#221 review) |
 | `Unresolved` | a re-export chain exceeds four hops, or cycles |
 | `Unresolved` | a `.js`, `.jsx`, `.mjs` or `.cjs` specifier whose JavaScript file exists beside its TypeScript source, or that has two TypeScript sources (`.ts` and `.tsx`), or none |
 | `Ambiguous` | two barrel files export the same name |
 | `NotBound` | nothing in the file binds the name |
+
+A name whose import matches several project files is refused with a different
+reason from one whose module the project does not contain, and the resolvers
+treat the two differently. A router or URL conf from outside the project serves
+no route Cartograph observes; an ambiguous one may be any of the matching files,
+so none of those is left looking unmounted ([routers.md](routers.md),
+[urlconf.md](urlconf.md)).
 
 `NotBound` is deliberately **not** a refusal. A star import, a conditional
 import, or a name bound by machinery this analysis does not model all land
