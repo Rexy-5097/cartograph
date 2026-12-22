@@ -1362,3 +1362,296 @@ fn a_flask_blueprint_prefix_is_not_read() {
         );
     }
 }
+
+// ── A router handed to a function that adds routes to it ────────────
+
+const HEAD: &str = "from fastapi import APIRouter, FastAPI\napp = FastAPI()\n";
+/// Adds `/me` to the router it is given.
+const ADD: &str = "def add(router: APIRouter):\n    @router.get('/me')\n    def read_me(): ...\n";
+const API: &str = "api = APIRouter(prefix='/api')\napp.include_router(api)\n";
+
+/// The route is served where the argument of each call is.
+#[test]
+#[allow(clippy::too_many_lines)] // one table of source forms
+fn a_route_on_a_parameter_is_served_where_the_argument_is() {
+    type Case = (&'static str, String, &'static [(&'static str, Expect)]);
+    const ROOT: &[(&str, Expect)] = &[("/me", Edge("read_me")), ("/api/me", Nothing)];
+    const UNDER_API: &[(&str, Expect)] = &[("/api/me", Edge("read_me")), ("/me", Nothing)];
+    let unannotated = ADD.replace(": APIRouter", "");
+    let cases: Vec<Case> = vec![
+        ("the application's router", format!("{HEAD}{ADD}add(app.router)\n"), ROOT),
+        ("the application", format!("{HEAD}{ADD}add(app)\n"), ROOT),
+        ("a prefix of its own", format!("{HEAD}{ADD}{API}add(api)\n"), UNDER_API),
+        ("no annotation", format!("{HEAD}{unannotated}{API}add(api)\n"), UNDER_API),
+        (
+            "a name that says nothing",
+            format!("{HEAD}{}{API}add(api)\n", unannotated.replace("router", "target")),
+            UNDER_API,
+        ),
+        (
+            "no prefix, mounted with none",
+            format!("{HEAD}{ADD}api = APIRouter()\nadd(api)\napp.include_router(api)\n"),
+            ROOT,
+        ),
+        (
+            "no prefix, mounted under one",
+            format!("{HEAD}{ADD}router = APIRouter()\nadd(router)\napp.include_router(router, prefix='/api')\n"),
+            UNDER_API,
+        ),
+        ("a keyword", format!("{HEAD}{ADD}{API}add(router=api)\n"), UNDER_API),
+        (
+            "after another argument",
+            format!("{HEAD}{}{API}add('x', api)\nadd('y', router=api)\n", ADD.replace("(router", "(tag, router")),
+            UNDER_API,
+        ),
+        (
+            "keyword only",
+            format!("{HEAD}{}{API}add(router=api)\n", ADD.replace("(router", "(*, router")),
+            UNDER_API,
+        ),
+        (
+            "two prefixes",
+            format!("{HEAD}{ADD}{API}add(api)\nadd(app)\n"),
+            &[("/me", Edge("read_me")), ("/api/me", Edge("read_me"))],
+        ),
+        ("one prefix twice", format!("{HEAD}{ADD}{API}add(api)\nadd(api)\n"), UNDER_API),
+        (
+            "through another function",
+            format!("{HEAD}{ADD}def add_all(router):\n    add(router)\n{API}add_all(api)\n"),
+            UNDER_API,
+        ),
+        (
+            "called in a factory",
+            format!("from fastapi import APIRouter, FastAPI\n{ADD}def create_app():\n    app = FastAPI()\n    r = APIRouter(prefix='/api')\n    add(r)\n    app.include_router(r)\n    return app\n"),
+            UNDER_API,
+        ),
+        (
+            "declared in the factory",
+            "from fastapi import APIRouter, FastAPI\ndef create_app():\n    def add(router):\n        @router.get('/me')\n        def read_me(): ...\n    app = FastAPI()\n    r = APIRouter(prefix='/api')\n    add(r)\n    app.include_router(r)\n    return app\n".to_owned(),
+            UNDER_API,
+        ),
+        (
+            "a method of a new instance",
+            format!("{HEAD}{METHOD}{API}Users().add(api)\n"),
+            UNDER_API,
+        ),
+        (
+            "a method of an instance",
+            format!("{HEAD}{METHOD}{API}users = Users()\nusers.add(router=api)\n"),
+            UNDER_API,
+        ),
+        (
+            "a method of self",
+            format!("{HEAD}{API}{METHOD}    def start(self):\n        self.add(api)\n"),
+            UNDER_API,
+        ),
+        (
+            "a call that only shares the name",
+            format!("import registry\n{HEAD}{ADD}{API}add(api)\nregistry.add(app)\n"),
+            UNDER_API,
+        ),
+    ];
+    for (tag, source, expected) in &cases {
+        check(tag, &[("app/main.py", source)], expected);
+    }
+}
+
+const METHOD: &str = "class Users:\n    def add(self, router):\n        @router.get('/me')\n        def read_me(): ...\n";
+
+#[test]
+fn a_route_on_a_parameter_follows_a_call_in_another_module() {
+    let routes = format!("from fastapi import APIRouter\n{ADD}");
+    for (import, call) in [
+        ("from .crud import add", "add(api)"),
+        ("from app.crud import add as attach", "attach(api)"),
+        ("from . import crud", "crud.add(router=api)"),
+        ("import app.crud", "app.crud.add(api)"),
+    ] {
+        let main = format!(
+            "from fastapi import APIRouter, FastAPI\n{import}\n\nserver = FastAPI()\napi = APIRouter(prefix='/api')\n{call}\nserver.include_router(api)\n"
+        );
+        check(
+            import,
+            &[
+                ("app/__init__.py", ""),
+                ("app/crud.py", &routes),
+                ("app/main.py", &main),
+            ],
+            &[("/api/me", Edge("read_me")), ("/me", Nothing)],
+        );
+    }
+    // The application comes from a third module, and the calling file builds
+    // no router.
+    for (name, call) in [("app", "add(app.router)"), ("server", "add(server)")] {
+        let server = format!("from fastapi import FastAPI\n{name} = FastAPI()\n");
+        let main = format!("from .server import {name}\nfrom .crud import add\n{call}\n");
+        check(
+            call,
+            &[
+                ("app/crud.py", &routes),
+                ("app/server.py", &server),
+                ("app/main.py", &main),
+            ],
+            &[("/me", Edge("read_me"))],
+        );
+    }
+    // There, a parameter still hides the import of the same name.
+    check(
+        "a parameter of the caller",
+        &[
+            ("app/crud.py", &routes),
+            (
+                "app/server.py",
+                "from fastapi import FastAPI\napp = FastAPI()\n",
+            ),
+            (
+                "app/main.py",
+                "from .server import app\nfrom .crud import add\ndef go(app):\n    add(app)\n",
+            ),
+        ],
+        &[("/me", Refused)],
+    );
+}
+
+/// Unless every call is read and passes a router whose prefix is known, the
+/// route's path is not.
+#[test]
+#[allow(clippy::too_many_lines)] // one table of source forms
+fn a_route_on_a_parameter_is_refused_when_a_call_is_not_read() {
+    for (tag, rest) in [
+        ("no call", String::new()),
+        ("an argument that is not followed", "add(pick())\n".to_owned()),
+        ("one call read, one not", "add(api)\nadd(pick())\n".to_owned()),
+        ("unpacked arguments", "add(*ROUTERS)\n".to_owned()),
+        ("unpacked keywords", "add(api, **OPTIONS)\n".to_owned()),
+        ("an argument left out", "add()\n".to_owned()),
+        ("a loop variable", "for r in ROUTERS:\n    add(r)\n".to_owned()),
+        ("a value as well", "add(api)\nHOOKS = [add]\n".to_owned()),
+        ("an alias", "add(api)\nattach = add\nattach(app)\n".to_owned()),
+        ("an argument of another call", "add(api)\nlater(add)\n".to_owned()),
+        ("run later", "add(api)\nhook = lambda: add(app)\n".to_owned()),
+        (
+            "a router whose prefix is not known",
+            "r = APIRouter(prefix=PREFIX)\napp.include_router(r)\nadd(r)\n".to_owned(),
+        ),
+        (
+            "a router mounted twice",
+            "r = APIRouter()\napp.include_router(r, prefix='/a')\napp.include_router(r, prefix='/b')\nadd(r)\n".to_owned(),
+        ),
+        ("only itself", "def go(router):\n    go(router)\n    add(router)\n".to_owned()),
+    ] {
+        let source = format!("{HEAD}{ADD}{API}{rest}");
+        check(
+            tag,
+            &[("app/main.py", &source)],
+            &[("/me", Refused), ("/api/me", Nothing)],
+        );
+    }
+    let decorated = format!("{HEAD}{API}@hook\n{ADD}add(api)\n");
+    let coroutine = format!("{HEAD}{API}async {ADD}add(api)\n");
+    let twice = format!("{HEAD}{API}{ADD}{ADD}add(api)\n");
+    let rebound = format!(
+        "{HEAD}{API}def add(router=None):\n    router = router or APIRouter()\n    @router.get('/me')\n    def read_me(): ...\nadd(api)\n"
+    );
+    let unknown_object = format!("{HEAD}{API}{METHOD}def go(users):\n    users.add(api)\n");
+    let subclass =
+        format!("{HEAD}{API}{METHOD}class More(Users): ...\nMore().add(api)\nUsers().add(api)\n");
+    for (tag, source) in [
+        ("decorated", &decorated),
+        ("a coroutine", &coroutine),
+        ("declared twice", &twice),
+        ("rebound", &rebound),
+        ("a method of an unknown object", &unknown_object),
+        ("a method of a subclass", &subclass),
+    ] {
+        check(
+            tag,
+            &[("app/main.py", source)],
+            &[("/me", Refused), ("/api/me", Nothing)],
+        );
+    }
+}
+
+#[test]
+fn a_route_on_a_parameter_is_refused_when_another_module_keeps_the_function() {
+    let main = format!("{HEAD}{ADD}{API}add(api)\n");
+    for (tag, path, other, expect) in [
+        (
+            "named",
+            "app/hooks.py",
+            "from .main import add\nHOOKS = [add]\n",
+            Refused,
+        ),
+        (
+            "through its module",
+            "app/hooks.py",
+            "from . import main\nHOOKS = [main.add]\n",
+            Refused,
+        ),
+        (
+            "called unread",
+            "app/hooks.py",
+            "from .main import add\nadd(pick())\n",
+            Refused,
+        ),
+        // A test's own application says nothing about the deployed path.
+        (
+            "in a test",
+            "tests/test_main.py",
+            "from app.main import add\nadd(pick())\nHOOKS = [add]\n",
+            Nothing,
+        ),
+        (
+            "re-exported",
+            "app/hooks.py",
+            "from .main import add\n__all__ = ['add']\n",
+            Nothing,
+        ),
+    ] {
+        let served = if matches!(expect, Refused) {
+            Nothing
+        } else {
+            Edge("read_me")
+        };
+        check(
+            tag,
+            &[("app/main.py", &main), (path, other)],
+            &[("/me", expect), ("/api/me", served)],
+        );
+    }
+    // Called by a test only.
+    check(
+        "only in a test",
+        &[
+            ("app/main.py", &format!("{HEAD}{ADD}{API}")),
+            (
+                "tests/test_main.py",
+                "from app.main import add, api\nadd(api)\n",
+            ),
+        ],
+        &[("/me", Refused), ("/api/me", Nothing)],
+    );
+}
+
+/// A parameter that is neither annotated nor named as a router is taken for
+/// the application, until a call shows it given a router with a path of its
+/// own.
+#[test]
+fn a_parameter_that_says_nothing_is_refused_once_it_is_given_a_mounted_router() {
+    let add = ADD
+        .replace("router: APIRouter", "target")
+        .replace("@router", "@target");
+    for (tag, calls, expect) in [
+        ("no call", "", Edge("read_me")),
+        ("a call that is not read", "add(pick())\n", Edge("read_me")),
+        ("one read, one not", "add(api)\nadd(pick())\n", Refused),
+        ("one not read, one read", "add(pick())\nadd(api)\n", Refused),
+    ] {
+        let source = format!("{HEAD}{add}{API}{calls}");
+        check(
+            tag,
+            &[("app/main.py", &source)],
+            &[("/me", expect), ("/api/me", Nothing)],
+        );
+    }
+}

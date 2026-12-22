@@ -1245,14 +1245,16 @@ fn a_variable_records_the_names_its_value_can_be() {
 #[test]
 fn bases_that_are_not_names_and_dunder_all_are_recorded_for_the_resolver() {
     let analysis = analyze_source(
-        "from m import X\n__all__ = [\"X\", 'Y']\nclass A(B, make(), G[T], metaclass=M):\n    pass\n",
+        "from m import X\n__all__ = [\"X\", 'Y']\nclass A(B, make(), G[T], metaclass=M):\n    pass\nclass C(metaclass=abc.ABCMeta, total=False):\n    pass\n",
     );
     let class = find(&analysis, "A");
     assert_eq!(class.bases, vec!["B"]);
     let make = Callee::Identifier {
         name: "make".to_owned(),
     };
-    assert_eq!(class.other_bases, vec![Some(make), None]);
+    assert_eq!(class.other_bases, vec![Some(make), None, None]);
+    // An abstract class is an ordinary one; no other keyword is a base.
+    assert!(find(&analysis, "C").other_bases.is_empty());
     assert_eq!(analysis.dunder_all, vec!["X", "Y"]);
     let json = serde_json::to_value(&analysis).unwrap();
     assert!(json.get("dunder_all").is_none(), "{json}");

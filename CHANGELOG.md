@@ -67,8 +67,13 @@ name. It now follows what the receiver holds. A namespace import's member is
 what the module exports, a class's is its static method, and an instance's or
 an object literal's, held by a top-level variable nothing reassigns, is the one
 the class or the literal states, through inheritance, nesting, spreads and other
-names, or the one a single top-level `api.list = list` gives it. Any other
-receiver, and a member the file reassigns, gets no edge. A plain or a
+names, or the one a single top-level `api.list = list` gives it. A receiver
+with several possible values (`a ?? new Api()`, `on ? new Api() : null`, a
+`let` or a class field assigned later, what the `return`s of a factory or of
+`Api.getInstance()` give) is followed when all of them lead to one function.
+Where a function's declared return type stands in for a value that cannot be
+read, the edge's evidence states that assumption.
+Any other receiver, and a member the file reassigns, gets no edge. A plain or a
 member call whose name a parameter or a local hides no longer reaches the
 module's binding of that name either.
 
@@ -76,8 +81,9 @@ Calls through `import * as api`, through `export * as api from`, which was
 read as `export *`, to an instance whose class is in another file, and to a
 function an object holds under another key (`{ list: fetchOrders }`) are now
 followed. Edges that rested on the name alone are gone even where they
-happened to be right: an object a factory function returns, a `let` assigned
-after its declaration, and a class field assigned in the constructor.
+happened to be right: an object that `Object.assign`, `reactive`, a wrapper or
+a container returns, one kept on a global (`globalThis.api ?? new Api()`), and
+one with an unread spread after the member.
 
 ### Fixed — a name a Python package binds is not read as its submodule
 
@@ -89,7 +95,12 @@ Python form of #252. The attribute is what the import takes, so the reference
 is now refused, for the Python call trace, for URL conf handlers
 (`views.list_orders`) and for ORM models named through a module. A package
 that imports the submodule itself, `from . import client`, is unaffected, as is
-one that names it only for a type checker.
+one that names it only for a type checker. Where two services each have a
+package `app`, the one the importing file reaches decides, and a submodule only
+the other has is no longer taken. Where only a star import from
+outside the project could bind the name (`from decimal import *` in
+`app/__init__.py`), the submodule is still taken and the edge's evidence
+states what that assumes.
 
 ### Fixed — a base named `Model` is read by what it is bound to
 
@@ -108,9 +119,12 @@ Django model inheriting an imported `Model` gets its default table, and its
 subclasses are found; it was reported before with the ORM and table unknown.
 `Model` renamed on import is followed too. Classes under another library's
 `Model`, Peewee's included, are no longer models. A class whose base is
-neither shown to be an ORM's nor shown to be something else is reported as an
-unresolved candidate, not left out silently, and so is one that assigns
-`__tablename__` under any base from outside the analysed tree.
+neither shown to be an ORM's nor shown to be something else is a model when it
+names its own table (`__tablename__`, `__table__` or `Meta.db_table`), and is
+otherwise reported as an unresolved candidate, not left out silently. So is a
+class that assigns `__tablename__` under a base of another name from outside
+the analysed tree. An ORM's `Model` in one branch of a `try`/`except
+ImportError` is enough when the other branch is not read.
 
 ### Fixed — a class whose base import matches several project files is reported
 
@@ -139,17 +153,23 @@ now names the one path counted from the importing file's own directory, or
 nothing. Separately, an absolute import that matched a module in one service
 and a package in another, `svc_a/app/services.py` and
 `svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
-edge at 0.90 between services that share no code (#254). The two are now
-counted together and the import is refused, in both services. A module inside
-the package that matches is not a rival: `from plugin import registry` reaches
-`plugin/__init__.py`, where it used to take `plugin/plugin.py`, unless the
-importing file sits beside that module in a script directory. An import refused
-this way is no longer read as one from outside the project: a router or URL
-conf that an ambiguous `include_router` or `include` may mount is refused, where
-it used to be matched at its own path as though nothing mounted it, and a model
-whose base is ambiguous gets no default table. `from . models import X`, with a
-space after the dot, is read as `.models`. No node or edge of InvenTree
-`d96174c`'s graph changes.
+edge at 0.90 between services that share no code (#254). Where several files
+match, the importing file's own place now decides: its own topmost package,
+then the directory that package is in, then the one directory further up that
+holds the module. For a file in no package, its own directory counts as one of
+those. Each service reaches its own `app.services`, and a copy under `tests/`,
+`docs/` or `vendor/` unsettles nothing. An import of the file's own package is
+never followed into another tree, even when only that tree has the module. When
+every match is in a tree that does not hold the importing file, or two
+directories that do hold one, the import is refused. A module inside the
+package that matches is not a rival: `from plugin import registry` reaches
+`plugin/__init__.py`, where it used to take `plugin/plugin.py`. An import
+refused as ambiguous is no longer read as one from outside the project: a
+router or URL conf that an ambiguous `include_router` or `include` may mount is
+refused, where it used to be matched at its own path as though nothing mounted
+it, and a model whose base is ambiguous gets no default table. `from . models
+import X`, with a space after the dot, is read as `.models`. No node or edge of
+InvenTree `d96174c`'s graph changes.
 
 ### Fixed — re-exported routers and routers built in functions keep their mounts
 
@@ -158,18 +178,21 @@ package whose `__init__.py` re-exports the router (#250), and a router built
 inside `create_app()` lost both its own prefix and its mount (#251). Each route
 got a strong edge at a path the application does not serve, and the served path
 got none, with no diagnostic. A re-export is now followed to the declaration:
-named, renamed, star, assigned, or through several packages. A router built in a
-function, on `self`, or by a helper that returns it composes, and a name is read
-in the function that uses it, so two factories may each have a router `r`. A
-function-local router with no visible mount, and a route on a router parameter,
-are counted in `unresolved_mounts` and get no edge. An `include_router` whose
-child is an expression or `router=` was dropped, and is now recorded: a router
-named in the arguments of an included call, or of another router's constructor,
-is refused, though one that reaches the call through a list filled later is
-still not seen. A prefix that `**options` may carry was read as none, and is
-refused. A router built twice under one name with different
-prefixes is refused too, where the last one won. InvenTree `d96174c`, a Django
-project, is unchanged: 42 HTTP edges and 0 unresolved mounts.
+named, renamed, star, assigned, or through several packages. A router built in
+a function, on `self`, or by a helper that returns it composes, and a name is
+read in the function that uses it, so two factories may each have a router `r`.
+A route on a parameter, `def register(router)`, is served where the router each
+call passes is, on one path for each distinct prefix. A function-local router
+with no visible mount, and a route on a router parameter whose calls are not
+all read, are counted in `unresolved_mounts` and get no edge. An
+`include_router` whose child is an expression or `router=` was dropped, and is
+now recorded: a router named in the arguments of an included call, or of
+another router's constructor, is refused, though one that reaches the call
+through a list filled later is still not seen. A prefix that `**options` may
+carry was read as none, and is refused. A router built twice under one name
+with different prefixes is refused too, where the last one won. InvenTree
+`d96174c`, a Django project, is unchanged: 42 HTTP edges and 0 unresolved
+mounts.
 
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 

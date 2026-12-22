@@ -42,8 +42,10 @@ use crate::model::{
     AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosInstance, AxiosMember, AxiosPass,
     AxiosRequest, AxiosUse, AxiosValue, CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis,
     HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport, ParseStatus,
-    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact, UrlObservation,
+    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, ThisClass, UrlFact,
+    UrlObservation, ValueShape,
 };
+use crate::receivers::{Reading, assigned_value, member_write};
 use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
@@ -174,7 +176,8 @@ impl TypeScriptExtractor {
 
         let root = tree.root_node();
         let outline = Outline::new(root, source);
-        let (declared_names, hidden_names) = declared_and_hidden_names(&outline, source);
+        let (declared_names, module_names, hidden_names) =
+            declared_and_hidden_names(&outline, source);
         let mut walker = Walker {
             source,
             analysis: &mut analysis,
@@ -182,8 +185,10 @@ impl TypeScriptExtractor {
             concat_depth: 0,
             deferred_exports: Vec::new(),
             declared_names,
+            module_names,
             hidden_names,
-            reassigned: std::collections::HashSet::new(),
+            this: This::Unknown,
+            assigned: crate::receivers::Assigned::default(),
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
             axios_fields: std::collections::HashMap::new(),
@@ -203,8 +208,15 @@ impl TypeScriptExtractor {
         walker.index_unsettled(&outline);
         walker.index_axios_values(root, &outline);
         walker.walk(root);
-        let reassigned = |name: &str| walker.reassigned.contains(name);
-        walker.analysis.receivers.held = crate::receivers::held_values(root, source, reassigned);
+        let mut receivers = std::mem::take(&mut walker.analysis.receivers);
+        crate::receivers::Module {
+            source,
+            assigned: &walker.assigned,
+            hides: &|name, node| walker.hides(name, node),
+            results: std::cell::RefCell::default(),
+        }
+        .read(root, &mut receivers);
+        walker.analysis.receivers = receivers;
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -280,8 +292,12 @@ struct Walker<'a> {
     /// The names the module's top level binds and something below it binds
     /// too; see [`declared_and_hidden_names`].
     hidden_names: std::collections::HashSet<String>,
-    /// The module-scope names something in the file assigns a new value to.
-    reassigned: std::collections::HashSet<String>,
+    /// The names the module's top level binds.
+    module_names: std::collections::HashSet<String>,
+    /// What `this` is at the node being visited.
+    this: This,
+    /// What the file assigns to its names.
+    assigned: crate::receivers::Assigned,
     /// The module's own `var`s given a value so far: a second `var` of the
     /// name, in a block say, is the same variable given another.
     given_vars: std::collections::HashSet<String>,
@@ -306,6 +322,16 @@ struct Target {
     made: bool,
 }
 
+/// What `this` is somewhere in a file.
+#[derive(Clone, Copy, PartialEq)]
+enum This {
+    /// The module's, a plain function's, an object's: not a class known here.
+    Unknown,
+    /// Directly in the body of this class, whose members each have their own.
+    Members(crate::model::Span),
+    Class(ThisClass),
+}
+
 /// One unit of pending work for [`Walker::walk`].
 ///
 /// The walk used to recurse, one native stack frame per syntax-tree level, so
@@ -327,6 +353,8 @@ enum Step<'t> {
     Children(Node<'t>),
     /// Close the scope a named function or class opened.
     LeaveScope,
+    /// Leave what has a `this` of its own, back to what it was around it.
+    LeaveThis(This),
     /// Close a `+` chain already recorded as one concatenation.
     LeaveConcat,
 }
@@ -556,8 +584,8 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 /// a request on its file; counting less could credit it to a function that
 /// does not make it (#166 review).
 ///
-/// The second set is the module's own names that something below its top level
-/// binds too. The first are the names a call can be resolved through, so these
+/// The second is the names the module's top level binds, and the third those
+/// of them that something below its top level binds too. The second are the names a call can be resolved through, so these
 /// are the ones a parameter or a local may hide from it (#252). Asking where a
 /// name is bound reads every scope around the call, once per name, so asking
 /// it of each function a large module imports would cost their number times
@@ -567,6 +595,7 @@ fn declared_and_hidden_names(
     source: &str,
 ) -> (
     std::collections::HashMap<String, usize>,
+    std::collections::HashSet<String>,
     std::collections::HashSet<String>,
 ) {
     let module = module_names(outline.nodes[0], source);
@@ -647,7 +676,7 @@ fn declared_and_hidden_names(
             hidden_by(node, kind, top_level, source, &module, &mut hidden);
         }
     }
-    (names, hidden)
+    (names, module, hidden)
 }
 
 /// Adds to `hidden` each of the module's names that `node` binds: a parameter,
@@ -834,7 +863,7 @@ fn hoists_var(body: Node<'_>, name: &str, source: &str) -> bool {
 
 /// The identifier by which a `var` in this function body binds `name`; see
 /// [`hoists_var`].
-fn hoisted_var<'t>(body: Node<'t>, name: &str, source: &str) -> Option<Node<'t>> {
+pub(crate) fn hoisted_var<'t>(body: Node<'t>, name: &str, source: &str) -> Option<Node<'t>> {
     let mut stack = vec![body];
     while let Some(current) = stack.pop() {
         if current.kind() == "variable_declaration" {
@@ -1393,7 +1422,11 @@ impl<'src> Walker<'src> {
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(node, export) => {
+                    let around = self.this;
                     self.visit(node, export, &mut next);
+                    if self.this != around {
+                        next.push(Step::LeaveThis(around));
+                    }
                     // `next` is in execution order; the stack runs last-first.
                     stack.extend(next.drain(..).rev());
                 }
@@ -1410,6 +1443,7 @@ impl<'src> Walker<'src> {
                 Step::LeaveScope => {
                     self.scope.pop();
                 }
+                Step::LeaveThis(around) => self.this = around,
                 Step::LeaveConcat => self.concat_depth -= 1,
             }
         }
@@ -1417,7 +1451,7 @@ impl<'src> Walker<'src> {
 
     /// Extracts from one node and schedules, in order, what follows it.
     fn visit<'t>(&mut self, node: Node<'t>, export: ExportContext, next: &mut Vec<Step<'t>>) {
-        match node.kind() {
+        match self.enter(node) {
             "import_statement" => {
                 // Top-level imports were collected before client bindings.
                 // Do not descend: the specifier string is recorded on the
@@ -1556,6 +1590,34 @@ impl<'src> Walker<'src> {
         }
 
         next.push(Step::Children(node));
+    }
+
+    /// Notes what `this` is below `node`, whose kind it returns. An object
+    /// literal's method is no class's.
+    fn enter(&mut self, node: Node<'_>) -> &'static str {
+        let kind = node.kind();
+        self.this = match (kind, self.this) {
+            ("class_declaration" | "abstract_class_declaration" | "class", _) => {
+                This::Members(span_of(node))
+            }
+            (
+                "method_definition" | "public_field_definition" | "class_static_block",
+                This::Members(class),
+            ) => This::Class(ThisClass {
+                class,
+                is_static: kind == "class_static_block" || has_keyword_child(node, "static"),
+            }),
+            (
+                "method_definition"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "generator_function",
+                _,
+            ) => This::Unknown,
+            (_, around) => around,
+        };
+        kind
     }
 
     fn text(&self, node: Node<'_>) -> String {
@@ -3314,16 +3376,45 @@ impl<'src> Walker<'src> {
         let Some(target) = crate::receivers::assigned_target(node) else {
             return;
         };
+        let this = match self.this {
+            This::Class(this) => Some(this),
+            This::Unknown | This::Members(_) => None,
+        };
+        let hides = |name: &str| self.hides(name, node);
+        let reading = Reading::new(
+            self.source,
+            &hides,
+            // The class is the outermost scope, if it is one of the module's.
+            this.filter(|this| this.is_static)
+                .and_then(|_| self.scope.first().map(String::as_str)),
+        );
         if matches!(target.kind(), "member_expression" | "subscript_expression") {
-            let write = crate::receivers::member_write(node, self.source)
-                .filter(|write| self.hiding_binding(&write.path[0], node).is_none());
-            self.analysis.receivers.writes.extend(write);
+            if let Some(write) = member_write(node, &reading, this) {
+                self.assigned.note(&write.path[0]);
+                if self.hiding_binding(&write.path[0], node).is_none() {
+                    self.analysis.receivers.writes.push(write);
+                }
+            }
             return;
         }
         let mut names = Vec::new();
         collect_identifiers(target, self.source, &mut names);
-        names.retain(|name| self.hiding_binding(name, node).is_none());
-        self.reassigned.extend(names);
+        let value = if target.kind() == "identifier" {
+            assigned_value(node, &reading)
+        } else {
+            ValueShape::Unknown
+        };
+        for name in names {
+            self.assigned.note(&name);
+            if self.hiding_binding(&name, node).is_none() {
+                self.assigned.give(name, value.clone());
+            }
+        }
+    }
+
+    /// Whether `name`, used at `node`, is not the module's own.
+    fn hides(&self, name: &str, node: Node<'_>) -> bool {
+        !self.module_names.contains(name) || self.hiding_binding(name, node).is_some()
     }
 
     /// Notes the names a `var` of the module's own gives a value, in the
@@ -3341,6 +3432,9 @@ impl<'src> Walker<'src> {
             return;
         }
         let mut around = self.scopes.parent(node);
+        // One in a block may run after a function of the name is declared.
+        let in_a_block =
+            around.is_some_and(|a| !matches!(a.kind(), "program" | "export_statement"));
         while let Some(ancestor) = around {
             if is_function_like(ancestor.kind())
                 || matches!(ancestor.kind(), "generator_function" | "class_static_block")
@@ -3365,8 +3459,8 @@ impl<'src> Walker<'src> {
             }
         }
         for name in names {
-            if is_loop || self.given_vars.contains(&name) {
-                self.reassigned.insert(name);
+            if in_a_block || is_loop || self.given_vars.contains(&name) {
+                self.assigned.give(name, ValueShape::Unknown);
             } else {
                 self.given_vars.insert(name);
             }
@@ -5182,6 +5276,63 @@ mod tests {
         };
         assert_eq!(scopes_read(&source("other")), 0);
         assert!(scopes_read(&source("f1")) > 0, "`f1` is the parameter");
+    }
+
+    /// Reading what names hold and functions return reads each value and each
+    /// statement a bounded number of times (#252).
+    #[test]
+    fn values_and_returns_are_read_in_step_with_the_source() {
+        let read = |source: &str| {
+            crate::receivers::VALUES_READ.with(|v| v.set(0));
+            let ancestors = work(source).0;
+            ancestors + crate::receivers::VALUES_READ.with(std::cell::Cell::get)
+        };
+        let lines =
+            |n: usize, line: &dyn Fn(usize) -> String| -> String { (0..n).map(line).collect() };
+        let cases: [(&str, &dyn Fn(usize) -> String); 7] = [
+            ("returns", &|n| {
+                let cases = lines(n, &|i| format!("case {i}: return new A();\n"));
+                format!("class A {{}}\nfunction f(x) {{ switch (x) {{ {cases} }} }}\n")
+            }),
+            ("nested functions", &|n| {
+                format!(
+                    "{}return {{ f }};{}\n",
+                    lines(n, &|i| format!("function f{i}() {{ const a = {{ f }};\n")),
+                    "}".repeat(n)
+                )
+            }),
+            ("nested blocks", &|n| {
+                format!(
+                    "class A {{}}\nfunction f() {{ {}return new A();{} }}\n",
+                    "if (x) { ".repeat(n),
+                    "}".repeat(n)
+                )
+            }),
+            ("chained assignments", &|n| {
+                let targets = lines(n, &|i| format!("a.m{i} = "));
+                format!("const a = {{}};\n{targets}{{ b: 1 }};\n")
+            }),
+            ("locals naming locals", &|n| {
+                let locals = lines(n, &|i| {
+                    format!("const a{} = {{ x: a{i}, y: a{i} }};\n", i + 1)
+                });
+                format!("function f() {{ const a0 = {{}};\n{locals}return a{n}; }}\n")
+            }),
+            ("writes in a constructor", &|n| {
+                let writes = lines(n, &|i| format!("this.f{i} = new A();\n"));
+                format!("class A {{}}\nclass B {{ constructor(A) {{ {writes} }} }}\n")
+            }),
+            ("alternatives", &|n| {
+                format!("const a = {}b;\n", "b || ".repeat(n))
+            }),
+        ];
+        for (what, source) in cases {
+            let (small, large) = (read(&source(200)), read(&source(400)));
+            assert!(
+                large * 10 <= small * 25,
+                "{what}: {small} read for 200, {large} for 400"
+            );
+        }
     }
 
     /// Every form `binding_at` reads is one `hidden_by` finds, or a call

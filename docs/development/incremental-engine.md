@@ -548,6 +548,10 @@ Python file, and not every file. The filter is **case-sensitive on purpose**,
 matching the resolver's own comparison: a case-insensitive filter would claim a
 dependency the resolver could never have.
 
+The fingerprint also covers which packages extend their `__path__`. Such a
+package's modules may be in another tree, so its `__init__.py` decides where an
+import in a file that did not change leads.
+
 ### TypeScript alias set — ordered, and all three components
 
 `apply_alias` walks the list and returns the **first** entry whose `dir` scopes

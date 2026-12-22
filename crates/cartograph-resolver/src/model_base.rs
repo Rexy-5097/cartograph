@@ -48,7 +48,7 @@ const DECLARATIVE_BASE: &str = "DeclarativeBase";
 /// is left to report. A library that is not listed is one this analysis knows
 /// nothing about: a class under its `Model` is no model either, but is
 /// reported as an unresolved candidate.
-const OTHER_LIBRARIES: [&str; 17] = [
+const OTHER_LIBRARIES: [&str; 18] = [
     "cassandra",
     "google.appengine",
     "gurobipy",
@@ -59,6 +59,7 @@ const OTHER_LIBRARIES: [&str; 17] = [
     "odoo",
     "openerp",
     "peewee",
+    "playhouse",
     "pydantic",
     "pynamodb",
     "tensorflow",
@@ -106,8 +107,9 @@ pub(crate) enum BaseEvidence {
     Django,
     /// The base belongs to `SQLAlchemy` alone.
     SqlAlchemy,
-    /// The base is an ORM's by every binding, but not by every one the same
-    /// ORM's; the class's own declarations decide.
+    /// Not every binding says the same ORM: two name different ones, or one
+    /// branch is an ORM's and another is not read. The class's own
+    /// declarations decide.
     Either,
 }
 
@@ -138,7 +140,9 @@ enum Thing {
     Package(String),
     /// A dotted path outside the analysed tree.
     Outside(String),
-    /// A class or function of the project that is no ORM's base.
+    /// A class of the project with no base at all.
+    Bare,
+    /// Any other class or function of the project that is no ORM's base.
     Plain,
     /// `object` or `None`, what stands in for a library that is missing.
     Placeholder,
@@ -150,7 +154,9 @@ impl Thing {
     /// Whether this is known not to be an ORM's model base.
     fn is_other(&self) -> bool {
         match self {
-            Self::Plain | Self::Module(_) | Self::Database | Self::DatabaseClass => true,
+            Self::Bare | Self::Plain | Self::Module(_) | Self::Database | Self::DatabaseClass => {
+                true
+            }
             Self::Outside(path) => {
                 is_in_any(path, &OTHER_LIBRARIES) || is_in_any(path, &ORM_LIBRARIES)
             }
@@ -214,6 +220,25 @@ fn judge(things: &[Thing]) -> BaseVerdict {
     }
 }
 
+/// The things a name can be when only one of `branches` runs, as in a
+/// `try`/`except ImportError` or an `a if x else b`.
+///
+/// One branch that is an ORM's model base is enough when nothing shows another
+/// to be something else: a name from a library that is not read, or a class
+/// with no base that stands in for the real one. Which ORM it is then stays
+/// open.
+fn alternatives(branches: Vec<Vec<Thing>>) -> Vec<Thing> {
+    let is_orm = |branch: &Vec<Thing>| matches!(judge(branch), BaseVerdict::Orm(_));
+    let things = || branches.iter().flatten();
+    if branches.iter().any(is_orm)
+        && things().any(|t| !matches!(t, Thing::Orm(_) | Thing::Placeholder))
+        && things().all(|t| *t == Thing::Bare || !t.is_other())
+    {
+        return vec![Thing::Orm(BaseEvidence::Either)];
+    }
+    branches.into_iter().flatten().collect()
+}
+
 /// [`judge`], for a base as written.
 ///
 /// `models.Model` and `db.Model` are the conventional spellings of Django's
@@ -224,7 +249,8 @@ fn judge(things: &[Thing]) -> BaseVerdict {
 /// one of `db` from an unread library does not say what the object is.
 fn judge_written(written: &str, things: &[Thing]) -> BaseVerdict {
     let verdict = judge(things);
-    let (BaseVerdict::Unproven, Some(conventional)) = (verdict, conventional_evidence(written))
+    let (BaseVerdict::Unproven | BaseVerdict::Orm(BaseEvidence::Either), Some(conventional)) =
+        (verdict, conventional_evidence(written))
     else {
         return verdict;
     };
@@ -411,7 +437,15 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
         {
             return vec![Thing::Placeholder];
         }
-        found.into_iter().flat_map(|(_, things)| things).collect()
+        found.sort_by_key(|(span, _)| (span.start_line, span.start_column));
+        // Written at column 1 after another, a binding replaces it.
+        let one_runs = found.iter().skip(1).all(|(span, _)| span.start_column > 1);
+        let branches = found.into_iter().map(|(_, things)| things);
+        if one_runs {
+            alternatives(branches.collect())
+        } else {
+            branches.flatten().collect()
+        }
     }
 
     fn declaration(&mut self, file: &FileAnalysis, declaration: &Symbol) -> Vec<Thing> {
@@ -460,7 +494,11 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
             }
             plain = false;
         }
-        if plain { Thing::Plain } else { Thing::Unknown }
+        match plain {
+            true if class.bases.iter().all(|base| base == "object") => Thing::Bare,
+            true => Thing::Plain,
+            false => Thing::Unknown,
+        }
     }
 
     fn value(&mut self, file: &FileAnalysis, value: &AssignedValue) -> Vec<Thing> {
@@ -469,10 +507,9 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
                 things if things.is_empty() => vec![Thing::Unknown],
                 things => things,
             },
-            AssignedValue::Choice { values } => values
-                .iter()
-                .flat_map(|value| self.value(file, value))
-                .collect(),
+            AssignedValue::Choice { values } => {
+                alternatives(values.iter().map(|value| self.value(file, value)).collect())
+            }
             // `typing.cast` returns its second argument.
             AssignedValue::Cast { function, value } => {
                 let called = self.written(file, function);

@@ -19,7 +19,7 @@ fn served(files: &[(&str, &str)], file: &str) -> Option<String> {
     let routers = RouterIndex::build(&parsed, &modules);
     let target = parsed.iter().find(|a| a.path == file)?;
     let route = target.routes.first()?;
-    let resolution = routers.prefix_for_route(&target.path, route)?;
+    let resolution = routers.prefixes_for_route(&target.path, route).next()?;
     let composed = with_composed_prefix(route, resolution)?;
     match composed.path {
         UrlObservation::Literal { value } => Some(value),

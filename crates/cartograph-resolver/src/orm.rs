@@ -24,7 +24,7 @@
 //! contradictory or not a literal, or when the model is abstract or a proxy.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
@@ -144,6 +144,10 @@ pub struct OrmModel {
     pub file: String,
     /// Where the class is declared.
     pub span: Span,
+    /// What reaching its base took for granted, as a clause of the evidence
+    /// (#252). `None` when the project's files show all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumes: Option<String>,
 }
 
 /// Where an ORM model was used, and how.
@@ -173,6 +177,10 @@ pub struct OrmAccessSite {
     /// it. `None` when the access is written where `handler` is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<InheritedQueryset>,
+    /// What reaching the model, or the class the `queryset` is inherited
+    /// from, took for granted; see [`OrmModel::assumes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumes: Option<String>,
 }
 
 /// What an [`OrmAccessSite`]'s `handler` names.
@@ -778,6 +786,19 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
     }
 }
 
+/// A project class, as its file and name, and what reaching it assumes.
+type ProjectBase = ((String, String), Option<String>);
+
+/// `first` and `second`, as one clause of an edge's evidence.
+fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) if !first.contains(second.as_str()) => {
+            Some(format!("{first}; {second}"))
+        }
+        (first, second) => first.or_else(|| second.cloned()),
+    }
+}
+
 /// The project class a base written in `at` resolves to: by its import, or
 /// through a star import (#203).
 ///
@@ -787,15 +808,11 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
 /// candidate walk followed a star import to a project model that model
 /// discovery could not reach, and reported Django's own `models.Model`,
 /// one class further on, as the base outside the tree.
-fn project_base(
-    index: &ModuleIndex<'_>,
-    at: &FileAnalysis,
-    base: &str,
-) -> Option<(String, String)> {
+fn project_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Option<ProjectBase> {
     crate::handlers::resolve_reference(index, at, base)
-        .map(|(declared_in, name, _, _)| (declared_in, name))
+        .map(|(declared_in, name, _, route)| ((declared_in, name), route.assumes))
         .or_else(|| match star_imported_base(index, at, base) {
-            StarBase::Class(declared_in, name) => Some((declared_in, name)),
+            StarBase::Class(declared_in, name) => Some(((declared_in, name), None)),
             StarBase::NotStarImported | StarBase::Unreadable => None,
         })
 }
@@ -1115,6 +1132,7 @@ fn discover_file_models(file: &FileAnalysis, trace: &mut ModelTrace<'_, '_>) -> 
                     table: resolve_table(file, class, OrmFlavor::Django),
                     file: file.path.clone(),
                     span: class.span,
+                    assumes: None,
                 })
             })
             .collect();
@@ -1147,14 +1165,14 @@ fn discover_project_models(
         .collect();
     // What a base resolves to does not change between rounds; only which
     // classes are known to be models does. Resolved once per (file, base).
-    let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    let mut resolved: HashMap<(usize, String), Option<ProjectBase>> = HashMap::new();
     // Whether each file's `Base` is a declarative base, likewise fixed.
     let mut declarative: HashMap<usize, bool> = HashMap::new();
     loop {
-        let known: HashMap<(&str, &str), OrmFlavor> = models
+        let known: HashMap<(&str, &str), &OrmModel> = models
             .iter()
             .filter(|model| model.flavor != OrmFlavor::Unspecified)
-            .map(|model| ((model.file.as_str(), model.name.as_str()), model.flavor))
+            .map(|model| ((model.file.as_str(), model.name.as_str()), model))
             .collect();
         let is_model: HashSet<(&str, &str)> = models
             .iter()
@@ -1171,19 +1189,21 @@ fn discover_project_models(
                     continue;
                 }
                 let inherited = class.bases.iter().find_map(|base| {
-                    if let Some((declared_in, name)) = resolved
+                    if let Some(((declared_in, name), assumes)) = resolved
                         .entry((file_index, base.clone()))
                         .or_insert_with(|| project_base(index, file, base))
                         .as_ref()
                     {
-                        match known.get(&(declared_in.as_str(), name.as_str())) {
-                            Some(OrmFlavor::Django) => {
-                                return Some((base.clone(), BaseEvidence::Django));
-                            }
-                            Some(OrmFlavor::SqlAlchemy) => {
-                                return Some((base.clone(), BaseEvidence::SqlAlchemy));
-                            }
-                            Some(OrmFlavor::Unspecified) | None => {}
+                        let parent = known.get(&(declared_in.as_str(), name.as_str()));
+                        let evidence = parent.and_then(|parent| match parent.flavor {
+                            OrmFlavor::Django => Some(BaseEvidence::Django),
+                            OrmFlavor::SqlAlchemy => Some(BaseEvidence::SqlAlchemy),
+                            OrmFlavor::Unspecified => None,
+                        });
+                        if let Some(evidence) = evidence {
+                            let inherited = parent.and_then(|parent| parent.assumes.as_ref());
+                            let assumes = both_assumed(assumes.clone(), inherited);
+                            return Some((base.clone(), evidence, assumes));
                         }
                     }
                     // `from app.db import Base`, where `app/db.py` says
@@ -1194,10 +1214,13 @@ fn discover_project_models(
                         && *declarative.entry(file_index).or_insert_with(|| {
                             traces_to_declarative_base(file, TRACED_BASE, Some(index), 0)
                         }))
-                    .then(|| (base.clone(), BaseEvidence::SqlAlchemy))
+                    .then(|| (base.clone(), BaseEvidence::SqlAlchemy, None))
                 });
-                if let Some((base, evidence)) = inherited {
-                    added.push(model_with_base(file, class, evidence, base));
+                if let Some((base, evidence, assumes)) = inherited {
+                    added.push(OrmModel {
+                        assumes,
+                        ..model_with_base(file, class, evidence, base)
+                    });
                 }
             }
         }
@@ -1311,7 +1334,7 @@ fn discover_unresolved_candidates(
     // Classes inheriting, through the project's imports, from a candidate, or
     // from what may be one or a model, repeated until nothing is added. Each
     // base is resolved once.
-    let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    let mut resolved: HashMap<(usize, String), Option<ProjectBase>> = HashMap::new();
     let mut possible: HashMap<(usize, String), Vec<(String, String)>> = HashMap::new();
     loop {
         let mut added: Vec<((String, String), Taken, Option<OrmModel>)> = Vec::new();
@@ -1322,7 +1345,7 @@ fn discover_unresolved_candidates(
                     continue;
                 }
                 let parent = class.bases.iter().find_map(|base| {
-                    let target = resolved
+                    let (target, _) = resolved
                         .entry((file_index, base.clone()))
                         .or_insert_with(|| project_base(index, file, base))
                         .as_ref()?;
@@ -1493,6 +1516,7 @@ fn unresolved_candidate(
         table: TableName::Unresolved { reason },
         file: file.path.clone(),
         span: class.span,
+        assumes: None,
     })
 }
 
@@ -1834,6 +1858,7 @@ fn model_with_base(
         table,
         file: file.path.clone(),
         span: class.span,
+        assumes: None,
     }
 }
 
@@ -1844,8 +1869,9 @@ fn model_with_base(
 /// `Base` counts only when this file shows it is a declarative base
 /// ([`is_declarative_base`]), one imported from elsewhere in the project being
 /// traced by [`discover_project_models`]; one written `Model`, `models.Model`
-/// or `db.Model` only as [`ModelTrace::base`] reads it. A base that says which
-/// ORM by its own spelling goes before a bare `Model`.
+/// or `db.Model` only as [`ModelTrace::base`] reads it, or, where that neither
+/// shows an ORM's base nor rules one out, when the class names its own table.
+/// A base that says which ORM by its own spelling goes before a bare `Model`.
 fn model_base(
     file: &FileAnalysis,
     class: &Symbol,
@@ -1855,6 +1881,7 @@ fn model_base(
     for base in &class.bases {
         let evidence = match trace.base(file, base) {
             Some(BaseVerdict::Orm(evidence)) => evidence,
+            Some(BaseVerdict::Unproven) if names_its_table(file, class) => BaseEvidence::Either,
             None if base == TRACED_BASE && is_declarative_base(file, base) => {
                 BaseEvidence::SqlAlchemy
             }
@@ -1871,6 +1898,24 @@ fn model_base(
         }
     }
     found.map(|(_, evidence, base)| (evidence, base.clone()))
+}
+
+/// Whether a class itself says it has a table: `__tablename__` or `__table__`
+/// in its body, or `db_table` in its `Meta`.
+fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
+    table_member(file, class).is_some()
+        || (metas_of(file, class).next().is_some()
+            && declared_table(file, class, OrmFlavor::Django).is_some())
+}
+
+/// The `__tablename__` or `__table__` a class body binds, by assignment or by
+/// a method (`@declared_attr`).
+fn table_member<'f>(file: &'f FileAnalysis, class: &Symbol) -> Option<&'f Symbol> {
+    file.symbols.iter().find(|s| {
+        matches!(s.name.as_str(), "__tablename__" | "__table__")
+            && s.enclosing.as_deref() == Some(class.name.as_str())
+            && within(s.span, class.span)
+    })
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -2117,11 +2162,15 @@ fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, Table
     if let Some(table) = declared_table(file, class, OrmFlavor::Django) {
         return (OrmFlavor::Django, table);
     }
+    if let Some(member) = table_member(file, class) {
+        let reason = format!("{} is not a string literal", member.name);
+        return (OrmFlavor::SqlAlchemy, TableName::Unresolved { reason });
+    }
     (
         OrmFlavor::Unspecified,
         TableName::Unresolved {
-            reason: "the base is bound to a Django model base and a SQLAlchemy one, and the \
-                     class declares neither __tablename__ nor Meta.db_table"
+            reason: "the base is not shown to be Django's or SQLAlchemy's alone, and the class \
+                     declares neither __tablename__ nor Meta.db_table"
                 .into(),
         },
     )
@@ -2285,6 +2334,7 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
             span: call.span,
             owner: AccessOwner::Function,
             inherited_from: None,
+            assumes: None,
         });
     }
     sites
@@ -2310,6 +2360,7 @@ enum OwnQueryset {
         model: String,
         expression: String,
         span: Span,
+        assumes: Option<String>,
     },
     /// It assigns something this analysis cannot read: another expression,
     /// a name that is not the model, or more than one assignment.
@@ -2380,7 +2431,7 @@ fn own_queryset<S: BuildHasher>(
     if another {
         return OwnQueryset::Unknown;
     }
-    let model = match &object[..object.len() - 1] {
+    let (model, assumes) = match &object[..object.len() - 1] {
         // `Company.objects`: the rule every other access follows.
         [name] => {
             if !models.contains_key(name)
@@ -2389,18 +2440,18 @@ fn own_queryset<S: BuildHasher>(
             {
                 return OwnQueryset::Unknown;
             }
-            name.clone()
+            (name.clone(), None)
         }
         // `models.Company.objects`: the module, then the model inside it,
         // which must be the model of that name.
         path => {
-            let Some((declared_in, name, _, _)) =
+            let Some((declared_in, name, _, route)) =
                 crate::handlers::resolve_reference_tracked(index, file, &path.join("."), deps)
             else {
                 return OwnQueryset::Unknown;
             };
             match models.get(&name) {
-                Some(m) if m.file == declared_in && m.name == name => name,
+                Some(m) if m.file == declared_in && m.name == name => (name, route.assumes),
                 _ => return OwnQueryset::Unknown,
             }
         }
@@ -2409,6 +2460,7 @@ fn own_queryset<S: BuildHasher>(
         model,
         expression: call.callee.to_string(),
         span: call.span,
+        assumes,
     }
 }
 
@@ -2440,6 +2492,7 @@ fn class_queryset_sites<S: BuildHasher>(
                 model,
                 expression,
                 span,
+                assumes,
             } => sites.push(OrmAccessSite {
                 model,
                 handler: Some(class.name.clone()),
@@ -2449,6 +2502,7 @@ fn class_queryset_sites<S: BuildHasher>(
                 span,
                 owner,
                 inherited_from: None,
+                assumes,
             }),
             OwnQueryset::Unknown => {}
             OwnQueryset::Absent => {
@@ -2487,13 +2541,13 @@ fn inherited_queryset<S: BuildHasher>(
     models: &HashMap<String, OrmModel, S>,
     index: &ModuleIndex<'_>,
     deps: &mut ResolutionContext,
-    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
+    memo: &mut HashMap<Ancestor, Linearized>,
 ) -> Option<OrmAccessSite> {
     if class.bases.is_empty() {
         return None;
     }
     let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
-    let order = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
+    let (order, reached) = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
     for ancestor in order.iter().skip(1) {
         let Ancestor::Class(path, name, line) = ancestor else {
             return None;
@@ -2508,6 +2562,7 @@ fn inherited_queryset<S: BuildHasher>(
                 model,
                 expression,
                 span,
+                assumes,
             } => {
                 return Some(OrmAccessSite {
                     model,
@@ -2524,12 +2579,20 @@ fn inherited_queryset<S: BuildHasher>(
                         file: holder.path.clone(),
                         line: span.start_line,
                     }),
+                    // Which class comes first rests on every base having been
+                    // reached, not only on those leading to this one.
+                    assumes: reached
+                        .iter()
+                        .fold(assumes, |all, one| both_assumed(all, Some(one))),
                 });
             }
         }
     }
     None
 }
+
+/// A class's ancestors in order, itself first, and what reaching them assumes.
+type Linearized = (Vec<Ancestor>, BTreeSet<String>);
 
 /// The C3 linearisation of a class, with unreadable bases as opaque leaves.
 fn linearize(
@@ -2539,8 +2602,8 @@ fn linearize(
     me: &Ancestor,
     stack: &mut Vec<Ancestor>,
     deps: &mut ResolutionContext,
-    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
-) -> Option<Vec<Ancestor>> {
+    memo: &mut HashMap<Ancestor, Linearized>,
+) -> Option<Linearized> {
     // A class's order does not depend on who asks, so each is computed once:
     // without this a ladder of diamonds is exponential in its depth. Only a
     // success is kept, since a refusal may come from the depth of the caller.
@@ -2553,11 +2616,16 @@ fn linearize(
     stack.push(me.clone());
     let mut lists = Vec::new();
     let mut direct = Vec::new();
+    let mut assumed = BTreeSet::new();
     for base in class.bases.iter().filter(|b| b.as_str() != "object") {
-        let (ancestor, declared) = resolve_base(index, file, base, deps);
+        let (ancestor, declared, taken) = resolve_base(index, file, base, deps);
+        assumed.extend(taken);
         let order = match declared {
             Some((holder, symbol)) => {
-                linearize(index, holder, symbol, &ancestor, stack, deps, memo)?
+                let (order, above) =
+                    linearize(index, holder, symbol, &ancestor, stack, deps, memo)?;
+                assumed.extend(above);
+                order
             }
             None => vec![ancestor.clone()],
         };
@@ -2568,8 +2636,8 @@ fn linearize(
     lists.push(direct);
     let mut order = vec![me.clone()];
     order.extend(merge(lists)?);
-    memo.insert(me.clone(), order.clone());
-    Some(order)
+    memo.insert(me.clone(), (order.clone(), assumed.clone()));
+    Some((order, assumed))
 }
 
 /// C3's merge step: `None` when the bases' orders cannot be reconciled.
@@ -2595,17 +2663,21 @@ fn merge(mut lists: Vec<Vec<Ancestor>>) -> Option<Vec<Ancestor>> {
 }
 
 /// A base class as written, resolved to its declaration when it is a class
-/// this analysis can read.
+/// this analysis can read, with what reaching it assumes.
 fn resolve_base<'a>(
     index: &ModuleIndex<'a>,
     file: &'a FileAnalysis,
     base: &str,
     deps: &mut ResolutionContext,
-) -> (Ancestor, Option<(&'a FileAnalysis, &'a Symbol)>) {
-    let opaque = || (Ancestor::Opaque(base.to_owned()), None);
+) -> (
+    Ancestor,
+    Option<(&'a FileAnalysis, &'a Symbol)>,
+    Option<String>,
+) {
+    let opaque = || (Ancestor::Opaque(base.to_owned()), None, None);
     // `Mixin` and `mixins.Mixin` alike; a library base such as
     // `generics.ListAPIView` names no file in the repository and stays opaque.
-    let Some((path, name, line, _)) =
+    let Some((path, name, line, route)) =
         crate::handlers::resolve_reference_tracked(index, file, base, deps)
     else {
         return opaque();
@@ -2618,6 +2690,7 @@ fn resolve_base<'a>(
         Some(symbol) => (
             Ancestor::Class(holder.path.clone(), symbol.name.clone(), line),
             Some((holder, symbol)),
+            route.assumes,
         ),
         None => opaque(),
     }
@@ -2916,6 +2989,11 @@ fn model_node(
     Ok(id)
 }
 
+/// What an edge assumes, ready to follow the rest of its evidence.
+fn clause(assumes: Option<&String>) -> String {
+    assumes.map_or_else(String::new, |assumes| format!("; {assumes}"))
+}
+
 /// model → table, one edge per model that resolved a table (slice 6).
 fn add_table_edges(
     graph: &mut ArchitectureGraph,
@@ -2949,10 +3027,11 @@ fn add_table_edges(
             confidence: Provenance::OrmResolution.prior_confidence(),
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(format!(
-                "{} maps to table \"{}\"; {}",
+                "{} maps to table \"{}\"; {}{}",
                 model.name,
                 table,
-                model.table.explain()
+                model.table.explain(),
+                clause(model.assumes.as_ref())
             ))
             .map_err(|_| bad_node())?,
             location: SourceLocation::new(model.file.clone(), model.span.start_line)
@@ -3015,6 +3094,8 @@ fn add_access_edges(
             id
         };
         let target = model_node(graph, nodes, model)?;
+        let assumes = both_assumed(access.assumes.clone(), model.assumes.as_ref());
+        let assumes = clause(assumes.as_ref());
 
         graph.add_edge(EdgeSpec {
             source,
@@ -3024,11 +3105,11 @@ fn add_access_edges(
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(match &access.inherited_from {
                 None => format!(
-                    "{}(...) in {} at {}:{}",
+                    "{}(...) in {} at {}:{}{assumes}",
                     access.expression, handler, access.file, access.span.start_line
                 ),
                 Some(from) => format!(
-                    "{}(...) in {} at {}:{}, inherited by {}",
+                    "{}(...) in {} at {}:{}, inherited by {}{assumes}",
                     access.expression, from.class, from.file, from.line, handler
                 ),
             })

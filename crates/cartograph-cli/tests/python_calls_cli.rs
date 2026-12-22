@@ -248,9 +248,9 @@ fn a_relative_import_is_not_bound_to_a_copy_of_the_package_elsewhere() {
 }
 
 #[test]
-fn an_absolute_import_matching_a_module_and_a_package_makes_no_call_edge() {
+fn an_absolute_import_reaches_the_importers_own_service_only() {
     // Issue #254: `app.services` is a module in one service, a package in the
-    // other. Every spelling of the import is refused alike.
+    // other. Every spelling of the import is followed to the importer's own.
     for view in [
         "from app.services import load_orders\n\ndef invoice_list(request):\n    return load_orders()\n",
         "import app.services\n\ndef invoice_list(request):\n    return app.services.load_orders()\n",
@@ -267,9 +267,13 @@ fn an_absolute_import_matching_a_module_and_a_package_makes_no_call_edge() {
             "from .models import Order\n\ndef load_orders():\n    return Order.objects.all()\n",
         );
         tree.write("svc_b/app/views.py", view);
-        // Before the package exists the import has one match and is followed.
+        // Before the package exists `svc_b`'s `app` has no `services`, and
+        // `svc_a`'s is not what the import means.
         let alone = tree.json(&["trace", "invoice_list"]);
-        assert_eq!(alone["result"]["reaches_table"], true, "{view}: {alone}");
+        assert_eq!(
+            alone["errors"][0]["code"], "symbol-not-found",
+            "{view}: {alone}"
+        );
 
         tree.write("svc_b/app/models.py", &django_model("Invoice", "invoices"));
         tree.write(
@@ -280,11 +284,17 @@ fn an_absolute_import_matching_a_module_and_a_package_makes_no_call_edge() {
             "svc_b/app/services/billing.py",
             "from ..models import Invoice\n\ndef load_orders():\n    return Invoice.objects.all()\n",
         );
-        let trace = tree.json(&["trace", "invoice_list"]);
-        assert_eq!(
-            trace["errors"][0]["code"], "symbol-not-found",
-            "{view}: invoice_list must have no edge: {trace}"
-        );
+        let trace = tree.json(&["trace", "invoice_list"])["result"].to_string();
+        assert!(trace.contains("\"reaches_table\":true"), "{view}: {trace}");
+        assert!(trace.contains("svc_b/app/services/billing.py"), "{trace}");
+        assert!(!trace.contains("svc_a"), "{view}: {trace}");
+        // Without an `__init__.py` anywhere the service is still its own tree.
+        for service in ["svc_a", "svc_b"] {
+            std::fs::remove_file(tree.root.join(service).join("app/__init__.py")).expect("delete");
+        }
+        let trace = tree.json(&["trace", "invoice_list"])["result"].to_string();
+        assert!(trace.contains("\"reaches_table\":true"), "{view}: {trace}");
+        assert!(!trace.contains("svc_a"), "{view}: {trace}");
         // The relative imports inside each service still reach its own table.
         let blast = tree.json(&["blast", "table:invoices"]).to_string();
         assert!(blast.contains("svc_b/app/services/billing.py"), "{blast}");
