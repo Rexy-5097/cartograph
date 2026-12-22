@@ -361,8 +361,9 @@ impl<'a> AxiosBases<'a> {
         path: &'a [String],
     ) -> Option<Option<RequestContext>> {
         let unresolved = Some(Some(RequestContext::AxiosBaseUnresolved));
-        // What an instance is called as; `api.orders.get(…)` is no method of one.
-        let method = path.len() == 1;
+        // What an instance is called as; `api.orders.get(…)` is no method of
+        // one, and what an expression leads to was never taken for one.
+        let method = path.len() == 1 && !request.through;
         let (at, base, aliased) = match bound {
             Bound::Several(all) => {
                 let mut contexts = all.into_iter().map(|bound| {
@@ -400,7 +401,10 @@ impl<'a> AxiosBases<'a> {
                 return if unknown { unresolved } else { None };
             }
         };
+        let through = request.through;
         let settled = match base {
+            // One of several things the call may be made on.
+            Some(base) if through && !base.is_empty() => return unresolved,
             Some(base)
                 if !aliased
                     && !request.config_base
@@ -582,7 +586,7 @@ impl<'a> AxiosBases<'a> {
             return Some(self.bound(file, name, 1));
         }
         if instance.is_some() || value(file, name).is_some() {
-            return exported.then(|| self.bound(file, name, 1));
+            return (exported || other).then(|| self.bound(file, name, 1));
         }
         if other && imports_library(file) {
             return Some(Bound::Unread);

@@ -606,6 +606,10 @@ pub struct AxiosRequest {
     /// Whether what is called is something calling the binding returned: the
     /// binding is a factory.
     pub made: bool,
+    /// Whether the binding is one of those an expression leads to, rather than
+    /// named by the callee: `(options.client ?? client).get({ url })`, a local
+    /// or a class's field that holds it. Its base is not composed.
+    pub through: bool,
     /// Whether the call observed is only evidence of a request on the binding
     /// if that is an instance: `service(build({ url }))`, where `build` may
     /// send the request itself, or `service(options, { url })`.
