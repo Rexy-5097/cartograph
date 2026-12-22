@@ -2493,7 +2493,7 @@ fn a_receiver_that_is_no_wrapper_of_an_instance_keeps_its_match() {
     const FILES: [(&str, &str); 2] = [
         (
             "http.ts",
-            "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/v2' });\nexport const send = (c: any) => http(c);\n",
+            "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/v2' });\nexport const send = (c: any) => http(c);\nexport const make = () => axios.create({ baseURL: '/v2' });\nexport class Holder { a = make(); }\n",
         ),
         (
             "plain.ts",
@@ -2502,7 +2502,7 @@ fn a_receiver_that_is_no_wrapper_of_an_instance_keeps_its_match() {
     ];
     let import = |code: &str| {
         format!(
-            "import {{ http, send }} from './http';\nimport {{ Plain }} from './plain';\n{code}\n"
+            "import {{ Holder, http, make, send }} from './http';\nimport {{ Plain }} from './plain';\n{code}\n"
         )
     };
     for (code, expected) in [
@@ -2526,7 +2526,20 @@ fn a_receiver_that_is_no_wrapper_of_an_instance_keeps_its_match() {
             "import wrap from 'some-wrapper';\nexport const f = () => { const a = wrap(http); return a.get('/orders'); };",
             REFUSED,
         ),
-        // Not followed: see the resolver's documented limits.
+        // The same with the instance itself, which is followed.
+        (
+            "export const f = () => { let a; a = make(); return a.get('/orders'); };",
+            REFUSED,
+        ),
+        (
+            "const load = (a: any) => a.get('/orders');\nexport const f = () => load(http);",
+            REFUSED,
+        ),
+        (
+            "export class S extends Holder { go() { return this.a.get('/orders'); } }",
+            REFUSED,
+        ),
+        // A wrapper is not followed: see the resolver's documented limits.
         (
             "export const f = () => { let a; a = { get: send }; return a.get('/orders'); };",
             "bare",

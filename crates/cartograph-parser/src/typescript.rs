@@ -38,6 +38,7 @@ use axios_through::Target;
 use outline::Outline;
 use tree_sitter::{Node, Parser};
 
+use crate::clients::KindsRead;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
@@ -109,31 +110,41 @@ impl TsFlavor {
 pub(crate) struct TypeScriptExtractor {
     typescript: Parser,
     tsx: Parser,
+    /// The node kinds [`crate::clients`] reads, in each grammar.
+    client_kinds: [KindsRead; 2],
 }
 
 impl TypeScriptExtractor {
     pub(crate) fn new() -> Result<Self, ParserError> {
+        let languages = [
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+        ];
         let mut typescript = Parser::new();
         typescript
-            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .set_language(&languages[0])
             .map_err(|e| ParserError::Grammar {
                 language: "typescript",
                 detail: e.to_string(),
             })?;
         let mut tsx = Parser::new();
-        tsx.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+        tsx.set_language(&languages[1])
             .map_err(|e| ParserError::Grammar {
                 language: "tsx",
                 detail: e.to_string(),
             })?;
-        Ok(Self { typescript, tsx })
+        Ok(Self {
+            typescript,
+            tsx,
+            client_kinds: [0, 1].map(|grammar| KindsRead::of(&languages[grammar])),
+        })
     }
 
     pub(crate) fn extract(&mut self, path: &str, flavor: TsFlavor, source: &str) -> FileAnalysis {
         let language = flavor.language();
-        let parser = match flavor {
-            TsFlavor::TypeScript => &mut self.typescript,
-            TsFlavor::Tsx => &mut self.tsx,
+        let (parser, kinds) = match flavor {
+            TsFlavor::TypeScript => (&mut self.typescript, &self.client_kinds[0]),
+            TsFlavor::Tsx => (&mut self.tsx, &self.client_kinds[1]),
         };
 
         let mut analysis = FileAnalysis {
@@ -155,6 +166,7 @@ impl TypeScriptExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
@@ -212,19 +224,17 @@ impl TypeScriptExtractor {
         walker.index_axios_values(root, &outline);
         walker.index_field_targets(&outline);
         walker.walk(root);
-        let mut receivers = std::mem::take(&mut walker.analysis.receivers);
-        crate::receivers::Module {
-            source,
-            assigned: &walker.assigned,
-            hides: &|name, node| walker.hides(name, node),
-            results: std::cell::RefCell::default(),
-        }
-        .read(root, &mut receivers);
-        walker.analysis.receivers = receivers;
+        walker.read_receivers(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
         record_url_shadows(&mut analysis, url_shadows);
+        let nodes = outline.nodes.iter().copied();
+        let nodes = nodes.filter(|node| kinds.contains(*node));
+        let read = |builder: &mut crate::clients::Builder<'_>, node: Node<'_>, scope| {
+            builder.read_typescript(node, scope);
+        };
+        crate::clients::read_facts(nodes, source, false, &mut analysis, read);
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -1327,7 +1337,7 @@ fn passes_through(kind: &str) -> bool {
 /// Every location recorded for a request goes through this, the URL-builder
 /// fact's included: the resolver joins that fact to its request by span, so
 /// the two must agree.
-fn request_location(call: Node<'_>) -> crate::model::Span {
+pub(crate) fn request_location(call: Node<'_>) -> crate::model::Span {
     let method = call
         .child_by_field_name("function")
         .filter(|callee| callee.kind() == "member_expression")
@@ -1412,6 +1422,19 @@ impl<'src> Walker<'src> {
         self.scopes
             .shadowing_binding(name, node, self.source)
             .is_some()
+    }
+
+    /// Reads what a member call on each name is followed by.
+    fn read_receivers(&mut self, root: Node<'_>) {
+        let mut receivers = std::mem::take(&mut self.analysis.receivers);
+        crate::receivers::Module {
+            source: self.source,
+            assigned: &self.assigned,
+            hides: &|name, node| self.hides(name, node),
+            results: std::cell::RefCell::default(),
+        }
+        .read(root, &mut receivers);
+        self.analysis.receivers = receivers;
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
@@ -4564,7 +4587,7 @@ pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
 }
 
 /// The parts of a `template_string` node, in source order.
-fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
+pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
     let mut parts = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {

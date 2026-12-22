@@ -36,6 +36,7 @@ produces no edge.
 | Router prefix composition | `routers.rs` | [routers.md](routers.md) |
 | Import resolution | `imports.rs` | [imports.md](imports.md) |
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
+| The base URL a request's client adds | `axios.rs`, `clients.rs` | [client-bases.md](client-bases.md) |
 | Client wrapper tracing: `Call` edges | `client_trace.rs` | [client-tracing.md](client-tracing.md) |
 | Python helper calls: `Call` edges to an ORM access | `python_calls.rs` | [python-calls.md](python-calls.md) |
 | Per-file cache for ORM access resolution, keyed on what each resolution read | `access_cache.rs`, `dependencies.rs` | [ADR-0014](../adr/ADR-0014-m10-scope-reconciliation.md) |
@@ -212,20 +213,28 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   the same when it is reached through a call (`Api.getInstance().request({ url
   })`), `new`, a getter, either side of `??`, `||` or a conditional, a `const`
   in a function, destructured or not, or a field of the class making the
-  request (`this.api.get(url)`). A local assigned after its declaration, a
-  parameter, and a field declared by a class it extends are not followed, and
-  such a request keeps its match. One called with
+  request (`this.api.get(url)`). A wrapper held by a
+  local assigned after its declaration, by a parameter, or by a field declared
+  by a class it extends is not followed, and such a request keeps its match; an
+  instance with a `baseURL` that is seen to reach one of these is, and the
+  request is refused ([client-bases.md](client-bases.md)). One called with
   nothing that shows a URL, such as a parameter (`service(config)`) or
   `service(error.config)`, is not recorded as a request. An instance held
   below module scope, by a local or a class member (`this.http`), is never
   composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
   a wrapper does with the URL itself, such as putting a prefix before it, is
   not read.
+- **Other clients' bases are read where the client can be followed.** The base
+  of an httpx, aiohttp, openapi-fetch, ky, got or wretch client is composed
+  when it is a literal, and the request refused when it is not. A client that
+  cannot be followed to what built it is read as if it had no base (#247,
+  #248; [client-bases.md](client-bases.md)).
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
-- **A client URL with an absolute host never matches**, even when it addresses
-  this service, and two services in one repository declaring the same route are
-  reported as ambiguous rather than told apart.
+- **A client URL with an absolute host never matches**, whether the call or its
+  client's base names the host, even when it addresses this service, and two
+  services in one repository declaring the same route are reported as ambiguous
+  rather than told apart.
 - **Resolution is syntactic and import-based.** No language server is
   consulted.
 

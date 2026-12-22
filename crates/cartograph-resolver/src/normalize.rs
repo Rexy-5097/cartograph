@@ -98,15 +98,27 @@ pub fn normalize_client_call(
 
     let composed;
     let url = match &observation.request_context {
-        Some(RequestContext::AxiosBase(base)) => {
+        Some(RequestContext::AxiosBase(base) | RequestContext::ClientBase(base)) => {
             composed = match axios_url(base, &observation.url) {
                 Some(url) => url,
-                None => return on_unresolved_base(&observation.url, methods, provenance),
+                None => {
+                    return on_unresolved_base(
+                        &observation.url,
+                        methods,
+                        provenance,
+                        unresolved_note(observation),
+                    );
+                }
             };
             &composed
         }
-        Some(RequestContext::AxiosBaseUnresolved) => {
-            return on_unresolved_base(&observation.url, methods, provenance);
+        Some(RequestContext::AxiosBaseUnresolved | RequestContext::ClientBaseUnresolved) => {
+            return on_unresolved_base(
+                &observation.url,
+                methods,
+                provenance,
+                unresolved_note(observation),
+            );
         }
         _ => &observation.url,
     };
@@ -123,10 +135,26 @@ pub fn normalize_client_call(
     ) {
         route.notes.push(NormalizationNote::AxiosBaseComposed);
     }
+    if matches!(
+        observation.request_context,
+        Some(RequestContext::ClientBase(_))
+    ) {
+        route.notes.push(NormalizationNote::ClientBaseComposed);
+    }
     route
 }
 
-/// A request whose axios base is not known, or does not compose with what
+/// Whose base is not known: axios's, or another client's.
+fn unresolved_note(observation: &HttpCallObservation) -> NormalizationNote {
+    match observation.request_context {
+        Some(RequestContext::ClientBase(_) | RequestContext::ClientBaseUnresolved) => {
+            NormalizationNote::ClientBaseUnresolved
+        }
+        _ => NormalizationNote::AxiosBaseUnresolved,
+    }
+}
+
+/// A request whose client's base is not known, or does not compose with what
 /// the call wrote, keeps the path it wrote behind an unknown prefix (#218).
 ///
 /// The path was written; only what precedes it is unknown. So it reads as
@@ -140,6 +168,7 @@ fn on_unresolved_base(
     url: &UrlObservation,
     methods: Methods,
     provenance: RouteProvenance,
+    note: NormalizationNote,
 ) -> CanonicalRoute {
     let mut route = canonicalize(url, methods, provenance, ParameterSyntax::Literal);
     if route.status != NormalizationStatus::Unsupported
@@ -156,7 +185,7 @@ fn on_unresolved_base(
         );
         route.status = NormalizationStatus::Partial;
     }
-    route.notes.push(NormalizationNote::AxiosBaseUnresolved);
+    route.notes.push(note);
     route
 }
 

@@ -35,14 +35,17 @@
 //! own private extractor module; [`Analyzer`]'s private `dispatch` is the
 //! single place files are routed to one.
 
+pub mod clients;
 pub mod diagnostics;
 pub mod error;
 pub mod model;
 
 mod python;
+mod python_clients;
 mod receivers;
 mod syntax;
 mod typescript;
+mod typescript_clients;
 
 use std::path::Path;
 
@@ -193,6 +196,7 @@ fn failed_analysis(
         dunder_all: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
+        clients: clients::ClientFacts::default(),
         receivers: crate::model::ReceiverFacts::default(),
         module_facts: crate::model::ModuleFacts::default(),
         router_facts: crate::model::RouterFacts::default(),

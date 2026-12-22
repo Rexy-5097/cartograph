@@ -246,6 +246,7 @@ export default defineConfig({
           { text: 'Django URL confs', link: '/resolver/urlconf' },
           { text: 'Imports', link: '/resolver/imports' },
           { text: 'ORM resolution', link: '/resolver/orm' },
+          { text: 'Client base URLs', link: '/resolver/client-bases' },
           { text: 'Client wrapper tracing', link: '/resolver/client-tracing' },
           { text: 'Python helper calls', link: '/resolver/python-calls' },
         ],

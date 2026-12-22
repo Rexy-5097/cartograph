@@ -527,6 +527,8 @@ fn analysis_round_trips_through_json() {
     // and the `parse --json` shape is versioned, so they are not in the JSON
     // and come back empty. Every serialised field must still round-trip.
     analysis.axios = cartograph_parser::model::AxiosFacts::default();
+    // Nor are the other clients' (#248).
+    analysis.clients = cartograph_parser::clients::ClientFacts::default();
     // So are the facts a member call is followed by (#252).
     analysis.receivers = cartograph_parser::model::ReceiverFacts::default();
     for call in &mut analysis.calls {

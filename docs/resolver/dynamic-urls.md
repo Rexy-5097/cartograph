@@ -261,11 +261,13 @@ reason for each gap — never a value that was not determined.
 
 ## Known limitations
 
-- **Runtime-configured SDK clients are not resolvable.** Generated clients that
-  take a base URL from `import.meta.env.VITE_API_URL ?? ""` at construction
+- **Runtime-configured SDK clients are not resolvable.** Clients that take a
+  base URL from `import.meta.env.VITE_API_URL ?? ""` at construction
   time have no statically determined prefix. This is the dominant real-world
   pattern in the corpora tested, and refusing it is correct: the value is
-  genuinely unknown.
+  genuinely unknown. Clients of `@hey-api` packages are the exception: they are
+  read at the path of the specification they are generated from
+  ([client-bases.md](client-bases.md)).
 - Object and config-field bases (`config.baseUrl`) are `Unknown`; resolving
   them needs object tracking.
 - No `tsconfig` path aliases, no `node_modules` resolution, no index-file

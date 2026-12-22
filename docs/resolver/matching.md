@@ -173,8 +173,8 @@ Clients are refused outright when:
 | Reason | Why |
 |---|---|
 | `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare. This includes a URL of which no text is determined: a variable (`axios.get(url)`, `row.url`) or a call Cartograph does not follow (`apiUrl(endpoint)`, where `endpoint` is not a string-enum member). `normalize` notes these `dynamic-path-not-interpreted`, and the text output of `match` names the expression. It also includes a URL with no path (`''`, `?page=2`, `#top`), which resolves against the page that issues it rather than `/`; the text output of `match` says the URL has no path. And it includes a URL with a `.` or `..` segment (`./orders`, `/a/../orders`), which the client resolves before sending; the text output of `match` names the segment |
-| `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these**. Also a written path sent on an axios `baseURL` that is not known for the call — not a literal, or an instance some module may change (#175) or reached through a wrapper, a factory or an import that cannot be followed (#246, #249): it prints behind an unknown prefix (`GET /{*}/api/orders`), `normalize` notes it `axios-base-unresolved`, and the text output of `match` says the base was not resolved (#218) |
-| `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service. Nor is a network-path URL, `//two.example/orders`, which keeps the page's scheme but names its own host |
+| `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these**. Also a written path sent on an axios `baseURL` that is not known for the call — not a literal, or an instance some module may change (#175) or reached through a wrapper, a factory or an import that cannot be followed (#246, #249): it prints behind an unknown prefix (`GET /{*}/api/orders`), `normalize` notes it `axios-base-unresolved`, and the text output of `match` says the base was not resolved (#218). So is a path sent on any other client whose base is not known, which `normalize` does not note ([client-bases.md](client-bases.md)) |
+| `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service. Nor is `/v1/charges` on a client whose base is that host ([client-bases.md](client-bases.md)). Nor is a network-path URL, `//two.example/orders`, which keeps the page's scheme but names its own host |
 
 A call is also refused **after ranking**, with `RoutePrefixUnknown`, when its
 best candidate carries `MountPrefixUnknown` and the result would otherwise be
@@ -246,8 +246,9 @@ a location, so an unexplainable edge cannot be constructed.
   that a client belongs to one of them.
 - **Test-client calls are matched like any other**, because syntactically they
   are HTTP requests.
-- **A client's absolute URL never matches**, even when it addresses this
-  service, because no observation establishes the deployment host.
+- **A client's absolute URL never matches**, whether the call wrote it or the
+  client's base makes it one, even when it addresses this service, because no
+  observation establishes the deployment host.
 - **No OpenAPI confirmation yet.** The milestone definition names it as
   authoritative evidence; it is deferred with the route-matching core delivered
   first, and is the natural next addition to this stage.

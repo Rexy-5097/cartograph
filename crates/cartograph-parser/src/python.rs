@@ -33,6 +33,7 @@
 
 use tree_sitter::{Node, Parser};
 
+use crate::clients::KindsRead;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
@@ -65,18 +66,24 @@ const VALUE_DECIDED_OPTIONS: [&str; 2] = ["abstract", "proxy"];
 
 pub(crate) struct PythonExtractor {
     parser: Parser,
+    /// The node kinds [`crate::clients`] reads.
+    client_kinds: KindsRead,
 }
 
 impl PythonExtractor {
     pub(crate) fn new() -> Result<Self, ParserError> {
         let mut parser = Parser::new();
+        let language = tree_sitter_python::LANGUAGE.into();
         parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .set_language(&language)
             .map_err(|e| ParserError::Grammar {
                 language: "python",
                 detail: e.to_string(),
             })?;
-        Ok(Self { parser })
+        Ok(Self {
+            parser,
+            client_kinds: KindsRead::of(&language),
+        })
     }
 
     pub(crate) fn extract(&mut self, path: &str, source: &str) -> FileAnalysis {
@@ -99,6 +106,7 @@ impl PythonExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
@@ -137,9 +145,18 @@ impl PythonExtractor {
             call_kind: root.language().id_for_node_kind("call", true),
             keyword_kind: root.language().id_for_node_kind("keyword_argument", true),
         };
-        walker.walk(root);
+        let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
         walker.keep_router_facts();
+        crate::clients::read_facts(
+            nodes,
+            source,
+            true,
+            &mut analysis,
+            |builder, node, scope| {
+                builder.read_python(node, scope);
+            },
+        );
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
@@ -366,9 +383,9 @@ enum Owner {
     Class(String),
 }
 
-struct Walker<'a> {
+struct Walker<'a, 'm> {
     source: &'a str,
-    analysis: &'a mut FileAnalysis,
+    analysis: &'m mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
     scope: Vec<String>,
     /// > 0 while inside a `+` chain already represented by a Concatenation.
@@ -427,14 +444,22 @@ enum Step<'t> {
     LeaveFrame,
 }
 
-impl<'a> Walker<'a> {
+impl<'a> Walker<'a, '_> {
     /// Walks the tree under `root` in pre-order, without recursion.
-    fn walk(&mut self, root: Node<'a>) {
+    fn walk(&mut self, root: Node<'a>, client_kinds: &KindsRead) -> Vec<Node<'a>> {
+        let mut client_nodes = Vec::new();
         let mut stack = vec![Step::Visit(root)];
         let mut next = Vec::new();
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(node) => {
+                    if client_kinds.contains(node) {
+                        client_nodes.push(node);
+                        // Its definition is not visited by itself.
+                        if node.kind() == "decorated_definition" {
+                            client_nodes.extend(node.child_by_field_name("definition"));
+                        }
+                    }
                     self.visit(node, &mut next);
                     // Everything `visit` scheduled is below the frame, so it
                     // opens now and closes after the last of it.
@@ -464,6 +489,7 @@ impl<'a> Walker<'a> {
                 Step::LeaveFrame => self.close_frame(),
             }
         }
+        client_nodes
     }
 
     /// Keeps the names and attribute chains among the `children` of `parent`
@@ -2545,30 +2571,8 @@ impl<'a> Walker<'a> {
             )
     }
 
-    /// A string node as a URL/path observation; anything else stays dynamic.
-    ///
-    /// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
-    /// `/api/a/b`, and a piece that is an f-string makes the whole a template
-    /// with that piece's substitutions, as one f-string would.
     fn url_observation(&self, node: Node<'_>) -> UrlObservation {
-        match node.kind() {
-            "string" | "concatenated_string" => {
-                let parts = template_parts(node, self.source);
-                if parts
-                    .iter()
-                    .any(|p| matches!(p, TemplatePart::Expression { .. }))
-                {
-                    UrlObservation::Template { parts }
-                } else {
-                    UrlObservation::Literal {
-                        value: literal_text(node, self.source),
-                    }
-                }
-            }
-            _ => UrlObservation::Dynamic {
-                source: self.text(node),
-            },
-        }
+        url_observation(node, self.source)
     }
 
     // ── Strings ──────────────────────────────────────────────────────
@@ -2662,6 +2666,32 @@ impl<'a> Walker<'a> {
 }
 
 // ── Free helpers ────────────────────────────────────────────────────
+
+/// A string node as a URL/path observation; anything else stays dynamic.
+///
+/// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
+/// `/api/a/b`, and a piece that is an f-string makes the whole a template
+/// with that piece's substitutions, as one f-string would.
+pub(crate) fn url_observation(node: Node<'_>, source: &str) -> UrlObservation {
+    match node.kind() {
+        "string" | "concatenated_string" => {
+            let parts = template_parts(node, source);
+            if parts
+                .iter()
+                .any(|p| matches!(p, TemplatePart::Expression { .. }))
+            {
+                UrlObservation::Template { parts }
+            } else {
+                UrlObservation::Literal {
+                    value: literal_text(node, source),
+                }
+            }
+        }
+        _ => UrlObservation::Dynamic {
+            source: text_of(node, source),
+        },
+    }
+}
 
 /// Whether an attribute chain starts with a spread, `*a.b.c`: how
 /// tree-sitter-python reads the only element of `[*a.b.c]`.
@@ -2845,7 +2875,7 @@ fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePar
     }
 }
 
-fn is_plus_operator(node: Node<'_>, source: &str) -> bool {
+pub(crate) fn is_plus_operator(node: Node<'_>, source: &str) -> bool {
     node.kind() == "binary_operator"
         && node
             .child_by_field_name("operator")

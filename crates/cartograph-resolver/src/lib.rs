@@ -107,6 +107,7 @@ pub mod access_cache;
 pub mod axios;
 pub mod canonical;
 pub mod client_trace;
+pub mod clients;
 pub mod dependencies;
 pub mod dynamic;
 pub mod edge;
@@ -134,6 +135,7 @@ pub use canonical::{
     ObservationKind, RouteProvenance, Segment,
 };
 pub use client_trace::{ClientFunction, add_client_call_edges, client_functions};
+pub use clients::ClientBases;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };

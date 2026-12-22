@@ -506,6 +506,13 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
     {
         return Some("is sent on an axios `baseURL` Cartograph did not resolve");
     }
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::ClientBaseUnresolved)
+    {
+        return Some("is sent on a client whose base URL Cartograph did not resolve");
+    }
     if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
         || result
             .client
