@@ -590,16 +590,11 @@ fn collect_routes(
     totals: &mut Totals,
 ) {
     for route in &analysis.routes {
-        let mount = route
-            .receiver
-            .as_ref()
-            .and_then(|r| routers.prefix_for(&analysis.path, r));
+        let mount = routers.prefix_for_route(&analysis.path, route);
         if mount.is_some_and(|m| m.known().is_none()) {
             totals.unresolved_mounts += 1;
-            let conditional = route
-                .receiver
-                .as_ref()
-                .and_then(|r| routers.conditional_prefix(&analysis.path, r))
+            let conditional = routers
+                .conditional_prefix_for_route(&analysis.path, route)
                 .and_then(|m| with_composed_prefix(route, m));
             let mut candidate = normalize_route_declaration(
                 conditional.as_ref().unwrap_or(route),

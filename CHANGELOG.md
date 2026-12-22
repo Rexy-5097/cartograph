@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — re-exported routers and routers built in functions keep their mounts
+
+`include_router(items.router, prefix="/api")` lost its prefix when `items` is a
+package whose `__init__.py` re-exports the router (#250), and a router built
+inside `create_app()` lost both its own prefix and its mount (#251). Each route
+got a strong edge at a path the application does not serve, and the served path
+got none, with no diagnostic. A re-export is now followed to the declaration:
+named, renamed, star, assigned, or through several packages. A router built in a
+function, on `self`, or by a helper that returns it composes, and a name is read
+in the function that uses it, so two factories may each have a router `r`. What
+cannot be followed is counted in `unresolved_mounts` and gets no edge: a
+function-local router with no visible mount, and a route on a router parameter.
+An `include_router` whose child is an expression or `router=` was dropped, and a
+prefix that `**options` may carry was read as none; the first is now followed or
+refused, the second refused. A router built twice under one name with different
+prefixes is refused too, where the last one won. InvenTree `d96174c`, a Django
+project, is unchanged: 42 HTTP edges and 0 unresolved mounts.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

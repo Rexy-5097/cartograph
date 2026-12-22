@@ -38,9 +38,9 @@ use crate::error::ParserError;
 use crate::model::{
     CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation,
     HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport, ParseStatus,
-    RouteDeclarationStyle, RouteObservation, RouterDeclaration, RouterInclusion, SourceLanguage,
-    StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
-    UrlObservation,
+    RouteDeclarationStyle, RouteObservation, RouterBinding, RouterBindingSource, RouterDeclaration,
+    RouterInclusion, RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind,
+    TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{parent_of, request_span, span_of, text_of};
 
@@ -97,6 +97,7 @@ impl PythonExtractor {
             type_checking_blocks: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            router_facts: crate::model::RouterFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -121,9 +122,13 @@ impl PythonExtractor {
             exported_names: Vec::new(),
             frames: Vec::new(),
             binders: std::collections::HashMap::new(),
+            assigned: Vec::new(),
+            returns: Vec::new(),
+            router_parameters: Vec::new(),
         };
         walker.walk(root);
         let exported = std::mem::take(&mut walker.exported_names);
+        walker.keep_router_facts();
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         collect_error_diagnostics(root, &mut analysis);
@@ -363,6 +368,13 @@ struct Walker<'a> {
     frames: Vec<Frame<'a>>,
     /// For each name, the frames that bind it, by index, innermost last.
     binders: std::collections::HashMap<String, Vec<usize>>,
+    /// The value each assignment to a plain name in a function gives it, by
+    /// the span of that name; see [`Walker::keep_router_facts`].
+    assigned: Vec<(crate::model::Span, Node<'a>)>,
+    /// Every `return` statement.
+    returns: Vec<Node<'a>>,
+    /// The parameters whose annotation names a router class.
+    router_parameters: Vec<crate::model::Span>,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -557,6 +569,7 @@ impl<'a> Walker<'a> {
                 self.record_target_field(node, "name");
             }
             "global_statement" => self.record_global(node),
+            "return_statement" => self.returns.push(node),
             "if_statement" => self.record_type_checking_block(node),
             "case_clause" => self.record_case_captures(node),
             "call" => self.extract_call(node),
@@ -816,17 +829,136 @@ impl<'a> Walker<'a> {
 
     /// Every name an assignment binds, except the module- and class-scope
     /// plain names [`Self::extract_assignment`] already recorded as variables.
-    fn record_assignment_bindings(&mut self, node: Node<'_>) {
+    fn record_assignment_bindings(&mut self, node: Node<'a>) {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
         let owner = self.binding_owner();
+        if left.kind() == "identifier" {
+            if let Some(right) = node.child_by_field_name("right") {
+                if self.scope.is_empty() {
+                    if let Some(other) = self.dotted(unwrap_python_value(right)) {
+                        self.analysis.router_facts.bindings.push(RouterBinding {
+                            name: self.text(left),
+                            span: span_of(left),
+                            source: RouterBindingSource::Assigned(RouterValue::Name(other)),
+                        });
+                    }
+                } else {
+                    self.assigned.push((span_of(left), right));
+                }
+            }
+        }
         let already_a_variable = left.kind() == "identifier"
             && !matches!(owner, Owner::Function(_))
             && (self.scope.is_empty() || Self::is_class_attribute(node));
         if !already_a_variable {
             self.record_targets(left, &owner);
         }
+    }
+
+    /// Keeps what the resolver needs to say which router a name refers to
+    /// (#250, #251), before [`keep_bindings_calls_go_through`] drops the
+    /// bindings no call goes through.
+    ///
+    /// A file that neither declares, includes, returns nor decorates with a
+    /// router keeps only its module-level `name = other` assignments: a
+    /// package's `router = views.router` hands a router on, and says so
+    /// nowhere else.
+    fn keep_router_facts(&mut self) {
+        let returned: Vec<_> = std::mem::take(&mut self.returns)
+            .into_iter()
+            .map(|statement| {
+                let mut cursor = statement.walk();
+                let value = statement
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() != "comment");
+                (statement, value.map(unwrap_python_value))
+            })
+            .collect();
+        let hands_out_router =
+            |value: Node<'_>| match (value.kind(), value.child_by_field_name("function")) {
+                ("call", Some(function)) => self.text(function).ends_with("Router"),
+                ("identifier" | "attribute", _) => self.text(value).ends_with("router"),
+                _ => false,
+            };
+        let uses_routers = !self.analysis.routers.is_empty()
+            || !self.analysis.router_inclusions.is_empty()
+            || self.analysis.routes.iter().any(|r| r.receiver.is_some())
+            || returned
+                .iter()
+                .filter_map(|(_, value)| *value)
+                .any(hands_out_router);
+        if !uses_routers {
+            return;
+        }
+        let returns = returned
+            .into_iter()
+            .map(|(statement, value)| RouterReturn {
+                value: value.map_or(RouterValue::Other, |v| self.router_value(v)),
+                span: span_of(statement),
+            })
+            .collect();
+        let values: std::collections::HashMap<_, _> = self.assigned.iter().copied().collect();
+        let mut bindings = Vec::new();
+        for binding in &self.analysis.name_bindings {
+            if binding.class.is_some() {
+                continue;
+            }
+            let source = if binding.function.is_none() {
+                RouterBindingSource::Global
+            } else if let Some(value) = values.get(&binding.span) {
+                RouterBindingSource::Assigned(self.router_value(*value))
+            } else if self.router_parameters.contains(&binding.span) {
+                RouterBindingSource::RouterParameter
+            } else {
+                RouterBindingSource::Unread
+            };
+            bindings.push(RouterBinding {
+                name: binding.name.clone(),
+                span: binding.span,
+                source,
+            });
+        }
+        self.analysis.router_facts.returns = returns;
+        self.analysis.router_facts.bindings.extend(bindings);
+    }
+
+    /// How far an expression that may produce a router can be followed.
+    fn router_value(&self, node: Node<'_>) -> RouterValue {
+        let node = unwrap_python_value(node);
+        if node.kind() == "call" {
+            let Some(callee) = node
+                .child_by_field_name("function")
+                .and_then(|f| self.dotted(f))
+            else {
+                return RouterValue::Other;
+            };
+            let mut arguments = Vec::new();
+            let mut stack: Vec<Node<'_>> =
+                node.child_by_field_name("arguments").into_iter().collect();
+            while let Some(argument) = stack.pop() {
+                if let Some(name) = self.dotted(argument) {
+                    arguments.push(name);
+                } else if argument.kind() == "keyword_argument" {
+                    stack.extend(argument.child_by_field_name("value"));
+                } else {
+                    let mut cursor = argument.walk();
+                    stack.extend(argument.named_children(&mut cursor));
+                }
+            }
+            return RouterValue::Call { callee, arguments };
+        }
+        self.dotted(node)
+            .map_or(RouterValue::Other, RouterValue::Name)
+    }
+
+    /// A name or an unbroken attribute chain, dotted.
+    fn dotted(&self, node: Node<'_>) -> Option<String> {
+        Some(match self.callee_shape(node)? {
+            Callee::Identifier { name } => name,
+            Callee::Member { object, property } => format!("{}.{property}", object.join(".")),
+        })
     }
 
     /// The names bound by the target in one field of `node`.
@@ -950,6 +1082,14 @@ impl<'a> Walker<'a> {
                 target = splat.named_child(0);
             }
             if let Some(identifier) = target.filter(|t| t.kind() == "identifier") {
+                // `r: APIRouter`, `r: "APIRouter"`, `r: APIRouter | None`.
+                if parameter.child_by_field_name("type").is_some_and(|t| {
+                    self.text(t)
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word.ends_with("Router"))
+                }) {
+                    self.router_parameters.push(span_of(identifier));
+                }
                 self.push_binding(
                     self.text(identifier),
                     &Owner::Function(name.to_owned()),
@@ -1012,14 +1152,19 @@ impl<'a> Walker<'a> {
         // Assignments inside a function are still skipped: a local's value
         // depends on control flow this analysis does not model.
         if !self.scope.is_empty() && !Self::is_class_attribute(node) {
-            // A `FastAPI` application built in a `create_app()` factory is
-            // declared, so the routers it mounts compose (issue #189).
-            if let Some(left) = node
+            // An application or a router built in a function is declared all
+            // the same, and so is one a method stores on its instance. The
+            // routes on it are served under its prefix and its mounts, not at
+            // the path in their decorator (issues #189 and #251).
+            if let Some(name) = node
                 .child_by_field_name("left")
-                .filter(|l| l.kind() == "identifier")
+                .and_then(|left| self.dotted(left))
+                .filter(|name| {
+                    name.split_once('.')
+                        .is_none_or(|(of, rest)| of == "self" && !rest.contains('.'))
+                })
             {
-                let name = self.text(left);
-                self.extract_router_declaration(node, &name, true);
+                self.extract_router_declaration(node, &name);
             }
             // One exception: `queryset` assigned under an `if` or `try` in a
             // class body. Its value is not read, but recording that the class
@@ -1053,7 +1198,7 @@ impl<'a> Walker<'a> {
         }
         let name = self.text(left);
 
-        self.extract_router_declaration(node, &name, false);
+        self.extract_router_declaration(node, &name);
 
         if name == "urlpatterns" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
@@ -1337,16 +1482,10 @@ impl<'a> Walker<'a> {
     /// The suffix is the evidence, and a constructor that is not called at all
     /// declares nothing.
     ///
-    /// In a function body only the application is declared. It takes no
-    /// prefix, so two applications bound to one name in one file cannot
-    /// disagree about one; a function-local router could, and stays
-    /// undeclared, which refuses rather than guesses.
-    fn extract_router_declaration(
-        &mut self,
-        assignment: Node<'_>,
-        name: &str,
-        function_local: bool,
-    ) {
+    /// Declared in a function body as at module scope (#251). Two functions may
+    /// each use one name, so which router a use means depends on where the use
+    /// is; the resolver decides that from the spans.
+    fn extract_router_declaration(&mut self, assignment: Node<'_>, name: &str) {
         let Some(right) = assignment.child_by_field_name("right") else {
             return;
         };
@@ -1389,11 +1528,16 @@ impl<'a> Walker<'a> {
                     }),
                 _ => false,
             };
-        if !application && (function_local || !constructor.ends_with("Router")) {
+        if !application && !constructor.ends_with("Router") {
             return;
         }
         let arguments = right.child_by_field_name("arguments");
-        let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
+        // An application takes no prefix, whatever `**settings` carries.
+        let (prefix, prefix_unresolved) = if application {
+            (None, false)
+        } else {
+            self.keyword_string(arguments, "prefix")
+        };
         self.analysis.routers.push(RouterDeclaration {
             name: name.to_owned(),
             prefix,
@@ -1422,17 +1566,38 @@ impl<'a> Walker<'a> {
         }
         let Some(args) = arguments else { return };
         let mut cursor = args.walk();
-        let positional: Vec<_> = args
+        let arguments_given: Vec<_> = args
             .named_children(&mut cursor)
-            .filter(|n| n.kind() != "keyword_argument")
+            .filter(|n| n.kind() != "comment")
             .collect();
-        // The child router must be named, not built inline: an expression here
-        // is a router this analysis cannot identify.
-        let Some(child) = positional
-            .first()
-            .filter(|n| matches!(n.kind(), "identifier" | "attribute"))
+        // `include_router(router)`, or `include_router(router=router)`. A
+        // child that is no name is recorded too: dropping the inclusion left
+        // the router it mounts looking unmounted (#251). With neither, a
+        // splat may carry it.
+        let Some(child) = arguments_given
+            .iter()
+            .find(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
+            .copied()
+            .or_else(|| {
+                arguments_given
+                    .iter()
+                    .filter(|n| n.kind() == "keyword_argument")
+                    .find(|n| {
+                        n.child_by_field_name("name")
+                            .is_some_and(|name| self.text(name) == "router")
+                    })
+                    .and_then(|n| n.child_by_field_name("value"))
+            })
+            .or_else(|| arguments_given.first().copied())
         else {
             return;
+        };
+        let child = unwrap_python_value(child);
+        let child_value = self.router_value(child);
+        let child = match &child_value {
+            RouterValue::Name(name) => name.clone(),
+            RouterValue::Call { callee, .. } => format!("{callee}()"),
+            RouterValue::Other => "(expression)".to_owned(),
         };
         let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
         let prefix_attribute = args.named_children(&mut cursor).find_map(|arg| {
@@ -1454,7 +1619,8 @@ impl<'a> Walker<'a> {
         self.analysis.router_inclusions.push(RouterInclusion {
             prefix_attribute,
             parent: object.join("."),
-            child: self.text(*child),
+            child,
+            child_value,
             prefix,
             prefix_unresolved,
             span: span_of(call),
@@ -1466,14 +1632,17 @@ impl<'a> Walker<'a> {
     ///
     /// The two are different facts. Absent means "no prefix"; present but
     /// dynamic means "a prefix exists and this analysis cannot read it", and
-    /// composing that as empty would produce a wrong path.
+    /// composing that as empty would produce a wrong path. A `**options`
+    /// argument may carry the keyword, so it counts as present.
     fn keyword_string(&self, arguments: Option<Node<'_>>, keyword: &str) -> (Option<String>, bool) {
         let Some(args) = arguments else {
             return (None, false);
         };
         let mut cursor = args.walk();
+        let mut splatted = false;
         for arg in args.named_children(&mut cursor) {
             if arg.kind() != "keyword_argument" {
+                splatted |= arg.kind() == "dictionary_splat";
                 continue;
             }
             let named = arg
@@ -1496,7 +1665,7 @@ impl<'a> Walker<'a> {
             }
             return (None, true);
         }
-        (None, false)
+        (None, splatted)
     }
 
     /// A plain identifier or unbroken attribute chain, or `None`.
