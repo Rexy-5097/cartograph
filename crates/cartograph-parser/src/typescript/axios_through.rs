@@ -123,8 +123,7 @@ impl Walker<'_> {
                 }
                 "identifier" => {
                     let name = self.slice(node);
-                    let Some(binding) = self.scopes.shadowing_binding(name, node, self.source)
-                    else {
+                    let Some(binding) = self.bound_below(name, node) else {
                         found.push(Target {
                             receiver: name.to_owned(),
                             made: path.is_none(),
@@ -140,6 +139,15 @@ impl Walker<'_> {
             }
         }
         without_repeats(found)
+    }
+
+    /// What binds `name` between `node` and the module, if anything does. Most
+    /// of the module's names are bound nowhere else, and need no search.
+    fn bound_below(&self, name: &str, node: Node<'_>) -> Option<Node<'_>> {
+        if self.module_names.contains(name) && !self.hidden_names.contains(name) {
+            return None;
+        }
+        self.scopes.shadowing_binding(name, node, self.source)
     }
 
     /// The path to a member of a module that is called, `sdk.createApi()`.
@@ -159,7 +167,8 @@ impl Walker<'_> {
         let mut cursor = arguments.walk();
         for given in arguments.named_children(&mut cursor) {
             let given = unwrap_typescript_value(given);
-            if given.kind() == "identifier" && !self.is_shadowed(self.slice(given), given) {
+            if given.kind() == "identifier" && self.bound_below(self.slice(given), given).is_none()
+            {
                 found.push(Target {
                     receiver: self.text(given),
                     path: Vec::new(),

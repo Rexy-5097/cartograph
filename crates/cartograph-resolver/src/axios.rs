@@ -38,7 +38,7 @@ use std::rc::Rc;
 
 use cartograph_parser::model::{
     AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosPass, AxiosRequest, AxiosValue, ExportStatus,
-    FileAnalysis, HttpCallObservation, Import, RequestContext,
+    FileAnalysis, HttpCallObservation, Import, RequestContext, Span,
 };
 
 use crate::ModuleIndex;
@@ -121,6 +121,8 @@ pub struct AxiosBases<'a> {
     /// The base of each instance created from a constant another file exports,
     /// `None` when that cannot be read or may be written to.
     configured: HashMap<Instance, Option<String>>,
+    /// The bindings each call goes through, by file and call.
+    requests: HashMap<(&'a str, Span), Vec<&'a AxiosRequest>>,
     /// The files of each package read as a whole, with where each one's
     /// `export *` leads out of the package.
     packages: RefCell<HashMap<&'a str, Rc<Vec<PackageFile<'a>>>>>,
@@ -143,11 +145,18 @@ impl<'a> AxiosBases<'a> {
             library_unsettled: analyses.iter().any(|a| a.axios.library_unsettled),
             unsettled: HashSet::new(),
             configured: HashMap::new(),
+            requests: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
             exported_by: RefCell::new(HashMap::new()),
             reached: RefCell::new(HashMap::new()),
             followed: RefCell::new(HashMap::new()),
         };
+        for file in analyses {
+            for request in &file.axios.requests {
+                let key = (file.path.as_str(), request.span);
+                bases.requests.entry(key).or_default().push(request);
+            }
+        }
         bases.configured = bases.configured_bases(analyses);
         for file in analyses {
             for name in &file.axios.unsettled {
@@ -326,7 +335,8 @@ impl<'a> AxiosBases<'a> {
         call: &HttpCallObservation,
     ) -> Option<Option<RequestContext>> {
         let mut decided = None;
-        for request in file.axios.requests.iter().filter(|r| r.span == call.span) {
+        let requests = self.requests.get(&(file.path.as_str(), call.span));
+        for &request in requests.into_iter().flatten() {
             match self.request_context(file, request) {
                 Some(Some(RequestContext::AxiosBaseUnresolved)) => {
                     return Some(Some(RequestContext::AxiosBaseUnresolved));
