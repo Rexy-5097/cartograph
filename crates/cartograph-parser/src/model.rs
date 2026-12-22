@@ -248,9 +248,12 @@ pub struct AxiosFacts {
 pub struct AxiosValue {
     /// The declaration's name, or `default` for a default export.
     pub name: String,
+    /// Another declaration of this file it stands for: the one exported under
+    /// this name, or the class of `new Http()`.
+    pub of: Option<String>,
     /// The module-scope names its code uses: declarations, instances and
     /// imports of this file, the library's own binding left out.
-    pub uses: Vec<String>,
+    pub uses: Vec<AxiosUse>,
     /// Whether it uses the library itself, whose requests take the base of
     /// `axios.defaults`.
     pub library: bool,
@@ -260,6 +263,59 @@ pub struct AxiosValue {
     /// The function whose result it holds, `createApi` for
     /// `const api = createApi('/v2')`.
     pub made_by: Option<String>,
+    /// The functions it can be called through, and where each passes what it
+    /// is given.
+    pub members: Vec<AxiosMember>,
+    /// Whether it holds anything other than functions, which may keep what a
+    /// call gives it: a queue, a map, a class's fields.
+    pub data: bool,
+}
+
+/// A module-scope name some code uses; see [`AxiosValue::uses`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AxiosUse {
+    /// The name.
+    pub name: String,
+    /// The members read from it, `["getToken"]` for `store.getToken()`. Only
+    /// for a namespace import; empty for the whole of what the name is.
+    pub path: Vec<String>,
+}
+
+/// A function of an [`AxiosValue`], and where the URL it is given goes.
+///
+/// `async get(url) { const r = await fetch(url); if (r.status === 401)
+/// onExpired(); return r; }` passes it to `fetch` alone, so what `onExpired`
+/// does with an instance is not about this request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosMember {
+    /// The property it is called through; empty when the declaration itself is
+    /// the function.
+    pub name: String,
+    /// The calls that are given one of its parameters.
+    pub passes: Vec<AxiosPass>,
+    /// Its parameters, as bits, that it may leave outside itself
+    /// (`this.url = url`): what sends them then is not known from its calls.
+    pub keeps: u32,
+    /// Whether it passes one to the library itself.
+    pub library: bool,
+    /// Whether it gives the library a base; see [`AxiosValue::based`].
+    pub based: bool,
+}
+
+/// One call an [`AxiosMember`] passes a parameter to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosPass {
+    /// The module-scope name called, or the declaration's own for a call on
+    /// `this`.
+    pub to: String,
+    /// The members it is called through: `["get"]` in `service.get(url)`.
+    pub path: Vec<String>,
+    /// For each argument, the parameters it may hold, as bits.
+    pub positions: Vec<u32>,
+    /// Whether anything `to` leads to may be what is called, as for the
+    /// result of `pick()` in `pick().get(url)`; `positions` then has one
+    /// entry.
+    pub whole: bool,
 }
 
 /// A binding to an axios instance; see [`AxiosFacts`].
@@ -293,6 +349,26 @@ pub enum AxiosBinding {
         /// The binding copied.
         of: String,
     },
+    /// `require('./http').default`, or what `import('./http')` gives: a value
+    /// another module exports, which may be an instance. A request through it
+    /// is never composed.
+    Loaded {
+        /// The module's specifier.
+        specifier: String,
+        /// The members read from the module; empty for the module itself.
+        path: Vec<String>,
+    },
+}
+
+/// What an [`AxiosRequest`] calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxiosCall {
+    /// The binding itself, `api({ url })` (#246).
+    Itself,
+    /// A method of it, `api.get(url)`.
+    Method(String),
+    /// Something calling the binding returned: the binding is a factory.
+    Result,
 }
 
 /// An HTTP call made through a module-scope binding; see [`AxiosFacts`].
@@ -315,9 +391,12 @@ pub struct AxiosRequest {
     /// Whether the call's own config may set its base (`{ baseURL }`, or a
     /// spread that could carry one).
     pub config_base: bool,
-    /// Whether the binding itself is called, `api({ url })` (#246), rather
-    /// than a method of it.
-    pub called: bool,
+    /// What of the binding is called.
+    pub call: AxiosCall,
+    /// Whether the call observed is only evidence of a request on the binding
+    /// if that is an instance: `service(build({ url }))`, where `build` may
+    /// send the request itself, or `service(options, { url })`.
+    pub indirect: bool,
 }
 
 /// Restricted URL expressions. No JS is executed to collect these.

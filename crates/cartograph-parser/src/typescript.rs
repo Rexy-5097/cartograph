@@ -30,15 +30,17 @@
 //! - **Strings inside concatenation chains** are represented by the chain's
 //!   `Concatenation` fact rather than duplicated as individual facts.
 
+mod axios_flow;
+
 use tree_sitter::{Node, Parser};
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    AxiosBinding, AxiosInstance, AxiosRequest, AxiosValue, CallSite, Callee, ConcatPart,
-    ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint, Import, ModuleAlias,
-    NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
-    UrlFact, UrlObservation,
+    AxiosBinding, AxiosCall, AxiosInstance, AxiosRequest, AxiosUse, AxiosValue, CallSite, Callee,
+    ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint, Import,
+    ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
+    TemplatePart, UrlFact, UrlObservation,
 };
 use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
@@ -259,6 +261,20 @@ struct Walker<'a> {
     /// Names a request's URL reads that a local binding shadows, with the
     /// binding's span; see [`record_url_shadows`].
     url_shadows: Vec<(String, crate::model::Span)>,
+}
+
+/// Where a value goes; see [`Walker::first_argument_of`].
+enum PassedTo<'t> {
+    Call(Node<'t>),
+    Name(Node<'t>),
+    Nothing,
+}
+
+/// The binding a request goes through; see [`Walker::request_target`].
+struct Target {
+    receiver: String,
+    member: Option<String>,
+    call: AxiosCall,
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -934,6 +950,12 @@ fn is_assigned(node: Node<'_>) -> bool {
     })
 }
 
+/// Is this declarator a statement of the module's own, `export`ed or not?
+fn is_module_level(declarator: Node<'_>) -> bool {
+    let holder = parent_of(declarator).and_then(parent_of);
+    holder.is_some_and(|holder| matches!(holder.kind(), "program" | "export_statement"))
+}
+
 /// Is this declarator written at the top level of the module?
 ///
 /// Its declaration's parent is the program itself, or an `export` statement
@@ -998,6 +1020,23 @@ fn is_handler_argument(node: &Node<'_>) -> bool {
     )
 }
 
+/// Whether an expression of this kind may be the value within it, or an object
+/// that takes its properties.
+fn passes_through(kind: &str) -> bool {
+    matches!(
+        kind,
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "await_expression"
+            | "spread_element"
+            | "object"
+            | "ternary_expression"
+            | "binary_expression"
+    )
+}
+
 /// Where a request is: at the method it invokes when its callee is a member
 /// (`.get` in `api\n  .get(url)`, `api?.get(url)`, `api.get<T>(url)`), and
 /// at the call's own start otherwise (#168).
@@ -1011,6 +1050,75 @@ fn request_location(call: Node<'_>) -> crate::model::Span {
         .filter(|callee| callee.kind() == "member_expression")
         .and_then(|callee| callee.child_by_field_name("property"));
     request_span(call, method)
+}
+
+impl<'a> Walker<'a> {
+    /// The calls whose first argument is what `call` returns, or an object
+    /// that spreads it; through a local, when one holds it.
+    fn passed_to(&self, call: Node<'_>) -> Vec<Node<'a>> {
+        let name = match self.first_argument_of(call) {
+            PassedTo::Call(outer) => return vec![outer],
+            PassedTo::Name(name) if name.kind() == "identifier" => name,
+            _ => return Vec::new(),
+        };
+        let held = self.text(name);
+        let mut scope = name;
+        while let Some(parent) = self.scopes.parent(scope) {
+            scope = parent;
+            if is_function_like(scope.kind()) {
+                break;
+            }
+        }
+        let mut found = Vec::new();
+        let mut stack = vec![scope];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" && self.text(node) == held {
+                if let PassedTo::Call(outer) = self.first_argument_of(node) {
+                    found.push(outer);
+                }
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        found
+    }
+
+    /// Where the value `node` is goes: the call it is the first argument of,
+    /// or what it is assigned to.
+    fn first_argument_of(&self, node: Node<'_>) -> PassedTo<'a> {
+        let mut value = node.id();
+        let mut parent = self.scopes.parent(node);
+        while let Some(holder) = parent {
+            match holder.kind() {
+                kind if passes_through(kind) => {}
+                "arguments" => {
+                    let mut cursor = holder.walk();
+                    let first = holder
+                        .named_children(&mut cursor)
+                        .find(|child| child.kind() != "comment");
+                    return first
+                        .filter(|first| first.id() == value)
+                        .and_then(|_| self.scopes.parent(holder))
+                        .map_or(PassedTo::Nothing, PassedTo::Call);
+                }
+                kind @ ("variable_declarator" | "assignment_expression") => {
+                    let field = if kind == "variable_declarator" {
+                        "name"
+                    } else {
+                        "left"
+                    };
+                    return holder
+                        .child_by_field_name(field)
+                        .filter(|target| target.id() != value)
+                        .map_or(PassedTo::Nothing, PassedTo::Name);
+                }
+                _ => return PassedTo::Nothing,
+            }
+            value = holder.id();
+            parent = self.scopes.parent(holder);
+        }
+        PassedTo::Nothing
+    }
 }
 
 impl Walker<'_> {
@@ -1202,6 +1310,7 @@ impl Walker<'_> {
             .filter(|n| n.kind() == "import_statement")
         {
             self.extract_import(node);
+            self.index_import_require(node);
         }
         for node in root.named_children(&mut cursor) {
             let declaration = node.child_by_field_name("declaration").unwrap_or(node);
@@ -1223,6 +1332,29 @@ impl Walker<'_> {
         }
         self.index_instance_aliases(root);
         self.index_instance_exports(root);
+    }
+
+    /// `import http = require('./http')`.
+    fn index_import_require(&mut self, import: Node<'_>) {
+        let mut cursor = import.walk();
+        let Some(clause) = import
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "import_require_clause")
+        else {
+            return;
+        };
+        let name = clause
+            .named_child(0)
+            .filter(|name| name.kind() == "identifier");
+        if let (Some(name), Some(source)) = (name, clause.child_by_field_name("source")) {
+            self.analysis.axios.instances.push(AxiosInstance {
+                name: self.text(name),
+                binding: AxiosBinding::Loaded {
+                    specifier: string_content(source, self.source),
+                    path: Vec::new(),
+                },
+            });
+        }
     }
 
     /// Records the names another module imports an instance by when they are
@@ -1334,6 +1466,7 @@ impl Walker<'_> {
             ) else {
                 continue;
             };
+            self.index_loaded(node, name, value);
             let value = unwrap_typescript_value(value);
             if name.kind() != "identifier" || value.kind() != "identifier" {
                 continue;
@@ -1351,6 +1484,157 @@ impl Walker<'_> {
                 binding: AxiosBinding::Alias { of },
             });
         }
+    }
+
+    /// Records the names a module-scope declaration binds to what another
+    /// module exports: `const { api } = require('./http')`.
+    fn index_loaded(&mut self, declarator: Node<'_>, pattern: Node<'_>, value: Node<'_>) {
+        let Some((specifier, path)) = self.loaded(value).filter(|_| is_module_level(declarator))
+        else {
+            return;
+        };
+        let mut names = Vec::new();
+        collect_identifiers(pattern, self.source, &mut names);
+        for name in names {
+            let Some(mut within) = binding_of(pattern, &name, self.source)
+                .and_then(|binding| self.path_to(binding, pattern))
+            else {
+                continue;
+            };
+            let mut path = path.clone();
+            path.append(&mut within);
+            self.analysis.axios.instances.push(AxiosInstance {
+                name,
+                binding: AxiosBinding::Loaded {
+                    specifier: specifier.clone(),
+                    path,
+                },
+            });
+        }
+    }
+
+    /// The module `value` loads and the members read from it:
+    /// `require('./http').default`, `(await import('./http')).api`.
+    fn loaded(&self, value: Node<'_>) -> Option<(String, Vec<String>)> {
+        let mut path = Vec::new();
+        let mut value = value;
+        loop {
+            value = unwrap_typescript_value(value);
+            match value.kind() {
+                "await_expression" => value = value.named_child(0)?,
+                "member_expression" => {
+                    path.push(self.text(value.child_by_field_name("property")?));
+                    value = value.child_by_field_name("object")?;
+                }
+                "call_expression" => break,
+                _ => return None,
+            }
+        }
+        let function = value.child_by_field_name("function")?;
+        let loads = function.kind() == "import"
+            || (function.kind() == "identifier"
+                && self.text(function) == "require"
+                && !self.declared_names.contains_key("require"));
+        let specifier = value
+            .child_by_field_name("arguments")
+            .filter(|_| loads)?
+            .named_child(0)
+            .filter(|specifier| specifier.kind() == "string")?;
+        path.reverse();
+        Some((string_content(specifier, self.source), path))
+    }
+
+    /// The keys that lead from `pattern` to the name `binding` binds in it:
+    /// `default` for `rq` in `{ default: rq }`.
+    fn path_to(&self, binding: Node<'_>, pattern: Node<'_>) -> Option<Vec<String>> {
+        let mut path = Vec::new();
+        if binding.kind() == "shorthand_property_identifier_pattern" {
+            path.push(self.text(binding));
+        }
+        let mut current = binding;
+        while current != pattern {
+            current = self.scopes.parent(current)?;
+            match current.kind() {
+                "pair_pattern" => {
+                    let key = current.child_by_field_name("key")?;
+                    path.push(match key.kind() {
+                        "property_identifier" => self.text(key),
+                        "string" => string_content(key, self.source),
+                        _ => return None,
+                    });
+                }
+                // `[a]` and `...rest` are not a member.
+                "array_pattern" | "rest_pattern" => return None,
+                _ => {}
+            }
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// What `name` holds of another module, when the binding in scope at
+    /// `node` is below module scope: a local, or the parameter of
+    /// `import('./http').then(({ api }) => …)`.
+    fn loaded_local(&self, name: &str, node: Node<'_>) -> Option<(String, Vec<String>)> {
+        let binding = self.scopes.shadowing_binding(name, node, self.source)?;
+        let mut pattern = binding;
+        let holder = loop {
+            let parent = self.scopes.parent(pattern)?;
+            if !matches!(
+                parent.kind(),
+                "object_pattern"
+                    | "pair_pattern"
+                    | "object_assignment_pattern"
+                    | "assignment_pattern"
+                    | "required_parameter"
+            ) {
+                break parent;
+            }
+            pattern = parent;
+        };
+        let source = match holder.kind() {
+            "variable_declarator" => holder.child_by_field_name("value")?,
+            "arrow_function" | "formal_parameters" => {
+                if holder.kind() == "formal_parameters" && holder.named_child(0) != Some(pattern) {
+                    return None;
+                }
+                let function = if holder.kind() == "arrow_function" {
+                    holder
+                } else {
+                    self.scopes.parent(holder)?
+                };
+                let arguments = self.scopes.parent(function)?;
+                if arguments.kind() != "arguments" || arguments.named_child(0) != Some(function) {
+                    return None;
+                }
+                let then = self
+                    .scopes
+                    .parent(arguments)?
+                    .child_by_field_name("function")?;
+                if self.text(then.child_by_field_name("property")?) != "then" {
+                    return None;
+                }
+                then.child_by_field_name("object")?
+            }
+            _ => return None,
+        };
+        let (specifier, mut path) = self.loaded(source)?;
+        path.append(&mut self.path_to(binding, pattern)?);
+        Some((specifier, path))
+    }
+
+    /// The name an instance loaded from another module is recorded under when
+    /// no module-scope name holds it. Never spelled like an identifier.
+    fn loaded_name(&mut self, specifier: String, path: Vec<String>) -> String {
+        let name = format!("{specifier}#{}", path.join("."));
+        let instances = &mut self.analysis.axios.instances;
+        if instances.iter().all(|instance| instance.name != name) {
+            instances.push(AxiosInstance {
+                name: name.clone(),
+                binding: AxiosBinding::Loaded { specifier, path },
+            });
+        }
+        name
     }
 
     /// Records a class member that holds an instance: a field initialised with
@@ -1396,9 +1680,6 @@ impl Walker<'_> {
     /// is decided by whether the code behind it reaches an instance with a
     /// base; the resolver follows the names, in this file and others.
     fn index_axios_values(&mut self, root: Node<'_>) {
-        if self.analysis.imports.iter().all(|import| import.type_only) {
-            return;
-        }
         let mut declared: Vec<(String, Node<'_>)> = Vec::new();
         let mut exported: Vec<AxiosValue> = Vec::new();
         let mut cursor = root.walk();
@@ -1458,7 +1739,13 @@ impl Walker<'_> {
             .into_iter()
             .map(|(name, node)| self.axios_value(name, node, &known))
             .chain(exported)
-            .filter(|value| value.library || value.based || !value.uses.is_empty())
+            .filter(|value| {
+                value.library
+                    || value.based
+                    || value.data
+                    || !value.uses.is_empty()
+                    || value.members.iter().any(|member| member.keeps != 0)
+            })
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
         self.analysis.axios.values = values;
@@ -1471,10 +1758,16 @@ impl Walker<'_> {
             if name != of {
                 out.push(AxiosValue {
                     name,
-                    uses: vec![of],
+                    uses: vec![AxiosUse {
+                        name: of.clone(),
+                        path: Vec::new(),
+                    }],
+                    of: Some(of),
                     library: false,
                     based: false,
                     made_by: None,
+                    members: Vec::new(),
+                    data: false,
                 });
             }
         };
@@ -1562,25 +1855,57 @@ impl Walker<'_> {
         let bound_below: std::collections::HashSet<String> = names_below.into_iter().collect();
         let mut uses = std::collections::BTreeSet::new();
         let mut library = false;
+        // A name's first use stands for the rest, but for a namespace import,
+        // where each member is its own.
+        let mut read = std::collections::HashSet::new();
         for (reference, node) in references {
-            if uses.contains(reference)
+            let namespace = self.is_namespace(reference);
+            if (!namespace && read.contains(reference))
                 || (bound_below.contains(reference) && self.is_shadowed(reference, node))
             {
                 continue;
             }
+            read.insert(reference);
             if self.bound_to_http_client(reference) {
                 library = true;
-            } else {
-                uses.insert(reference.to_owned());
+                continue;
             }
+            let member = parent_of(node)
+                .filter(|parent| {
+                    namespace
+                        && parent.kind() == "member_expression"
+                        && parent.child_by_field_name("object") == Some(node)
+                })
+                .and_then(|parent| parent.child_by_field_name("property"));
+            uses.insert(AxiosUse {
+                name: reference.to_owned(),
+                path: member.map(|member| self.text(member)).into_iter().collect(),
+            });
         }
+        let shape = self.axios_shape(&name, declaration, known);
         AxiosValue {
             name,
+            of: shape.of.filter(|of| known.contains(of)),
             uses: uses.into_iter().collect(),
             library,
             based: based || (library && names_base),
             made_by: self.called_function(declaration),
+            members: shape.members,
+            data: shape.data,
         }
+    }
+
+    /// Whether `name` is this module's name for all of another:
+    /// `import * as name`, or `const name = require('./m')`.
+    fn is_namespace(&self, name: &str) -> bool {
+        self.analysis
+            .imports
+            .iter()
+            .any(|i| !i.type_only && i.namespace_name.as_deref() == Some(name))
+            || self.analysis.axios.instances.iter().any(|instance| {
+                instance.name == name
+                    && matches!(&instance.binding, AxiosBinding::Loaded { path, .. } if path.is_empty())
+            })
     }
 
     /// Whether this file imports the library for its value.
@@ -2374,6 +2699,7 @@ impl Walker<'_> {
             self.observe_http(&callee, arguments, node);
             if self.analysis.http_calls.len() > observed {
                 self.record_axios_request(&callee, arguments, node);
+                self.record_passed_on(Some(&callee), node);
             }
         }
     }
@@ -2597,78 +2923,149 @@ impl Walker<'_> {
                 .filter(|n| n.kind() != "comment")
                 .collect()
         });
-        let is_namespace = |name: &str| {
-            !self.bound_to_http_client(name)
-                && self
-                    .analysis
-                    .imports
-                    .iter()
-                    .any(|i| !i.type_only && i.namespace_name.as_deref() == Some(name))
-        };
-        let (receiver, member, property, itself) = match callee {
-            // `ns.request({ url })`, on a namespace import: the member itself
-            // is called.
-            Callee::Member { object, property }
-                if object.len() == 1 && is_namespace(&object[0]) =>
-            {
-                (&object[0], Some(property.clone()), "", true)
-            }
-            Callee::Member { object, property } if object.len() == 1 => {
-                (&object[0], None, property.as_str(), false)
-            }
-            // `ns.api.get(…)`, on a namespace import.
-            Callee::Member { object, property }
-                if object.len() == 2 && is_namespace(&object[0]) =>
-            {
-                (
-                    &object[0],
-                    Some(object[1].clone()),
-                    property.as_str(),
-                    false,
-                )
-            }
-            // An instance takes its config, or a URL, first: a call that
-            // passes something else first (`__request(OpenAPI, { url })`) is
-            // not one on an instance, so its callee is not followed (#246).
-            Callee::Identifier { name }
-                if self.is_axios_function(callee, call)
-                    || args.first().is_some_and(|first| first.kind() == "object") =>
-            {
-                (name, None, "", true)
-            }
-            _ => return,
-        };
-        if self.is_shadowed(receiver, call) {
-            // `const api = useApi()` in a function holds what the function
-            // called returns, so that is what is followed.
-            if let Some(maker) = self.made_by(receiver, call) {
-                self.analysis.axios.requests.push(AxiosRequest {
-                    span: request_location(call),
-                    receiver: maker,
-                    member: None,
-                    library_base: false,
-                    // Were the maker an instance, this is not a request on it.
-                    config_base: true,
-                    called: true,
-                });
-            }
+        let Some(target) = self.request_target(callee, call) else {
             return;
-        }
-        let library_base = member.is_none()
-            && (self.bound_to_http_client(receiver)
+        };
+        // An instance takes its config, or a URL, first: a call that passes
+        // something else first (`__request(OpenAPI, { url })`) is one on an
+        // instance only if its callee turns out to be one (#246).
+        let indirect = target.call == AxiosCall::Itself
+            && !self.is_axios_function(callee, call)
+            && args.first().is_none_or(|first| first.kind() != "object");
+        let property = match &target.call {
+            AxiosCall::Method(property) => property.as_str(),
+            AxiosCall::Itself | AxiosCall::Result => "",
+        };
+        let library_base = target.member.is_none()
+            && target.call != AxiosCall::Result
+            && (self.bound_to_http_client(&target.receiver)
                 || self
                     .axios_bases
-                    .get(receiver)
+                    .get(&target.receiver)
                     .is_some_and(|base| base.as_deref() == Some("")));
-        let config_base = self.config_sets_base(property, &args);
+        let config_base = indirect
+            // Were the maker an instance, this is not a request on it.
+            || target.call == AxiosCall::Result
+            || self.config_sets_base(property, &args);
         self.analysis.axios.requests.push(AxiosRequest {
             span: request_location(call),
-            receiver: receiver.clone(),
-            member,
+            receiver: target.receiver,
+            member: target.member,
             library_base,
             config_base,
-            called: itself,
+            call: target.call,
+            indirect,
         });
+    }
+
+    /// The module-scope binding a call goes through, and what of it is called.
+    fn request_target(&mut self, callee: &Callee, call: Node<'_>) -> Option<Target> {
+        let (root, members, property) = match callee {
+            Callee::Identifier { name } => (name, &[][..], None),
+            Callee::Member { object, property } => {
+                let (root, members) = object.split_first()?;
+                (root, members, Some(property.clone()))
+            }
+        };
+        if self.is_shadowed(root, call) {
+            if let Some((specifier, path)) = self.loaded_local(root, call) {
+                return Some(self.loaded_target(specifier, path, members, property));
+            }
+            // `const api = useApi()` in a function holds what the function
+            // called returns, so that is what is followed.
+            return Some(Target {
+                receiver: self.made_by(root, call).filter(|_| members.is_empty())?,
+                member: None,
+                call: AxiosCall::Result,
+            });
+        }
+        let namespace = !self.bound_to_http_client(root) && self.is_namespace(root);
+        let (member, call) = match (members, property) {
+            ([], None) => (None, AxiosCall::Itself),
+            // `ns.request({ url })`, on a namespace import: the member itself
+            // is called.
+            ([], Some(property)) if namespace => (Some(property), AxiosCall::Itself),
+            ([], Some(property)) => (None, AxiosCall::Method(property)),
+            // `ns.api.get(…)`, on a namespace import.
+            ([member], Some(property)) if namespace => {
+                (Some(member.clone()), AxiosCall::Method(property))
+            }
+            _ => return None,
+        };
+        Some(Target {
+            receiver: root.clone(),
+            member,
+            call,
+        })
+    }
+
+    /// The target of a call on what a module loaded in place exports.
+    fn loaded_target(
+        &mut self,
+        specifier: String,
+        mut path: Vec<String>,
+        members: &[String],
+        property: Option<String>,
+    ) -> Target {
+        path.extend(members.iter().cloned());
+        let call = match property {
+            // `m.default({ url })`: a member of the module is called.
+            Some(property) if path.is_empty() => {
+                path.push(property);
+                AxiosCall::Itself
+            }
+            Some(property) => AxiosCall::Method(property),
+            None => AxiosCall::Itself,
+        };
+        Target {
+            receiver: self.loaded_name(specifier, path),
+            member: None,
+            call,
+        }
+    }
+
+    /// Records the instance the call just observed may only build a config
+    /// for: `service(Object.assign({ url }, options))`, in place or through a
+    /// local (#246). What the config finally holds is not known, so a request
+    /// on an instance is never composed.
+    fn record_passed_on(&mut self, callee: Option<&Callee>, call: Node<'_>) {
+        // `Object.assign` sends nothing itself; any other function may.
+        let assigns = matches!(callee, Some(Callee::Member { object, property })
+            if property == "assign" && object.len() == 1 && object[0] == "Object"
+                && !self.is_shadowed("Object", call));
+        let first = call
+            .child_by_field_name("arguments")
+            .and_then(|arguments| arguments.named_child(0));
+        if first.is_some_and(|first| matches!(first.kind(), "string" | "template_string")) {
+            // Sent as it is written: not a config.
+            return;
+        }
+        for outer in self.passed_to(call) {
+            let Some(callee) = outer
+                .child_by_field_name("function")
+                .and_then(|function| self.asserted_callee(function))
+            else {
+                continue;
+            };
+            if self.local_instance(&callee, outer).is_some() {
+                if let Some(observed) = self.analysis.http_calls.last_mut() {
+                    observed.request_context =
+                        Some(crate::model::RequestContext::AxiosBaseUnresolved);
+                }
+                continue;
+            }
+            if let Some(target) = self.request_target(&callee, outer) {
+                self.analysis.axios.requests.push(AxiosRequest {
+                    span: request_location(call),
+                    receiver: target.receiver,
+                    member: target.member,
+                    library_base: false,
+                    config_base: true,
+                    call: target.call,
+                    indirect: !assigns,
+                });
+            }
+        }
     }
 
     /// The module-scope function whose result `name` holds, when the binding
@@ -2704,7 +3101,8 @@ impl Walker<'_> {
             member: None,
             library_base: true,
             config_base: false,
-            called: false,
+            call: AxiosCall::Itself,
+            indirect: false,
         });
     }
 
@@ -2818,6 +3216,19 @@ impl Walker<'_> {
         if let Some(through) = &through {
             request_context = self.axios_context(through, &arg_nodes, call_node);
             self.record_axios_request(through, Some(arguments), call_node);
+        } else if let Some((specifier, mut path)) = self.loaded(callee_node) {
+            // `require('./http').default({ url })`.
+            let property = path.pop();
+            let target = self.loaded_target(specifier, path, &[], property);
+            self.analysis.axios.requests.push(AxiosRequest {
+                span: request_location(call_node),
+                receiver: target.receiver,
+                member: None,
+                library_base: false,
+                config_base: true,
+                call: target.call,
+                indirect: false,
+            });
         } else if let Some(created_without) = self.creates_baseless_instance(callee_node) {
             let baseless = created_without
                 && !self.analysis.axios.library_unsettled
@@ -2836,6 +3247,7 @@ impl Walker<'_> {
             enclosing: self.scope.last().cloned(),
             span: request_location(call_node),
         });
+        self.record_passed_on(through.as_ref(), call_node);
     }
 
     /// The callee under parentheses and type assertions: `(service as any)`,

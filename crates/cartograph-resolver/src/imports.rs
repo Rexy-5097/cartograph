@@ -23,6 +23,7 @@
 //! - **Rank candidates.** There is no "best" match. There is a match, or a
 //!   refusal.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
@@ -136,6 +137,9 @@ pub struct ModuleIndex<'a> {
     /// Only [`follow_import`](Self::follow_import) consults it. Empty unless
     /// the caller supplies it.
     config: ProjectConfig,
+    /// The names of the directories that hold TypeScript or JavaScript,
+    /// collected on the first question.
+    code_directories: OnceCell<HashSet<String>>,
 }
 
 /// How far a re-export chain is followed.
@@ -201,6 +205,7 @@ impl<'a> ModuleIndex<'a> {
             aliases,
             javascript: HashSet::new(),
             config: ProjectConfig::default(),
+            code_directories: OnceCell::new(),
         }
     }
 
@@ -223,6 +228,23 @@ impl<'a> ModuleIndex<'a> {
 
     pub(crate) fn javascript_files(&self) -> impl Iterator<Item = &str> {
         self.javascript.iter().map(String::as_str)
+    }
+
+    /// Whether a directory called `name` holds TypeScript or JavaScript, at any
+    /// depth, anywhere in the project.
+    pub(crate) fn has_code_directory(&self, name: &str) -> bool {
+        self.code_directories
+            .get_or_init(|| {
+                self.files()
+                    .filter(|file| file.language != SourceLanguage::Python)
+                    .map(|file| file.path.as_str())
+                    .chain(self.javascript_files())
+                    .filter_map(|path| path.rsplit_once('/'))
+                    .flat_map(|(dir, _)| dir.split('/'))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .contains(name)
     }
 
     pub(crate) fn has_javascript(&self, path: &str) -> bool {

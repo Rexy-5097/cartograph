@@ -13,9 +13,10 @@
 //!
 //! This is not a module resolver. It exists so that a base URL is not lost
 //! because an import was mistaken for a package: a specifier it follows leads
-//! to exactly one analysed file, one it proves to be a dependency from outside
-//! the repository is [`Followed::Package`], and anything else is
-//! [`Followed::Unknown`]. No `node_modules` directory is read.
+//! to exactly one analysed file; one the project gives a reason to think its
+//! own, and that leads to no such file, is [`Followed::Unknown`]; and any other
+//! is a [`Followed::Package`], declared or not. No `node_modules` directory is
+//! read.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +26,7 @@ use serde_json::Value;
 use crate::imports::ModuleIndex;
 
 /// How many `extends` a configuration is followed through.
-const MAX_EXTENDS: usize = 8;
+const MAX_EXTENDS: usize = 64;
 
 /// What an import specifier names.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +44,8 @@ pub enum Followed<'a> {
 pub struct ProjectConfig {
     /// TypeScript and JavaScript project files, by path.
     projects: BTreeMap<String, ProjectFile>,
+    /// What each of them maps once its `extends` are applied.
+    mappings: BTreeMap<String, Mapping>,
     /// `package.json` files, by the directory holding them.
     packages: BTreeMap<String, Manifest>,
     /// `pnpm-workspace.yaml` package globs, by the directory holding the file.
@@ -59,8 +62,6 @@ struct ProjectFile {
     references: Vec<String>,
     base_url: Option<String>,
     paths: Option<Paths>,
-    /// It could not be read, so what it maps is not known.
-    unreadable: bool,
 }
 
 /// What a project file maps once `extends` is applied.
@@ -70,8 +71,18 @@ struct Mapping {
     base_url: Option<String>,
     /// The `paths`, with the directory of the file that declares them.
     paths: Option<(String, Paths)>,
-    /// Part of the configuration is a file this analysis does not have.
-    incomplete: bool,
+}
+
+/// Applies `extends`, each project file once however many extend it, or how
+/// often: a list of `n` entries eight files deep would otherwise be merged
+/// `n`⁸ times.
+struct Inheritance<'c> {
+    config: &'c ProjectConfig,
+    /// `None` while its own `extends` are being applied, which a cycle meets.
+    done: BTreeMap<String, Option<Mapping>>,
+    /// How many files were merged, for the work-count test.
+    #[cfg(test)]
+    merged: usize,
 }
 
 /// One `package.json`, as far as module resolution needs it.
@@ -83,6 +94,8 @@ struct Manifest {
     dependencies: BTreeMap<String, String>,
     exports: Option<Value>,
     entries: Vec<String>,
+    /// Whether one of `entries` is what runs, not only its types.
+    names_runtime: bool,
 }
 
 impl ProjectConfig {
@@ -107,8 +120,6 @@ impl ProjectConfig {
                 let globs = pnpm_packages(contents.as_deref().unwrap_or_default());
                 config.pnpm.insert(dir, globs);
             } else if name == "package.json" {
-                // One that does not parse still governs its directory: it
-                // declares no dependency this analysis can vouch for.
                 let manifest = contents
                     .as_deref()
                     .and_then(parse_json)
@@ -119,55 +130,13 @@ impl ProjectConfig {
                 let project = contents
                     .as_deref()
                     .and_then(parse_json)
-                    .map_or_else(ProjectFile::unreadable, |json| ProjectFile::read(&json));
+                    .map(|json| ProjectFile::read(&json))
+                    .unwrap_or_default();
                 config.projects.insert(path, project);
             }
         }
+        config.mappings = Inheritance::new(&config).apply();
         config
-    }
-
-    /// The mapping `path` ends with after its `extends`, as TypeScript merges
-    /// them: the file's own `paths` replace an inherited one whole.
-    fn mapping(&self, path: &str, depth: usize) -> Mapping {
-        let Some(project) = self.projects.get(path) else {
-            return Mapping::default();
-        };
-        let dir = split(path).0;
-        let mut mapping = Mapping {
-            incomplete: project.unreadable,
-            ..Mapping::default()
-        };
-        for extended in &project.extends {
-            let target = if depth < MAX_EXTENDS {
-                self.extended(dir, extended)
-            } else {
-                None
-            };
-            let Some(target) = target else {
-                // A published base (`@tsconfig/node20`) maps no project path;
-                // a file of the project's own that is missing, such as a
-                // generated one, may.
-                mapping.incomplete |= extended.starts_with('.');
-                continue;
-            };
-            let inherited = self.mapping(&target, depth + 1);
-            mapping.incomplete |= inherited.incomplete;
-            mapping.base_url = inherited.base_url.or(mapping.base_url);
-            mapping.paths = inherited.paths.or(mapping.paths);
-        }
-        if let Some(base) = &project.base_url {
-            // `${configDir}` is the inheriting file's directory; it is left
-            // for the caller, which knows which file that is.
-            mapping.base_url = if base.starts_with("${configDir}") {
-                Some(base.clone())
-            } else {
-                join(dir, base)
-            };
-        }
-        if let Some(paths) = &project.paths {
-            mapping.paths = Some((dir.to_owned(), paths.clone()));
-        }
-        mapping
     }
 
     /// The project file an `extends` in `dir` names.
@@ -192,36 +161,38 @@ impl ProjectConfig {
             .find(|path| self.projects.contains_key(path))
     }
 
-    /// The mappings that govern a file, by the directory of the project file,
-    /// nearest first: each directory's `tsconfig.json` or `jsconfig.json` and
-    /// the projects it references, as a Vite template splits them.
-    fn governing(&self, file: &str) -> Vec<Vec<(String, Mapping)>> {
-        let mut levels = Vec::new();
-        for dir in ancestors(file) {
-            let Some(primary) = ["tsconfig.json", "jsconfig.json"]
+    /// The project files that may govern a file, by the directory holding each,
+    /// nearest first: a directory's `tsconfig.json` or `jsconfig.json` and the
+    /// projects it references, as a Vite template splits them.
+    ///
+    /// TypeScript reads the nearest and what it extends, and nothing further
+    /// up, so only the first level maps anything.
+    fn levels<'s>(
+        &'s self,
+        file: &'s str,
+    ) -> impl Iterator<Item = Vec<(&'s str, &'s Mapping)>> + 's {
+        ancestors(file).filter_map(move |dir| {
+            let primary = ["tsconfig.json", "jsconfig.json"]
                 .iter()
                 .filter_map(|name| join(dir, name))
-                .find(|path| self.projects.contains_key(path))
-            else {
-                continue;
-            };
-            let mut level = vec![(dir.to_owned(), self.mapping(&primary, 0))];
+                .find(|path| self.projects.contains_key(path))?;
+            let mut level = vec![(dir, &self.mappings[&primary])];
             for reference in &self.projects[&primary].references {
-                let Some(path) = join(dir, reference).and_then(|path| {
-                    [path.clone(), format!("{path}/tsconfig.json")]
-                        .into_iter()
-                        .find(|p| self.projects.contains_key(p))
+                let Some((path, mapping)) = join(dir, reference).and_then(|path| {
+                    self.mappings.get_key_value(&path).or_else(|| {
+                        self.mappings
+                            .get_key_value(&format!("{path}/tsconfig.json"))
+                    })
                 }) else {
                     continue;
                 };
-                let referenced = split(&path).0.to_owned();
-                if is_under(file, &referenced) {
-                    level.push((referenced, self.mapping(&path, 0)));
+                let referenced = split(path).0;
+                if is_under(file, referenced) {
+                    level.push((referenced, mapping));
                 }
             }
-            levels.push(level);
-        }
-        levels
+            Some(level)
+        })
     }
 
     /// The directories of the packages in the repository called `name`.
@@ -266,14 +237,75 @@ impl ProjectConfig {
     }
 }
 
-impl ProjectFile {
-    fn unreadable() -> Self {
+impl<'c> Inheritance<'c> {
+    fn new(config: &'c ProjectConfig) -> Self {
         Self {
-            unreadable: true,
-            ..Self::default()
+            config,
+            done: BTreeMap::new(),
+            #[cfg(test)]
+            merged: 0,
         }
     }
 
+    fn apply(mut self) -> BTreeMap<String, Mapping> {
+        for path in self.config.projects.keys() {
+            self.mapping(path, 0);
+        }
+        self.done
+            .into_iter()
+            .map(|(path, mapping)| (path, mapping.unwrap_or_default()))
+            .collect()
+    }
+
+    /// The mapping `path` ends with after its `extends`, as TypeScript merges
+    /// them: the file's own `paths` replace an inherited one whole.
+    fn mapping(&mut self, path: &str, depth: usize) -> Mapping {
+        if let Some(known) = self.done.get(path) {
+            // One that extends itself is an error TypeScript reports.
+            return known.clone().unwrap_or_default();
+        }
+        let config = self.config;
+        let Some(project) = config.projects.get(path) else {
+            return Mapping::default();
+        };
+        self.done.insert(path.to_owned(), None);
+        #[cfg(test)]
+        {
+            self.merged += 1;
+        }
+        let dir = split(path).0;
+        let mut mapping = Mapping::default();
+        for extended in &project.extends {
+            // A published base (`@tsconfig/node20`), or a missing file, maps
+            // nothing that is known here.
+            let Some(target) = config
+                .extended(dir, extended)
+                .filter(|_| depth < MAX_EXTENDS)
+            else {
+                continue;
+            };
+            let inherited = self.mapping(&target, depth + 1);
+            mapping.base_url = inherited.base_url.or(mapping.base_url);
+            mapping.paths = inherited.paths.or(mapping.paths);
+        }
+        if let Some(base) = &project.base_url {
+            // `${configDir}` is the inheriting file's directory; it is left
+            // for the caller, which knows which file that is.
+            mapping.base_url = if base.starts_with("${configDir}") {
+                Some(base.clone())
+            } else {
+                join(dir, base)
+            };
+        }
+        if let Some(paths) = &project.paths {
+            mapping.paths = Some((dir.to_owned(), paths.clone()));
+        }
+        self.done.insert(path.to_owned(), Some(mapping.clone()));
+        mapping
+    }
+}
+
+impl ProjectFile {
     fn read(json: &Value) -> Self {
         let options = &json["compilerOptions"];
         Self {
@@ -292,7 +324,6 @@ impl ProjectFile {
                     .map(|(pattern, targets)| (pattern.clone(), strings(targets)))
                     .collect()
             }),
-            unreadable: false,
         }
     }
 }
@@ -326,6 +357,9 @@ impl Manifest {
                 .iter()
                 .filter_map(|field| text(&json[*field]))
                 .collect(),
+            names_runtime: ["main", "module", "browser", "source"]
+                .iter()
+                .any(|field| json[*field].is_string()),
         }
     }
 
@@ -360,7 +394,8 @@ impl Manifest {
         }
         if subpath.is_empty() {
             targets.extend(self.entries.iter().cloned());
-            if targets.is_empty() {
+            // What Node.js runs when no field says.
+            if self.exports.is_none() && !self.names_runtime {
                 targets.push("index".to_owned());
             }
         }
@@ -383,9 +418,9 @@ impl<'a> ModuleIndex<'a> {
     ///
     /// Tried in the order the import is resolved in: a relative path, a Vite
     /// alias, `paths` and `baseUrl`, a package of the repository, and last a
-    /// published package. The last is claimed only for a dependency the
-    /// project declares; where no `package.json` governs the file nothing can
-    /// declare one, and a specifier spelled like a package is taken as one.
+    /// published package. A package need not be declared to be one: what keeps
+    /// a specifier from being read as one is evidence that it may name the
+    /// project's own code, which a declaration outweighs.
     #[must_use]
     pub fn follow_import(&self, from: &FileAnalysis, specifier: &str) -> Followed<'a> {
         if let Some(module) = self.imported_module(from, specifier) {
@@ -398,7 +433,7 @@ impl<'a> ModuleIndex<'a> {
         if specifier.starts_with(['.', '/']) {
             return Followed::Unknown;
         }
-        let mapped = match self.mapped(from, specifier) {
+        let aliased = match self.mapped(from, specifier) {
             Mapped::To(module) => return Followed::Module(module),
             Mapped::Missing => true,
             Mapped::No => false,
@@ -409,39 +444,51 @@ impl<'a> ModuleIndex<'a> {
         if let Some(followed) = self.repository_package(from, name, subpath) {
             return followed;
         }
-        let config = self.config();
-        if config.declared(&from.path, name).is_some() || is_node_module(name) {
+        if self.config().declared(&from.path, name).is_some() || is_node_module(name) {
             Followed::Package
-        } else if mapped || ancestors(&from.path).any(|dir| config.packages.contains_key(dir)) {
+        } else if aliased || self.names_project_code(name) {
             Followed::Unknown
         } else {
             Followed::Package
         }
     }
 
+    /// Whether the first segment of a package name nothing declares is a
+    /// directory of the project's TypeScript or JavaScript, or a package of
+    /// it: `src/api` with a `src/` directory, `@services/api` with a
+    /// `services/` one.
+    fn names_project_code(&self, name: &str) -> bool {
+        let first = name.split('/').next().unwrap_or(name);
+        let first = first.strip_prefix('@').unwrap_or(first);
+        self.has_code_directory(first) || self.config().named(first).next().is_some()
+    }
+
     /// Where the `paths` and `baseUrl` governing `from` send `specifier`.
     ///
-    /// Two configurations of one directory that send it to different files
-    /// leave open which governs the importing file.
+    /// Two projects of one directory that send it to different files leave open
+    /// which governs the importing file. A configuration further up maps
+    /// nothing for `from`, so what it says of the specifier is only that the
+    /// name is one the project uses for itself.
     fn mapped(&self, from: &FileAnalysis, specifier: &str) -> Mapped<'a> {
+        let mut levels = self.config().levels(&from.path);
         let mut missing = false;
-        for level in self.config().governing(&from.path) {
-            let mut found: Option<&'a FileAnalysis> = None;
-            for (dir, mapping) in &level {
-                missing |= mapping.incomplete;
-                match self.map_through(dir, mapping, specifier) {
-                    Mapped::To(module) => match found {
-                        Some(other) if other.path != module.path => return Mapped::Missing,
-                        _ => found = Some(module),
-                    },
-                    Mapped::Missing => missing = true,
-                    Mapped::No => {}
-                }
-            }
-            if let Some(module) = found {
-                return Mapped::To(module);
+        let mut found: Option<&'a FileAnalysis> = None;
+        for (dir, mapping) in levels.next().unwrap_or_default() {
+            match self.map_through(dir, mapping, specifier) {
+                Mapped::To(module) => match found {
+                    Some(other) if other.path != module.path => return Mapped::Missing,
+                    _ => found = Some(module),
+                },
+                Mapped::Missing => missing = true,
+                Mapped::No => {}
             }
         }
+        if let Some(module) = found {
+            return Mapped::To(module);
+        }
+        missing |= levels
+            .flatten()
+            .any(|(dir, mapping)| !matches!(self.map_through(dir, mapping, specifier), Mapped::No));
         if missing { Mapped::Missing } else { Mapped::No }
     }
 
@@ -552,12 +599,19 @@ impl<'a> ModuleIndex<'a> {
     /// runs, when the package's own fields name exactly one.
     ///
     /// A built entry (`dist/index.js`) is not in the repository, so a package
-    /// that names its source nowhere is not followed. It is still known to
-    /// hold no axios instance when none of its files imports axios.
+    /// that names its source nowhere is not followed, and neither is one whose
+    /// build is not of the file named: `types` may name a file of types alone.
+    /// It is still known to hold no axios instance when none of its files
+    /// imports axios.
     fn package_module(&self, dir: &str, subpath: &str) -> Followed<'a> {
         let mut found: Option<&'a FileAnalysis> = None;
         let mut settled = true;
+        let mut absent = Vec::new();
         for target in self.config().packages[dir].targets(subpath) {
+            // A declaration file, or a style sheet, is not what runs.
+            if !may_run(&target) {
+                continue;
+            }
             let Some(path) = join(dir, &target) else {
                 settled = false;
                 continue;
@@ -567,14 +621,38 @@ impl<'a> ModuleIndex<'a> {
                     found = Some(module);
                 }
                 Some(_) => settled = false,
-                None => settled &= !self.is_javascript_module(&path),
+                None if self.is_javascript_module(&path) => settled = false,
+                None => absent.push(target),
             }
         }
         match found {
-            Some(module) if settled => Followed::Module(module),
+            Some(module)
+                if settled
+                    && absent
+                        .iter()
+                        .all(|built| self.is_built_from(dir, built, &module.path)) =>
+            {
+                Followed::Module(module)
+            }
             _ if self.may_hold_axios(dir) => Followed::Unknown,
             _ => Followed::Package,
         }
+    }
+
+    /// Whether `built`, an entry of the package in `dir` that is not in the
+    /// repository, is the build of `source`: the same path below its first
+    /// directory (`dist/index.js`, `src/index.ts`), which no other file of the
+    /// package has.
+    fn is_built_from(&self, dir: &str, built: &str, source: &str) -> bool {
+        let built = below_first_directory(built);
+        let mut sources = self
+            .files()
+            .map(|file| file.path.as_str())
+            .chain(self.javascript_files())
+            .filter(|path| {
+                relative_to(path, dir).is_some_and(|path| below_first_directory(path) == built)
+            });
+        sources.next() == Some(source) && sources.next().is_none()
     }
 
     /// Whether the package in `dir` may export an axios instance: one of its
@@ -632,6 +710,44 @@ fn is_project_file(name: &str) -> bool {
             .and_then(|rest| rest.strip_suffix(".json"))
             .is_some_and(|middle| middle.is_empty() || middle.starts_with(['.', '-']))
     })
+}
+
+/// Whether an entry of a package names code: not a declaration file, a style
+/// sheet or data.
+fn may_run(target: &str) -> bool {
+    let name = split(target).1;
+    let mut parts = name.rsplit('.');
+    let extension = parts.next().unwrap_or_default();
+    if parts.next().is_none() {
+        // No extension: one is tried.
+        return true;
+    }
+    let declares = [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    !declares
+        && !matches!(
+            extension,
+            "json" | "css" | "scss" | "less" | "node" | "wasm"
+        )
+}
+
+/// A path within a package without its first directory, the module format a
+/// build adds to it, and the extension: `index` for `src/index.ts`,
+/// `dist/cjs/index.js` and `./dist/index.esm.js`.
+fn below_first_directory(path: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "." | "cjs" | "esm" | "es" | "umd"))
+        .collect();
+    let Some(name) = parts.pop() else {
+        return parts;
+    };
+    if !parts.is_empty() {
+        parts.remove(0);
+    }
+    parts.push(name.split('.').next().unwrap_or(name));
+    parts
 }
 
 /// The modules Node.js itself provides whose members read as HTTP verbs.
@@ -910,6 +1026,56 @@ fn is_under(path: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The work `extends` takes is the number of project files, not of the ways
+    /// through them: eight levels of a file that lists itself eight times were
+    /// 8⁸ merges, and took seconds.
+    #[test]
+    fn each_extended_configuration_is_merged_once() {
+        let extends = |target: &str| {
+            let entries = vec![format!("\"{target}\""); 50].join(",");
+            Some(format!("{{ \"extends\": [{entries}] }}"))
+        };
+        let mut files = vec![("tsconfig.json".to_owned(), extends("./tsconfig.json"))];
+        for level in 0..20 {
+            files.push((
+                format!("tsconfig.{level}.json"),
+                extends(&format!("./tsconfig.{}.json", level + 1)),
+            ));
+        }
+        files.push((
+            "tsconfig.20.json".to_owned(),
+            Some(r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#.to_owned()),
+        ));
+        let config = ProjectConfig::build(files);
+        assert!(config.mappings["tsconfig.0.json"].paths.is_some());
+        assert!(config.mappings["tsconfig.json"].paths.is_none());
+        let mut inheritance = Inheritance::new(&config);
+        for path in config.projects.keys() {
+            inheritance.mapping(path, 0);
+        }
+        assert_eq!(inheritance.merged, 22);
+    }
+
+    #[test]
+    fn a_build_is_matched_to_its_source_by_the_path_within_the_package() {
+        let same = |a, b| below_first_directory(a) == below_first_directory(b);
+        assert!(same("dist/index.js", "src/index.ts"));
+        assert!(same("./dist/cjs/index.cjs", "src/index.ts"));
+        assert!(same("./dist/index.esm.js", "index.ts"));
+        assert!(same("lib/http/client.js", "src/http/client.ts"));
+        assert!(!same("dist/index.js", "src/types.ts"));
+        assert!(!same("dist/node/index.js", "src/index.ts"));
+        for (target, runs) in [
+            ("dist/index", true),
+            ("dist/index.mjs", true),
+            ("src/index.ts", true),
+            ("dist/index.d.ts", false),
+            ("dist/style.css", false),
+        ] {
+            assert_eq!(may_run(target), runs, "{target}");
+        }
+    }
 
     #[test]
     fn json_with_comments_and_trailing_commas_is_read() {

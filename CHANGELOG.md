@@ -19,18 +19,22 @@ package, which lost its base for both forms (#249).
 The call form now follows the same rules as the methods, for an instance of the
 same file or an imported one. The other ways a request reached an instance
 unseen are refused as `ClientPrefixUnresolved` when the instance has a base or
-it is not known: a wrapper function around the instance, what a factory
-returns, an instance held by a local or a class member, and one called through
-a type assertion. An instance created under one (`axios.create(…) as Client`)
+it is not known: a wrapper that passes the URL to the instance, what a factory
+returns, an instance held by a local or a class member, one loaded with
+`require` or `import()`, and one called through a type assertion or with a
+config that is not an object literal (`service(Object.assign({ url }, o))`). A
+wrapper that sends the URL with `fetch`, in a module that does not import axios,
+keeps its match, whatever else it does with an instance. An instance created under one (`axios.create(…) as Client`)
 is now an instance.
 
 For an axios receiver, `tsconfig.json` and `jsconfig.json` (`paths`, `baseUrl`,
 `extends`, `references`), `package.json` and `pnpm-workspace.yaml` are now
 read. An import they lead to one source file is followed, and the base composed
-or refused as for a relative import. An import counts as third-party only when
-a `package.json` above the file declares it, or there is none above it; any
-other is refused rather than read as having no base. So a request through a package
-the project uses without declaring is now refused.
+or refused as for a relative import. One that may be the project's own but
+leads to no one file is refused rather than read as having no base: it matches
+an alias or a workspace package, is no name npm accepts (`@/api`), or starts
+with the name of a directory or package of the project (`src/api`). Any other is
+a third-party package, declared or not, as before.
 [Import resolution](docs/resolver/imports.md) lists what is followed and what
 is not. No match on the InvenTree evaluation checkout changes.
 

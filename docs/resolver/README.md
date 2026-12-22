@@ -182,19 +182,26 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   config, a request through an alias (`const client = api`), a receiver
   imported from a project module that cannot be followed (a specifier that
   resolves to no analysed file, an unconfigured `@/` alias, a package of the
-  repository that names no source, a package name no `package.json` above the
-  file declares; #249), and, once any
+  repository that names no source, an undeclared package name whose first
+  segment is a directory of the project; #249), and, once any
   module unsettles the library (`axios.defaults.baseURL = …`,
   `axios.interceptors`, `axios` passed on), every request on the library and
   on instances created without a `baseURL` (#175). Such a request keeps the
   path it wrote behind an unknown prefix (`GET /{*}/api/orders`) and is
   refused as `ClientPrefixUnresolved` (#218). So is a request through a
-  function, object or class whose code reaches an instance with a base
-  (`const request = config => service(config)`), or through what such a
-  function returns (`const api = createApi('/v2')`): the base may apply, and
-  is not composed. An instance held below module scope, by a local or a class
-  member (`this.http`), is never composed either; it is refused unless it is
-  created without a `baseURL` and the file does not change or pass it on. What
+  function, object or class that may pass the URL it is given to an instance
+  with a base (`const request = config => service(config)`): the base may
+  apply, and is not composed. A wrapper that sends the URL with `fetch` keeps
+  its match, whatever else it does with an instance (signing out on a 401, or
+  another method of the same object), unless it is an object from a module that
+  imports axios itself: that may be an instance, and is refused. Where the code does not say what gets the
+  URL, any instance it uses counts: what a function returns
+  (`const api = createApi('/v2')`), or a URL the wrapper stores
+  (`this.url = url`). An imported or local instance called with something other
+  than an object literal, `service(Object.assign({ url }, options))`, is
+  refused as well, since the config may set another base. An instance held
+  below module scope, by a local or a class member (`this.http`), is never
+  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
   a wrapper does with the URL itself, such as putting a prefix before it, is
   not read.
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),

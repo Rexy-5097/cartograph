@@ -641,7 +641,7 @@ fn a_paths_alias_is_followed_to_the_instance() {
             "based",
         ),
         // Declared by a project the root one references, as Vite's template
-        // does, and by a configuration above a nested one.
+        // does.
         (
             &[
                 API,
@@ -650,15 +650,6 @@ fn a_paths_alias_is_followed_to_the_instance() {
                     r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
                 ),
                 ("web/tsconfig.app.json", paths),
-            ],
-            "@services/api",
-            "based",
-        ),
-        (
-            &[
-                API,
-                ("web/tsconfig.json", paths),
-                ("web/src/tsconfig.json", "{}"),
             ],
             "@services/api",
             "based",
@@ -1254,4 +1245,494 @@ fn an_alias_stated_where_it_is_not_read_is_refused() {
             REFUSED,
         ),
     ]);
+}
+
+// ── What the second review found ─────────────────────────────────────────
+
+/// TypeScript reads the nearest configuration and what it extends, never one
+/// further up. A farther mapping is not composed; it is a reason to doubt a
+/// name nothing declares.
+#[test]
+fn only_the_nearest_configuration_maps_an_import() {
+    const API: (&str, &str) = ("web/src/services/api.ts", INSTANCE);
+    let farther =
+        r#"{ "compilerOptions": { "paths": { "some-sdk": ["./web/src/services/api.ts"] } } }"#;
+    let nearest = ("web/tsconfig.json", r#"{ "compilerOptions": {} }"#);
+    let declared = (
+        "web/package.json",
+        r#"{ "dependencies": { "some-sdk": "1" } }"#,
+    );
+    imports(&[
+        (
+            &[API, ("tsconfig.json", farther), nearest, declared],
+            "some-sdk",
+            "bare",
+        ),
+        (
+            &[API, ("tsconfig.json", farther), nearest],
+            "some-sdk",
+            REFUSED,
+        ),
+        (
+            &[
+                API,
+                ("tsconfig.json", farther),
+                ("web/tsconfig.json", r#"{ "extends": "../tsconfig.json" }"#),
+                declared,
+            ],
+            "some-sdk",
+            "based",
+        ),
+        // The nearest one is the governing one wherever it is.
+        (
+            &[API, ("tsconfig.json", farther), declared],
+            "some-sdk",
+            "based",
+        ),
+    ]);
+}
+
+/// An undeclared package is still a package. Only evidence that the name may
+/// be the project's own refuses it.
+#[test]
+fn an_undeclared_package_is_refused_only_on_evidence() {
+    const UNDECLARED: (&str, &str) = ("web/package.json", r#"{ "name": "web" }"#);
+    const DIR: (&str, &str) = ("web/src/services/other.ts", "export const other = 1;\n");
+    imports(&[
+        (&[UNDECLARED], "some-sdk", "bare"),
+        (&[UNDECLARED], "@vendor/sdk", "bare"),
+        (&[("web/package.json", "{ broken")], "some-sdk", "bare"),
+        (
+            &[("package.json", r#"{ "name": "a" }"#)],
+            "some-sdk",
+            "bare",
+        ),
+        // A configuration that cannot be read says nothing about the name.
+        (
+            &[
+                UNDECLARED,
+                (
+                    "web/tsconfig.json",
+                    r#"{ "extends": "./.nuxt/tsconfig.json" }"#,
+                ),
+            ],
+            "some-sdk",
+            "bare",
+        ),
+        (
+            &[UNDECLARED, ("web/tsconfig.json", "{ broken")],
+            "some-sdk",
+            "bare",
+        ),
+        // An alias or a workspace package of that name.
+        (
+            &[
+                UNDECLARED,
+                (
+                    "web/tsconfig.json",
+                    r#"{ "compilerOptions": { "paths": { "some-sdk": ["./gen/sdk"] } } }"#,
+                ),
+            ],
+            "some-sdk",
+            REFUSED,
+        ),
+        (
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*", "web"] }"#),
+                (
+                    "packages/sdk/package.json",
+                    r#"{ "name": "some-sdk", "main": "dist/index.js" }"#,
+                ),
+                ("packages/sdk/src/index.ts", INSTANCE),
+            ],
+            "some-sdk",
+            REFUSED,
+        ),
+        // A name npm does not accept.
+        (&[UNDECLARED], "@/services/api", REFUSED),
+        (&[UNDECLARED], "~/services/api", REFUSED),
+        (&[], "@/services/api", REFUSED),
+        // Its first segment is a directory of the project, or a package.
+        (&[UNDECLARED, DIR], "src/lib/api", REFUSED),
+        (&[UNDECLARED, DIR], "services/api", REFUSED),
+        (&[UNDECLARED, DIR], "@services/api", REFUSED),
+        (&[DIR], "@services/api", REFUSED),
+        (
+            &[
+                UNDECLARED,
+                ("packages/x/package.json", r#"{ "name": "acme" }"#),
+            ],
+            "@acme/api",
+            REFUSED,
+        ),
+        // Declared, so it is the package whatever the directories are called.
+        (
+            &[
+                DIR,
+                (
+                    "web/package.json",
+                    r#"{ "dependencies": { "@services/api": "1" } }"#,
+                ),
+            ],
+            "@services/api",
+            "bare",
+        ),
+    ]);
+}
+
+/// Entry fields of a workspace package that lead to different files leave
+/// open which one runs.
+#[test]
+fn entry_fields_that_disagree_are_refused() {
+    const SRC: (&str, &str) = ("packages/api/src/index.ts", INSTANCE);
+    const TYPES: (&str, &str) = (
+        "packages/api/src/types.ts",
+        "export declare const api: { get(url: string): Promise<unknown> };\n",
+    );
+    const NPM: (&str, &str) = ("package.json", r#"{ "workspaces": ["packages/*", "web"] }"#);
+    for (manifest, expected) in [
+        (
+            r#"{ "name": "@acme/api", "main": "dist/index.js", "types": "src/types.ts" }"#,
+            REFUSED,
+        ),
+        (
+            r#"{ "name": "@acme/api", "types": "src/types.ts" }"#,
+            REFUSED,
+        ),
+        (
+            r#"{ "name": "@acme/api", "main": "src/index.ts", "types": "src/types.ts" }"#,
+            REFUSED,
+        ),
+        (
+            r#"{ "name": "@acme/api", "exports": { "types": "./src/types.ts", "import": "./dist/index.mjs" } }"#,
+            REFUSED,
+        ),
+        // The build of the file named: they agree.
+        (
+            r#"{ "name": "@acme/api", "main": "dist/index.js", "types": "src/index.ts" }"#,
+            "based",
+        ),
+        (
+            r#"{ "name": "@acme/api", "types": "src/index.ts" }"#,
+            "based",
+        ),
+        (
+            r#"{ "name": "@acme/api", "main": "./dist/cjs/index.cjs", "module": "./dist/index.esm.js", "types": "./src/index.ts" }"#,
+            "based",
+        ),
+        // A declaration file says what a value's type is, not what runs.
+        (
+            r#"{ "name": "@acme/api", "main": "src/index.ts", "types": "dist/types.d.ts" }"#,
+            "based",
+        ),
+    ] {
+        imports(&[(
+            &[SRC, TYPES, NPM, ("packages/api/package.json", manifest)],
+            "@acme/api",
+            expected,
+        )]);
+    }
+    // A second file the build may come from.
+    imports(&[(
+        &[
+            SRC,
+            NPM,
+            ("packages/api/types/index.ts", TYPES.1),
+            (
+                "packages/api/package.json",
+                r#"{ "name": "@acme/api", "main": "dist/index.js", "types": "types/index.ts" }"#,
+            ),
+        ],
+        "@acme/api",
+        REFUSED,
+    )]);
+}
+
+/// The files every wrapper below may import: an instance with a base, code
+/// that uses it for something else, and a queue it drains.
+const AROUND: [(&str, &str); 4] = [
+    (
+        "service.ts",
+        "import axios from 'axios';\nconst service = axios.create({ baseURL: '/v2' });\nexport default service;\n",
+    ),
+    (
+        "session.ts",
+        "import service from './service';\nexport const logout = () => service.post('/logout');\nexport function onExpired(reason?: unknown) { return logout(); }\nexport const send = (url: string, body?: unknown) => service.get(url);\nexport const report = (url: string, body?: unknown) => { fetch(url); service.post('/log', body); };\n",
+    ),
+    (
+        "store.ts",
+        "import axios from 'axios';\nexport const sso = axios.create({ baseURL: '/v2' });\nexport function getToken() { return ''; }\n",
+    ),
+    (
+        "queue.ts",
+        "import service from './service';\nconst waiting: string[] = [];\nexport const later = (url: string) => { waiting.push(url); };\nexport const flush = () => waiting.forEach(url => service.get(url));\n",
+    ),
+];
+
+/// Checks `http.get('/orders')` for each `(http.ts, expected)`.
+fn wrappers(cases: &[(&str, &str)]) {
+    for (http, expected) in cases {
+        let tree = Tree::new(&AROUND);
+        tree.write("http.ts", http);
+        tree.write(
+            "client.ts",
+            "import { http } from './http';\nexport const f = () => http.get('/orders');\n",
+        );
+        assert_eq!(tree.decision("client.ts"), *expected, "{http}");
+    }
+}
+
+/// A wrapper whose own request is a plain `fetch` keeps its match, whatever
+/// else it, its object or a module it imports does with an instance.
+#[test]
+fn a_wrapper_that_does_not_send_the_url_on_an_instance_is_unchanged() {
+    wrappers(&[
+        // The 401 handler, as reported, and in the shapes it is written in.
+        (
+            "import { onExpired } from './session';\nexport const http = { async get(u: string) { const r = await fetch(u); if (r.status === 401) onExpired(); return r; } };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nexport const http = { async get(u: string) { const r = await fetch(u); if (r.status === 401) onExpired(r); return r.json(); } };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nexport const http = { get: (u: string) => fetch(u).then(r => { if (r.status === 401) onExpired(r); return r; }) };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nexport const http = { get: (u: string) => fetch(u).then(r => r.json()).catch(onExpired) };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nclass Http { async get(u: string) { const r = await fetch(u); if (!r.ok) onExpired(); return r; } }\nexport const http = new Http();\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nasync function request(u: string, init: RequestInit) { const r = await fetch(u, init); if (!r.ok) onExpired(); return r; }\nexport const http = { get: (u: string) => request(u, { method: 'GET' }) };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nexport const http = { async request(u: string) { const r = await fetch(u); if (!r.ok) onExpired(); return r; }, get(u: string) { return this.request(u); } };\n",
+            "bare",
+        ),
+        // Another member of the module, or of the object.
+        (
+            "import * as store from './store';\nexport const http = { get: (u: string) => fetch(u, { headers: { t: store.getToken() } }) };\n",
+            "bare",
+        ),
+        (
+            "import service from './service';\nexport const http = { get: (u: string) => fetch(u), refresh: () => service.post('/refresh') };\n",
+            "bare",
+        ),
+        (
+            "import { send } from './session';\nexport const http = { get: (u: string) => fetch(u), post: (u: string) => send(u) };\n",
+            "bare",
+        ),
+        // A refresh and a second attempt, and what is done with the response.
+        (
+            "import service from './service';\nexport const http = { async get(u: string) { let r = await fetch(u); if (r.status === 401) { await service.post('/refresh', { at: r.url }); r = await fetch(u); } return r; } };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nexport const http = { async get(u: string): Promise<any> { const r = await fetch(u); if (r.status === 401) { await onExpired(); return this.get(u); } return r; } };\n",
+            "bare",
+        ),
+        (
+            "import { onExpired } from './session';\nasync function request(u: string) { const r = await fetch(u); if (!r.ok) onExpired(); return r; }\nexport const http = { async get(u: string) { const r = await request(u); return r.json(); } };\n",
+            "bare",
+        ),
+        // The URL reaches other functions, none of them with an instance.
+        (
+            "import { onExpired } from './session';\nconst PREFIX = '';\nconst build = (u: string) => new URL(PREFIX + u, location.href);\nconst log = { debug: (...parts: unknown[]) => console.log(...parts) };\nexport const http = { async get(u: string) { log.debug('GET', u); const r = await fetch(build(u)); if (!r.ok) onExpired(); return r; } };\n",
+            "bare",
+        ),
+        (
+            "import ky from 'ky';\nimport { onExpired } from './session';\nexport const http = { async get(u: string) { try { return await ky.get(u); } catch (e) { onExpired(e); throw e; } } };\n",
+            "bare",
+        ),
+        // The URL reaches a function that sends something else on the instance.
+        (
+            "import { report } from './session';\nexport const http = { get: (u: string, body?: unknown) => report(u, body) };\n",
+            "bare",
+        ),
+    ]);
+}
+
+/// A wrapper that may send the URL on the instance is refused, however the
+/// URL gets there, and so is one whose code does not say.
+#[test]
+fn a_wrapper_that_may_send_the_url_on_an_instance_is_refused() {
+    let service = "import service from './service';\n";
+    let bodies = [
+        "export const http = { get: (u: string) => service.get(u) };",
+        "export const http = { get: (u: string) => service({ url: u, method: 'get' }) };",
+        "export const http = { get(u: string) { const config = { url: u }; return service(config); } };",
+        "export const http = { get(u: string) { const config: any = {}; config.url = u; return service(config); } };",
+        "export const http = { get(u: string) { const config: any = {}; Object.assign(config, { url: u }); return service(config); } };",
+        "export const http = { get(u: string) { let url; url = `${u}?t=1`; return service.get(url); } };",
+        "export const http = { get(...args: [string]) { return service.get(...args); } };",
+        "export const http = { get() { return service.get(arguments[0]); } };",
+        "export const http = { get: service.get };",
+        "const get = (u: string) => service.get(u);\nexport const http = { get };",
+        "export const http = { ...service };",
+        "export const http = { get: (u: string) => (navigator.onLine ? service.get(u) : fetch(u)) };",
+        "export const http = { get: (u: string) => fetch(u).catch(() => service.get(u)) };",
+        "export const http = { async get(u: string) { for (const url of [u]) { return service.get(url); } } };",
+        "export const http = { get: (u: string) => new Promise((resolve) => { const go = () => service.get(u).then(resolve); go(); }) };",
+        "export class http { static get(u: string) { return service.get(u); } }",
+        "const kept: string[] = [];\nconst send = () => service.get(kept.pop());\nexport const http = { get(u: string) { kept.push(u); return send(); } };",
+        "const kept: Record<string, number> = {};\nconst send = () => service.get(Object.keys(kept)[0]);\nexport const http = { get(u: string) { kept[u] = 1; return send(); } };",
+        "class Req { url = ''; at(u: string) { this.url = u; return this; } send() { return service.get(this.url); } }\nexport const http = { get: (u: string) => new Req().at(u).send() };",
+        "const make = (u: string) => ({ send: () => service.get(u) });\nexport const http = { get: (u: string) => make(u).send() };",
+        "const clients = { main: service };\nexport const http = { get: (u: string) => clients.main.get(u) };",
+        "const methods = { get: service.get };\nexport const http = { get: (u: string) => methods['get'](u) };",
+        "export const http = { get: (u: string) => retry(() => service.get(u)) };",
+        "export const http = { get: (u: string) => Promise.resolve(u).then(service.get) };",
+        "export const http = { get: (u: string) => Promise.resolve(u).then(url => service.get(url)) };",
+        "export const http = { get: (u: string) => { const run = (url: string) => service.get(url); return run(u); } };",
+        "export const http = { get: (u: string) => { const { get } = service; return get(u); } };",
+        "export const http = { get: (u: string) => { const client = service; return client.get(u); } };",
+        "export const http = { get: (u: string, client = service) => client.get(u) };",
+        "export const http = { get: (u: string) => (globalThis.mock ?? service).get(u) };",
+        "const pick = () => service;\nexport const http = { get: (u: string) => pick().get(u) };",
+        "const pick = () => service;\nexport const http = { get: (u: string) => { const c = pick(); return c.get(u); } };",
+        "const run = (client: any, u: string) => client.get(u);\nexport const http = { get: (u: string) => run(service, u) };",
+        "class Http { constructor(private client: any) {} get(u: string) { return this.client.get(u); } }\nexport const http = new Http(service);",
+        "class Http { client = service; get(u: string) { return this.client.get(u); } }\nexport const http = new Http();",
+        "class Base { get(u: string) { return service.get(u); } }\nclass Http extends Base {}\nexport const http = new Http();",
+        "class Http { url = ''; get(u: string) { this.url = u; return this.send(); } send() { return service.get(this.url); } }\nexport const http = new Http();",
+        "const wrap = (client: any) => ({ get: (u: string) => client.get(u) });\nexport const http = wrap(service);",
+        "let last = '';\nconst sendLast = () => service.get(last);\nexport const http = { get(u: string) { last = u; return sendLast(); } };",
+    ];
+    for body in bodies {
+        wrappers(&[(&format!("{service}{body}\n"), REFUSED)]);
+    }
+    wrappers(&[
+        // From a module that imports axios, any object may be an instance.
+        (
+            "import axios from 'axios';\nexport const http = { get: (u: string) => fetch(u), isError: axios.isAxiosError };\n",
+            REFUSED,
+        ),
+        (
+            "import { send } from './session';\nexport const http = { get: (u: string) => send(u) };\n",
+            REFUSED,
+        ),
+        (
+            "import * as store from './store';\nexport const http = { get: (u: string) => store.sso.get(u) };\n",
+            REFUSED,
+        ),
+        (
+            "import * as store from './store';\nconst pass = (s: any, u: string) => s.sso.get(u);\nexport const http = { get: (u: string) => pass(store, u) };\n",
+            REFUSED,
+        ),
+        (
+            "import { later, flush } from './queue';\nexport const http = { get: (u: string) => { later(u); return flush(); } };\n",
+            REFUSED,
+        ),
+        // The member of the object that sends it, not another.
+        (
+            "import { send } from './session';\nexport const http = { post: (u: string) => fetch(u), get: (u: string) => send(u) };\n",
+            REFUSED,
+        ),
+    ]);
+}
+
+/// An instance called with a config that is not an object literal: the config
+/// may hold any base, so the call is refused, never matched at the bare path.
+#[test]
+fn an_instance_called_with_a_config_that_is_not_a_literal_is_refused() {
+    let instance = "import axios from 'axios';\nconst service = axios.create({ baseURL: '/v2' });\nexport default service;\n";
+    let bodies = [
+        "service(Object.assign({ url: '/orders', method: 'get' }, o))",
+        "service.request(Object.assign({ url: '/orders', method: 'get' }, o))",
+        "service((Object.assign({ url: '/orders', method: 'get' }, o)) as any)",
+        "service({ ...Object.assign({ url: '/orders', method: 'get' }, o) })",
+        "service(merge({ url: '/orders', method: 'get' }, o))",
+        "service(o ? merge({ url: '/orders', method: 'get' }, o) : o)",
+        "{ const c = Object.assign({ url: '/orders', method: 'get' }, o); return service(c); }",
+        "{ const c = merge({ url: '/orders', method: 'get' }, o); return service({ ...c, timeout: 1 }); }",
+        "{ let c; c = Object.assign({ url: '/orders', method: 'get' }, o); return service(c); }",
+        "{ const c = Object.assign({ url: '/orders', method: 'get' }, o); return run(() => service(c)); }",
+    ];
+    for body in bodies {
+        for client in [
+            format!("import service from './s';\nexport const f = (o: any) => {body};\n"),
+            format!("{instance}export const f = (o: any) => {body};\n"),
+        ] {
+            let tree = Tree::new(&[("s.ts", instance)]);
+            tree.write("client.ts", &client);
+            // `service(c)` is a request of its own when the instance is this
+            // file's, with a URL that is not known.
+            let requests = tree.requests("client.ts");
+            assert!(
+                requests.iter().all(|r| r["status"] == "unsupported"),
+                "{client}"
+            );
+            assert!(
+                requests.iter().any(|r| r["unsupported_reason"] == REFUSED),
+                "{client}"
+            );
+        }
+    }
+    // Something else first, as a generated client passes its configuration.
+    clients(
+        &[("s.ts", instance)],
+        &[(
+            "import service from './s';\nexport const f = (o: any) => service(o, { url: '/orders', method: 'get' });\n",
+            REFUSED,
+        )],
+    );
+    // Held below module scope.
+    clients(
+        &[],
+        &[(
+            "import axios from 'axios';\nexport class C { http = axios.create({ baseURL: '/v2' }); f(o: any) { return this.http(Object.assign({ url: '/orders', method: 'get' }, o)); } }\n",
+            REFUSED,
+        )],
+    );
+    // What is not passed to an instance is read as before.
+    clients(
+        &[("s.ts", instance)],
+        &[
+            (
+                "import { send } from 'some-sdk';\nexport const f = (o: any) => send(Object.assign({ url: '/orders', method: 'get' }, o));\n",
+                "bare",
+            ),
+            (
+                "import service from './s';\nimport { send } from 'some-sdk';\nexport const f = (o: any) => { const c = send({ url: '/orders', method: 'get' }); service.post('/log', o); return c; };\n",
+                "bare",
+            ),
+        ],
+    );
+}
+
+/// `require` and `import()` name a module as an `import` does. What they give
+/// is refused when it may be an instance, never composed.
+#[test]
+fn an_instance_loaded_by_require_or_a_dynamic_import_is_refused() {
+    let instance = "import axios from 'axios';\nconst service = axios.create({ baseURL: '/v2' });\nexport default service;\nexport const api = service;\n";
+    let plain = "export default (config: any) => fetch(config.url);\nexport const api = { get: (url: string) => fetch(url) };\n";
+    let bodies = [
+        "const rq = require('./s').default;\nexport const f = () => rq({ url: '/orders', method: 'get' });\n",
+        "const { default: rq } = require('./s');\nexport const f = () => rq({ url: '/orders', method: 'get' });\n",
+        "const { api } = require('./s');\nexport const f = () => api.get('/orders');\n",
+        "const s = require('./s');\nexport const f = () => s.default({ url: '/orders', method: 'get' });\n",
+        "const s = require('./s');\nexport const f = () => s.api.get('/orders');\n",
+        "import s = require('./s');\nexport const f = () => s.api.get('/orders');\n",
+        "export const f = () => require('./s').default({ url: '/orders', method: 'get' });\n",
+        "export const f = () => require('./s').api.get({ url: '/orders' });\n",
+        "export const f = () => { const rq = require('./s').default; return rq({ url: '/orders', method: 'get' }); };\n",
+        "export const f = () => import('./s').then(({ default: rq }) => rq({ url: '/orders', method: 'get' }));\n",
+        "export const f = () => import('./s').then(m => m.default({ url: '/orders', method: 'get' }));\n",
+        "export const f = () => import('./s').then(m => m.api.get('/orders'));\n",
+        "export const f = () => import('./s').then(({ api }) => api.get('/orders'));\n",
+        "export const f = async () => { const { default: rq } = await import('./s'); return rq({ url: '/orders', method: 'get' }); };\n",
+        "export const f = async () => { const m = await import('./s'); return m.api.get('/orders'); };\n",
+        "export const f = async () => (await import('./s')).default({ url: '/orders', method: 'get' });\n",
+    ];
+    for body in bodies {
+        clients(&[("s.ts", instance)], &[(body, REFUSED)]);
+        clients(&[("s.ts", plain)], &[(body, "bare")]);
+    }
 }

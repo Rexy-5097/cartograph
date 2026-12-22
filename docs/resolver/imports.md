@@ -113,34 +113,43 @@ project's own configuration (#249), in this order:
 
 1. a Vite alias, as above;
 2. `paths` and `baseUrl` in the nearest `tsconfig.json` or `jsconfig.json`
-   above the file that cover the specifier. `extends` (one or several,
+   above the file, as TypeScript reads them. `extends` (one or several,
    `${configDir}` included) is applied, and so are the projects it
-   `references`; comments and trailing commas are allowed;
+   `references`; comments and trailing commas are allowed. A configuration
+   further up that the nearest does not extend maps nothing;
 3. a package whose `package.json` is in the repository, when a workspace of
    npm, Yarn or pnpm links it, or the dependency is a `file:`, `link:` or
    `portal:` path. It is followed when `exports`, `main`, `types` and the other
-   entry fields name exactly one analysed source file between them, whichever
-   condition applies; the build they usually also name is not in the
-   repository;
-4. a third-party package: one a `package.json` above the file declares, or,
-   where no `package.json` is above it, any specifier spelled like a package.
+   entry fields lead to one analysed source file between them. A build they name
+   that is not in the repository agrees with that file when it has the same path
+   below its first directory, and no other file of the package does:
+   `dist/index.js` is built from `src/index.ts`, not from `src/types.ts`;
+4. a third-party package, whether or not a `package.json` declares it.
 
-Anything else may be the project's own, and a request through it is refused as
-`ClientPrefixUnresolved`:
+A request is refused as `ClientPrefixUnresolved` when the import may be the
+project's own and leads to no one file:
 
 - a pattern that covers the specifier but leads to no analysed source: a
   missing file, JavaScript, or only a `.d.ts`;
 - two projects of one directory that send it to different files;
-- a configuration that does not parse, or extends a missing file of the project
-  (a generated `.nuxt/tsconfig.json`), when nothing declares the package;
 - a repository package that names only its build, two sources, or no such
   subpath; one that no workspace links, whose version the declared range does
   not accept, or whose name two packages share. One that cannot be followed is
   still read as third-party when none of its files imports axios or another
   repository package, and it holds no JavaScript: it exports no instance;
-- a specifier no `package.json` above the file declares. That includes an alias
-  stated only where Cartograph does not look: a webpack or Babel configuration
-  in JavaScript, or a `package.json` `imports` entry (`#services/api`).
+- a specifier npm would not accept as a package name, such as `@/api`, `~/api`
+  or `#services/api`, that nothing above maps;
+- a package name no `package.json` above the file declares, when there is
+  evidence that it is the project's: a pattern in a configuration further up
+  covers it, or its first segment, without the `@` of a scope, is a package of
+  the repository or a directory anywhere in it that holds TypeScript or
+  JavaScript (`src/api`, `@services/api` with a `services/` directory). An
+  alias stated only in a webpack or Babel configuration in JavaScript, which is
+  not read, is met this way. A `package.json` or `tsconfig.json` that does not
+  parse is not evidence.
+
+`require('./http')` and `import('./http')` name a module the same way. What they
+give is refused when it is an instance, or may be, and never composed.
 
 Every other use of imports, such as `Call` edges and constants, still reads a
 Vite alias only.
