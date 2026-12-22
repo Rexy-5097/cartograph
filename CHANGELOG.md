@@ -17,12 +17,18 @@ now names the one path counted from the importing file's own directory, or
 nothing. Separately, an absolute import that matched a module in one service
 and a package in another, `svc_a/app/services.py` and
 `svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
-edge at 0.90 between services that share no code (#254). The two are now
-counted together and the import is refused, in both services. A module inside
-the package that matches is not a rival: `from plugin import registry` reaches
-`plugin/__init__.py`, where it used to take `plugin/plugin.py`, unless the
-importing file sits beside that module in a script directory. An import refused
-this way is no longer read as one from outside the project: a router or URL
+edge at 0.90 between services that share no code (#254). Where several files
+match, the importing file's own place now decides: its own topmost package,
+then the directory that package is in (or a script's own directory), then the
+one directory further up that holds the module. Each service reaches its own
+`app.services`, and a copy under `tests/`, `docs/` or `vendor/` unsettles
+nothing. An import of the file's own package is never followed into another
+tree, even when only that tree has the module. When every match is in a tree
+that does not hold the importing file, or two directories above it hold one,
+the import is refused. A module inside the package that matches is not a rival:
+`from plugin import registry` reaches `plugin/__init__.py`, where it used to
+take `plugin/plugin.py`. An import refused
+as ambiguous is no longer read as one from outside the project: a router or URL
 conf that an ambiguous `include_router` or `include` may mount is refused, where
 it used to be matched at its own path as though nothing mounted it, and a model
 whose base is ambiguous gets no default table. `from . models import X`, with a

@@ -25,7 +25,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{
+    Callee, ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind,
+};
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
 
@@ -242,10 +244,19 @@ impl<'a> ModuleIndex<'a> {
         paths
     }
 
-    /// Identity of that path set.
+    /// Identity of that path set, and of which packages in it extend their
+    /// `__path__`: what else decides where an absolute import may lead.
     #[must_use]
     pub fn python_path_set_fingerprint(&self) -> PathSetFingerprint {
-        PathSetFingerprint::of(&self.canonical_python_path_set())
+        let mut paths = self.canonical_python_path_set();
+        let extending: Vec<String> = paths
+            .iter()
+            .filter(|path| path.rsplit('/').next() == Some("__init__.py"))
+            .filter(|path| self.file(path).is_some_and(init_extends_path))
+            .map(|path| format!("{path} extends __path__"))
+            .collect();
+        paths.extend(extending);
+        PathSetFingerprint::of(&paths)
     }
 
     /// The build-alias list in the order `apply_alias` walks it.
@@ -1060,41 +1071,122 @@ impl<'a> ModuleIndex<'a> {
         // Both forms are counted together: `svc_a/app/services.py` and
         // `svc_b/app/services/__init__.py` are both `app.services`, and which
         // one an import gets depends on the source root it runs under (#254).
-        // A dotted path that matches several files in a monorepo says nothing
-        // about which one was imported.
-        let [module, package] = python_module_files(&rest.replace('.', "/"));
-        let matching =
-            |candidate: &str| self.by_suffix.get(candidate).map_or(&[][..], Vec::as_slice);
-        let modules = matching(&module);
-        let packages = matching(&package);
+        // The dotted path alone does not say which was imported; where the
+        // importing file is usually does.
+        let forms = python_module_files(&rest.replace('.', "/"));
+        let [module, package] = &forms;
+        let matching = |form: &str| self.by_suffix.get(form).map_or(&[][..], Vec::as_slice);
+        let (modules, packages) = (matching(module), matching(package));
+        let mut found: Vec<&str> = packages.to_vec();
+        let matched = found.len() + modules.len();
+        if matched == 0 {
+            return PythonModule::Outside;
+        }
+        if let Some(placed) = self.placed_by_importer(rest, &forms, from, matched) {
+            return placed;
+        }
         // `plugin/plugin.py` does not compete with the package `plugin/` it is
         // inside: its own name is `plugin.plugin`, and only a source root
-        // inside that package would make it `plugin`. The importing file's
-        // directory is such a root when the file is run as a script, which a
-        // directory without an `__init__.py` leaves open.
-        let competes = |path: &str| match packages {
-            [init] => {
-                let inside = init
-                    .strip_suffix("__init__.py")
-                    .is_some_and(|directory| path.starts_with(directory));
-                !inside || {
-                    let root = path.strip_suffix(module.as_str()).unwrap_or(path);
-                    let own = from.rfind('/').map_or("", |at| &from[..=at]);
-                    root == own
-                        && !self
-                            .by_path
-                            .contains_key(format!("{own}__init__.py").as_str())
-                }
-            }
-            _ => true,
+        // inside that package would make it `plugin`.
+        let inside = match packages {
+            [init] => init.strip_suffix("__init__.py"),
+            _ => None,
         };
-        let mut found: Vec<&str> = packages.to_vec();
-        found.extend(modules.iter().copied().filter(|path| competes(path)));
-        match found.as_slice() {
-            [] => PythonModule::Outside,
-            [only] => PythonModule::File((*only).to_owned()),
-            _ => PythonModule::ambiguous(found),
+        found.extend(
+            modules
+                .iter()
+                .filter(|path| inside.is_none_or(|directory| !path.starts_with(directory))),
+        );
+        PythonModule::one_of(found)
+    }
+
+    /// The module an absolute import in `from` names, when where `from` is
+    /// decides it. `matched` is how many files match anywhere.
+    ///
+    /// In order:
+    ///
+    /// 1. An import of the importing file's own topmost package is of the
+    ///    package already loaded, so the module is in it or does not exist.
+    /// 2. The directory that package is in, or the file's own directory when
+    ///    it is in no package, is on the path.
+    /// 3. Exactly one directory further up holds the module. Where two do,
+    ///    nothing says which is the source root.
+    ///
+    /// A tree that does not hold the importing file is never preferred, and
+    /// one that does is preferred to it.
+    fn placed_by_importer(
+        &self,
+        rest: &str,
+        forms: &[String; 2],
+        from: &str,
+        matched: usize,
+    ) -> Option<PythonModule> {
+        let first = rest.split('.').next().unwrap_or(rest);
+        // One match is the answer unless the first rule says otherwise, and
+        // that needs the importing file under a directory of that name.
+        if matched == 1 && !from.split('/').any(|segment| segment == first) {
+            return None;
         }
+        let own = &from[..from.rfind('/').map_or(0, |at| at + 1)];
+        let topmost = std::iter::successors(Some(own), |dir| Some(directory_above(dir)))
+            .take_while(|dir| self.is_package(dir))
+            .last();
+        let root = topmost.map_or(own, directory_above);
+        let held = |root: &str| -> Vec<&str> {
+            forms
+                .iter()
+                .filter_map(|form| self.by_path.get_key_value(format!("{root}{form}").as_str()))
+                .map(|(path, _)| *path)
+                .collect()
+        };
+        if let Some(package) = topmost {
+            if package[root.len()..].trim_end_matches('/') == first && !self.extends_path(package) {
+                return Some(PythonModule::one_of(held(root)));
+            }
+        }
+        if matched == 1 {
+            return None;
+        }
+        // A file that imports relatively is in a package, with or without an
+        // `__init__.py`, so its own directory is not on the path.
+        if topmost.is_some() || !self.imports_relatively(from) {
+            let here = held(root);
+            if !here.is_empty() {
+                return Some(PythonModule::one_of(here));
+            }
+        }
+        let mut above = Vec::new();
+        let mut dir = root;
+        while !dir.is_empty() {
+            dir = directory_above(dir);
+            // A package's directory is not a source root: `pkg/models.py` is
+            // `pkg.models`.
+            if !self.is_package(dir) {
+                above.extend(held(dir));
+            }
+        }
+        (!above.is_empty()).then(|| PythonModule::one_of(above))
+    }
+
+    /// Whether `directory`, empty or ending in `/`, has an `__init__.py`. The
+    /// repository's own directory is taken for none.
+    fn is_package(&self, directory: &str) -> bool {
+        !directory.is_empty()
+            && self
+                .by_path
+                .contains_key(format!("{directory}__init__.py").as_str())
+    }
+
+    /// Whether the package at `directory` adds directories to its path, so
+    /// that its modules may be in other trees.
+    fn extends_path(&self, directory: &str) -> bool {
+        self.file(&format!("{directory}__init__.py"))
+            .is_some_and(init_extends_path)
+    }
+
+    fn imports_relatively(&self, path: &str) -> bool {
+        self.file(path)
+            .is_some_and(|file| file.imports.iter().any(|i| i.specifier.starts_with('.')))
     }
 
     /// [`python_module`](Self::python_module) for a specifier with `dots`
@@ -1128,15 +1220,11 @@ impl<'a> ModuleIndex<'a> {
             .map(String::as_str)
             .filter(|path| self.by_path.contains_key(path))
             .collect();
-        match found.as_slice() {
-            [] => PythonModule::Outside,
-            [only] => PythonModule::File((*only).to_owned()),
-            // `cfg.py` beside a `cfg/` package: the two are one module name,
-            // and which one an import gets is decided by the import system
-            // (CPython takes the package). Taking `cfg.py` read the wrong
-            // file's values, so it is refused (#221 review).
-            _ => PythonModule::ambiguous(found),
-        }
+        // `cfg.py` beside a `cfg/` package: the two are one module name, and
+        // which one an import gets is decided by the import system (CPython
+        // takes the package). Taking `cfg.py` read the wrong file's values, so
+        // it is refused (#221 review).
+        PythonModule::one_of(found)
     }
 
     /// What `name`, used in `from`, may refer to when an import it is reached
@@ -1236,10 +1324,14 @@ pub enum PythonModule {
 }
 
 impl PythonModule {
-    fn ambiguous(found: Vec<&str>) -> Self {
+    fn one_of(found: Vec<&str>) -> Self {
         let mut paths: Vec<String> = found.into_iter().map(str::to_owned).collect();
         paths.sort();
-        Self::Ambiguous(paths)
+        match paths.len() {
+            0 => Self::Outside,
+            1 => Self::File(paths.remove(0)),
+            _ => Self::Ambiguous(paths),
+        }
     }
 }
 
@@ -1310,6 +1402,26 @@ fn modules_bound_to(file: &FileAnalysis, qualifier: &str) -> Vec<String> {
         }
     }
     modules
+}
+
+/// The directory `directory` is in. Both are empty or end in `/`.
+fn directory_above(directory: &str) -> &str {
+    let name = directory.strip_suffix('/').unwrap_or(directory);
+    &directory[..name.rfind('/').map_or(0, |at| at + 1)]
+}
+
+/// Whether a package's `__init__.py` assigns `__path__` or declares a
+/// namespace the older way, `pkg_resources.declare_namespace(__name__)`.
+fn init_extends_path(init: &FileAnalysis) -> bool {
+    init.symbols.iter().any(|s| s.name == "__path__")
+        || init.calls.iter().any(|call| match &call.callee {
+            Callee::Identifier { name } => name == "declare_namespace",
+            Callee::Member { property, .. } => property == "declare_namespace",
+        })
+        || init
+            .chained_calls
+            .iter()
+            .any(|call| call.property == "declare_namespace")
 }
 
 /// The two files a Python module at the path `base` can be: a module, or a
