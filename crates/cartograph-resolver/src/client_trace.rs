@@ -15,7 +15,10 @@
 //! # What refuses
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
-//! or to a build-tool alias. A call whose enclosing function is unknown, since
+//! or to a build-tool alias. A callee whose name a parameter or a local hides
+//! where the call is made. A member call `api.get()` whose receiver is not
+//! known to have that member: which values are, `crate::receivers` says, and
+//! a function that is merely called `get` is never the answer (#252). A call whose enclosing function is unknown, since
 //! an edge needs both ends. A call made in a class body, which no function
 //! makes. A call to a name declared more than once in its file, since the
 //! graph merges those declarations into one node and the edge could not say
@@ -31,6 +34,7 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
+use crate::receivers::member_function;
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -139,36 +143,51 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             if !made_by_origin {
                 continue;
             }
-            // `invoked` is `None` for a plain call: what it reaches is the
-            // declaration the name resolves to, under that declaration's own
-            // name. `import { loadItems as fetchItems }` and `export {
-            // loadItems as fetchItems }` both call `loadItems` (#193).
-            let (root, invoked) = match &call.callee {
-                Callee::Identifier { name } => (name.clone(), None),
-                Callee::Member { object, property } => {
-                    let Some(first) = object.first() else {
-                        continue;
-                    };
-                    (first.clone(), Some(property.clone()))
+            let to = match (&call.callee, call.local_binding) {
+                // A plain call reaches the declaration the name resolves to,
+                // under that declaration's own name. `import { loadItems as
+                // fetchItems }` and `export { loadItems as fetchItems }` both
+                // call `loadItems` (#193).
+                (Callee::Identifier { name }, None) => memo
+                    .entry((file.path.clone(), name.clone()))
+                    .or_insert_with(|| match modules.resolve_typescript(file, name) {
+                        Resolution::Declared { file: at, name, .. } => Some((at, name)),
+                        Resolution::Local { .. } => Some((file.path.clone(), name.clone())),
+                        // Unresolved, ambiguous, unbound or a module: none of
+                        // those names a declaration, and guessing which was
+                        // meant is the defect this module exists to avoid.
+                        _ => None,
+                    })
+                    .clone(),
+                // A parameter or a local hides the module's binding of the
+                // name. A function declared in a module-level callback is one
+                // the file records; a parameter is nothing that can be named.
+                (Callee::Identifier { name }, Some(binding)) => file
+                    .symbols
+                    .iter()
+                    .any(|s| {
+                        &s.name == name
+                            && s.enclosing.is_none()
+                            && matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
+                            && contains(s.span, binding)
+                    })
+                    .then(|| (file.path.clone(), name.clone())),
+                // `api.get()` reaches the member `get` of what `api` holds,
+                // and not a function that happens to be called `get` (#252).
+                (Callee::Member { object, property }, None) => {
+                    let mut path = object.clone();
+                    path.push(property.clone());
+                    memo.entry((file.path.clone(), path.join(".")))
+                        .or_insert_with(|| member_function(modules, file, &path))
+                        .clone()
                 }
+                (Callee::Member { .. }, Some(_)) => None,
             };
-            let declared = memo
-                .entry((file.path.clone(), root.clone()))
-                .or_insert_with(|| match modules.resolve_typescript(file, &root) {
-                    Resolution::Declared { file: at, name, .. } => Some((at, name)),
-                    Resolution::Local { .. } => Some((file.path.clone(), root.clone())),
-                    // Unresolved, ambiguous or unbound: none of those names a
-                    // declaration, and guessing which was meant is the defect
-                    // this module exists to avoid.
-                    _ => None,
-                })
-                .clone();
-            let Some((declaring_file, declared_name)) = declared else {
+            let Some(to) = to else {
                 continue;
             };
 
             let from = (file.path.clone(), origin.clone());
-            let to = (declaring_file, invoked.unwrap_or(declared_name));
             if from == to {
                 continue; // recursion is not a relationship worth an edge
             }

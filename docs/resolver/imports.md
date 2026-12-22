@@ -23,7 +23,7 @@ cannot tell them apart.
 | Python | star re-export | a module imported for a name that it binds only through `from .order import *` (see below) |
 | TypeScript | named | `import { X } from "./m"` |
 | TypeScript | default | `import X from "./m"` |
-| TypeScript | namespace | `import * as m from "./m"` |
+| TypeScript | namespace | `import * as m from "./m"`, and `export * as m from "./m"` for an importer of `m`: the module itself, whose member `m.x` is what `./m` exports as `x` (#252) |
 | TypeScript | re-export | `export { X } from "./m"`, `export { X as Y } from "./m"`, `export * from "./m"` |
 | TypeScript | export alias | `export { loadItems as fetchItems }`: importing `fetchItems` reaches the declaration `loadItems` (#193) |
 | TypeScript | emitted extension | `import { X } from "./m.js"` reaches `m.ts` or `m.tsx` (`.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`), as `node16`/`nodenext` resolution writes it (#221) |

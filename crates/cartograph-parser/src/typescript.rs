@@ -145,6 +145,7 @@ impl TypeScriptExtractor {
             type_checking_blocks: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            receivers: crate::model::ReceiverFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -171,6 +172,7 @@ impl TypeScriptExtractor {
             concat_depth: 0,
             deferred_exports: Vec::new(),
             declared_names: declared_names(root, source),
+            hidden_names: hidden_names(root, source),
             axios_bases: std::collections::HashMap::new(),
             local_fetch: module_binds(root, "fetch", source),
             library_fetch: binds_fetch_library(root, source),
@@ -183,6 +185,7 @@ impl TypeScriptExtractor {
         };
         walker.index_clients(root);
         walker.index_unsettled(root);
+        walker.analysis.receivers = crate::receivers::held_values(root, source);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
@@ -243,6 +246,9 @@ struct Walker<'a> {
     /// How many declarations in the file bear each name; see
     /// [`declared_names`].
     declared_names: std::collections::HashMap<String, usize>,
+    /// The names the module's top level binds and something below it binds
+    /// too; see [`hidden_names`].
+    hidden_names: std::collections::HashSet<String>,
     /// What each ancestor binds, for [`Self::is_shadowed`].
     scopes: ScopeIndex<'a>,
     /// Names a request's URL reads that a local binding shadows, with the
@@ -277,7 +283,7 @@ enum Step<'t> {
 
 /// The value inside parentheses and type assertions: `('/api' as const)` is
 /// the string.
-fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
     while matches!(
         node.kind(),
         "parenthesized_expression"
@@ -444,7 +450,7 @@ fn is_function_like(kind: &str) -> bool {
 /// `(() => …) as Handler` is still that function. A function passed to a
 /// wrapper call (`debounce(() => …)`) is not: what the wrapper returns is not
 /// known here.
-fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
     loop {
         match value.kind() {
             "arrow_function" | "function_expression" | "function" | "generator_function" => {
@@ -565,6 +571,113 @@ fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<Str
         stack.extend(node.named_children(&mut cursor));
     }
     names
+}
+
+/// The names the module's top level binds and something below it binds too.
+///
+/// The first are the names a call can be resolved through, so they are the
+/// ones a parameter or a local may hide from it (#252). Asking where a name is bound reads every scope around the call, once per name, so
+/// asking it of each function a large module imports would cost their number
+/// times its size.
+fn hidden_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
+    let mut names = module_names(root, source);
+    let local = local_names(root, source);
+    names.retain(|name| local.contains(name));
+    names
+}
+
+/// Every name a parameter, a `catch`, a loop, or a declaration below the top
+/// level may bind: at least what [`binding_at`] can find.
+fn local_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
+    let mut names = Vec::new();
+    let mut cursor = root.walk();
+    let mut stack: Vec<(Node<'_>, bool)> = root
+        .named_children(&mut cursor)
+        .map(|statement| (statement, true))
+        .collect();
+    while let Some((node, top_level)) = stack.pop() {
+        for field in ["parameters", "parameter"] {
+            if let Some(binding) = node.child_by_field_name(field) {
+                collect_identifiers(binding, source, &mut names);
+            }
+        }
+        let bound = match node.kind() {
+            "variable_declarator"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+                if !top_level =>
+            {
+                node.child_by_field_name("name")
+            }
+            "function_expression" => node.child_by_field_name("name"),
+            "for_in_statement" => node.child_by_field_name("left"),
+            "assignment_expression" if has_keyword_child(node, "using") => {
+                node.child_by_field_name("left")
+            }
+            _ => None,
+        };
+        match bound {
+            // A class's name is a type's name to the grammar.
+            Some(name) if name.kind() == "type_identifier" => names.push(
+                name.utf8_text(source.as_bytes())
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Some(pattern) => collect_identifiers(pattern, source, &mut names),
+            None => {}
+        }
+        // A declaration is the module's own through these alone.
+        let still_top_level = top_level
+            && matches!(
+                node.kind(),
+                "export_statement" | "lexical_declaration" | "variable_declaration"
+            );
+        let mut cursor = node.walk();
+        stack.extend(
+            node.named_children(&mut cursor)
+                .map(|child| (child, still_top_level)),
+        );
+    }
+    names.into_iter().collect()
+}
+
+/// The names the top level of the module binds, by declaration or import. An
+/// import's exported name beside its alias is counted too, which only asks
+/// [`hidden_names`]'s question once more.
+fn module_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
+    let mut names = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = if statement.kind() == "export_statement" {
+            statement
+                .child_by_field_name("declaration")
+                .unwrap_or(statement)
+        } else {
+            statement
+        };
+        match declaration.kind() {
+            "import_statement" => collect_identifiers(declaration, source, &mut names),
+            "lexical_declaration" | "variable_declaration" => {
+                let mut cursor = declaration.walk();
+                for declarator in declaration.named_children(&mut cursor) {
+                    if let Some(pattern) = declarator.child_by_field_name("name") {
+                        collect_identifiers(pattern, source, &mut names);
+                    }
+                }
+            }
+            _ => {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    names.push(
+                        name.utf8_text(source.as_bytes())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Every identifier under `node`, as text.
@@ -1132,6 +1245,11 @@ impl Walker<'_> {
                     next.push(Step::LeaveScope);
                     return;
                 }
+            }
+            // Descends as before: this only notes the member written to.
+            "assignment_expression" | "augmented_assignment_expression" => {
+                let write = crate::receivers::member_write(node, self.source);
+                self.analysis.receivers.writes.extend(write);
             }
             "call_expression" => self.extract_call(node, false),
             "new_expression" => self.extract_call(node, true),
@@ -1712,6 +1830,7 @@ impl Walker<'_> {
             let specifier = string_content(source, self.source);
             let mut named = Vec::new();
             let mut wildcard = false;
+            let mut namespace = None;
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 match child.kind() {
@@ -1731,17 +1850,23 @@ impl Walker<'_> {
                         }
                     }
                     "*" => wildcard = true,
+                    // `export * as ns from "./m"` exports one name, `ns`,
+                    // which is the module: none of its members is exported
+                    // by it (#252).
+                    "namespace_export" => {
+                        namespace = child.named_child(0).map(|name| self.text(name));
+                    }
                     _ => {}
                 }
             }
-            if named.is_empty() && !wildcard {
-                // `export * as ns from "./m"` and anything else unrecognised.
+            if named.is_empty() && !wildcard && namespace.is_none() {
+                // `export * from "./m"` and anything else unrecognised.
                 wildcard = true;
             }
             self.analysis.imports.push(Import {
                 specifier,
                 default_name: None,
-                namespace_name: wildcard.then(|| "*".to_owned()),
+                namespace_name: namespace.or_else(|| wildcard.then(|| "*".to_owned())),
                 named,
                 type_only: has_keyword_child(node, "type"),
                 span: span_of(node),
@@ -2027,6 +2152,7 @@ impl Walker<'_> {
         let call = CallSite {
             bound_in_expression: false,
             deferred: false,
+            local_binding: self.local_binding(&callee, node),
             callee: callee.clone(),
             is_new,
             argument_count,
@@ -2042,6 +2168,21 @@ impl Walker<'_> {
                 self.record_axios_request(&callee, arguments, node);
             }
         }
+    }
+
+    /// The binding between this call and the module that the callee's name,
+    /// or the root of its chain, is, when the module binds the name too.
+    fn local_binding(&self, callee: &Callee, call: Node<'_>) -> Option<crate::model::Span> {
+        let root = match callee {
+            Callee::Identifier { name } => name,
+            Callee::Member { object, .. } => object.first()?,
+        };
+        if !self.hidden_names.contains(root) {
+            return None;
+        }
+        self.scopes
+            .shadowing_binding(root, call, self.source)
+            .map(span_of)
     }
 
     /// A plain identifier or unbroken property chain, or `None`.
@@ -2755,7 +2896,7 @@ fn config_method(stated: StatedMethod, property: Option<&str>) -> Option<HttpMet
 }
 
 /// The content of a `string` node (fragments and escapes, quotes excluded).
-fn string_content(node: Node<'_>, source: &str) -> String {
+pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
     let mut out = String::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -3382,6 +3523,55 @@ mod tests {
             .collect();
         assert_eq!(urls.len(), 3, "{urls:?}");
         assert!(urls.iter().all(|u| !u.contains("/c")), "{urls:?}");
+    }
+
+    /// Asking whether each imported function a large function calls is hidden
+    /// there read that function once per name (#252).
+    #[test]
+    fn calls_to_names_nothing_hides_read_no_scope() {
+        let names: Vec<String> = (0..50).map(|i| format!("f{i}")).collect();
+        let calls = names.join("();\n  ");
+        let source = |parameter: &str| {
+            format!(
+                "import {{ {} }} from './api';\nfunction go({parameter}) {{\n  {calls}();\n}}\n",
+                names.join(", ")
+            )
+        };
+        let scopes_read = |source: &str| {
+            work(source);
+            ANCESTORS_READ.with(std::cell::Cell::get)
+        };
+        assert_eq!(scopes_read(&source("other")), 0);
+        assert!(scopes_read(&source("f1")) > 0, "`f1` is the parameter");
+    }
+
+    /// Every form `binding_at` reads is one `local_names` finds, or a call
+    /// would not be asked about.
+    #[test]
+    fn a_name_bound_below_the_module_is_found_in_every_form() {
+        for body in [
+            "function go(f) { f(); }",
+            "const go = f => f();",
+            "const go = ({ a: f }) => f();",
+            "function go(...f) { f(); }",
+            "function go() { const f = 1; f(); }",
+            "function go() { const [f] = x; f(); }",
+            "function go() { function f() {} f(); }",
+            "function go() { class f {} f(); }",
+            "function go() { if (x) { var f = 1; } f(); }",
+            "function go() { for (const f of x) { f(); } }",
+            "function go() { for (let f = 0; ; ) { f(); } }",
+            "function go() { try {} catch (f) { f(); } }",
+            "function go() { using f = x; f(); }",
+            "const go = function f() { f(); };",
+            "{ const f = 1; f(); }",
+        ] {
+            let source = format!("import {{ f }} from './f';\n{body}\n");
+            let mut extractor = TypeScriptExtractor::new().expect("grammars load");
+            let analysis = extractor.extract("a.ts", TsFlavor::TypeScript, &source);
+            let call = analysis.calls.last().expect("one call");
+            assert!(call.local_binding.is_some(), "{body}");
+        }
     }
 
     #[test]

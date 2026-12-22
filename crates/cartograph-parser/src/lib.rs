@@ -40,6 +40,7 @@ pub mod error;
 pub mod model;
 
 mod python;
+mod receivers;
 mod syntax;
 mod typescript;
 
@@ -191,6 +192,7 @@ fn failed_analysis(
         type_checking_blocks: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
+        receivers: crate::model::ReceiverFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

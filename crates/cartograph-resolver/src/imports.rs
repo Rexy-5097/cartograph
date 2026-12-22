@@ -52,6 +52,13 @@ pub enum Resolution {
         /// Line the declaration starts on.
         line: u32,
     },
+    /// A `TypeScript` namespace: the name is the module object of
+    /// `import * as m from "./m"` or `export * as m from "./m"`, not a
+    /// declaration. What `m.x` is, [`ModuleIndex::typescript_export`] says.
+    Module {
+        /// Repository-relative file of the module.
+        file: String,
+    },
     /// More than one declaration is equally plausible.
     ///
     /// Never resolved by picking one: which declaration was meant is an
@@ -101,6 +108,7 @@ impl Resolution {
                 format!("declared at {file}:{line} via {route}")
             }
             Self::Local { line } => format!("declared in the same file at line {line}"),
+            Self::Module { file } => format!("the module {file}"),
             Self::Ambiguous { candidates } => {
                 format!("ambiguous: declared in {}", candidates.join(", "))
             }
@@ -782,6 +790,25 @@ impl<'a> ModuleIndex<'a> {
         self.follow_typescript(from, name, 0, deps)
     }
 
+    /// What a `TypeScript` module exports as `name`: what `m.name` is after
+    /// `import * as m`.
+    ///
+    /// A declaration the module does not export is not an answer, and neither
+    /// is one it re-exports under another name.
+    #[must_use]
+    pub fn typescript_export(&self, module: &FileAnalysis, name: &str) -> Resolution {
+        match declaration_in(module, name) {
+            Some(symbol) if symbol.export == ExportStatus::NotExported => Resolution::NotBound,
+            Some(symbol) => Resolution::Declared {
+                file: module.path.clone(),
+                name: aliased_declaration(module, symbol).name.clone(),
+                line: symbol.span.start_line,
+                route: format!("the export `{name}`"),
+            },
+            None => self.follow_typescript(module, name, 1, &mut ResolutionContext::new()),
+        }
+    }
+
     fn follow_typescript(
         &self,
         from: &FileAnalysis,
@@ -812,8 +839,9 @@ impl<'a> ModuleIndex<'a> {
             } else if import.default_name.as_deref() == Some(name) {
                 "default"
             } else if import.namespace_name.as_deref() == Some(name) {
-                // `import * as m from "./m"` binds the module, not a symbol.
-                name
+                // `import * as m from "./m"` binds the module, not a symbol:
+                // `m.get()` calls what `./m` exports as `get` (#252).
+                "*"
             } else {
                 continue;
             };
@@ -852,6 +880,11 @@ impl<'a> ModuleIndex<'a> {
                     reason: "resolved to a file that was not analysed".to_owned(),
                 };
             };
+            if exported == "*" {
+                return Resolution::Module {
+                    file: module.path.clone(),
+                };
+            }
             if let Some(symbol) = declaration_in(module, exported) {
                 return Resolution::Declared {
                     file: module.path.clone(),
@@ -933,7 +966,7 @@ impl<'a> ModuleIndex<'a> {
             }
             if hop + 1 < MAX_REEXPORT_HOPS {
                 match self.follow_typescript(module, name, hop + 1, deps) {
-                    r @ Resolution::Declared { .. } => found.push(r),
+                    r @ (Resolution::Declared { .. } | Resolution::Module { .. }) => found.push(r),
                     Resolution::Local { line } => found.push(Resolution::Declared {
                         file: module.path.clone(),
                         name: name.to_owned(),
@@ -950,7 +983,11 @@ impl<'a> ModuleIndex<'a> {
             _ => {
                 let mut candidates: Vec<String> = found
                     .iter()
-                    .filter_map(|r| r.declared_in().map(ToOwned::to_owned))
+                    .filter_map(|r| match r {
+                        // Not the same answer as a declaration in that file.
+                        Resolution::Module { file } => Some(format!("{file} (the module)")),
+                        _ => r.declared_in().map(ToOwned::to_owned),
+                    })
                     .collect();
                 candidates.sort();
                 candidates.dedup();

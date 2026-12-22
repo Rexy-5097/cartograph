@@ -2524,8 +2524,10 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
         // (second review, S-09).
         Resolution::Declared { file: at, name, .. } => at == declared.file && name == declared.name,
         // An unresolvable module, or several equally good ones. Neither
-        // answers which symbol was meant.
-        Resolution::Unresolved { .. } | Resolution::Ambiguous { .. } => false,
+        // answers which symbol was meant. A module is no model.
+        Resolution::Unresolved { .. }
+        | Resolution::Ambiguous { .. }
+        | Resolution::Module { .. } => false,
         Resolution::NotBound => true,
     }
 }

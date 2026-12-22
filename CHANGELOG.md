@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a member call is followed through its receiver, not by the member's name
+
+`client.get(url)` on an axios instance got a 0.90 `Call` edge to an unrelated
+function called `get` in the file that declares `client` (#252): the trace
+resolved the receiver's name to a file and then looked the member up there by
+name. It now follows what the receiver holds. A namespace import's member is
+what the module exports, a class's is its static method, and an instance's or
+an object literal's, held by a top-level `const`, is the one the class or the
+literal states, through inheritance, nesting, spreads and other names. Any
+other receiver, and a member the file reassigns, gets no edge. A plain or a
+member call whose name a parameter or a local hides no longer reaches the
+module's binding of that name either.
+
+Calls through `import * as api`, through `export * as api from`, which was
+read as `export *`, to an instance whose class is in another file, and to a
+function an object holds under another key (`{ list: fetchOrders }`) are now
+followed. Edges that rested on the name alone are gone even where they
+happened to be right: an object a factory function returns, a `let`, and a
+class field assigned in the constructor.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

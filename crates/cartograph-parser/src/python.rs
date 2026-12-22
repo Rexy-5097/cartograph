@@ -97,6 +97,7 @@ impl PythonExtractor {
             type_checking_blocks: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            receivers: crate::model::ReceiverFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -1295,6 +1296,7 @@ impl<'a> Walker<'a> {
         self.analysis.calls.push(CallSite {
             bound_in_expression: self.bound_in_expression(&callee),
             deferred: self.deferred(node),
+            local_binding: None, // `name_bindings` answers this for Python
             callee: callee.clone(),
             // Python has no `new`: instantiation is an ordinary call, and
             // claiming otherwise would need to know what the name refers to.

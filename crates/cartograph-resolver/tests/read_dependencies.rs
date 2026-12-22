@@ -414,6 +414,7 @@ fn read_sets_on_a_real_repository() {
                             Resolution::Unresolved { reason, .. } =>
                                 format!("Unresolved({reason})"),
                             Resolution::Ambiguous { .. } => "Ambiguous".to_owned(),
+                            Resolution::Module { file } => format!("Module({file})"),
                         },
                         deps.files().collect::<Vec<_>>(),
                         deps.consults_path_set()
