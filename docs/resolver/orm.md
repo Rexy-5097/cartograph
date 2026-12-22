@@ -278,6 +278,10 @@ is the one that is ambiguous, however many re-exports lie before it:
 > base `Stamped` is imported from `core.base`, which matches more than one file
 > in this project, so whether the class is a model, and its table, are unknown
 
+A base that only another service's `core/base.py` could be, while the importing
+file's own `core/` lacks it, is reported the same way: it `matches only a file
+in another directory tree of this project`.
+
 A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
 says nothing a model says and is not reported, while a subclass declaring a
 field is. The exception is an abstract class with an ambiguous base that may be

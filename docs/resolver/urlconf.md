@@ -78,7 +78,7 @@ exact. Any other regex is not interpreted.
 | `Unresolved` | the mount's pattern is not a plain string, or is a regex other than an anchored literal |
 | `Unresolved` | mounts cycle, or nest deeper than twelve |
 | `Ambiguous` | a module or list is mounted in more than one place, under prefixes that differ |
-| `Unresolved` | the target matches more than one project file, with [nothing to decide between them](imports.md#what-resolves), and this module or list is one of them and is not certainly mounted elsewhere. An include that adds nothing to the path (an empty prefix, at the root) leaves it placed as written |
+| `Unresolved` | the target matches more than one project file, with [nothing to decide between them](imports.md#what-resolves), or only one in another tree that it cannot mean, and this module or list is one of them and is not certainly mounted elsewhere. An include that adds nothing to the path (an empty prefix, at the root) leaves it placed as written |
 | — | the target cannot be found: DRF's `router.urls`, an attribute of an object, a call such as `include(api.get_urls())`, a dotted path that matches no file |
 
 Every refusal leaves the entry **exactly as written**, as in

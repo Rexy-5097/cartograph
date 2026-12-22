@@ -2320,7 +2320,8 @@ fn compose(
     match mounts.len() + unknown_parents {
         0 if possibly_moved(id, graph, seen, depth) => PrefixResolution::Unresolved {
             reason: format!(
-                "`{}` may be mounted by an import that matches more than one file in this project",
+                "`{}` may be mounted by an import that matches more than one file in this project, \
+                 or only one in another directory tree",
                 id.name
             ),
         },

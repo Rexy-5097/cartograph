@@ -1547,9 +1547,8 @@ struct UnreadBase {
     /// The project class that inherits it directly — the nearest one to the
     /// unread base — when that is not the class itself.
     through: Option<String>,
-    /// Whether that module matches more than one file in the project, rather
-    /// than none.
-    ambiguous: bool,
+    /// Why that module is refused, when files in the project match it.
+    ambiguous: Option<&'static str>,
 }
 
 /// Every base, at any depth through classes in the project, whose import
@@ -1571,7 +1570,7 @@ fn unread_bases(
         std::collections::VecDeque::from([(file, class, None)]);
     while let Some((at, current, through)) = pending.pop_front() {
         for base in current.bases.iter().filter(|b| b.as_str() != "object") {
-            let mut add = |module: String, ambiguous: bool| {
+            let mut add = |module: String, ambiguous: Option<&'static str>| {
                 if !out.iter().any(|o| o.base == *base && o.module == module) {
                     out.push(UnreadBase {
                         base: base.clone(),
@@ -1585,18 +1584,18 @@ fn unread_bases(
                 BaseKind::External => {
                     let head = base.split('.').next().unwrap_or(base);
                     if let Resolution::Unresolved { module, .. } = index.resolve_python(at, head) {
-                        add(module, false);
+                        add(module, None);
                     }
                 }
                 BaseKind::Unreadable => {
                     if let Some(found) = index.ambiguous_python(at, base) {
-                        add(found.module, true);
+                        add(found.module, Some(found.reason));
                     } else if let Some(module) = outside_module_import(index, at, base) {
                         // `import polymorphic.models as poly` then
                         // `class M(poly.PolymorphicModel)`: a module import,
                         // which `classify_base` does not follow, of a module
                         // the project does not contain.
-                        add(module, false);
+                        add(module, None);
                     }
                 }
                 BaseKind::Project(declared_in, name) => {
@@ -1654,7 +1653,7 @@ fn outside_module_import(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str)
 fn unread_reason(unread: &[UnreadBase]) -> String {
     let outside: Vec<String> = unread
         .iter()
-        .filter(|o| !o.ambiguous)
+        .filter(|o| o.ambiguous.is_none())
         .map(|o| match &o.through {
             None => format!("`{}` (imported from `{}`)", o.base, o.module),
             Some(via) => format!(
@@ -1672,17 +1671,17 @@ fn unread_reason(unread: &[UnreadBase]) -> String {
         )),
         None => {}
     }
-    clauses.extend(unread.iter().filter(|o| o.ambiguous).map(|o| {
+    clauses.extend(unread.iter().filter_map(|o| {
+        let refused = o.ambiguous?;
         let through = o
             .through
             .as_ref()
             .map(|class| format!(" (inherited through `{class}`)"))
             .unwrap_or_default();
-        format!(
-            "base `{}`{through} is imported from `{}`, which matches more than one file in this \
-             project",
+        Some(format!(
+            "base `{}`{through} is imported from `{}`, which {refused}",
             o.base, o.module
-        )
+        ))
     }));
     format!(
         "{}, so whether the class is a model, and its table, are unknown",

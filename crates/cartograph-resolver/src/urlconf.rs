@@ -456,7 +456,8 @@ impl UrlConfIndex {
             {
                 PrefixResolution::Unresolved {
                     reason: format!(
-                        "may be mounted at {}:{}, whose target matches more than one file",
+                        "may be mounted at {}:{}, whose target matches more than one file, or only \
+                         one in another directory tree",
                         mount.owner, mount.at.start_line
                     ),
                 }
