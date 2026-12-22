@@ -51,7 +51,7 @@ use cartograph_parser::model::{
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{DunderAll, ModuleIndex, Resolution, dunder_all, import_binds};
+use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
 use crate::orm::checker_only;
 use crate::urlconf::contains;
 
@@ -342,10 +342,16 @@ fn module_file(
         }
 
         for (specifier, how) in candidates {
-            if let Some(path) = modules.resolve_python_module(&specifier, &from.path) {
-                if !found.iter().any(|(known, _)| *known == path) {
-                    found.push((path, how));
+            match modules.python_module(&specifier, &from.path) {
+                PythonModule::File(path) => {
+                    if !found.iter().any(|(known, _)| *known == path) {
+                        found.push((path, how));
+                    }
                 }
+                // One of several files: another import that binds the name to
+                // exactly one does not answer for this one.
+                PythonModule::Ambiguous(_) => return None,
+                PythonModule::Outside => {}
             }
         }
     }
@@ -368,21 +374,27 @@ fn package_binds(
     name: &str,
     deps: &mut ResolutionContext,
 ) -> bool {
-    let Some(package) = modules
-        .resolve_python_module(specifier, &from.path)
-        .and_then(|path| modules.file(&path))
-    else {
-        return false; // a directory without `__init__.py` binds nothing
+    let packages = match modules.python_module(specifier, &from.path) {
+        PythonModule::File(path) => vec![path],
+        // Which of them is meant is not known, so any may decide (#254).
+        PythonModule::Ambiguous(paths) => paths,
+        // A directory without `__init__.py` binds nothing.
+        PythonModule::Outside => return false,
     };
     let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
-    binds_at_run_time(
-        modules,
-        package,
-        name,
-        submodule.as_deref(),
-        &mut HashSet::new(),
-        deps,
-    )
+    packages
+        .iter()
+        .filter_map(|path| modules.file(path))
+        .any(|package| {
+            binds_at_run_time(
+                modules,
+                package,
+                name,
+                submodule.as_deref(),
+                &mut HashSet::new(),
+                deps,
+            )
+        })
 }
 
 /// Whether running `module` may bind `name` at its top level to something
@@ -483,9 +495,10 @@ fn star_exports(
         matches!(&call.callee, Callee::Member { object, .. }
             if object.first().is_some_and(|root| root == "__all__"))
     });
-    match (dunder_all(star), &star.module_facts.all) {
-        (DunderAll::Single, Some(listed)) if !extended => listed.iter().any(|n| n == name),
-        (DunderAll::Absent, _) if name.starts_with('_') => false,
+    match dunder_all(star) {
+        DunderAll::Single if star.dunder_all.iter().any(|listed| listed == name) => true,
+        DunderAll::Single if star.module_facts.dunder_all_is_whole && !extended => false,
+        DunderAll::Absent if name.starts_with('_') => false,
         _ => binds_at_run_time(modules, star, name, submodule, visited, deps),
     }
 }
@@ -616,7 +629,7 @@ fn declares(file: &FileAnalysis, name: &str) -> bool {
 }
 
 /// `shop` + `views` is `shop.views`; `.` + `views` is `.views`.
-fn join_specifier(specifier: &str, name: &str) -> String {
+pub(crate) fn join_specifier(specifier: &str, name: &str) -> String {
     if specifier.ends_with('.') || specifier.is_empty() {
         format!("{specifier}{name}")
     } else {

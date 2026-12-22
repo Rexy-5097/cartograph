@@ -162,6 +162,11 @@ pub struct FileAnalysis {
     /// [`calls`](Self::calls) leaves out — see [`ChainedCall`].
     #[serde(skip)]
     pub chained_calls: Vec<ChainedCall>,
+    /// Python only: the names a literal `__all__` lists, whether the module
+    /// declares them, which [`Symbol::export`] records too, or imports them
+    /// (#255). Not serialised, like [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub dunder_all: Vec<String>,
     /// TypeScript only: what decides an axios request's base URL beyond this
     /// file — see [`AxiosFacts`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -177,6 +182,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub module_facts: ModuleFacts,
+    /// Python only: what else decides which router a name refers to; see
+    /// [`RouterFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub router_facts: RouterFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -190,9 +200,9 @@ pub struct ModuleFacts {
     /// Every module-scope binding no [`Symbol`] records: a tuple, `for`,
     /// `with`, `except`, `case` or `:=` target, and a `global` in a function.
     pub bindings: Vec<NameBinding>,
-    /// The names `__all__` lists, when one module-level assignment gives it a
-    /// list or tuple of plain string literals.
-    pub all: Option<Vec<String>>,
+    /// Whether [`FileAnalysis::dunder_all`] is all of `__all__`: the list or
+    /// tuple assigned to it holds plain string literals and nothing else.
+    pub dunder_all_is_whole: bool,
 }
 
 /// What a file says about the values its module-scope names hold, so that a
@@ -650,6 +660,46 @@ pub struct Symbol {
     /// model, and reading the assignment alone refused its table (issue #161).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_bool: Option<bool>,
+    /// For a Python variable whose value is made of names, which ones: see
+    /// [`AssignedValue`]. `None` for any other value, and for TypeScript,
+    /// where nothing reads it yet.
+    ///
+    /// Recorded because an assignment is one of the ways a base class gets
+    /// its name, and what it is can only be read from what it was assigned
+    /// (#255). Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub assigned: Option<AssignedValue>,
+    /// Python only: one entry for each base class that is not a name or a
+    /// dotted name, which [`bases`](Self::bases) leaves out. For a call,
+    /// `declarative_base()`, what it calls; `None` for anything else,
+    /// `Generic[T]`. Without them a class deriving from a call reads as one
+    /// with no base (#255). Not serialised either.
+    #[serde(skip)]
+    pub other_bases: Vec<Option<Callee>>,
+}
+
+/// The value of a Python assignment, as far as it is made of names.
+/// Parentheses and an annotation are looked through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignedValue {
+    /// `Base`, `db.Model` or `None`.
+    Name {
+        /// The name, as written but without whitespace.
+        name: String,
+    },
+    /// `a if condition else b`: either.
+    Choice {
+        /// The two values.
+        values: Vec<AssignedValue>,
+    },
+    /// `cast(T, value)` or `<module>.cast(T, value)`. Whether the function is
+    /// `typing.cast` is for the reader to check against the file's imports.
+    Cast {
+        /// The function called, as written.
+        function: String,
+        /// The second argument.
+        value: Box<AssignedValue>,
+    },
 }
 
 /// The callee shape of a call site, as written.
@@ -987,7 +1037,9 @@ pub struct ModuleAlias {
 /// anywhere, and under what path, is a separate fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterDeclaration {
-    /// The variable the router was bound to.
+    /// The variable the router was bound to; `self.router` for one a method
+    /// stores on its instance. The function it is local to, if any, is the
+    /// innermost one around [`span`](Self::span).
     pub name: String,
     /// The `prefix=` argument, when it is a string literal.
     ///
@@ -1001,6 +1053,10 @@ pub struct RouterDeclaration {
     pub prefix_unresolved: bool,
     /// The constructor as written — `APIRouter`, `AirflowRouter`.
     pub constructor: String,
+    /// Every name and attribute chain in the constructor's arguments. One may
+    /// be a router this one wraps: `VersionedRouter(items.router)`.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
     /// Where the declaration is.
     pub span: Span,
 }
@@ -1075,8 +1131,13 @@ pub struct RouterInclusion {
     pub prefix_attribute: Option<(String, String)>,
     /// The router being mounted into.
     pub parent: String,
-    /// The router being mounted.
+    /// The router being mounted, as written when it is a name or an
+    /// attribute. A call is reduced to its callee (`get_router()`), and any
+    /// other expression to `(expression)`.
     pub child: String,
+    /// The same argument, as far as it can be followed.
+    #[serde(skip)]
+    pub child_value: RouterValue,
     /// A `prefix=` stated at the inclusion site, when it is a literal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
@@ -1084,6 +1145,87 @@ pub struct RouterInclusion {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
     /// Where the inclusion is.
+    pub span: Span,
+}
+
+/// An expression that may produce a router, as far as its syntax says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouterValue {
+    /// A name or an unbroken attribute chain: `router`, `items.router`.
+    Name(String),
+    /// A call of one: `get_router()`, `items.build(deps)`.
+    Call {
+        /// The callee, dotted.
+        callee: String,
+        /// Every name and attribute chain in the arguments, which the result
+        /// may be or hold (`versioned(items.router)`).
+        arguments: Vec<String>,
+    },
+    /// An attribute of a call's result: `ItemController().router`.
+    CallAttribute {
+        /// The callee, dotted.
+        callee: String,
+        /// The names in the call's arguments, as for [`Call`](Self::Call).
+        arguments: Vec<String>,
+        /// The attribute.
+        attribute: String,
+    },
+    /// Anything else, with every name and attribute chain in it: a list, a
+    /// subscript, a conditional, a literal.
+    Expression(Vec<String>),
+}
+
+impl Default for RouterValue {
+    fn default() -> Self {
+        Self::Expression(Vec::new())
+    }
+}
+
+/// What decides which router a name refers to, beyond the declarations and
+/// inclusions themselves (#250, #251).
+///
+/// Module-level assignments are kept for every file, because another may
+/// import what they bind; the rest for files that declare, include, return or
+/// decorate with a router.
+/// The function each fact belongs to is the innermost one around its span.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouterFacts {
+    /// Names bound in functions, and names assigned at module scope.
+    pub bindings: Vec<RouterBinding>,
+    /// What functions return, one entry per `return` with a value.
+    pub returns: Vec<RouterReturn>,
+}
+
+/// One binding of a name; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterBinding {
+    /// The name bound.
+    pub name: String,
+    /// The identifier that binds it.
+    pub span: Span,
+    /// What binds it.
+    pub source: RouterBindingSource,
+}
+
+/// What a [`RouterBinding`] binds its name to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouterBindingSource {
+    /// `child = users`.
+    Assigned(RouterValue),
+    /// A parameter whose annotation names a router class.
+    RouterParameter,
+    /// `global app`: the function's `app` is the module's.
+    Global,
+    /// Any other parameter, a loop variable, a `with` or tuple target.
+    Unread,
+}
+
+/// One `return` statement; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterReturn {
+    /// What is returned.
+    pub value: RouterValue,
+    /// The statement.
     pub span: Span,
 }
 

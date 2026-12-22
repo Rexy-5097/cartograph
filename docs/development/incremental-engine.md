@@ -27,7 +27,7 @@ This is not an idealised diagram. It is what `cli/src/pipeline.rs::run` and
                               ▼
         FileAnalysis = dispatch(path, language, source)      PURE, per-file
         (imports, symbols, calls, strings, http_calls,
-         routes, routers, router_inclusions,
+         routes, routers, router_inclusions, router_facts,
          module_aliases, diagnostics)
                               │
    ┌──────────────┬───────────┴────────┬──────────────────┬─────────────┐
@@ -79,7 +79,7 @@ locality above `FileAnalysis`. Five structures each consume *every* file:
 |---|---|---|
 | `ModuleIndex` | imports, symbols, module_aliases | a specifier resolves against every module in the project |
 | `ExportedConstants` | strings, symbols | a dynamic URL may follow an import to any file |
-| `RouterIndex` | routers, router_inclusions, route receivers, imports | an `include_router` chain spans files, and a decorator may name a router imported from another |
+| `RouterIndex` | routers, router_inclusions, router_facts, route receivers, imports, symbols, calls | an `include_router` chain spans files, a decorator may name a router imported from another, and an included name may be a re-export or a helper's result |
 | `RouteIndex` | every canonical route | a client matches against all routes |
 | `OrmAnalysis` | every file | a model's base class may be declared elsewhere |
 
@@ -538,8 +538,8 @@ the fingerprint; nothing looks anything up.
 ### Python path set — narrower than "all Python files"
 
 `resolve_python_module` builds candidates `<base>.py` and `<base>/__init__.py`,
-then accepts a repository path when it **equals** a candidate or ends with
-`/<candidate>`. So only paths ending in `.py` can ever match. `.pyi` stubs are
+then accepts a repository path when it **equals** a candidate or, for an
+absolute import, ends with `/<candidate>`. So only paths ending in `.py` can ever match. `.pyi` stubs are
 in the index and are Python, but `"x.pyi".ends_with("/x.py")` is false, so a
 stub can never be a module target; `.ts` and `.tsx` likewise.
 

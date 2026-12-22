@@ -158,7 +158,7 @@ fn a_colliding_path_changes_the_result_with_no_content_change() {
     let without = &[
         (
             "app/handlers.py",
-            "from .models import Order\ndef make():\n    return Order()\n",
+            "from app.models import Order\ndef make():\n    return Order()\n",
         ),
         ("app/models.py", "class Order:\n    pass\n"),
     ];
@@ -174,7 +174,7 @@ fn a_colliding_path_changes_the_result_with_no_content_change() {
     let with = &[
         (
             "app/handlers.py",
-            "from .models import Order\ndef make():\n    return Order()\n",
+            "from app.models import Order\ndef make():\n    return Order()\n",
         ),
         ("app/models.py", "class Order:\n    pass\n"),
         ("vendor/app/models.py", "VERSION = 1\n"),
@@ -1237,7 +1237,7 @@ fn a_colliding_python_path_moves_the_fingerprint_and_the_resolution() {
     let before_files: &[(&str, &str)] = &[
         (
             "app/h.py",
-            "from .m import Order\ndef f():\n    return Order()\n",
+            "from app.m import Order\ndef f():\n    return Order()\n",
         ),
         ("app/m.py", "class Order:\n    pass\n"),
     ];
@@ -1251,7 +1251,7 @@ fn a_colliding_python_path_moves_the_fingerprint_and_the_resolution() {
     let after_files: &[(&str, &str)] = &[
         (
             "app/h.py",
-            "from .m import Order\ndef f():\n    return Order()\n",
+            "from app.m import Order\ndef f():\n    return Order()\n",
         ),
         ("app/m.py", "class Order:\n    pass\n"),
         ("vendor/app/m.py", "VERSION = 1\n"),

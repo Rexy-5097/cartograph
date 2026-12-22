@@ -690,3 +690,46 @@ fn a_method_of_an_object_is_not_a_module_function_of_that_name() {
         assert!(edges.is_empty(), "{views}: {edges:?}");
     }
 }
+
+/// Two services each have a package `app`, and one `app/helpers.py` exists.
+/// When the other `app` binds `helpers` itself, the import may mean that
+/// object (#252, #254).
+#[test]
+fn a_name_one_of_several_matching_packages_binds_is_not_the_submodule() {
+    for (init, reached) in [("", true), ("helpers = make()\n", false)] {
+        let edges = calls(&[
+            ("svc_a/app/__init__.py", init),
+            ("app/__init__.py", ""),
+            (
+                "svc_a/use.py",
+                "from app import helpers\ndef v():\n    return helpers.load_orders()\n",
+            ),
+        ]);
+        assert_eq!(!edges.is_empty(), reached, "{init:?}: {edges:?}");
+    }
+}
+
+/// What a star import takes from a module with an `__all__` is read once, for
+/// the names it binds and for the submodules it leaves alone.
+#[test]
+fn an_all_that_is_not_all_literal_may_bind_the_name() {
+    for (all, reached) in [
+        ("['other']", true),
+        ("('other',  # why\n)", true),
+        ("['other', *more]", false),
+        ("['other', NAME]", false),
+        ("['other', f'{x}']", false),
+        ("['other'] + more", false),
+    ] {
+        let star = format!("__all__ = {all}\nhelpers = other = 1\n");
+        let edges = calls(&[
+            ("app/__init__.py", "from .star import *\n"),
+            ("app/star.py", star.as_str()),
+            (
+                "app/views.py",
+                "from app import helpers\ndef v():\n    return helpers.load_orders()\n",
+            ),
+        ]);
+        assert_eq!(!edges.is_empty(), reached, "{all}: {edges:?}");
+    }
+}

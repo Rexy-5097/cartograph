@@ -89,7 +89,9 @@ not mean the helper:
   star-imports, may bind any name. What only a type checker sees binds
   nothing (`client: Client` without a value, an import under
   `if TYPE_CHECKING:`), nor does an import inside a function, nor the package
-  importing the submodule itself, `from . import client`.
+  importing the submodule itself, `from . import client`. Where several
+  packages of the project match `app`, one that binds `client` is enough to
+  refuse.
 - **A star import** is in the calling or the declaring file: it may rebind
   any name. A star re-export between them, in the package the helper is
   imported from (`services/__init__.py: from .orders import *`), is followed

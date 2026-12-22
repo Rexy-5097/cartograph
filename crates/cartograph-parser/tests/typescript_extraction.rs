@@ -1960,7 +1960,8 @@ fn a_python_modules_own_bindings_are_not_serialised() {
         .map(|b| b.name.as_str())
         .collect();
     assert_eq!(bound.len(), 2, "{bound:?}");
-    assert_eq!(analysis.module_facts.all, Some(vec!["other".to_owned()]));
+    assert_eq!(analysis.dunder_all, ["other"]);
+    assert!(analysis.module_facts.dunder_all_is_whole);
     assert!(analysis.name_bindings.is_empty());
     let json = serde_json::to_string(&analysis).expect("serialises");
     assert!(!json.contains("client"), "{json}");
