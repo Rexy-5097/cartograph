@@ -23,7 +23,7 @@
 //! - **Rank candidates.** There is no "best" match. There is a match, or a
 //!   refusal.
 
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
@@ -112,6 +112,9 @@ impl Resolution {
     }
 }
 
+/// Reads the project's configuration, when it is needed.
+type ReadConfig = Box<dyn FnOnce() -> ProjectConfig>;
+
 /// Every analysed file, addressable by path.
 ///
 /// Built once per analysis. Holds borrows rather than copies: an analysis of a
@@ -134,9 +137,9 @@ pub struct ModuleIndex<'a> {
     /// beside it (#221). Empty unless the caller supplies it.
     javascript: HashSet<String>,
     /// What the project's configuration files say its import specifiers mean.
-    /// Only [`follow_import`](Self::follow_import) consults it. Empty unless
-    /// the caller supplies it.
-    config: ProjectConfig,
+    /// Only [`follow_import`](Self::follow_import) consults it, and it is read
+    /// on the first question. Empty unless the caller supplies it.
+    config: LazyCell<ProjectConfig, ReadConfig>,
     /// The names of the directories that hold TypeScript or JavaScript,
     /// collected on the first question.
     code_directories: OnceCell<HashSet<String>>,
@@ -204,20 +207,21 @@ impl<'a> ModuleIndex<'a> {
             by_suffix,
             aliases,
             javascript: HashSet::new(),
-            config: ProjectConfig::default(),
+            config: LazyCell::new(Box::new(ProjectConfig::default)),
             code_directories: OnceCell::new(),
         }
     }
 
     /// The same index, told what the project's `tsconfig.json`,
-    /// `package.json` and `pnpm-workspace.yaml` files say (#249).
+    /// `package.json` and `pnpm-workspace.yaml` files say (#249). `read` runs
+    /// when an import first needs them, if one does.
     #[must_use]
-    pub fn with_project_config(mut self, config: ProjectConfig) -> Self {
-        self.config = config;
+    pub fn with_project_config(mut self, read: impl FnOnce() -> ProjectConfig + 'static) -> Self {
+        self.config = LazyCell::new(Box::new(read));
         self
     }
 
-    pub(crate) const fn config(&self) -> &ProjectConfig {
+    pub(crate) fn config(&self) -> &ProjectConfig {
         &self.config
     }
 

@@ -21,7 +21,10 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::{Walker, has_keyword_child, is_function_like, string_content, unwrap_typescript_value};
+use super::{
+    Outline, Walker, has_keyword_child, is_function_like, names_base, string_content,
+    unwrap_typescript_value,
+};
 use crate::model::{AxiosBinding, AxiosMember, AxiosPass};
 
 /// Parameters, or argument positions, as a set of bits. A position past the
@@ -86,16 +89,13 @@ struct Call {
     callbacks: Vec<(Option<usize>, Vec<String>)>,
 }
 
-/// One function, its nodes in source order.
+/// One function, its nodes numbered from its own.
 struct Function<'w, 's, 't> {
     walker: &'w Walker<'s>,
     known: &'w HashSet<String>,
-    nodes: Vec<Node<'t>>,
-    parents: Vec<usize>,
-    /// The index after each node's last descendant.
-    ends: Vec<usize>,
-    /// The nodes that read a name, with it.
-    reads: Vec<(usize, &'s str)>,
+    outline: &'w Outline<'t, 's>,
+    /// Where the function's nodes are in the outline.
+    range: std::ops::Range<usize>,
     /// Calls of the global `fetch`: where a request that has no base is sent,
     /// and whose result is a response.
     fetches: HashSet<usize>,
@@ -104,15 +104,52 @@ struct Function<'w, 's, 't> {
     /// What each local was given, as nodes.
     origins: HashMap<String, Vec<usize>>,
     /// Functions bound to a local name: the name, and their parameters.
-    named: Vec<(String, Vec<String>)>,
+    named: HashMap<String, Vec<String>>,
     /// The parameters each local may hold.
     holds: HashMap<String, Positions>,
-    /// The parameters each node may hold, by its index.
+    /// The parameters each node may hold.
     masks: Vec<Positions>,
 }
 
+/// The state of [`Function::settle`].
+#[derive(Default)]
+struct Settling {
+    /// Locals that hold more than their readers were told of.
+    names: Vec<(String, Positions)>,
+    /// Assignments, and calls, one of whose values holds more. Calls wait
+    /// until no assignment is left, so that one is read when its arguments
+    /// are known, not once for each.
+    gives: Vec<usize>,
+    calls: Vec<usize>,
+    waiting: HashSet<usize>,
+    /// What each local function is called with.
+    called: HashMap<String, Positions>,
+}
+
+/// What [`Function::references`] has read, for one set of parameters, by
+/// whether calls passed one were entered.
+#[derive(Default)]
+struct Read<'s> {
+    locals: HashSet<&'s str>,
+    nodes: HashSet<usize>,
+}
+
+type Reads<'s> = HashMap<(bool, Positions), Read<'s>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Nodes read or told of a parameter, for the work-count test.
+    pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one step of the work.
+fn count_step() {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
 impl<'s> Walker<'s> {
-    fn slice(&self, node: Node<'_>) -> &'s str {
+    pub(super) fn slice(&self, node: Node<'_>) -> &'s str {
         node.utf8_text(self.source.as_bytes()).unwrap_or_default()
     }
 
@@ -122,17 +159,20 @@ impl<'s> Walker<'s> {
         &self,
         name: &str,
         declaration: Node<'_>,
+        outline: &Outline<'_, 's>,
         known: &HashSet<String>,
     ) -> Shape {
         let value = unwrap_typescript_value(declaration);
         let mut shape = Shape::default();
         match value.kind() {
             kind if is_function_like(kind) || kind == "generator_function" => {
-                shape.members.extend(self.member(name, "", value, known));
+                shape
+                    .members
+                    .extend(self.member(name, "", value, outline, known));
             }
-            "object" => self.object_shape(name, value, known, &mut shape),
+            "object" => self.object_shape(name, value, outline, known, &mut shape),
             "class" | "class_declaration" | "abstract_class_declaration" => {
-                self.class_shape(name, value, known, &mut shape);
+                self.class_shape(name, value, outline, known, &mut shape);
             }
             "identifier" => shape.of = Some(self.text(value)),
             "new_expression" => {
@@ -163,15 +203,17 @@ impl<'s> Walker<'s> {
         owner: &str,
         name: &str,
         function: Node<'_>,
+        outline: &Outline<'_, 's>,
         known: &HashSet<String>,
     ) -> Option<AxiosMember> {
-        Some(Function::read(self, known, function)?.passes(owner, name))
+        Some(Function::read(self, known, outline, outline.find(function)?)?.passes(owner, name))
     }
 
     fn object_shape(
         &self,
         owner: &str,
         object: Node<'_>,
+        outline: &Outline<'_, 's>,
         known: &HashSet<String>,
         shape: &mut Shape,
     ) {
@@ -183,7 +225,7 @@ impl<'s> Walker<'s> {
                 "method_definition" if !is_accessor(entry) => entry
                     .child_by_field_name("name")
                     .and_then(|key| self.key(key))
-                    .and_then(|key| self.member(owner, &key, entry, known)),
+                    .and_then(|key| self.member(owner, &key, entry, outline, known)),
                 "shorthand_property_identifier" => {
                     let name = self.text(entry);
                     known
@@ -194,7 +236,7 @@ impl<'s> Walker<'s> {
                     .child_by_field_name("key")
                     .and_then(|key| self.key(key))
                     .zip(entry.child_by_field_name("value"))
-                    .and_then(|(key, value)| self.property(owner, &key, value, known)),
+                    .and_then(|(key, value)| self.property(owner, &key, value, outline, known)),
                 _ => None,
             };
             match member {
@@ -216,6 +258,7 @@ impl<'s> Walker<'s> {
         &self,
         owner: &str,
         class: Node<'_>,
+        outline: &Outline<'_, 's>,
         known: &HashSet<String>,
         shape: &mut Shape,
     ) {
@@ -234,11 +277,11 @@ impl<'s> Walker<'s> {
                     continue;
                 }
                 ("method_definition", Some(key)) if !is_accessor(entry) => {
-                    self.member(owner, &key, entry, known)
+                    self.member(owner, &key, entry, outline, known)
                 }
                 ("public_field_definition", Some(key)) => entry
                     .child_by_field_name("value")
-                    .and_then(|value| self.property(owner, &key, value, known)),
+                    .and_then(|value| self.property(owner, &key, value, outline, known)),
                 _ => None,
             };
             match member {
@@ -261,11 +304,12 @@ impl<'s> Walker<'s> {
         owner: &str,
         key: &str,
         value: Node<'_>,
+        outline: &Outline<'_, 's>,
         known: &HashSet<String>,
     ) -> Option<AxiosMember> {
         let value = unwrap_typescript_value(value);
         if is_function_like(value.kind()) || value.kind() == "generator_function" {
-            return self.member(owner, key, value, known);
+            return self.member(owner, key, value, outline, known);
         }
         match self.root(value) {
             (Root::Name(name, _), path) if known.contains(name) => {
@@ -379,66 +423,55 @@ fn parameters(function: Node<'_>) -> Vec<Node<'_>> {
 }
 
 impl<'w, 's, 't> Function<'w, 's, 't> {
-    /// Reads `function`; `None` when it has no code, or renders: a component is
-    /// not called with a URL, and is usually most of its file.
-    fn read(walker: &'w Walker<'s>, known: &'w HashSet<String>, root: Node<'t>) -> Option<Self> {
-        root.child_by_field_name("body")?;
-        let mut read = Self {
+    /// Reads the function at `at`; `None` when it has no code, or renders: a
+    /// component is not called with a URL, and is usually most of its file.
+    fn read(
+        walker: &'w Walker<'s>,
+        known: &'w HashSet<String>,
+        outline: &'w Outline<'t, 's>,
+        at: usize,
+    ) -> Option<Self> {
+        outline.nodes[at].child_by_field_name("body")?;
+        let range = outline.range(at);
+        if outline.renders(&range) {
+            return None;
+        }
+        Some(Self {
             walker,
             known,
-            nodes: Vec::new(),
-            parents: Vec::new(),
-            ends: Vec::new(),
-            reads: Vec::new(),
+            outline,
+            masks: vec![0; range.len()],
+            range,
             fetches: HashSet::new(),
             locals: HashSet::new(),
             origins: HashMap::new(),
-            named: Vec::new(),
+            named: HashMap::new(),
             holds: HashMap::new(),
-            masks: Vec::new(),
-        };
-        read.index(root).then_some(read)
-    }
-
-    /// Lists the nodes under `root` in source order. `false` when one is JSX.
-    fn index(&mut self, root: Node<'t>) -> bool {
-        let mut stack = vec![(root, 0)];
-        while let Some((node, parent)) = stack.pop() {
-            let at = self.nodes.len();
-            self.nodes.push(node);
-            self.parents.push(parent);
-            match node.kind() {
-                "identifier" | "shorthand_property_identifier" => {
-                    self.reads.push((at, self.walker.slice(node)));
-                }
-                "jsx_element" | "jsx_self_closing_element" => return false,
-                _ => {}
-            }
-            let mut cursor = node.walk();
-            let children: Vec<_> = node.named_children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev().map(|child| (child, at)));
-        }
-        self.ends = (1..=self.nodes.len()).collect();
-        for at in (1..self.nodes.len()).rev() {
-            let parent = self.parents[at];
-            self.ends[parent] = self.ends[parent].max(self.ends[at]);
-        }
-        self.masks = vec![0; self.nodes.len()];
-        true
-    }
-
-    fn children(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut next = at + 1;
-        std::iter::from_fn(move || {
-            let child = (next < self.ends[at]).then_some(next)?;
-            next = self.ends[child];
-            Some(child)
         })
     }
 
+    fn node(&self, at: usize) -> Node<'t> {
+        self.outline.nodes[self.range.start + at]
+    }
+
+    fn kind(&self, at: usize) -> &'static str {
+        self.outline.kinds[self.range.start + at]
+    }
+
+    fn parent(&self, at: usize) -> usize {
+        self.outline.parent(self.range.start + at) - self.range.start
+    }
+
+    fn children(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.range.start;
+        self.outline
+            .children(start + at)
+            .map(move |child| child - start)
+    }
+
     fn field(&self, at: usize, name: &str) -> Option<usize> {
-        let node = self.nodes[at].child_by_field_name(name)?;
-        self.children(at).find(|child| self.nodes[*child] == node)
+        let child = self.outline.field(self.range.start + at, name)?;
+        Some(child - self.range.start)
     }
 
     fn names(&self, pattern: Node<'_>) -> Vec<String> {
@@ -471,38 +504,32 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
             library: false,
             based: false,
         };
+        let mut reads = Reads::default();
         for event in &events {
             match event {
                 Event::Give { .. } => {}
                 Event::Keep { value } => member.keeps |= self.masks[*value],
-                Event::Call(call) => self.pass(call, owner, &mut member),
+                Event::Call(call) => self.pass(call, owner, &mut reads, &mut member),
             }
         }
-        if member.library {
-            let source = self.walker.source;
-            member.based = self.nodes.iter().any(|node| match node.kind() {
-                "property_identifier" | "shorthand_property_identifier" => {
-                    self.walker.slice(*node) == "baseURL"
-                }
-                "string" => string_content(*node, source) == "baseURL",
-                _ => false,
+        let mut seen = HashSet::new();
+        member.passes.retain(|pass| seen.insert(pass.clone()));
+        member.based = member.library && names_base(self.outline, &self.range, self.walker.source);
+        member.based |= self.walker.imports_library()
+            && self.range.clone().any(|at| {
+                self.outline.kinds[at] == "call_expression"
+                    && matches!(
+                        self.walker.created(self.outline.nodes[at]),
+                        Some(AxiosBinding::Created { base }) if base.as_deref() != Some("")
+                    )
             });
-        }
-        let creates_based = |node: &Node<'t>| {
-            node.kind() == "call_expression"
-                && matches!(
-                    self.walker.created(*node),
-                    Some(AxiosBinding::Created { base }) if base.as_deref() != Some("")
-                )
-        };
-        member.based |= self.walker.imports_library() && self.nodes.iter().any(creates_based);
         member
     }
 
     /// Reads the function once: what binds a name, stores a value or calls.
     fn events(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        let root = self.nodes[0];
+        let root = self.node(0);
         for (index, parameter) in parameters(root).into_iter().enumerate() {
             let rest = parameter
                 .child_by_field_name("pattern")
@@ -517,9 +544,9 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
             }
         }
         self.holds.insert("arguments".to_owned(), ALL);
-        for at in 0..self.nodes.len() {
-            let node = self.nodes[at];
-            let kind = node.kind();
+        for at in 0..self.range.len() {
+            let node = self.node(at);
+            let kind = self.kind(at);
             match kind {
                 "required_parameter" | "optional_parameter" => {
                     // Its default, and those within a pattern, are what it
@@ -569,10 +596,9 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
             }
         }
         // An arrow's bare parameter has no node of its own kind.
-        let bare: Vec<String> = self
-            .nodes
-            .iter()
-            .filter_map(|node| node.child_by_field_name("parameter"))
+        let bare: Vec<String> = (0..self.range.len())
+            .filter(|at| self.kind(*at) == "arrow_function")
+            .filter_map(|at| self.node(at).child_by_field_name("parameter"))
             .flat_map(|parameter| self.names(parameter))
             .collect();
         self.locals.extend(bare);
@@ -601,7 +627,7 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
         let (Some(left), Some(value)) = (self.field(at, "left"), self.field(at, "right")) else {
             return;
         };
-        let target = unwrap_typescript_value(self.nodes[left]);
+        let target = unwrap_typescript_value(self.node(left));
         match target.kind() {
             "identifier" | "object_pattern" | "array_pattern" => {
                 let names = self.names(target);
@@ -629,14 +655,14 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
     }
 
     fn call(&mut self, at: usize) -> Option<Call> {
-        let node = self.nodes[at];
+        let node = self.node(at);
         let callee = self
             .field(at, "function")
             .or_else(|| self.field(at, "constructor"))?;
         if node.kind() == "call_expression"
             && self
                 .walker
-                .callee_shape(self.nodes[callee])
+                .callee_shape(self.node(callee))
                 .is_some_and(|shape| self.walker.is_global_fetch(&shape, node))
         {
             self.fetches.insert(at);
@@ -645,8 +671,8 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
         let arguments = self.field(at, "arguments");
         let args = arguments.map_or_else(Vec::new, |arguments| {
             self.children(arguments)
-                .filter(|child| self.nodes[*child].kind() != "comment")
-                .map(|child| (child, self.nodes[child].kind() == "spread_element"))
+                .filter(|child| self.kind(*child) != "comment")
+                .map(|child| (child, self.kind(child) == "spread_element"))
                 .collect()
         });
         let callbacks = self.callbacks(callee, &args);
@@ -673,9 +699,9 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
         for (index, start) in starts {
             let mut stack = vec![start];
             while let Some(at) = stack.pop() {
-                let kind = self.nodes[at].kind();
+                let kind = self.kind(at);
                 if is_function_like(kind) || kind == "generator_function" {
-                    found.push((index, self.parameter_names(self.nodes[at])));
+                    found.push((index, self.parameter_names(self.node(at))));
                 } else if holds_as_is(kind) {
                     stack.extend(self.children(at));
                 }
@@ -688,7 +714,7 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
     /// written in says: those of a named one, what it is called with; those of
     /// any other, anything.
     fn nested(&mut self, at: usize) {
-        let node = self.nodes[at];
+        let node = self.node(at);
         let names = self.parameter_names(node);
         self.locals.extend(names.iter().cloned());
         if let Some(name) = node
@@ -697,26 +723,26 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
         {
             let name = self.walker.text(name);
             self.locals.insert(name.clone());
-            self.named.push((name, names));
+            self.named.entry(name).or_default().extend(names);
             return;
         }
         let mut child = at;
         loop {
-            let parent = self.parents[child];
-            let kind = self.nodes[parent].kind();
+            let parent = self.parent(child);
+            let kind = self.kind(parent);
             if holds_as_is(kind) {
                 child = parent;
                 continue;
             }
-            let value = |field| self.nodes[parent].child_by_field_name(field);
+            let value = |field| self.node(parent).child_by_field_name(field);
             match kind {
                 // The call's callbacks.
                 "arguments" => return,
-                "call_expression" if value("function") == Some(self.nodes[child]) => return,
-                "variable_declarator" if value("value") == Some(self.nodes[child]) => {
+                "call_expression" if value("function") == Some(self.node(child)) => return,
+                "variable_declarator" if value("value") == Some(self.node(child)) => {
                     if let Some(name) = value("name").filter(|n| n.kind() == "identifier") {
                         let name = self.walker.text(name);
-                        self.named.push((name, names));
+                        self.named.entry(name).or_default().extend(names);
                         return;
                     }
                 }
@@ -730,116 +756,158 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
     }
 
     /// Follows the parameters until no local holds one it did not.
+    ///
+    /// Each parameter is told to a node, and to a local, at most once, so the
+    /// work is the size of the function however long a chain of locals is.
     fn settle(&mut self, events: &[Event]) {
-        // What each local function is called with.
-        let mut called: HashMap<String, Positions> = HashMap::new();
-        loop {
-            self.mark();
-            let mut given: Vec<(String, Positions)> = Vec::new();
-            let mut calls: Vec<(String, Positions)> = Vec::new();
-            for event in events {
-                match event {
-                    Event::Give { names, value } => {
-                        given.extend(names.iter().map(|n| (n.clone(), self.masks[*value])));
+        let start = self.range.start;
+        let mut reads: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, name) in self.outline.reads(&self.range) {
+            reads.entry(name).or_default().push(at - start);
+        }
+        let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (index, event) in events.iter().enumerate() {
+            match event {
+                Event::Give { value, .. } => readers.entry(*value).or_default().push(index),
+                Event::Keep { .. } => {}
+                Event::Call(call) => {
+                    for at in call.args.iter().map(|(at, _)| *at).chain([call.callee]) {
+                        readers.entry(at).or_default().push(index);
                     }
-                    Event::Keep { .. } => {}
-                    Event::Call(call) => self.spread(call, &mut given, &mut calls),
                 }
             }
-            let mut changed = false;
-            for (name, mask) in calls {
-                let known = called.entry(name).or_default();
-                changed |= *known | mask != *known;
-                *known |= mask;
-            }
-            for (name, parameters) in &self.named {
-                let mask = called.get(name).copied().unwrap_or_default();
-                given.extend(parameters.iter().map(|p| (p.clone(), mask)));
-            }
-            for (name, mask) in given {
-                if mask == 0 {
-                    continue;
+        }
+        let mut state = Settling::default();
+        let held = self.holds.iter().filter(|(_, mask)| **mask != 0);
+        state.names = held.map(|(name, mask)| (name.clone(), *mask)).collect();
+        loop {
+            if let Some((name, mask)) = state.names.pop() {
+                for at in reads.get(name.as_str()).into_iter().flatten() {
+                    self.tell(*at, mask, events, &readers, &mut state);
                 }
-                let known = self.holds.entry(name).or_default();
-                changed |= *known | mask != *known;
-                *known |= mask;
-            }
-            if !changed {
+            } else if let Some(index) = state.gives.pop() {
+                state.waiting.remove(&index);
+                if let Event::Give { names, value } = &events[index] {
+                    for name in names {
+                        self.hold(name, self.masks[*value], &mut state);
+                    }
+                }
+            } else if let Some(index) = state.calls.pop() {
+                state.waiting.remove(&index);
+                if let Event::Call(call) = &events[index] {
+                    self.spread(call, &mut state);
+                }
+            } else {
                 return;
             }
         }
     }
 
-    /// Computes what every node holds: what the names under it do, except
-    /// through a `fetch`, whose result is a response.
-    fn mark(&mut self) {
-        self.masks.fill(0);
-        for (at, name) in &self.reads {
-            self.masks[*at] = self.holds.get(*name).copied().unwrap_or_default();
-        }
-        for at in (1..self.nodes.len()).rev() {
-            if self.fetches.contains(&at) {
-                self.masks[at] = 0;
+    /// Tells a node and those it is in that it holds `mask`: what a node holds
+    /// is what the names under it do, except through a `fetch`, whose result
+    /// is a response.
+    fn tell(
+        &mut self,
+        mut at: usize,
+        mut mask: Positions,
+        events: &[Event],
+        readers: &HashMap<usize, Vec<usize>>,
+        state: &mut Settling,
+    ) {
+        while !self.fetches.contains(&at) {
+            count_step();
+            mask &= !self.masks[at];
+            if mask == 0 {
+                return;
             }
-            self.masks[self.parents[at]] |= self.masks[at];
+            self.masks[at] |= mask;
+            for index in readers.get(&at).into_iter().flatten() {
+                if state.waiting.insert(*index) {
+                    if matches!(events[*index], Event::Call(_)) {
+                        state.calls.push(*index);
+                    } else {
+                        state.gives.push(*index);
+                    }
+                }
+            }
+            if at == 0 {
+                return;
+            }
+            at = self.parent(at);
+        }
+    }
+
+    fn hold(&mut self, name: &str, mask: Positions, state: &mut Settling) {
+        let known = self.holds.get(name).copied().unwrap_or_default();
+        let new = mask & !known;
+        if new != 0 {
+            self.holds.insert(name.to_owned(), known | new);
+            state.names.push((name.to_owned(), new));
+        }
+    }
+
+    /// Notes that the local `name` is called with `mask`: what the parameters
+    /// of a function of that name hold.
+    fn call_local(&mut self, name: &str, mask: Positions, state: &mut Settling) {
+        let known = state.called.get(name).copied().unwrap_or_default();
+        if mask & !known == 0 {
+            return;
+        }
+        state.called.insert(name.to_owned(), known | mask);
+        for parameter in self.named.get(name).cloned().unwrap_or_default() {
+            self.hold(&parameter, mask, state);
         }
     }
 
     /// What a call that is given a parameter may give it to in turn: its
     /// callbacks, and the locals passed beside it or called on, which it may
     /// change.
-    fn spread(
-        &self,
-        call: &Call,
-        given: &mut Vec<(String, Positions)>,
-        calls: &mut Vec<(String, Positions)>,
-    ) {
+    fn spread(&mut self, call: &Call, state: &mut Settling) {
         let callee = self.masks[call.callee];
-        let args = call
-            .args
-            .iter()
-            .fold(0, |all, (at, _)| all | self.masks[*at]);
+        let given: Vec<Positions> = call.args.iter().map(|(at, _)| self.masks[*at]).collect();
+        let args = given.iter().fold(0, |all, mask| all | mask);
         if callee | args == 0 {
             return;
         }
-        let beside = |index: Option<usize>| {
-            call.args
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| Some(*other) != index)
-                .fold(
-                    if index.is_some() { callee } else { 0 },
-                    |all, (_, (at, _))| all | self.masks[*at],
-                )
-        };
+        // For each argument, what the others and the callee hold.
+        let mut beside = vec![callee; given.len()];
+        let (mut before, mut after) = (0, 0);
+        for index in 0..given.len() {
+            beside[index] |= before;
+            before |= given[index];
+            let last = given.len() - 1 - index;
+            beside[last] |= after;
+            after |= given[last];
+        }
         for (index, names) in &call.callbacks {
-            let mask = beside(*index);
-            given.extend(names.iter().map(|name| (name.clone(), mask)));
+            let mask = index.map_or(args, |index| beside[index]);
+            for name in names {
+                self.hold(name, mask, state);
+            }
         }
         for (index, (at, _)) in call.args.iter().enumerate() {
-            let node = unwrap_typescript_value(self.nodes[*at]);
+            let node = unwrap_typescript_value(self.node(*at));
             if node.kind() == "identifier" {
-                let name = self.walker.text(node);
-                if self.locals.contains(&name) {
-                    let mask = beside(Some(index));
-                    calls.push((name.clone(), mask));
-                    given.push((name, mask));
+                let name = self.walker.slice(node);
+                if self.locals.contains(name) {
+                    self.call_local(name, beside[index], state);
+                    self.hold(name, beside[index], state);
                 }
             }
         }
-        if let (Root::Name(name, _), path) = self.walker.root(self.nodes[call.callee]) {
+        if let (Root::Name(name, _), path) = self.walker.root(self.node(call.callee)) {
             if self.locals.contains(name) {
                 if path.is_empty() {
-                    calls.push((name.to_owned(), args));
+                    self.call_local(name, args, state);
                 } else {
-                    given.push((name.to_owned(), args));
+                    self.hold(name, args, state);
                 }
             }
         }
     }
 
     /// Records what a call passes a parameter to.
-    fn pass(&self, call: &Call, owner: &str, member: &mut AxiosMember) {
+    fn pass(&self, call: &Call, owner: &str, reads: &mut Reads<'s>, member: &mut AxiosMember) {
         let callee = self.masks[call.callee];
         let args = call
             .args
@@ -855,7 +923,7 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
             let fills = if *spread { SPREAD } else { 1 };
             positions.extend(std::iter::repeat_n(mask, fills));
         }
-        let (root, path) = self.walker.root(self.nodes[call.callee]);
+        let (root, path) = self.walker.root(self.node(call.callee));
         // What may be called, when it is not a name of the module's.
         let mut leads = Vec::new();
         match root {
@@ -871,7 +939,8 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
             // request built and then sent. The call that put it there is
             // recorded where it is, so only what it was not given is added.
             Root::Name(..) | Root::Other => {
-                leads = self.references(vec![(call.callee, true)], args != 0);
+                let read = reads.entry((args != 0, total)).or_default();
+                leads = self.references(vec![(call.callee, true)], args != 0, read);
             }
         }
         for reference in leads {
@@ -879,7 +948,8 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
         }
         // What is passed beside the URL may be called with it.
         let beside = call.args.iter().map(|(at, _)| (*at, false)).collect();
-        for reference in self.references(beside, false) {
+        let read = reads.entry((false, total)).or_default();
+        for reference in self.references(beside, false, read) {
             let whole = reference.result;
             self.add_reference(reference, whole, owner, total, member);
         }
@@ -912,12 +982,23 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
     /// Not those in a nested function, whose calls are recorded as themselves;
     /// in request headers, which hold text; nor, unless `given`, those of a
     /// call that was passed a parameter, also recorded as itself.
-    fn references(&self, mut stack: Vec<(usize, bool)>, given: bool) -> Vec<Reference<'s>> {
+    ///
+    /// Nor those `read` has for an earlier call that passes the same
+    /// parameters: they were recorded with it, and are not read again.
+    fn references(
+        &self,
+        mut stack: Vec<(usize, bool)>,
+        given: bool,
+        read: &mut Read<'s>,
+    ) -> Vec<Reference<'s>> {
         let mut out = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
         while let Some((at, result)) = stack.pop() {
-            let node = self.nodes[at];
-            let kind = node.kind();
+            count_step();
+            if result && !read.nodes.insert(at) {
+                continue;
+            }
+            let node = self.node(at);
+            let kind = self.kind(at);
             if is_function_like(kind)
                 || kind == "generator_function"
                 || self.fetches.contains(&at)
@@ -952,7 +1033,7 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
                     out.push(Reference { name, path, result });
                 }
                 Root::Name(name, _) => {
-                    if seen.insert(name) {
+                    if read.locals.insert(name) {
                         let origins = self.origins.get(name).into_iter().flatten();
                         stack.extend(origins.map(|origin| (*origin, true)));
                     }
@@ -990,13 +1071,10 @@ fn holds_as_is(kind: &str) -> bool {
 }
 
 fn add(member: &mut AxiosMember, to: &str, path: Vec<String>, positions: Vec<u32>, whole: bool) {
-    let pass = AxiosPass {
+    member.passes.push(AxiosPass {
         to: to.to_owned(),
         path,
         positions,
         whole,
-    };
-    if !member.passes.contains(&pass) {
-        member.passes.push(pass);
-    }
+    });
 }

@@ -31,7 +31,9 @@
 //!   `Concatenation` fact rather than duplicated as individual facts.
 
 mod axios_flow;
+mod outline;
 
+use outline::Outline;
 use tree_sitter::{Node, Parser};
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
@@ -186,9 +188,10 @@ impl TypeScriptExtractor {
             url_shadows: Vec::new(),
             scopes: ScopeIndex::new(root),
         };
-        walker.index_clients(root);
-        walker.index_unsettled(root);
-        walker.index_axios_values(root);
+        let outline = Outline::new(root, source);
+        walker.index_clients(root, &outline);
+        walker.index_unsettled(&outline);
+        walker.index_axios_values(root, &outline);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
@@ -921,8 +924,9 @@ fn binds_fetch_library(root: Node<'_>, source: &str) -> bool {
 /// reading cannot follow it: anything but a property read or call on it
 /// (`api.get`, `api.defaults` — read by `Walker::may_write_base`), a
 /// call of it, a copy to another name, an export or a type query.
-fn escapes(node: Node<'_>) -> bool {
-    let Some(parent) = parent_of(node) else {
+fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
+    let node = outline.nodes[at];
+    let Some(parent) = outline.parent_node(at) else {
         return false;
     };
     let field_is = |field: &str| parent.child_by_field_name(field) == Some(node);
@@ -943,10 +947,21 @@ fn escapes(node: Node<'_>) -> bool {
     }
 }
 
-/// Whether `node` is the target of an assignment.
-fn is_assigned(node: Node<'_>) -> bool {
-    parent_of(node).is_some_and(|parent| {
-        parent.kind() == "assignment_expression" && parent.child_by_field_name("left") == Some(node)
+/// Whether a node is the target of an assignment.
+fn is_assigned(at: usize, outline: &Outline<'_, '_>) -> bool {
+    outline.parent_node(at).is_some_and(|parent| {
+        parent.kind() == "assignment_expression"
+            && parent.child_by_field_name("left") == Some(outline.nodes[at])
+    })
+}
+
+/// Whether the code in `range` has a property called `baseURL`.
+fn names_base(outline: &Outline<'_, '_>, range: &std::ops::Range<usize>, source: &str) -> bool {
+    range.clone().any(|at| {
+        matches!(
+            outline.kinds[at],
+            "property_identifier" | "shorthand_property_identifier"
+        ) && outline.nodes[at].utf8_text(source.as_bytes()) == Ok("baseURL")
     })
 }
 
@@ -1121,7 +1136,7 @@ impl<'a> Walker<'a> {
     }
 }
 
-impl Walker<'_> {
+impl<'src> Walker<'src> {
     /// Is `name` rebound between the module and `node`: a parameter of an
     /// enclosing function, or a declaration in an enclosing block? See
     /// [`binding_at`].
@@ -1303,7 +1318,7 @@ impl Walker<'_> {
     // ── Imports ──────────────────────────────────────────────────────
 
     // Imports are hoisted. A wrapper can precede its client declaration.
-    fn index_clients(&mut self, root: Node<'_>) {
+    fn index_clients(&mut self, root: Node<'_>, outline: &Outline<'_, '_>) {
         let mut cursor = root.walk();
         for node in root
             .named_children(&mut cursor)
@@ -1330,7 +1345,7 @@ impl Walker<'_> {
                 }
             }
         }
-        self.index_instance_aliases(root);
+        self.index_instance_aliases(outline);
         self.index_instance_exports(root);
     }
 
@@ -1446,18 +1461,14 @@ impl Walker<'_> {
     /// through any alias does: which base it is sent on is a question about
     /// the object, and this reading follows names. An alias of an import is
     /// the resolver's to follow, to the instance a write through it changes.
-    fn index_instance_aliases(&mut self, root: Node<'_>) {
+    fn index_instance_aliases(&mut self, outline: &Outline<'_, '_>) {
         let imports_library = self.imports_library();
         // In source order, so an alias of an alias meets what it copies first.
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            let mut cursor = node.walk();
-            let children: Vec<_> = node.named_children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
+        for (node, kind) in outline.nodes.iter().zip(&outline.kinds) {
             if imports_library {
-                self.index_axios_field(node);
+                self.index_axios_field(*node);
             }
-            if node.kind() != "variable_declarator" {
+            if *kind != "variable_declarator" {
                 continue;
             }
             let (Some(name), Some(value)) = (
@@ -1466,7 +1477,7 @@ impl Walker<'_> {
             ) else {
                 continue;
             };
-            self.index_loaded(node, name, value);
+            self.index_loaded(*node, name, value);
             let value = unwrap_typescript_value(value);
             if name.kind() != "identifier" || value.kind() != "identifier" {
                 continue;
@@ -1679,7 +1690,7 @@ impl Walker<'_> {
     /// Neither is an instance this reading can name, so a request through one
     /// is decided by whether the code behind it reaches an instance with a
     /// base; the resolver follows the names, in this file and others.
-    fn index_axios_values(&mut self, root: Node<'_>) {
+    fn index_axios_values(&mut self, root: Node<'_>, outline: &Outline<'_, 'src>) {
         let mut declared: Vec<(String, Node<'_>)> = Vec::new();
         let mut exported: Vec<AxiosValue> = Vec::new();
         let mut cursor = root.walk();
@@ -1737,7 +1748,9 @@ impl Walker<'_> {
             .collect();
         let mut values: Vec<AxiosValue> = declared
             .into_iter()
-            .map(|(name, node)| self.axios_value(name, node, &known))
+            .filter_map(|(name, node)| {
+                Some(self.axios_value(name, outline.find(node)?, outline, &known))
+            })
             .chain(exported)
             .filter(|value| {
                 value.library
@@ -1801,64 +1814,42 @@ impl Walker<'_> {
     fn axios_value(
         &self,
         name: String,
-        declaration: Node<'_>,
+        at: usize,
+        outline: &Outline<'_, 'src>,
         known: &std::collections::HashSet<String>,
     ) -> AxiosValue {
-        let imports_library = self.imports_library();
-        let text = |node: Node<'_>| node.utf8_text(self.source.as_bytes()).unwrap_or_default();
-        let mut based = false;
-        let mut names_base = false;
-        // Every use of a known name, and every name bound below the module.
-        // Only a name in both can be shadowed, and only then are the scopes
-        // of the file indexed, which costs a pass over its whole tree.
-        let mut references = Vec::new();
-        let mut names_below = Vec::new();
-        let mut stack = vec![declaration];
-        while let Some(node) = stack.pop() {
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-            let binds = match node.kind() {
-                "call_expression" if imports_library => {
-                    // `axios.create({ timeout })` adds no base of its own.
-                    if let Some(AxiosBinding::Created { base }) = self.created(node) {
-                        based |= base.as_deref() != Some("");
-                    }
-                    None
-                }
-                "property_identifier" | "shorthand_property_identifier"
-                    if text(node) == "baseURL" =>
-                {
-                    names_base = true;
-                    None
-                }
-                "identifier" | "shorthand_property_identifier" => {
-                    let reference = text(node);
-                    if reference != name && known.contains(reference) {
-                        references.push((reference, node));
-                    }
-                    None
-                }
-                "formal_parameters" => Some(node),
-                "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
-                "for_in_statement" => node.child_by_field_name("left"),
-                "variable_declarator"
-                | "function_declaration"
-                | "generator_function_declaration"
-                | "function_expression"
-                | "class_declaration" => node.child_by_field_name("name"),
-                _ => None,
-            };
-            if let Some(pattern) = binds {
-                collect_identifiers(pattern, self.source, &mut names_below);
-            }
-        }
-        let bound_below: std::collections::HashSet<String> = names_below.into_iter().collect();
+        let declaration = outline.nodes[at];
+        let range = outline.range(at);
+        // Every use of a known name. Only one that is also bound below the
+        // module can be shadowed, and only then are the scopes of the file
+        // indexed, which costs a pass over its whole tree.
+        let references: Vec<_> = outline
+            .reads(&range)
+            .iter()
+            .filter(|(_, read)| *read != name && known.contains(*read))
+            .collect();
+        let bound_below: std::collections::HashSet<&str> = if references.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            let binds = outline.binds(&range).iter();
+            binds.map(|(_, name)| name.as_str()).collect()
+        };
+        // `axios.create({ timeout })` adds no base of its own.
+        let mut based = self.imports_library()
+            && range.clone().any(|at| {
+                outline.kinds[at] == "call_expression"
+                    && matches!(
+                        self.created(outline.nodes[at]),
+                        Some(AxiosBinding::Created { base }) if base.as_deref() != Some("")
+                    )
+            });
         let mut uses = std::collections::BTreeSet::new();
         let mut library = false;
         // A name's first use stands for the rest, but for a namespace import,
         // where each member is its own.
         let mut read = std::collections::HashSet::new();
-        for (reference, node) in references {
+        for &&(at, reference) in &references {
+            let node = outline.nodes[at];
             let namespace = self.is_namespace(reference);
             if (!namespace && read.contains(reference))
                 || (bound_below.contains(reference) && self.is_shadowed(reference, node))
@@ -1870,7 +1861,8 @@ impl Walker<'_> {
                 library = true;
                 continue;
             }
-            let member = parent_of(node)
+            let member = outline
+                .parent_node(at)
                 .filter(|parent| {
                     namespace
                         && parent.kind() == "member_expression"
@@ -1882,13 +1874,14 @@ impl Walker<'_> {
                 path: member.map(|member| self.text(member)).into_iter().collect(),
             });
         }
-        let shape = self.axios_shape(&name, declaration, known);
+        based |= library && names_base(outline, &range, self.source);
+        let shape = self.axios_shape(&name, declaration, outline, known);
         AxiosValue {
             name,
             of: shape.of.filter(|of| known.contains(of)),
             uses: uses.into_iter().collect(),
             library,
-            based: based || (library && names_base),
+            based,
             made_by: self.called_function(declaration),
             members: shape.members,
             data: shape.data,
@@ -1945,8 +1938,9 @@ impl Walker<'_> {
     ///
     /// The library's own binding is read the same way: `axios.defaults` is
     /// the base of its requests and of instances created without a `baseURL`.
-    fn index_unsettled(&mut self, root: Node<'_>) {
-        let mut tracked: Vec<String> = self.axios_bases.keys().cloned().collect();
+    fn index_unsettled(&mut self, outline: &Outline<'_, '_>) {
+        let mut tracked: std::collections::HashSet<String> =
+            self.axios_bases.keys().cloned().collect();
         tracked.extend(
             self.analysis
                 .imports
@@ -1964,35 +1958,36 @@ impl Walker<'_> {
         // Only a file that imports the library can hold an instance below
         // module scope that this reading knows.
         let imports_library = self.imports_library();
+        // A name nothing binds is not shadowed, and asking indexes the scopes
+        // of the whole file.
+        let bound = outline.bound_names();
         let mut unsettled: Vec<String> = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-            let name = match node.kind() {
+        for at in 0..outline.len() {
+            let node = outline.nodes[at];
+            let name = match outline.kinds[at] {
                 "member_expression" => {
-                    let (Some(object), Some(property)) = (
-                        node.child_by_field_name("object"),
-                        node.child_by_field_name("property"),
-                    ) else {
+                    let Some(property) = node.child_by_field_name("property") else {
                         continue;
                     };
-                    let property = self.text(property);
+                    let property = self.slice(property);
+                    let may_change = matches!(property, "defaults" | "interceptors");
+                    if !may_change && !self.axios_fields.contains_key(property) {
+                        continue;
+                    }
+                    let Some(object) = node.child_by_field_name("object") else {
+                        continue;
+                    };
                     // A class member's instance passed on, `setup(this.http)`.
                     if object.kind() == "this"
-                        && self.axios_fields.contains_key(&property)
-                        && escapes(node)
-                        && !is_assigned(node)
+                        && self.axios_fields.contains_key(property)
+                        && escapes(at, outline)
+                        && !is_assigned(at, outline)
                     {
                         self.unsettled_locals.insert(self.text(node));
                         continue;
                     }
-                    let changes = match property.as_str() {
-                        "defaults" => self.may_write_base(node),
-                        "interceptors" => true,
-                        _ => false,
-                    };
-                    if !changes {
+                    if !may_change || (property == "defaults" && !self.may_write_base(at, outline))
+                    {
                         continue;
                     }
                     if object.kind() != "identifier" {
@@ -2002,16 +1997,17 @@ impl Walker<'_> {
                     self.text(object)
                 }
                 "identifier" | "shorthand_property_identifier" => {
-                    let name = self.text(node);
-                    let module_scope = tracked.contains(&name) || self.bound_to_http_client(&name);
-                    if !(module_scope || imports_library) || !escapes(node) {
+                    let name = self.slice(node);
+                    let module_scope = tracked.contains(name)
+                        || (imports_library && self.bound_to_http_client(name));
+                    if !(module_scope || imports_library) || !escapes(at, outline) {
                         continue;
                     }
                     if !module_scope {
-                        self.unsettled_locals.insert(name);
+                        self.unsettled_locals.insert(name.to_owned());
                         continue;
                     }
-                    name
+                    name.to_owned()
                 }
                 _ => continue,
             };
@@ -2021,7 +2017,11 @@ impl Walker<'_> {
             } else {
                 unsettled.contains(&name)
             };
-            if self.is_shadowed(&name, node) {
+            // Only a file that imports the library reads `unsettled_locals`.
+            if known && !imports_library {
+                continue;
+            }
+            if bound.contains(name.as_str()) && self.is_shadowed(&name, node) {
                 self.unsettled_locals.insert(name);
                 continue;
             }
@@ -2091,8 +2091,9 @@ impl Walker<'_> {
     /// cannot. Reading `.baseURL` cannot either; assigning or deleting it can.
     /// Any other use — assigning `defaults` itself, passing it, aliasing it —
     /// hands the object to code that may.
-    fn may_write_base(&self, defaults: Node<'_>) -> bool {
-        let Some(parent) = parent_of(defaults) else {
+    fn may_write_base(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+        let defaults = outline.nodes[at];
+        let Some(parent) = outline.parent_node(at) else {
             return true;
         };
         if parent.child_by_field_name("object") != Some(defaults) {
@@ -2111,7 +2112,7 @@ impl Walker<'_> {
         if key.is_some_and(|key| key != "baseURL") {
             return false;
         }
-        let Some(user) = parent_of(parent) else {
+        let Some(user) = outline.parent_node(outline.parent(at)) else {
             return false;
         };
         match user.kind() {
@@ -4275,6 +4276,101 @@ mod tests {
             .collect();
         assert_eq!(urls.len(), 3, "{urls:?}");
         assert!(urls.iter().all(|u| !u.contains("/c")), "{urls:?}");
+    }
+
+    /// Steps the URL-flow reading takes over a wrapper with this body.
+    fn flow_work(body: &str) -> usize {
+        let source = format!(
+            "import {{ a }} from './a';\nexport const http = {{ get(u: string) {{ {body} }} }};\n"
+        );
+        let mut extractor = TypeScriptExtractor::new().expect("grammars load");
+        axios_flow::STEPS.with(|v| v.set(0));
+        let analysis = extractor.extract("http.ts", TsFlavor::TypeScript, &source);
+        let http = &analysis.axios.values[0];
+        assert!(!http.members[0].passes.is_empty(), "the URL is followed");
+        axios_flow::STEPS.with(std::cell::Cell::get)
+    }
+
+    /// A function of 4,000 locals, each made from the one before, was read
+    /// once per local.
+    #[test]
+    fn following_a_url_grows_with_the_function_not_with_its_square() {
+        type Body = fn(usize) -> String;
+        fn join(n: usize, line: impl Fn(usize) -> String) -> String {
+            (1..n).map(line).collect::<Vec<_>>().concat()
+        }
+        let bodies: [(&str, Body); 6] = [
+            ("locals in order", |n| {
+                let lines = join(n, |i| format!("const x{i} = x{} + 1; ", i - 1));
+                format!("const x0 = u; {lines} return a(x{});", n - 1)
+            }),
+            ("locals in reverse", |n| {
+                let lines = join(n, |i| format!("x{} = x{i}; ", i - 1));
+                let names: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+                let names = names.join(", ");
+                format!("let {names}; {lines} x{} = u; return a(x0);", n - 1)
+            }),
+            ("a call for each local", |n| {
+                let lines = join(n, |i| format!("const x{i} = x{} + 1; a(x{i}); ", i - 1));
+                format!("const x0 = u; {lines} return a(x0);")
+            }),
+            ("a call through each local", |n| {
+                let lines = join(n, |i| format!("const x{i} = x{}; x{i}.b(u); ", i - 1));
+                format!("const x0 = a; {lines}")
+            }),
+            ("chained calls", |n| {
+                format!("return a(u){};", ".then(r => a(r))".repeat(n))
+            }),
+            ("nested calls", |n| {
+                format!("return {}u{};", "a(".repeat(n), ")".repeat(n))
+            }),
+        ];
+        for (shape, body) in bodies {
+            let (small, large) = (flow_work(&body(150)), flow_work(&body(300)));
+            assert!(
+                large * 10 <= small * 25,
+                "{shape}: {small} steps for 150, {large} for 300"
+            );
+        }
+    }
+
+    /// The outline's bindings leave out no name that can be shadowed: a name
+    /// not among them is not looked up.
+    #[test]
+    fn every_shadowed_name_is_one_the_outline_binds() {
+        let source = "import x from 'x';\n\
+            function f(x) { x; }\nconst a = x => x;\nconst b = ({ x }) => x;\n\
+            const c = ({ k: x = 1 }, [y], ...z) => [x, y, z];\n\
+            const d = function x() { x; };\nfunction g() { var x = 1; x; }\n\
+            function h() { { var x = 1; } x; }\nfunction i() { const x = 1; x; }\n\
+            function j() { for (const x of []) { x; } }\n\
+            function k() { for (var x in {}) {} x; }\n\
+            function l() { for (let x = 0; x < 1; x++) { x; } }\n\
+            function m() { let x; for (x = 0; x < 1; x++) { x; } }\n\
+            function n() { for (q = 0; q < 1; q++) { q; } }\n\
+            function o() { try {} catch (x) { x; } }\n\
+            function p() { function x() {} x; }\nfunction r() { class x {} x; }\n\
+            function s() { using w = open(); w; }\n\
+            async function t() { await using v = open(); v; }\n\
+            class C { m(x) { x; } n() { const { x } = this; x; } }\n\
+            const e = { m(x) { x; }, n: (x) => x };\n\
+            switch (1) { case 1: const x = 1; x; default: let o2 = 1; o2; }\n";
+        let mut extractor = TypeScriptExtractor::new().expect("grammars load");
+        let tree = extractor.typescript.parse(source, None).expect("tree");
+        let outline = Outline::new(tree.root_node(), source);
+        let scopes = ScopeIndex::new(tree.root_node());
+        let bound = outline.bound_names();
+        let mut shadowed = 0;
+        for (at, name) in outline.reads(&outline.range(0)) {
+            if scopes
+                .shadowing_binding(name, outline.nodes[*at], source)
+                .is_some()
+            {
+                shadowed += 1;
+                assert!(bound.contains(name), "{name}");
+            }
+        }
+        assert!(shadowed > 40, "{shadowed}");
     }
 
     #[test]

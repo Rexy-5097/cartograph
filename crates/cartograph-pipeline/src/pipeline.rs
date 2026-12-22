@@ -492,7 +492,7 @@ fn analyse(
     } = resolve(
         &analyses,
         &javascript,
-        read_project_config(&root, &module_config),
+        read_project_config(root.clone(), module_config),
         Some(state),
     )?;
     let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
@@ -724,19 +724,25 @@ struct Resolved {
     client_call_edges: HashSet<EdgeId>,
 }
 
-/// Reads the files that say what the project's imports name (#249).
+/// Reads the files that say what the project's imports name (#249), when
+/// called.
 ///
-/// Read again on every run, like the list of files itself: they decide only
+/// Read again on every run that needs them, like the list of files itself: they decide only
 /// resolution, which no cache holds. One that cannot be read is passed on as
 /// such, so what it would have said is unknown rather than absent.
-fn read_project_config(root: &Path, files: &[String]) -> ProjectConfig {
-    ProjectConfig::build(files.iter().map(|path| {
-        let contents = std::fs::read_to_string(root.join(path)).ok();
-        if contents.is_none() {
-            tracing::warn!(file = %path, "module configuration cannot be read");
-        }
-        (path.clone(), contents)
-    }))
+fn read_project_config(
+    root: std::path::PathBuf,
+    files: Vec<String>,
+) -> impl FnOnce() -> ProjectConfig + 'static {
+    move || {
+        ProjectConfig::build(files.into_iter().map(|path| {
+            let contents = std::fs::read_to_string(root.join(&path)).ok();
+            if contents.is_none() {
+                tracing::warn!(file = %path, "module configuration cannot be read");
+            }
+            (path, contents)
+        }))
+    }
 }
 
 /// Resolution and graph construction — the part that decides nothing itself.
@@ -744,11 +750,11 @@ fn read_project_config(root: &Path, files: &[String]) -> ProjectConfig {
 /// `javascript` is the JavaScript files discovery passed, which are never
 /// analysed but decide whether an import naming one reaches its `TypeScript`
 /// source (#221). `config` is what the project's module configuration says of
-/// an import that is not relative (#249).
+/// an import that is not relative (#249), read only if one has to be followed.
 fn resolve(
     analyses: &[FileAnalysis],
     javascript: &[String],
-    config: ProjectConfig,
+    config: impl FnOnce() -> ProjectConfig + 'static,
     state: Option<&mut IncrementalState>,
 ) -> Result<Resolved, CliError> {
     let mut totals = Totals::default();

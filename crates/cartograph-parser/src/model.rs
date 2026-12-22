@@ -303,7 +303,7 @@ pub struct AxiosMember {
 }
 
 /// One call an [`AxiosMember`] passes a parameter to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AxiosPass {
     /// The module-scope name called, or the declaration's own for a call on
     /// `this`.
