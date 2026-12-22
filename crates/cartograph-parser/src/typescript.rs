@@ -201,7 +201,7 @@ impl TypeScriptExtractor {
         apply_deferred_exports(&mut analysis, &deferred);
         record_url_shadows(&mut analysis, url_shadows);
         crate::clients::read_facts(
-            &nodes,
+            nodes,
             source,
             false,
             &mut analysis,

@@ -133,7 +133,7 @@ impl PythonExtractor {
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
         crate::clients::read_facts(
-            &nodes,
+            nodes,
             source,
             true,
             &mut analysis,

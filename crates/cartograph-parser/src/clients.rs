@@ -255,7 +255,11 @@ impl KindsRead {
         let count = u16::try_from(language.node_kind_count()).unwrap_or(u16::MAX);
         Self(
             (0..count)
-                .map(|id| is_read(language.node_kind_for_id(id).unwrap_or_default()))
+                // The keyword `class` is of the kind `class` too.
+                .map(|id| {
+                    language.node_kind_is_named(id)
+                        && is_read(language.node_kind_for_id(id).unwrap_or_default())
+                })
                 .collect(),
         )
     }
@@ -291,13 +295,13 @@ fn is_read(kind: &str) -> bool {
 }
 
 /// Reads a file's facts from `nodes`, the nodes of [`KindsRead`] in source
-/// order, with the reader of its language.
+/// order, wherever they were collected, with the reader of its language.
 ///
 /// A file that makes no request on an object and [names no
 /// client](mentions_client) has nothing to say about one but what it imports
 /// and passes on to its own importers, and only that is read.
-pub(crate) fn read_facts(
-    nodes: &[Node<'_>],
+pub(crate) fn read_facts<'t>(
+    nodes: impl IntoIterator<Item = Node<'t>>,
     source: &str,
     python: bool,
     analysis: &mut FileAnalysis,
@@ -337,7 +341,7 @@ pub(crate) fn read_facts(
                 node.kind(),
                 "import_statement" | "import_from_statement" | "export_statement"
             ) {
-                read(&mut builder, *node, 0);
+                read(&mut builder, node, 0);
             }
             continue;
         }
@@ -350,9 +354,9 @@ pub(crate) fn read_facts(
         }
         let scope = around.last().map_or(0, |(scope, _)| *scope);
         if opens(node.kind()).is_some() {
-            around.push((builder.open(*node, scope), node.end_byte()));
+            around.push((builder.open(node, scope), node.end_byte()));
         }
-        read(&mut builder, *node, scope);
+        read(&mut builder, node, scope);
     }
     analysis.clients = builder.facts;
 }
