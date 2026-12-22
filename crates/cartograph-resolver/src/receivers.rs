@@ -29,7 +29,11 @@
 //! later spread or a computed key may replace, that the file assigns to
 //! (`api.get = other`), or that is a class field or a getter.
 
-use cartograph_parser::model::{ClassShape, FileAnalysis, ObjectMember, SymbolKind, ValueShape};
+use std::collections::HashMap;
+
+use cartograph_parser::model::{
+    ClassShape, FileAnalysis, MemberWrite, ObjectMember, SymbolKind, ValueShape,
+};
 
 use crate::imports::{ModuleIndex, Resolution};
 use crate::urlconf::contains;
@@ -37,33 +41,6 @@ use crate::urlconf::contains;
 /// How many names are followed for one call. Aliases may form a cycle, and
 /// spreads of spreads may branch; a call that needs more is refused.
 const MAX_STEPS: usize = 100;
-
-/// The declaration a call to `path` (`["api", "users", "list"]`) in `file`
-/// reaches, as its file and name, if the receiver's value decides it.
-pub(crate) fn member_function(
-    modules: &ModuleIndex<'_>,
-    file: &FileAnalysis,
-    path: &[String],
-) -> Option<(String, String)> {
-    let mut lookup = Lookup {
-        modules,
-        steps: MAX_STEPS,
-    };
-    let found = lookup.follow(file, path)?;
-    let found = lookup.settle(found)?;
-    match found.what {
-        What::Function(name) => Some((found.file.path.clone(), name)),
-        // The symbol is the member itself, by its span: a property the parser
-        // did not name must not borrow a namesake's node.
-        What::Value(ValueShape::Function(span)) => found
-            .file
-            .symbols
-            .iter()
-            .find(|s| s.kind == SymbolKind::Method && s.span == *span)
-            .map(|s| (found.file.path.clone(), s.name.clone())),
-        What::Value(_) | What::Module => None,
-    }
-}
 
 /// A value reached, and the file it is written in.
 struct Held<'a> {
@@ -90,21 +67,102 @@ enum Member<'a> {
     Unknown,
 }
 
-struct Lookup<'i, 'a> {
+/// A file's member writes, by the object written to and then the member.
+type Writes<'a> = HashMap<&'a [String], HashMap<&'a str, Vec<&'a MemberWrite>>>;
+
+/// Finds what member calls reach.
+pub(crate) struct Receivers<'i, 'a> {
     modules: &'i ModuleIndex<'a>,
+    /// What is left of [`MAX_STEPS`] for the call being followed.
     steps: usize,
+    /// By file. Every member followed asks whether it is written to, and a file
+    /// may write to as many members as it calls.
+    writes: HashMap<&'a str, Writes<'a>>,
 }
 
-impl<'a> Lookup<'_, 'a> {
+impl<'i, 'a> Receivers<'i, 'a> {
+    pub(crate) fn new(modules: &'i ModuleIndex<'a>) -> Self {
+        Self {
+            modules,
+            steps: MAX_STEPS,
+            writes: HashMap::new(),
+        }
+    }
+
+    /// The declaration a call to `path` (`["api", "users", "list"]`) in `file`
+    /// reaches, as its file and name, if the receiver's value decides it.
+    pub(crate) fn member_function(
+        &mut self,
+        file: &FileAnalysis,
+        path: &[String],
+    ) -> Option<(String, String)> {
+        self.steps = MAX_STEPS;
+        let found = self.follow(self.modules.file(&file.path)?, path)?;
+        let found = self.settle(found)?;
+        match found.what {
+            What::Function(name) => Some((found.file.path.clone(), name)),
+            // The symbol is the member itself, by its span: a property the
+            // parser did not name must not borrow a namesake's node.
+            What::Value(ValueShape::Function(span)) => found
+                .file
+                .symbols
+                .iter()
+                .find(|s| s.kind == SymbolKind::Method && s.span == *span)
+                .map(|s| (found.file.path.clone(), s.name.clone())),
+            What::Value(_) | What::Module => None,
+        }
+    }
+
+    /// The assignments in `file` that may replace the member `path` names: to
+    /// it, or to a computed member of the same object.
+    fn writes_to(&mut self, file: &'a FileAnalysis, path: &[String]) -> Vec<&'a MemberWrite> {
+        let Some((member, object)) = path.split_last() else {
+            return Vec::new();
+        };
+        if object.is_empty() || file.receivers.writes.is_empty() {
+            return Vec::new();
+        }
+        let index = self.writes.entry(&file.path).or_insert_with(|| {
+            let mut index = Writes::new();
+            for write in &file.receivers.writes {
+                if let Some((written, of)) = write.path.split_last() {
+                    let members = index.entry(of).or_default();
+                    members.entry(written).or_default().push(write);
+                }
+            }
+            index
+        });
+        let Some(members) = index.get(object) else {
+            return Vec::new();
+        };
+        [member.as_str(), "*"]
+            .iter()
+            .filter_map(|written| members.get(written))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn writes(&mut self, file: &'a FileAnalysis, path: &[String]) -> bool {
+        !self.writes_to(file, path).is_empty()
+    }
+
+    /// Whether the class's own code assigns to `this.name`.
+    fn writes_itself(&mut self, file: &'a FileAnalysis, class: &ClassShape, name: &str) -> bool {
+        self.writes_to(file, &["this".to_owned(), name.to_owned()])
+            .iter()
+            .any(|write| contains(class.span, write.span))
+    }
+
     /// The value `path` names from the module scope of `file`.
-    fn follow(&mut self, file: &FileAnalysis, path: &[String]) -> Option<Held<'a>> {
+    fn follow(&mut self, file: &'a FileAnalysis, path: &[String]) -> Option<Held<'a>> {
         self.steps = self.steps.checked_sub(1)?;
         let (first, members) = path.split_first()?;
         let resolution = self.modules.resolve_typescript(file, first);
         // `file` may assign to a member of what it imports. What it assigns
         // to a member of its own name, [`Self::member`] weighs.
         let own = matches!(resolution, Resolution::Local { .. });
-        if (if own { 3 } else { 2 }..=path.len()).any(|len| writes(file, &path[..len])) {
+        if (if own { 3 } else { 2 }..=path.len()).any(|len| self.writes(file, &path[..len])) {
             return None;
         }
         let mut held = self.named(resolution, file, first)?;
@@ -166,12 +224,12 @@ impl<'a> Lookup<'_, 'a> {
     /// `held.member`.
     fn member(&mut self, held: Held<'a>, member: &str) -> Option<Held<'a>> {
         // An alias is a name of its own to write through.
-        if writes(held.file, &joined(&held.path, member)) {
+        if self.writes(held.file, &joined(&held.path, member)) {
             return self.given_member(&held, member);
         }
         let held = self.settle(held)?;
         let path = joined(&held.path, member);
-        if writes(held.file, &path) {
+        if self.writes(held.file, &path) {
             return self.given_member(&held, member);
         }
         let file = held.file;
@@ -211,13 +269,8 @@ impl<'a> Lookup<'_, 'a> {
             _ => false,
         };
         let path = joined(&held.path, member);
-        let mut given = held
-            .file
-            .receivers
-            .writes
-            .iter()
-            .filter(|write| same_member(&write.path, &path));
-        let (Some(only), None) = (given.next(), given.next()) else {
+        let given = self.writes_to(held.file, &path);
+        let [only] = given.as_slice() else {
             return None;
         };
         let value = only
@@ -281,7 +334,7 @@ impl<'a> Lookup<'_, 'a> {
         let Some(spread) = self.settle(spread) else {
             return Member::Unknown;
         };
-        if writes(spread.file, &joined(&spread.path, name)) {
+        if self.writes(spread.file, &joined(&spread.path, name)) {
             return Member::Unknown;
         }
         match spread.what {
@@ -303,9 +356,9 @@ impl<'a> Lookup<'_, 'a> {
             };
             let prototype = joined(&joined(&class.path, "prototype"), name);
             if shape.computed
-                || writes(class.file, &joined(&class.path, name))
-                || writes(class.file, &prototype)
-                || writes_itself(class.file, shape, name)
+                || self.writes(class.file, &joined(&class.path, name))
+                || self.writes(class.file, &prototype)
+                || self.writes_itself(class.file, shape, name)
             {
                 return None;
             }
@@ -339,32 +392,4 @@ fn joined(path: &[String], member: &str) -> Vec<String> {
     let mut joined = path.to_vec();
     joined.push(member.to_owned());
     joined
-}
-
-/// Whether `file` assigns to the member `path` names, or to a computed member
-/// of the same object. A path of one name is no member.
-fn writes(file: &FileAnalysis, path: &[String]) -> bool {
-    path.len() > 1
-        && file
-            .receivers
-            .writes
-            .iter()
-            .any(|write| same_member(&write.path, path))
-}
-
-/// Whether the class's own code assigns to `this.name`.
-fn writes_itself(file: &FileAnalysis, class: &ClassShape, name: &str) -> bool {
-    let path = ["this".to_owned(), name.to_owned()];
-    file.receivers
-        .writes
-        .iter()
-        .any(|write| same_member(&write.path, &path) && contains(class.span, write.span))
-}
-
-fn same_member(write: &[String], path: &[String]) -> bool {
-    let (Some((written, object)), Some((member, of))) = (write.split_last(), path.split_last())
-    else {
-        return false;
-    };
-    object == of && (written == member || written == "*")
 }

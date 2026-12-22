@@ -34,7 +34,7 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
-use crate::receivers::member_function;
+use crate::receivers::Receivers;
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -118,6 +118,7 @@ struct ResolvedCall {
 /// same handful of modules thousands of times.
 fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<ResolvedCall> {
     let mut memo: HashMap<(String, String), Option<(String, String)>> = HashMap::new();
+    let mut receivers = Receivers::new(modules);
     let mut resolved = Vec::new();
 
     for file in files {
@@ -178,7 +179,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                     let mut path = object.clone();
                     path.push(property.clone());
                     memo.entry((file.path.clone(), path.join(".")))
-                        .or_insert_with(|| member_function(modules, file, &path))
+                        .or_insert_with(|| receivers.member_function(file, &path))
                         .clone()
                 }
                 (Callee::Member { .. }, Some(_)) => None,

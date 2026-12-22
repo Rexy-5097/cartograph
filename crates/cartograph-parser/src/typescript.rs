@@ -168,14 +168,15 @@ impl TypeScriptExtractor {
         };
 
         let root = tree.root_node();
+        let (declared_names, hidden_names) = declared_and_hidden_names(root, source);
         let mut walker = Walker {
             source,
             analysis: &mut analysis,
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
-            declared_names: declared_names(root, source),
-            hidden_names: hidden_names(root, source),
+            declared_names,
+            hidden_names,
             reassigned: std::collections::HashSet::new(),
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
@@ -250,10 +251,10 @@ struct Walker<'a> {
     /// module-scope symbols after the walk.
     deferred_exports: Vec<DeferredExport>,
     /// How many declarations in the file bear each name; see
-    /// [`declared_names`].
+    /// [`declared_and_hidden_names`].
     declared_names: std::collections::HashMap<String, usize>,
     /// The names the module's top level binds and something below it binds
-    /// too; see [`hidden_names`].
+    /// too; see [`declared_and_hidden_names`].
     hidden_names: std::collections::HashSet<String>,
     /// The module-scope names something in the file assigns a new value to.
     reassigned: std::collections::HashSet<String>,
@@ -355,10 +356,12 @@ impl<'t> ScopeIndex<'t> {
     fn parent(&self, node: Node<'_>) -> Option<Node<'t>> {
         self.parents
             .get_or_init(|| {
+                #[cfg(test)]
+                PARENT_INDEXES.with(|v| v.set(v.get() + 1));
                 let mut parents = std::collections::HashMap::new();
                 let mut stack = vec![self.root];
+                let mut cursor = self.root.walk();
                 while let Some(node) = stack.pop() {
-                    let mut cursor = node.walk();
                     for child in node.children(&mut cursor) {
                         parents.insert(child.id(), node);
                         stack.push(child);
@@ -514,17 +517,35 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 /// counted once, so counting more than the graph would merge only ever keeps
 /// a request on its file; counting less could credit it to a function that
 /// does not make it (#166 review).
-fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<String, usize> {
+///
+/// The second set is the module's own names that something below its top level
+/// binds too. The first are the names a call can be resolved through, so these
+/// are the ones a parameter or a local may hide from it (#252). Asking where a
+/// name is bound reads every scope around the call, once per name, so asking
+/// it of each function a large module imports would cost their number times
+/// its size. Both are found in one pass, since every file is read through.
+fn declared_and_hidden_names(
+    root: Node<'_>,
+    source: &str,
+) -> (
+    std::collections::HashMap<String, usize>,
+    std::collections::HashSet<String>,
+) {
+    let module = module_names(root, source);
+    let mut hidden = std::collections::HashSet::new();
     let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let text = |node: Node<'_>| {
         node.utf8_text(source.as_bytes())
             .unwrap_or_default()
             .to_owned()
     };
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    let mut cursor = root.walk();
+    // Each node, and whether a declaration there is the module's own.
+    let mut stack = vec![(root, true)];
+    while let Some((node, top_level)) = stack.pop() {
+        let kind = node.kind();
         let mut found: Vec<String> = Vec::new();
-        match node.kind() {
+        match kind {
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
@@ -578,84 +599,79 @@ fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<Str
         for name in found.into_iter().filter(|n| !n.is_empty()) {
             *names.entry(name).or_default() += 1;
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    names
-}
-
-/// The names the module's top level binds and something below it binds too.
-///
-/// The first are the names a call can be resolved through, so they are the
-/// ones a parameter or a local may hide from it (#252). Asking where a name is bound reads every scope around the call, once per name, so
-/// asking it of each function a large module imports would cost their number
-/// times its size.
-fn hidden_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
-    let mut names = module_names(root, source);
-    let local = local_names(root, source);
-    names.retain(|name| local.contains(name));
-    names
-}
-
-/// Every name a parameter, a `catch`, a loop, or a declaration below the top
-/// level may bind: at least what [`binding_at`] can find.
-fn local_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
-    let mut names = Vec::new();
-    let mut cursor = root.walk();
-    let mut stack: Vec<(Node<'_>, bool)> = root
-        .named_children(&mut cursor)
-        .map(|statement| (statement, true))
-        .collect();
-    while let Some((node, top_level)) = stack.pop() {
-        for field in ["parameters", "parameter"] {
-            if let Some(binding) = node.child_by_field_name(field) {
-                collect_identifiers(binding, source, &mut names);
-            }
+        if !module.is_empty() {
+            hidden_by(node, kind, top_level, source, &module, &mut hidden);
         }
-        let bound = match node.kind() {
-            "variable_declarator"
-            | "function_declaration"
-            | "generator_function_declaration"
-            | "class_declaration"
-                if !top_level =>
-            {
-                node.child_by_field_name("name")
-            }
-            "function_expression" => node.child_by_field_name("name"),
-            "for_in_statement" => node.child_by_field_name("left"),
-            "assignment_expression" if has_keyword_child(node, "using") => {
-                node.child_by_field_name("left")
-            }
-            _ => None,
-        };
-        match bound {
-            // A class's name is a type's name to the grammar.
-            Some(name) if name.kind() == "type_identifier" => names.push(
-                name.utf8_text(source.as_bytes())
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
-            Some(pattern) => collect_identifiers(pattern, source, &mut names),
-            None => {}
-        }
-        // A declaration is the module's own through these alone.
         let still_top_level = top_level
             && matches!(
-                node.kind(),
-                "export_statement" | "lexical_declaration" | "variable_declaration"
+                kind,
+                "program" | "export_statement" | "lexical_declaration" | "variable_declaration"
             );
-        let mut cursor = node.walk();
         stack.extend(
             node.named_children(&mut cursor)
                 .map(|child| (child, still_top_level)),
         );
     }
-    names.into_iter().collect()
+    (names, hidden)
+}
+
+/// Adds to `hidden` each of the module's names that `node` binds: a parameter,
+/// a `catch`, a loop, or a declaration below the top level.
+fn hidden_by(
+    node: Node<'_>,
+    kind: &str,
+    top_level: bool,
+    source: &str,
+    module: &std::collections::HashSet<String>,
+    hidden: &mut std::collections::HashSet<String>,
+) {
+    let fields: &[&str] = match kind {
+        "arrow_function" => &["parameters", "parameter"],
+        "catch_clause" => &["parameter"],
+        "function_expression" => &["parameters", "name"],
+        "function_declaration" | "generator_function_declaration" if !top_level => {
+            &["parameters", "name"]
+        }
+        "function_declaration"
+        | "generator_function_declaration"
+        | "generator_function"
+        | "method_definition"
+        | "abstract_method_signature"
+        | "call_signature"
+        | "construct_signature"
+        | "constructor_type"
+        | "function_signature"
+        | "function_type"
+        | "method_signature" => &["parameters"],
+        "variable_declarator" | "class_declaration" if !top_level => &["name"],
+        "for_in_statement" => &["left"],
+        "assignment_expression" if has_keyword_child(node, "using") => &["left"],
+        _ => return,
+    };
+    for binding in fields.iter().filter_map(|f| node.child_by_field_name(f)) {
+        let mut cursor = binding.walk();
+        let mut inside = vec![binding];
+        while let Some(current) = inside.pop() {
+            // A class's name is a type's name to the grammar.
+            let is_name = match current.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => true,
+                "type_identifier" => current == binding,
+                _ => false,
+            };
+            if is_name {
+                let name = current.utf8_text(source.as_bytes()).unwrap_or_default();
+                if module.contains(name) && !hidden.contains(name) {
+                    hidden.insert(name.to_owned());
+                }
+            }
+            inside.extend(current.named_children(&mut cursor));
+        }
+    }
 }
 
 /// The names the top level of the module binds, by declaration or import. An
 /// import's exported name beside its alias is counted too, which only asks
-/// [`hidden_names`]'s question once more.
+/// [`declared_and_hidden_names`]'s question once more.
 fn module_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
     let mut names = Vec::new();
     let mut cursor = root.walk();
@@ -1236,6 +1252,7 @@ impl Walker<'_> {
             }
             "lexical_declaration" | "variable_declaration" => {
                 self.extract_variables(node, export);
+                self.record_var(node);
                 // Still descend: initialisers contain calls and strings.
             }
             // `const f = () => …` is how most TypeScript functions are written.
@@ -1263,9 +1280,8 @@ impl Walker<'_> {
             | "update_expression"
             | "for_in_statement" => {
                 self.record_writes(node);
-                self.record_var(node, "left");
+                self.record_var(node);
             }
-            "variable_declarator" => self.record_var(node, "name"),
             "call_expression" => self.extract_call(node, false),
             "new_expression" => self.extract_call(node, true),
             "string" => {
@@ -2206,23 +2222,20 @@ impl Walker<'_> {
         self.reassigned.extend(names);
     }
 
-    /// Notes the names a `var` of the module's own gives a value, as the
-    /// declarator `node` or as the head of the loop `node`.
-    fn record_var(&mut self, node: Node<'_>, target: &str) {
+    /// Notes the names a `var` of the module's own gives a value, in the
+    /// declaration `node` or as the head of the loop `node`.
+    fn record_var(&mut self, node: Node<'_>) {
         let is_loop = node.kind() == "for_in_statement";
         let is_var = if is_loop {
             node.child_by_field_name("kind")
                 .is_some_and(|kind| kind.kind() == "var")
         } else {
-            node.child_by_field_name("value").is_some()
-                && self
-                    .scopes
-                    .parent(node)
-                    .is_some_and(|holder| holder.kind() == "variable_declaration")
+            node.kind() == "variable_declaration"
         };
-        let Some(target) = node.child_by_field_name(target).filter(|_| is_var) else {
+        // Asked first: whose the `var` is reads the scopes around it.
+        if !is_var {
             return;
-        };
+        }
         let mut around = self.scopes.parent(node);
         while let Some(ancestor) = around {
             if is_function_like(ancestor.kind())
@@ -2233,7 +2246,20 @@ impl Walker<'_> {
             around = self.scopes.parent(ancestor);
         }
         let mut names = Vec::new();
-        collect_identifiers(target, self.source, &mut names);
+        if is_loop {
+            if let Some(target) = node.child_by_field_name("left") {
+                collect_identifiers(target, self.source, &mut names);
+            }
+        } else {
+            let mut cursor = node.walk();
+            for declarator in node.named_children(&mut cursor) {
+                if declarator.child_by_field_name("value").is_some() {
+                    if let Some(target) = declarator.child_by_field_name("name") {
+                        collect_identifiers(target, self.source, &mut names);
+                    }
+                }
+            }
+        }
         for name in names {
             if is_loop || self.given_vars.contains(&name) {
                 self.reassigned.insert(name);
@@ -3539,8 +3565,30 @@ fn count_ancestor_step() {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many times a file's [`ScopeIndex::parents`] was built.
+    static PARENT_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every node's parent is read only for a file that asks a scope question:
+    /// it costs as much as extracting the file (#252).
+    #[test]
+    fn a_file_without_a_scope_question_builds_no_parent_index() {
+        let built = |source: &str| {
+            PARENT_INDEXES.with(|v| v.set(0));
+            work(source);
+            PARENT_INDEXES.with(std::cell::Cell::get)
+        };
+        let plain = "import { f } from './f';\nexport const a = { b: 1 };\nlet c = 2;\n\
+                     function go(d) {\n  const e = f(d);\n  for (const g of e) { g.h = a; }\n  \
+                     c = 3;\n  e.i = c;\n}\n";
+        assert_eq!(built(plain), 0);
+        assert_eq!(built("var a = 1;\nfunction go() { var b = 2; }\n"), 1);
+    }
 
     /// Ancestors read, and requests observed, extracting `source`.
     fn work(source: &str) -> (usize, usize) {
@@ -3624,7 +3672,7 @@ mod tests {
         assert!(scopes_read(&source("f1")) > 0, "`f1` is the parameter");
     }
 
-    /// Every form `binding_at` reads is one `local_names` finds, or a call
+    /// Every form `binding_at` reads is one `hidden_by` finds, or a call
     /// would not be asked about.
     #[test]
     fn a_name_bound_below_the_module_is_found_in_every_form() {
