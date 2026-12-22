@@ -148,8 +148,12 @@ impl TypeScriptExtractor {
             url_facts: Vec::new(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
+            dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            receivers: crate::model::ReceiverFacts::default(),
+            module_facts: crate::model::ModuleFacts::default(),
+            router_facts: crate::model::RouterFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -169,13 +173,18 @@ impl TypeScriptExtractor {
         };
 
         let root = tree.root_node();
+        let outline = Outline::new(root, source);
+        let (declared_names, hidden_names) = declared_and_hidden_names(&outline, source);
         let mut walker = Walker {
             source,
             analysis: &mut analysis,
             scope: Vec::new(),
             concat_depth: 0,
             deferred_exports: Vec::new(),
-            declared_names: declared_names(root, source),
+            declared_names,
+            hidden_names,
+            reassigned: std::collections::HashSet::new(),
+            given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
             axios_fields: std::collections::HashMap::new(),
             unsettled_locals: std::collections::HashSet::new(),
@@ -188,11 +197,12 @@ impl TypeScriptExtractor {
             url_shadows: Vec::new(),
             scopes: ScopeIndex::new(root),
         };
-        let outline = Outline::new(root, source);
         walker.index_clients(root, &outline);
         walker.index_unsettled(&outline);
         walker.index_axios_values(root, &outline);
         walker.walk(root);
+        let reassigned = |name: &str| walker.reassigned.contains(name);
+        walker.analysis.receivers.held = crate::receivers::held_values(root, source, reassigned);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -257,8 +267,16 @@ struct Walker<'a> {
     /// module-scope symbols after the walk.
     deferred_exports: Vec<DeferredExport>,
     /// How many declarations in the file bear each name; see
-    /// [`declared_names`].
+    /// [`declared_and_hidden_names`].
     declared_names: std::collections::HashMap<String, usize>,
+    /// The names the module's top level binds and something below it binds
+    /// too; see [`declared_and_hidden_names`].
+    hidden_names: std::collections::HashSet<String>,
+    /// The module-scope names something in the file assigns a new value to.
+    reassigned: std::collections::HashSet<String>,
+    /// The module's own `var`s given a value so far: a second `var` of the
+    /// name, in a block say, is the same variable given another.
+    given_vars: std::collections::HashSet<String>,
     /// What each ancestor binds, for [`Self::is_shadowed`].
     scopes: ScopeIndex<'a>,
     /// Names a request's URL reads that a local binding shadows, with the
@@ -307,7 +325,7 @@ enum Step<'t> {
 
 /// The value inside parentheses and type assertions: `('/api' as const)` is
 /// the string.
-fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
     while matches!(
         node.kind(),
         "parenthesized_expression"
@@ -368,10 +386,12 @@ impl<'t> ScopeIndex<'t> {
     fn parent(&self, node: Node<'_>) -> Option<Node<'t>> {
         self.parents
             .get_or_init(|| {
+                #[cfg(test)]
+                PARENT_INDEXES.with(|v| v.set(v.get() + 1));
                 let mut parents = std::collections::HashMap::new();
                 let mut stack = vec![self.root];
+                let mut cursor = self.root.walk();
                 while let Some(node) = stack.pop() {
-                    let mut cursor = node.walk();
                     for child in node.children(&mut cursor) {
                         parents.insert(child.id(), node);
                         stack.push(child);
@@ -474,7 +494,7 @@ fn is_function_like(kind: &str) -> bool {
 /// `(() => …) as Handler` is still that function. A function passed to a
 /// wrapper call (`debounce(() => …)`) is not: what the wrapper returns is not
 /// known here.
-fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
     loop {
         match value.kind() {
             "arrow_function" | "function_expression" | "function" | "generator_function" => {
@@ -527,17 +547,41 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 /// counted once, so counting more than the graph would merge only ever keeps
 /// a request on its file; counting less could credit it to a function that
 /// does not make it (#166 review).
-fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<String, usize> {
+///
+/// The second set is the module's own names that something below its top level
+/// binds too. The first are the names a call can be resolved through, so these
+/// are the ones a parameter or a local may hide from it (#252). Asking where a
+/// name is bound reads every scope around the call, once per name, so asking
+/// it of each function a large module imports would cost their number times
+/// its size. Both are found in one pass, since every file is read through.
+fn declared_and_hidden_names(
+    outline: &Outline<'_, '_>,
+    source: &str,
+) -> (
+    std::collections::HashMap<String, usize>,
+    std::collections::HashSet<String>,
+) {
+    let module = module_names(outline.nodes[0], source);
+    let mut hidden = std::collections::HashSet::new();
     let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let text = |node: Node<'_>| {
         node.utf8_text(source.as_bytes())
             .unwrap_or_default()
             .to_owned()
     };
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    // For each node, whether a declaration there is the module's own.
+    let mut top_levels: Vec<bool> = Vec::with_capacity(outline.len());
+    for (at, (&node, &kind)) in outline.nodes.iter().zip(&outline.kinds).enumerate() {
+        let parent = outline.parent(at);
+        let top_level = at == 0
+            || top_levels[parent]
+                && matches!(
+                    outline.kinds[parent],
+                    "program" | "export_statement" | "lexical_declaration" | "variable_declaration"
+                );
+        top_levels.push(top_level);
         let mut found: Vec<String> = Vec::new();
-        match node.kind() {
+        match kind {
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
@@ -591,10 +635,103 @@ fn declared_names(root: Node<'_>, source: &str) -> std::collections::HashMap<Str
         for name in found.into_iter().filter(|n| !n.is_empty()) {
             *names.entry(name).or_default() += 1;
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        if !module.is_empty() {
+            hidden_by(node, kind, top_level, source, &module, &mut hidden);
+        }
     }
-    names
+    (names, hidden)
+}
+
+/// Adds to `hidden` each of the module's names that `node` binds: a parameter,
+/// a `catch`, a loop, or a declaration below the top level.
+fn hidden_by(
+    node: Node<'_>,
+    kind: &str,
+    top_level: bool,
+    source: &str,
+    module: &std::collections::HashSet<String>,
+    hidden: &mut std::collections::HashSet<String>,
+) {
+    let fields: &[&str] = match kind {
+        "arrow_function" => &["parameters", "parameter"],
+        "catch_clause" => &["parameter"],
+        "function_expression" => &["parameters", "name"],
+        "function_declaration" | "generator_function_declaration" if !top_level => {
+            &["parameters", "name"]
+        }
+        "function_declaration"
+        | "generator_function_declaration"
+        | "generator_function"
+        | "method_definition"
+        | "abstract_method_signature"
+        | "call_signature"
+        | "construct_signature"
+        | "constructor_type"
+        | "function_signature"
+        | "function_type"
+        | "method_signature" => &["parameters"],
+        "variable_declarator" | "class_declaration" if !top_level => &["name"],
+        "for_in_statement" => &["left"],
+        "assignment_expression" if has_keyword_child(node, "using") => &["left"],
+        _ => return,
+    };
+    for binding in fields.iter().filter_map(|f| node.child_by_field_name(f)) {
+        let mut cursor = binding.walk();
+        let mut inside = vec![binding];
+        while let Some(current) = inside.pop() {
+            // A class's name is a type's name to the grammar.
+            let is_name = match current.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => true,
+                "type_identifier" => current == binding,
+                _ => false,
+            };
+            if is_name {
+                let name = current.utf8_text(source.as_bytes()).unwrap_or_default();
+                if module.contains(name) && !hidden.contains(name) {
+                    hidden.insert(name.to_owned());
+                }
+            }
+            inside.extend(current.named_children(&mut cursor));
+        }
+    }
+}
+
+/// The names the top level of the module binds, by declaration or import. An
+/// import's exported name beside its alias is counted too, which only asks
+/// [`declared_and_hidden_names`]'s question once more.
+fn module_names(root: Node<'_>, source: &str) -> std::collections::HashSet<String> {
+    let mut names = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = if statement.kind() == "export_statement" {
+            statement
+                .child_by_field_name("declaration")
+                .unwrap_or(statement)
+        } else {
+            statement
+        };
+        match declaration.kind() {
+            "import_statement" => collect_identifiers(declaration, source, &mut names),
+            "lexical_declaration" | "variable_declaration" => {
+                let mut cursor = declaration.walk();
+                for declarator in declaration.named_children(&mut cursor) {
+                    if let Some(pattern) = declarator.child_by_field_name("name") {
+                        collect_identifiers(pattern, source, &mut names);
+                    }
+                }
+            }
+            _ => {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    names.push(
+                        name.utf8_text(source.as_bytes())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Every identifier under `node`, as text.
@@ -1253,6 +1390,7 @@ impl<'src> Walker<'src> {
             }
             "lexical_declaration" | "variable_declaration" => {
                 self.extract_variables(node, export);
+                self.record_var(node);
                 // Still descend: initialisers contain calls and strings.
             }
             // `const f = () => …` is how most TypeScript functions are written.
@@ -1273,6 +1411,14 @@ impl<'src> Walker<'src> {
                     next.push(Step::LeaveScope);
                     return;
                 }
+            }
+            // Descends as before: this only notes what is written to.
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "update_expression"
+            | "for_in_statement" => {
+                self.record_writes(node);
+                self.record_var(node);
             }
             "call_expression" => self.extract_call(node, false),
             "new_expression" => self.extract_call(node, true),
@@ -2372,6 +2518,7 @@ impl<'src> Walker<'src> {
             let specifier = string_content(source, self.source);
             let mut named = Vec::new();
             let mut wildcard = false;
+            let mut namespace = None;
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 match child.kind() {
@@ -2391,17 +2538,23 @@ impl<'src> Walker<'src> {
                         }
                     }
                     "*" => wildcard = true,
+                    // `export * as ns from "./m"` exports one name, `ns`,
+                    // which is the module: none of its members is exported
+                    // by it (#252).
+                    "namespace_export" => {
+                        namespace = child.named_child(0).map(|name| self.text(name));
+                    }
                     _ => {}
                 }
             }
-            if named.is_empty() && !wildcard {
-                // `export * as ns from "./m"` and anything else unrecognised.
+            if named.is_empty() && !wildcard && namespace.is_none() {
+                // `export * from "./m"` and anything else unrecognised.
                 wildcard = true;
             }
             self.analysis.imports.push(Import {
                 specifier,
                 default_name: None,
-                namespace_name: wildcard.then(|| "*".to_owned()),
+                namespace_name: namespace.or_else(|| wildcard.then(|| "*".to_owned())),
                 named,
                 type_only: has_keyword_child(node, "type"),
                 span: span_of(node),
@@ -2650,6 +2803,8 @@ impl<'src> Walker<'src> {
             value_span: None,
             // Read only from Python `Meta` options so far (issue #161).
             value_bool: None,
+            assigned: None,
+            other_bases: Vec::new(),
         });
     }
 
@@ -2687,6 +2842,7 @@ impl<'src> Walker<'src> {
         let call = CallSite {
             bound_in_expression: false,
             deferred: false,
+            local_binding: self.local_binding(&callee, node),
             callee: callee.clone(),
             is_new,
             argument_count,
@@ -2703,6 +2859,93 @@ impl<'src> Walker<'src> {
                 self.record_passed_on(Some(&callee), node);
             }
         }
+    }
+
+    /// Notes the module-scope names, and the members of them or of `this`,
+    /// that `node` assigns to. A parameter or a local of the same name is
+    /// another value.
+    fn record_writes(&mut self, node: Node<'_>) {
+        let Some(target) = crate::receivers::assigned_target(node) else {
+            return;
+        };
+        if matches!(target.kind(), "member_expression" | "subscript_expression") {
+            let write = crate::receivers::member_write(node, self.source)
+                .filter(|write| self.hiding_binding(&write.path[0], node).is_none());
+            self.analysis.receivers.writes.extend(write);
+            return;
+        }
+        let mut names = Vec::new();
+        collect_identifiers(target, self.source, &mut names);
+        names.retain(|name| self.hiding_binding(name, node).is_none());
+        self.reassigned.extend(names);
+    }
+
+    /// Notes the names a `var` of the module's own gives a value, in the
+    /// declaration `node` or as the head of the loop `node`.
+    fn record_var(&mut self, node: Node<'_>) {
+        let is_loop = node.kind() == "for_in_statement";
+        let is_var = if is_loop {
+            node.child_by_field_name("kind")
+                .is_some_and(|kind| kind.kind() == "var")
+        } else {
+            node.kind() == "variable_declaration"
+        };
+        // Asked first: whose the `var` is reads the scopes around it.
+        if !is_var {
+            return;
+        }
+        let mut around = self.scopes.parent(node);
+        while let Some(ancestor) = around {
+            if is_function_like(ancestor.kind())
+                || matches!(ancestor.kind(), "generator_function" | "class_static_block")
+            {
+                return; // the function's own
+            }
+            around = self.scopes.parent(ancestor);
+        }
+        let mut names = Vec::new();
+        if is_loop {
+            if let Some(target) = node.child_by_field_name("left") {
+                collect_identifiers(target, self.source, &mut names);
+            }
+        } else {
+            let mut cursor = node.walk();
+            for declarator in node.named_children(&mut cursor) {
+                if declarator.child_by_field_name("value").is_some() {
+                    if let Some(target) = declarator.child_by_field_name("name") {
+                        collect_identifiers(target, self.source, &mut names);
+                    }
+                }
+            }
+        }
+        for name in names {
+            if is_loop || self.given_vars.contains(&name) {
+                self.reassigned.insert(name);
+            } else {
+                self.given_vars.insert(name);
+            }
+        }
+    }
+
+    /// The binding between this call and the module that the callee's name,
+    /// or the root of its chain, is, when the module binds the name too.
+    fn local_binding(&self, callee: &Callee, call: Node<'_>) -> Option<crate::model::Span> {
+        let root = match callee {
+            Callee::Identifier { name } => name,
+            Callee::Member { object, .. } => object.first()?,
+        };
+        self.hiding_binding(root, call)
+    }
+
+    /// Where a name the module's top level binds is bound again between the
+    /// module and `node`, if it is.
+    fn hiding_binding(&self, name: &str, node: Node<'_>) -> Option<crate::model::Span> {
+        if !self.hidden_names.contains(name) {
+            return None;
+        }
+        self.scopes
+            .shadowing_binding(name, node, self.source)
+            .map(span_of)
     }
 
     /// A plain identifier or unbroken property chain, or `None`.
@@ -3649,7 +3892,7 @@ fn config_method(stated: StatedMethod, property: Option<&str>) -> Option<HttpMet
 }
 
 /// The content of a `string` node (fragments and escapes, quotes excluded).
-fn string_content(node: Node<'_>, source: &str) -> String {
+pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
     let mut out = String::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -4213,8 +4456,30 @@ fn count_ancestor_step() {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many times a file's [`ScopeIndex::parents`] was built.
+    static PARENT_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every node's parent is read only for a file that asks a scope question:
+    /// it costs as much as extracting the file (#252).
+    #[test]
+    fn a_file_without_a_scope_question_builds_no_parent_index() {
+        let built = |source: &str| {
+            PARENT_INDEXES.with(|v| v.set(0));
+            work(source);
+            PARENT_INDEXES.with(std::cell::Cell::get)
+        };
+        let plain = "import { f } from './f';\nexport const a = { b: 1 };\nlet c = 2;\n\
+                     function go(d) {\n  const e = f(d);\n  for (const g of e) { g.h = a; }\n  \
+                     c = 3;\n  e.i = c;\n}\n";
+        assert_eq!(built(plain), 0);
+        assert_eq!(built("var a = 1;\nfunction go() { var b = 2; }\n"), 1);
+    }
 
     /// Ancestors read, and requests observed, extracting `source`.
     fn work(source: &str) -> (usize, usize) {
@@ -4371,6 +4636,55 @@ mod tests {
             }
         }
         assert!(shadowed > 40, "{shadowed}");
+    }
+
+    /// Asking whether each imported function a large function calls is hidden
+    /// there read that function once per name (#252).
+    #[test]
+    fn calls_to_names_nothing_hides_read_no_scope() {
+        let names: Vec<String> = (0..50).map(|i| format!("f{i}")).collect();
+        let calls = names.join("();\n  ");
+        let source = |parameter: &str| {
+            format!(
+                "import {{ {} }} from './api';\nfunction go({parameter}) {{\n  {calls}();\n}}\n",
+                names.join(", ")
+            )
+        };
+        let scopes_read = |source: &str| {
+            work(source);
+            ANCESTORS_READ.with(std::cell::Cell::get)
+        };
+        assert_eq!(scopes_read(&source("other")), 0);
+        assert!(scopes_read(&source("f1")) > 0, "`f1` is the parameter");
+    }
+
+    /// Every form `binding_at` reads is one `hidden_by` finds, or a call
+    /// would not be asked about.
+    #[test]
+    fn a_name_bound_below_the_module_is_found_in_every_form() {
+        for body in [
+            "function go(f) { f(); }",
+            "const go = f => f();",
+            "const go = ({ a: f }) => f();",
+            "function go(...f) { f(); }",
+            "function go() { const f = 1; f(); }",
+            "function go() { const [f] = x; f(); }",
+            "function go() { function f() {} f(); }",
+            "function go() { class f {} f(); }",
+            "function go() { if (x) { var f = 1; } f(); }",
+            "function go() { for (const f of x) { f(); } }",
+            "function go() { for (let f = 0; ; ) { f(); } }",
+            "function go() { try {} catch (f) { f(); } }",
+            "function go() { using f = x; f(); }",
+            "const go = function f() { f(); };",
+            "{ const f = 1; f(); }",
+        ] {
+            let source = format!("import {{ f }} from './f';\n{body}\n");
+            let mut extractor = TypeScriptExtractor::new().expect("grammars load");
+            let analysis = extractor.extract("a.ts", TsFlavor::TypeScript, &source);
+            let call = analysis.calls.last().expect("one call");
+            assert!(call.local_binding.is_some(), "{body}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
-use cartograph_resolver::{ModuleIndex, Resolution};
+use cartograph_resolver::{ModuleIndex, PythonModule, Resolution};
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
     let mut a = Analyzer::new().expect("grammars load");
@@ -642,23 +642,44 @@ fn a_star_import_cycle_terminates() {
 }
 
 #[test]
-fn a_name_a_star_module_re_exports_through_its_dunder_all_is_refused() {
-    // `__all__` is read through the parser's export marks, which cover only
-    // names the module declares. A re-export it lists cannot be told apart
-    // from one it omits, so it is refused rather than claimed (a known limit:
-    // the ORM's old star walk ignored `__all__` and followed it).
-    let r = through_package(
-        "from .a import *\n",
-        &[
-            (
-                "shop/models/a.py",
-                "from .order import Order\n\n__all__ = [\"Order\"]\n",
-            ),
-            ORDER_MODULE,
-        ],
-        "Order",
-    );
-    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+fn a_name_a_star_module_re_exports_through_its_dunder_all_is_followed() {
+    // A literal `__all__` says what the star import binds, whether the module
+    // declares the name, imports it, or star-imports it in turn.
+    for import in ["from .order import Order\n", "from .order import *\n"] {
+        let resolved = |all: &str| {
+            through_package(
+                "from .a import *\n",
+                &[
+                    ("shop/models/a.py", &format!("{import}\n{all}")),
+                    ORDER_MODULE,
+                ],
+                "Order",
+            )
+        };
+        for all in ["__all__ = [\"Order\"]\n", "__all__ = (\"x\", \"Order\")\n"] {
+            let r = resolved(all);
+            assert_eq!(
+                r.declared_in(),
+                Some("shop/models/order.py"),
+                "{import}{all}{r:?}"
+            );
+        }
+        // Not listed, or not a list that is read.
+        for all in [
+            "__all__ = [\"x\"]\n",
+            "__all__ = names() + [\"Order\"]\n",
+            "__all__ = [\"Order\"]\n__all__ = [\"x\"]\n",
+            "__all__ = [\"Order\"]\n__all__ += names()\n",
+            "if x:\n    __all__ = [\"Order\"]\n",
+            "__all__ = names()\n\nclass C:\n    __all__ = [\"Order\"]\n",
+        ] {
+            let r = resolved(all);
+            assert!(
+                matches!(r, Resolution::Unresolved { .. }),
+                "{import}{all}{r:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -692,4 +713,307 @@ fn a_named_import_deep_in_a_star_chain_is_bounded_by_the_re_export_limit() {
         "Order",
     );
     assert!(matches!(deep, Resolution::Unresolved { .. }), "{deep:?}");
+}
+
+// ── Which file a specifier names (#253, #254) ───────────────────────
+
+/// The file `specifier`, written in `from`, resolves to among empty `paths`.
+fn module_of(paths: &[&str], specifier: &str, from: &str) -> Option<String> {
+    let files: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "")).collect();
+    let analyses = analyze(&files);
+    ModuleIndex::build(&analyses).resolve_python_module(specifier, from)
+}
+
+#[test]
+fn a_relative_import_names_the_file_beside_it_whatever_else_exists() {
+    // `examples/shop` holds every form `shop` does and more, so a match by
+    // path ending would be ambiguous or land in the copy.
+    let paths = [
+        "shop/__init__.py",
+        "shop/urls.py",
+        "shop/models.py",
+        "shop/views/__init__.py",
+        "shop/views/billing.py",
+        "shop/a/__init__.py",
+        "shop/a/b.py",
+        "examples/shop/__init__.py",
+        "examples/shop/urls.py",
+        "examples/shop/models.py",
+        "examples/shop/views.py",
+        "examples/shop/a/b.py",
+        "examples/shop/only_here.py",
+    ];
+    for (specifier, from, expected) in [
+        (".", "shop/urls.py", Some("shop/__init__.py")),
+        (".views", "shop/urls.py", Some("shop/views/__init__.py")),
+        (".models", "shop/urls.py", Some("shop/models.py")),
+        ("..", "shop/views/billing.py", Some("shop/__init__.py")),
+        ("..models", "shop/views/billing.py", Some("shop/models.py")),
+        ("..a.b", "shop/views/billing.py", Some("shop/a/b.py")),
+        // In an `__init__.py` one dot is the package it initialises.
+        (
+            ".",
+            "shop/views/__init__.py",
+            Some("shop/views/__init__.py"),
+        ),
+        (
+            ".billing",
+            "shop/views/__init__.py",
+            Some("shop/views/billing.py"),
+        ),
+        ("..models", "shop/views/__init__.py", Some("shop/models.py")),
+        // The copy resolves within itself.
+        (
+            ".views",
+            "examples/shop/urls.py",
+            Some("examples/shop/views.py"),
+        ),
+        // Missing beside the importer: the copy's file is not it.
+        (".only_here", "shop/urls.py", None),
+        ("..urls", "shop/urls.py", None),
+        // More dots than directories.
+        ("...models", "shop/urls.py", None),
+        ("....models", "shop/views/billing.py", None),
+    ] {
+        assert_eq!(
+            module_of(&paths, specifier, from).as_deref(),
+            expected,
+            "`{specifier}` in {from}"
+        );
+    }
+}
+
+#[test]
+fn a_relative_import_at_the_repository_root_stays_at_the_root() {
+    let paths = ["urls.py", "views.py", "shop/views.py", "shop/__init__.py"];
+    assert_eq!(
+        module_of(&paths, ".views", "urls.py").as_deref(),
+        Some("views.py")
+    );
+    assert_eq!(
+        module_of(&paths, "..views", "shop/views.py").as_deref(),
+        Some("views.py")
+    );
+    assert_eq!(module_of(&paths, "..views", "urls.py"), None);
+    // The root is a package only when it holds an `__init__.py`.
+    assert_eq!(module_of(&paths, ".", "urls.py"), None);
+    assert_eq!(
+        module_of(&["__init__.py", "urls.py"], ".", "urls.py").as_deref(),
+        Some("__init__.py")
+    );
+}
+
+#[test]
+fn a_relative_import_does_not_stand_in_another_file_for_a_missing_one() {
+    // A stub only, and a directory without an `__init__.py`: no file to name.
+    let paths = [
+        "shop/urls.py",
+        "shop/stub.pyi",
+        "shop/space/inner.py",
+        "lib/shop/stub.py",
+        "lib/shop/space.py",
+    ];
+    assert_eq!(module_of(&paths, ".stub", "shop/urls.py"), None);
+    assert_eq!(module_of(&paths, ".space", "shop/urls.py"), None);
+    assert_eq!(
+        module_of(&paths, ".space.inner", "shop/urls.py").as_deref(),
+        Some("shop/space/inner.py")
+    );
+    // `from . import x` names the directory, never a module `shop.py`.
+    assert_eq!(
+        module_of(&["shop.py", "shop/urls.py"], ".", "shop/urls.py"),
+        None
+    );
+}
+
+#[test]
+fn a_module_and_a_package_in_different_directories_are_ambiguous() {
+    let a = "svc_a/app/services.py";
+    let b = "svc_b/app/services/__init__.py";
+    for from in ["svc_a/app/views.py", "svc_b/app/views.py", "main.py"] {
+        assert_eq!(
+            module_of(&[a, b, from], "app.services", from),
+            None,
+            "{from}"
+        );
+        // Alone, each resolves.
+        assert_eq!(
+            module_of(&[a, from], "app.services", from).as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            module_of(&[b, from], "app.services", from).as_deref(),
+            Some(b)
+        );
+    }
+    // The same form twice, as before.
+    for twice in [
+        ["svc_a/app/x.py", "svc_b/app/x.py"],
+        ["svc_a/app/x/__init__.py", "svc_b/app/x/__init__.py"],
+    ] {
+        assert_eq!(module_of(&twice, "app.x", "main.py"), None, "{twice:?}");
+    }
+}
+
+#[test]
+fn a_module_inside_the_package_that_matches_does_not_compete_with_it() {
+    // InvenTree: `from plugin import registry` is `plugin/__init__.py`;
+    // `plugin/plugin.py` is `plugin.plugin`, and was taken instead.
+    let paths = [
+        "src/plugin/__init__.py",
+        "src/plugin/plugin.py",
+        "src/plugin/base/plugin.py",
+        "src/part/models.py",
+    ];
+    for from in ["src/part/models.py", "src/plugin/plugin.py"] {
+        assert_eq!(
+            module_of(&paths, "plugin", from).as_deref(),
+            Some("src/plugin/__init__.py"),
+            "{from}"
+        );
+    }
+    assert_eq!(
+        module_of(&paths, "plugin.plugin", "src/part/models.py").as_deref(),
+        Some("src/plugin/plugin.py")
+    );
+    // A module outside the package still competes, and so does a second
+    // package, one inside the other included.
+    for rival in ["tools/plugin.py", "src/plugin/plugin/__init__.py"] {
+        let with: Vec<&str> = paths.iter().copied().chain([rival]).collect();
+        assert_eq!(
+            module_of(&with, "plugin", "src/part/models.py"),
+            None,
+            "{rival}"
+        );
+    }
+}
+
+#[test]
+fn a_name_re_exported_from_a_same_named_module_is_still_found() {
+    // `app/__init__.py` re-exporting from `app/app.py`: the declaration
+    // reached before is still reached, now through the package.
+    let r = resolve(
+        &[
+            ("app/__init__.py", "from .app import db\n"),
+            ("app/app.py", "def db():\n    pass\n"),
+            ("app/routes.py", "from app import db\n"),
+        ],
+        "app/routes.py",
+        "db",
+    );
+    assert_eq!(r.declared_in(), Some("app/app.py"), "{r:?}");
+}
+
+#[test]
+fn a_name_a_relative_import_takes_from_the_package_init_is_found() {
+    let r = resolve(
+        &[
+            ("shop/__init__.py", "def helper():\n    pass\n"),
+            ("shop/views.py", "from . import helper as h\n"),
+            ("examples/shop/__init__.py", "def helper():\n    pass\n"),
+        ],
+        "shop/views.py",
+        "h",
+    );
+    assert_eq!(r.declared_in(), Some("shop/__init__.py"), "{r:?}");
+}
+
+#[test]
+fn a_script_directory_holding_the_rival_leaves_the_package_unproven() {
+    // `python plugin/worker/run.py` puts `plugin/worker` first on the path, so
+    // `plugin` may be the `plugin.py` beside the script.
+    let script = [
+        "plugin/__init__.py",
+        "plugin/worker/plugin.py",
+        "plugin/worker/run.py",
+        "main.py",
+    ];
+    assert_eq!(module_of(&script, "plugin", "plugin/worker/run.py"), None);
+    // From anywhere else that file is `plugin.worker.plugin`.
+    assert_eq!(
+        module_of(&script, "plugin", "main.py").as_deref(),
+        Some("plugin/__init__.py")
+    );
+    // A directory with an `__init__.py` is a package, not a script directory.
+    let package: Vec<&str> = script
+        .into_iter()
+        .chain(["plugin/worker/__init__.py"])
+        .collect();
+    assert_eq!(
+        module_of(&package, "plugin", "plugin/worker/run.py").as_deref(),
+        Some("plugin/__init__.py")
+    );
+    // The same for a dotted name, whose root is above the module's directory.
+    let dotted = ["a/b/__init__.py", "a/b/x/a/b.py", "a/b/x/run.py"];
+    assert_eq!(module_of(&dotted, "a.b", "a/b/x/run.py"), None);
+}
+
+#[test]
+fn a_module_name_written_with_spaces_is_the_same_name() {
+    let models = ("shop/models.py", "class Order:\n    pass\n");
+    for import in [
+        "from . models import Order\n",
+        "from .  models import Order\n",
+        "from .. shop . models import Order\n",
+        "from . . shop.models import Order\n",
+        "from shop . models import Order\n",
+        "from . \\\n    models import Order\n",
+    ] {
+        let r = resolve(
+            &[models, ("shop/views.py", import)],
+            "shop/views.py",
+            "Order",
+        );
+        assert_eq!(r.declared_in(), Some("shop/models.py"), "{import:?}: {r:?}");
+    }
+    let analyses = analyze(&[(
+        "shop/views.py",
+        "import shop . models\nimport shop . models as m\nfrom . . import x\n",
+    )]);
+    let specifiers: Vec<&str> = analyses[0]
+        .imports
+        .iter()
+        .map(|i| i.specifier.as_str())
+        .collect();
+    assert_eq!(specifiers, ["shop.models", "shop.models", ".."]);
+}
+
+#[test]
+fn an_ambiguous_module_is_told_apart_from_one_outside_the_project() {
+    let analyses = analyze(&[
+        ("a/app/x.py", ""),
+        ("b/app/x/__init__.py", ""),
+        ("a/cfg.py", ""),
+        ("a/cfg/__init__.py", ""),
+        (
+            "a/use.py",
+            "from app.x import f\nfrom requests import get\n",
+        ),
+    ]);
+    let index = ModuleIndex::build(&analyses);
+    let ambiguous = |paths: [&str; 2]| PythonModule::Ambiguous(paths.map(str::to_owned).to_vec());
+    assert_eq!(
+        index.python_module("app.x", "a/use.py"),
+        ambiguous(["a/app/x.py", "b/app/x/__init__.py"])
+    );
+    assert_eq!(
+        index.python_module(".cfg", "a/use.py"),
+        ambiguous(["a/cfg.py", "a/cfg/__init__.py"])
+    );
+    for outside in ["requests", ".missing", "....x"] {
+        assert_eq!(
+            index.python_module(outside, "a/use.py"),
+            PythonModule::Outside,
+            "{outside}"
+        );
+    }
+    // And the reason a name is refused says which it was.
+    let file = index.file("a/use.py").expect("analysed");
+    for (name, reason) in [
+        ("f", "matches more than one file in this project"),
+        ("get", "is not a module this project contains"),
+    ] {
+        let explained = index.resolve_python(file, name).explain();
+        assert!(explained.contains(reason), "{name}: {explained}");
+    }
 }

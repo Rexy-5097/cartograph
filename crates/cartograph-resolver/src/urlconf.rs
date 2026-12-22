@@ -63,7 +63,7 @@ use cartograph_parser::model::{
 };
 
 use crate::canonical::{CanonicalRoute, NormalizationNote};
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::routers::PrefixResolution;
 
 /// How deep a chain of mounts may go before it is treated as a cycle.
@@ -87,6 +87,11 @@ struct Mount {
     prefix: Option<String>,
     /// Whether a prefix was present and could not be read.
     unresolved: bool,
+    /// Whether it only may mount this target: the import or dotted path that
+    /// names the target matches more than one project file. The target is
+    /// then served under the mount or not, so only a mount that adds nothing
+    /// to the path leaves it known.
+    possible: bool,
 }
 
 /// A list mounted by name or in place: entries inside `span` are served
@@ -103,6 +108,8 @@ enum Target {
     File(String),
     /// A list inside a file.
     Region(String, Span),
+    /// One of these, not known which: the name matches several files.
+    OneOf(Vec<Target>),
     /// Something this analysis could not find. Mounts nothing.
     Unknown,
 }
@@ -145,6 +152,7 @@ impl UrlConfIndex {
         let mut mounts: HashMap<String, Vec<Mount>> = HashMap::new();
         let mut regions: HashMap<String, Vec<Region>> = HashMap::new();
         let mut roots = HashSet::new();
+        let mut possible: Vec<(String, Option<Span>, Mount)> = Vec::new();
         for file in files {
             if binds_urlpatterns(modules, file, 0) {
                 roots.insert(file.path.clone());
@@ -155,6 +163,7 @@ impl UrlConfIndex {
                     at: inclusion.span,
                     prefix: inclusion.prefix.clone(),
                     unresolved: inclusion.prefix_unresolved,
+                    possible: false,
                 };
                 for target in resolve_target(modules, file, &inclusion.target, inclusion.span) {
                     match target {
@@ -172,9 +181,48 @@ impl UrlConfIndex {
                                 mount: mount.clone(),
                             });
                         }
+                        Target::OneOf(targets) => {
+                            for target in targets {
+                                let (path, span) = match target {
+                                    Target::File(path) => (path, None),
+                                    Target::Region(path, span) => (path, Some(span)),
+                                    Target::OneOf(_) | Target::Unknown => continue,
+                                };
+                                if path != file.path {
+                                    let mut mount = mount.clone();
+                                    mount.possible = true;
+                                    possible.push((path, span, mount));
+                                }
+                            }
+                        }
                         Target::Unknown => {}
                     }
                 }
+            }
+        }
+        // What an ambiguous include may mount. A target some other include
+        // certainly mounts is served there whatever this one means, so it
+        // keeps that place; a test module's mount is no such evidence.
+        let certain: HashSet<(String, Option<Span>)> =
+            mounts
+                .iter()
+                .flat_map(|(path, list)| list.iter().map(move |m| (path, None, m)))
+                .chain(regions.iter().flat_map(|(path, list)| {
+                    list.iter().map(move |r| (path, Some(r.span), &r.mount))
+                }))
+                .filter(|(path, _, mount)| is_test_module(path) || !is_test_module(&mount.owner))
+                .map(|(path, span, _)| (path.clone(), span))
+                .collect();
+        for (path, span, mount) in possible {
+            if certain.contains(&(path.clone(), span)) {
+                continue;
+            }
+            match span {
+                None => mounts.entry(path).or_default().push(mount),
+                Some(span) => regions
+                    .entry(path)
+                    .or_default()
+                    .push(Region { span, mount }),
             }
         }
         // A test URL conf that also mounts what production mounts
@@ -403,6 +451,16 @@ impl UrlConfIndex {
             };
         };
         match self.prefix_at(&mount.owner, mount.at, walk) {
+            PrefixResolution::Known { prefix, .. }
+                if mount.possible && !(prefix.is_empty() && own.is_empty()) =>
+            {
+                PrefixResolution::Unresolved {
+                    reason: format!(
+                        "may be mounted at {}:{}, whose target matches more than one file",
+                        mount.owner, mount.at.start_line
+                    ),
+                }
+            }
             PrefixResolution::Known { prefix, mut chain } => {
                 chain.push(format!("{}:{}", mount.owner, mount.at.start_line));
                 PrefixResolution::Known {
@@ -457,7 +515,8 @@ impl UrlConfIndex {
                     continue;
                 };
                 for above in self.serving_at(&mount.owner, mount.at, walk) {
-                    prefixes.push(above.map(|above| above + own));
+                    let served = above.map(|above| above + own);
+                    prefixes.push(served.filter(|p| !mount.possible || p.is_empty()));
                 }
             }
             prefixes
@@ -482,11 +541,15 @@ fn resolve_target(
     at: Span,
 ) -> Vec<Target> {
     match target {
-        IncludedUrlConf::Module { specifier } => vec![
-            modules
-                .resolve_python_module(specifier, &file.path)
-                .map_or(Target::Unknown, Target::File),
-        ],
+        IncludedUrlConf::Module { specifier } => {
+            vec![match modules.python_module(specifier, &file.path) {
+                PythonModule::File(path) => Target::File(path),
+                PythonModule::Ambiguous(paths) => {
+                    Target::OneOf(paths.into_iter().map(Target::File).collect())
+                }
+                PythonModule::Outside => Target::Unknown,
+            }]
+        }
         IncludedUrlConf::Inline { span } => vec![Target::Region(file.path.clone(), *span)],
         // `include(part.api.part_api_urls)` after `import part.api`: Python
         // reads the dotted name through what the file binds its first part
@@ -550,21 +613,37 @@ fn dotted_target(modules: &ModuleIndex<'_>, file: &FileAnalysis, dotted: &str) -
             return Target::Unknown;
         }
     }
-    if let Some(path) = modules.resolve_python_module(dotted, &file.path) {
-        return Target::File(path);
+    match modules.python_module(dotted, &file.path) {
+        PythonModule::File(path) => return Target::File(path),
+        PythonModule::Ambiguous(paths) => {
+            return Target::OneOf(paths.into_iter().map(Target::File).collect());
+        }
+        PythonModule::Outside => {}
     }
     let Some((module, list)) = dotted.rsplit_once('.') else {
         return Target::Unknown;
     };
-    let Some(path) = modules.resolve_python_module(module, &file.path) else {
-        return Target::Unknown;
-    };
-    if list == "urlpatterns" {
+    match modules.python_module(module, &file.path) {
+        PythonModule::File(path) => list_target(modules, path, list),
+        PythonModule::Ambiguous(paths) => Target::OneOf(
+            paths
+                .into_iter()
+                .map(|path| list_target(modules, path, list))
+                .collect(),
+        ),
+        PythonModule::Outside => Target::Unknown,
+    }
+}
+
+/// The list `name` in the module at `path`: the whole module for its
+/// `urlpatterns`.
+fn list_target(modules: &ModuleIndex<'_>, path: String, name: &str) -> Target {
+    if name == "urlpatterns" {
         return Target::File(path);
     }
     modules
         .file(&path)
-        .and_then(|f| module_list(f, list))
+        .and_then(|f| module_list(f, name))
         .map_or(Target::Unknown, |span| Target::Region(path, span))
 }
 
@@ -604,6 +683,15 @@ fn resolve_name(
     }
     // Nothing the imports spell directly: a list re-exported through a
     // package, which the symbol lookup follows.
+    if let Some(found) = modules.ambiguous_python(file, name) {
+        return vec![Target::OneOf(
+            found
+                .declarations
+                .into_iter()
+                .map(|(path, name)| list_target(modules, path, &name))
+                .collect(),
+        )];
+    }
     vec![match modules.resolve_python(file, name) {
         Resolution::Declared {
             file: declared_in, ..
@@ -700,10 +788,18 @@ fn binds_urlpatterns(modules: &ModuleIndex<'_>, file: &FileAnalysis, hops: usize
             import.named.is_empty()
                 && import.namespace_name.as_deref() == Some("*")
                 && hops < MAX_STAR_HOPS
-                && modules
-                    .resolve_python_module(&import.specifier, &file.path)
-                    .and_then(|path| modules.file(&path))
-                    .is_some_and(|star| binds_urlpatterns(modules, star, hops + 1))
+                && match modules.python_module(&import.specifier, &file.path) {
+                    PythonModule::File(path) => vec![path],
+                    // Bound whichever file it is, when each of them does.
+                    PythonModule::Ambiguous(paths) => paths,
+                    PythonModule::Outside => return false,
+                }
+                .iter()
+                .all(|path| {
+                    modules
+                        .file(path)
+                        .is_some_and(|star| binds_urlpatterns(modules, star, hops + 1))
+                })
         })
 }
 

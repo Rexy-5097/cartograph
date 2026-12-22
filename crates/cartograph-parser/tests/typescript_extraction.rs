@@ -527,6 +527,11 @@ fn analysis_round_trips_through_json() {
     // and the `parse --json` shape is versioned, so they are not in the JSON
     // and come back empty. Every serialised field must still round-trip.
     analysis.axios = cartograph_parser::model::AxiosFacts::default();
+    // So are the facts a member call is followed by (#252).
+    analysis.receivers = cartograph_parser::model::ReceiverFacts::default();
+    for call in &mut analysis.calls {
+        call.local_binding = None;
+    }
     assert_eq!(analysis, back);
 }
 
@@ -1916,4 +1921,48 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
             None,
         ]
     );
+}
+
+#[test]
+fn a_namespace_re_export_binds_its_name_and_forwards_nothing() {
+    // `export * as api` was recorded as `export *`, which made every export
+    // of `./api` an export of this module too (#252).
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source(
+            "web/index.ts",
+            "export * as api from './api';\nexport * from './b';\nexport { c } from './c';\n",
+        )
+        .expect("fixture parses");
+    let bound: Vec<Option<&str>> = analysis
+        .imports
+        .iter()
+        .map(|import| import.namespace_name.as_deref())
+        .collect();
+    assert_eq!(bound, [Some("api"), Some("*"), None]);
+}
+
+/// What #252 records is for the resolver: the `parse --json` document's shape
+/// is versioned, and its `name_bindings` keep what they kept.
+#[test]
+fn a_python_modules_own_bindings_are_not_serialised() {
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source(
+            "app/__init__.py",
+            "client, other = make()\n__all__ = ['other']\n",
+        )
+        .expect("fixture parses");
+    let bound: Vec<&str> = analysis
+        .module_facts
+        .bindings
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(bound.len(), 2, "{bound:?}");
+    assert_eq!(analysis.dunder_all, ["other"]);
+    assert!(analysis.module_facts.dunder_all_is_whole);
+    assert!(analysis.name_bindings.is_empty());
+    let json = serde_json::to_string(&analysis).expect("serialises");
+    assert!(!json.contains("client"), "{json}");
 }

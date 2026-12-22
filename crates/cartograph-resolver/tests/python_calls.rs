@@ -570,3 +570,166 @@ fn a_package_import_reaches_only_the_submodule_the_call_can_see_imported() {
         ]
     );
 }
+
+// ── #252: a package's own attribute is not its submodule ────────────
+
+#[test]
+fn a_name_the_package_binds_is_not_its_submodule() {
+    let absolute =
+        "from app import helpers\n\n\ndef v(request):\n    return helpers.load_orders()\n";
+    let relative = "from . import helpers\n\n\ndef v(request):\n    return helpers.load_orders()\n";
+    let base = ("app/base.py", "helpers = make()\n");
+    for (init, followed) in [
+        ("", true),
+        ("VERSION = 1\n", true),
+        // The submodule itself, however the package imports it.
+        ("from . import helpers\n", true),
+        ("from app import helpers\n", true),
+        ("import app.helpers as helpers\n", true),
+        ("from .models import *\n", true),
+        // An object of that name.
+        ("helpers = make()\n", false),
+        ("def helpers():\n    pass\n", false),
+        ("from .base import helpers\n", false),
+        ("from .models import Order as helpers\n", false),
+        ("import json as helpers\n", false),
+        ("from .base import *\n", false),
+        // Bound by something other than a plain assignment, and called by
+        // nothing in the package.
+        ("helpers, other = make()\n", false),
+        ("[other, *helpers] = make()\n", false),
+        ("for helpers in ():\n    pass\n", false),
+        ("with open('x') as helpers:\n    pass\n", false),
+        ("if (helpers := make()):\n    pass\n", false),
+        (
+            "try:\n    pass\nexcept OSError as helpers:\n    pass\n",
+            false,
+        ),
+        ("match make():\n    case helpers:\n        pass\n", false),
+        (
+            "def setup():\n    global helpers\n    helpers = object()\n",
+            false,
+        ),
+        ("from .unpacked import *\n", false),
+        ("import helpers\n", false),
+        // Nothing here binds the package's attribute when it runs.
+        ("helpers: object\n", true),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .base import helpers\n",
+            true,
+        ),
+        (
+            "import typing\nif typing.TYPE_CHECKING:\n    helpers = 1\n",
+            true,
+        ),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    helpers = 1\n",
+            false,
+        ),
+        (
+            "def setup():\n    from .base import helpers\n    helpers = 1\n",
+            true,
+        ),
+        (
+            "class Config:\n    helpers = 1\n    a, helpers = 1, 2\n",
+            true,
+        ),
+        ("x = [helpers for helpers in ()]\n", true),
+        // `__all__` decides what a star import takes.
+        ("from .listed import *\n", true),
+        ("from .listing import *\n", false),
+        ("from .extended import *\n", false),
+        ("from .private import *\n", true),
+        // Outside the project: it may bind the name.
+        ("from toolkit import *\n", false),
+        ("from .outside import *\n", false),
+        ("from .outside_listed import *\n", true),
+    ] {
+        for views in [absolute, relative] {
+            let edges = calls(&[
+                ("app/__init__.py", init),
+                ("app/views.py", views),
+                base,
+                ("app/unpacked.py", "helpers, other = make()\n"),
+                (
+                    "app/listed.py",
+                    "__all__ = ['other']\nhelpers = other = 1\n",
+                ),
+                ("app/listing.py", "__all__ = ['helpers']\nhelpers = 1\n"),
+                (
+                    "app/extended.py",
+                    "__all__ = ['other']\n__all__.extend(names)\nhelpers = other = 1\n",
+                ),
+                ("app/private.py", "helpers: object\n_helpers = 1\n"),
+                ("app/outside.py", "from toolkit import *\n"),
+                (
+                    "app/outside_listed.py",
+                    "from toolkit import *\n__all__ = ['other']\n",
+                ),
+            ]);
+            let expected: &[&str] = if followed {
+                &["app/views.py:v -> app/helpers.py:load_orders"]
+            } else {
+                &[]
+            };
+            assert_eq!(edges, expected, "{init} {views}");
+        }
+    }
+}
+
+#[test]
+fn a_method_of_an_object_is_not_a_module_function_of_that_name() {
+    // The Python form of #252, which was already refused.
+    let helpers = "from app.models import Order\n\nclient = make()\n\ndef load_orders():\n    return Order.objects.all()\n\ndef here(request):\n    return client.load_orders()\n";
+    for views in [
+        "from app.store import client\n\ndef v(request):\n    return client.load_orders()\n",
+        "from app import store\n\ndef v(request):\n    return store.client.load_orders()\n",
+        "from app import store\n\ndef v(store):\n    return store.load_orders()\n",
+    ] {
+        let edges = calls_with(&[("app/store.py", helpers), ("app/views.py", views)], false);
+        assert!(edges.is_empty(), "{views}: {edges:?}");
+    }
+}
+
+/// Two services each have a package `app`, and one `app/helpers.py` exists.
+/// When the other `app` binds `helpers` itself, the import may mean that
+/// object (#252, #254).
+#[test]
+fn a_name_one_of_several_matching_packages_binds_is_not_the_submodule() {
+    for (init, reached) in [("", true), ("helpers = make()\n", false)] {
+        let edges = calls(&[
+            ("svc_a/app/__init__.py", init),
+            ("app/__init__.py", ""),
+            (
+                "svc_a/use.py",
+                "from app import helpers\ndef v():\n    return helpers.load_orders()\n",
+            ),
+        ]);
+        assert_eq!(!edges.is_empty(), reached, "{init:?}: {edges:?}");
+    }
+}
+
+/// What a star import takes from a module with an `__all__` is read once, for
+/// the names it binds and for the submodules it leaves alone.
+#[test]
+fn an_all_that_is_not_all_literal_may_bind_the_name() {
+    for (all, reached) in [
+        ("['other']", true),
+        ("('other',  # why\n)", true),
+        ("['other', *more]", false),
+        ("['other', NAME]", false),
+        ("['other', f'{x}']", false),
+        ("['other'] + more", false),
+    ] {
+        let star = format!("__all__ = {all}\nhelpers = other = 1\n");
+        let edges = calls(&[
+            ("app/__init__.py", "from .star import *\n"),
+            ("app/star.py", star.as_str()),
+            (
+                "app/views.py",
+                "from app import helpers\ndef v():\n    return helpers.load_orders()\n",
+            ),
+        ]);
+        assert_eq!(!edges.is_empty(), reached, "{all}: {edges:?}");
+    }
+}

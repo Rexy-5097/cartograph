@@ -155,7 +155,7 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   match. A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
 - **Prefix composition follows named routers only.** An `include_router`
-  whose parent or child is not a name Cartograph can follow does not compose,
+  whose parent or child Cartograph cannot follow to a router does not compose,
   and every router it may mount is refused rather than matched at its own
   path ([routers.md](routers.md)). A prefix applied by a project-local helper
   does not compose.
