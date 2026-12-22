@@ -881,3 +881,27 @@ fn a_one_line_def_is_a_body() {
     );
     assert_eq!(declared(&files, "shop/urls.py", "list_orders"), None);
 }
+
+// ── #252: a package's own attribute is not its submodule ────────────
+
+#[test]
+fn a_view_module_the_package_rebinds_is_refused() {
+    let urls = "from django.urls import path\nfrom shop import views\n\nurlpatterns = [path('orders/', views.list_orders)]\n";
+    for (init, expected) in [
+        ("from . import views\n", true),
+        ("views = build_views()\n", false),
+        ("from .registry import views\n", false),
+    ] {
+        let files = [
+            ("shop/__init__.py", init),
+            ("shop/registry.py", "views = build_views()\n"),
+            ("shop/views.py", VIEWS),
+            ("shop/urls.py", urls),
+        ];
+        assert_eq!(
+            declared(&files, "shop/urls.py", "views.list_orders"),
+            expected.then(|| function("list_orders", "shop/views.py")),
+            "{init}"
+        );
+    }
+}

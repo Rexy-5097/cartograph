@@ -27,6 +27,16 @@ followed. Edges that rested on the name alone are gone even where they
 happened to be right: an object a factory function returns, a `let`, and a
 class field assigned in the constructor.
 
+### Fixed — a name a Python package binds is not read as its submodule
+
+`from app import client` was read as the module `app/client.py` even where
+`app/__init__.py` binds `client` itself (`client = Client()`), so
+`client.load()` got a `Call` edge to a function `load` of that module: the
+Python form of #252. The attribute is what the import takes, so the reference
+is now refused, for the Python call trace, for URL conf handlers
+(`views.list_orders`) and for ORM models named through a module. A package
+that imports the submodule itself, `from . import client`, is unaffected.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

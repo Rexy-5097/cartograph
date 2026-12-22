@@ -259,7 +259,7 @@ pub(crate) fn resolve_reference_tracked(
             // specifier to a file through the repository's Python paths.
             deps.record_file(&from.path);
             deps.record_path_set();
-            let (module_path, how) = module_file(modules, from, module_reference)?;
+            let (module_path, how) = module_file(modules, from, module_reference, deps)?;
             deps.record_file(&module_path);
             let module = modules.file(&module_path)?;
             match modules.resolve_python_tracked(module, attribute, deps) {
@@ -280,11 +280,14 @@ pub(crate) fn resolve_reference_tracked(
 ///
 /// Exactly one binding must lead to exactly one file. Two imports that both
 /// explain the reference, or a specifier matching several files, leave the
-/// question open and the answer is `None`.
+/// question open and the answer is `None`. So does `from app import client`
+/// where `app` itself binds `client`: an attribute of the package comes before
+/// the submodule `app/client.py` (#252).
 fn module_file(
     modules: &ModuleIndex<'_>,
     from: &FileAnalysis,
     reference: &str,
+    deps: &mut ResolutionContext,
 ) -> Option<(String, String)> {
     let (head, tail) = reference
         .split_once('.')
@@ -326,6 +329,9 @@ fn module_file(
         // `from shop import views`, `from . import views as v`
         for named in &import.named {
             if named.local.as_deref().unwrap_or(named.imported.as_str()) == head {
+                if package_binds(modules, from, &import.specifier, &named.imported, deps) {
+                    return None;
+                }
                 candidates.push((
                     with_tail(join_specifier(&import.specifier, &named.imported)),
                     format!("`from {} import {}`", import.specifier, named.imported),
@@ -345,6 +351,45 @@ fn module_file(
         1 => found.pop(),
         _ => None,
     }
+}
+
+/// Whether the package `specifier` names, imported in `from`, may bind `name`
+/// to something other than its own submodule of that name.
+///
+/// `from app import client` takes the attribute `client` of `app` if it has
+/// one, and `client = Client()` in `app/__init__.py` gives it one. The module
+/// `app/client.py` is then not what the name means, however well it fits.
+fn package_binds(
+    modules: &ModuleIndex<'_>,
+    from: &FileAnalysis,
+    specifier: &str,
+    name: &str,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let Some(package) = modules
+        .resolve_python_module(specifier, &from.path)
+        .and_then(|path| modules.file(&path))
+    else {
+        return false; // a directory without `__init__.py` binds nothing
+    };
+    deps.record_file(&package.path);
+    let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
+    let is_submodule = |specifier: &str| {
+        submodule.is_some() && modules.resolve_python_module(specifier, &package.path) == submodule
+    };
+    let rebound_by_import = package.imports.iter().any(|import| {
+        import.named.iter().any(|n| {
+            n.local.as_deref().unwrap_or(n.imported.as_str()) == name
+                && !is_submodule(&join_specifier(&import.specifier, &n.imported))
+        }) || (import.namespace_name.as_deref() == Some(name) && !is_submodule(&import.specifier))
+    });
+    declares(package, name)
+        || rebound_by_import
+        || package
+            .name_bindings
+            .iter()
+            .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
+        || modules.resolve_python_star_tracked(package, name, deps) != Resolution::NotBound
 }
 
 /// Whether an import in `file` binds `name`.

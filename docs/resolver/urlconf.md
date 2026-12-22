@@ -230,6 +230,9 @@ of that name in the URL conf. Refused when:
   a method of the same name share one node, and a later `name = wrap(...)`
   rebinds it;
 - a module alias reassigned in the URL conf (`views = api_views`);
+- `views.list_orders` after `from shop import views` where `shop/__init__.py`
+  binds `views` to something else: that is the package's attribute, not the
+  module `shop/views.py` (#252);
 - a name that is neither a function nor a class, such as a module-scope
   `orders = OrderView.as_view()`;
 - `function.as_view`, and a bare class without `as_view`;

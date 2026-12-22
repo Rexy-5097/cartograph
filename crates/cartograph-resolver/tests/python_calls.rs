@@ -570,3 +570,55 @@ fn a_package_import_reaches_only_the_submodule_the_call_can_see_imported() {
         ]
     );
 }
+
+// ── #252: a package's own attribute is not its submodule ────────────
+
+#[test]
+fn a_name_the_package_binds_is_not_its_submodule() {
+    let absolute =
+        "from app import helpers\n\n\ndef v(request):\n    return helpers.load_orders()\n";
+    let relative = "from . import helpers\n\n\ndef v(request):\n    return helpers.load_orders()\n";
+    let base = ("app/base.py", "helpers = make()\n");
+    for (init, followed) in [
+        ("", true),
+        ("VERSION = 1\n", true),
+        // The submodule itself, however the package imports it.
+        ("from . import helpers\n", true),
+        ("from app import helpers\n", true),
+        ("import app.helpers as helpers\n", true),
+        ("from .models import *\n", true),
+        // An object of that name.
+        ("helpers = make()\n", false),
+        ("def helpers():\n    pass\n", false),
+        ("from .base import helpers\n", false),
+        ("from .models import Order as helpers\n", false),
+        ("import json as helpers\n", false),
+        ("from .base import *\n", false),
+        // Outside the project: it may bind the name.
+        ("from toolkit import *\n", false),
+    ] {
+        for views in [absolute, relative] {
+            let edges = calls(&[("app/__init__.py", init), ("app/views.py", views), base]);
+            let expected: &[&str] = if followed {
+                &["app/views.py:v -> app/helpers.py:load_orders"]
+            } else {
+                &[]
+            };
+            assert_eq!(edges, expected, "{init} {views}");
+        }
+    }
+}
+
+#[test]
+fn a_method_of_an_object_is_not_a_module_function_of_that_name() {
+    // The Python form of #252, which was already refused.
+    let helpers = "from app.models import Order\n\nclient = make()\n\ndef load_orders():\n    return Order.objects.all()\n\ndef here(request):\n    return client.load_orders()\n";
+    for views in [
+        "from app.store import client\n\ndef v(request):\n    return client.load_orders()\n",
+        "from app import store\n\ndef v(request):\n    return store.client.load_orders()\n",
+        "from app import store\n\ndef v(store):\n    return store.load_orders()\n",
+    ] {
+        let edges = calls_with(&[("app/store.py", helpers), ("app/views.py", views)], false);
+        assert!(edges.is_empty(), "{views}: {edges:?}");
+    }
+}

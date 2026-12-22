@@ -472,3 +472,23 @@ fn issue_202_lookalike_declarative_shapes_are_still_refused() {
         assert!(!a.models.contains_key("Order"), "{source}\n{:?}", a.models);
     }
 }
+
+#[test]
+fn issue_252_a_model_module_the_package_rebinds_makes_no_model() {
+    // `from core import base` is the attribute the package assigns, not the
+    // submodule `core/base.py`.
+    for (init, models) in [("", 2), ("base = load_base()\n", 1)] {
+        let a = orm(&[
+            ("core/__init__.py", init),
+            (
+                "core/base.py",
+                "from django.db import models\n\nclass Stamped(models.Model):\n    class Meta:\n        db_table = 'stamped'\n",
+            ),
+            (
+                "shop/models.py",
+                "from core import base\n\nclass Order(base.Stamped):\n    class Meta:\n        db_table = 'orders'\n",
+            ),
+        ]);
+        assert_eq!(a.models.len(), models, "{init}");
+    }
+}

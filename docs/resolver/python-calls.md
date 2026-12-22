@@ -77,6 +77,13 @@ not mean the helper:
   declares and imports is refused for the same reason.
 - **It is decorated.** The name is bound to what the decorator returns, which
   is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
+- **The package binds the name itself.** `from app import client` takes the
+  attribute `client` of the package if `app/__init__.py` gives it one
+  (`client = Client()`, `from .base import client`), and that object is not
+  the submodule `app/client.py`, so `client.load()` is refused (#252). A star
+  import there of a module outside the project may bind the name too. The
+  package importing the submodule itself, `from . import client`, changes
+  nothing.
 - **A star import** is in the calling or the declaring file: it may rebind
   any name. A star re-export between them, in the package the helper is
   imported from (`services/__init__.py: from .orders import *`), is followed
