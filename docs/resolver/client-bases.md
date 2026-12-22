@@ -103,12 +103,13 @@ function returns as a string is known, and keeps the match.
 - **A client that cannot be followed is read as if it had no base.** One kept
   in `app.state` or taken out of a list still matches at the path it wrote.
   Refusing all of them would lose every test client that comes from a plugin.
-- **A module that names no client is read for its imports and exports only.**
-  That is one that makes no request on an object, imports none of the
-  TypeScript libraries above, and has none of `client`, `session`, `base_url`,
-  `baseUrl`, `prefixUrl`, `transport`, `pytest`, `Depends(` and `.use(` in it,
-  in any case. A client re-exported by such a module is followed; one that a
-  function in it returns, or that it passes to a function, is not.
+- **Of a module that names no client, only part is read.** That is one that
+  makes no request on an object, imports none of the TypeScript libraries above,
+  and has none of `client`, `session`, `base_url`, `baseUrl`, `prefixUrl`,
+  `transport`, `pytest`, `Depends(` and `.use(` in it, in any case. A client it
+  imports and exports, binds at its top or returns is followed. One that it
+  passes to a function, or that a function in it returns by way of a local
+  variable, is not.
 - **`normalize` does not read these bases.** It prints each path as the call
   wrote it; `match` and the graph use the base.
 - **A project class's own request method is not read.** `self.get("/user")` on

@@ -620,6 +620,26 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                 &[HOST, HOST],
             ),
             (
+                "handed on by a module that names no client",
+                &[
+                    ("app/__init__.py", ""),
+                    (
+                        "app/gh.py",
+                        "import httpx\ngithub = httpx.Client(base_url='https://api.example.com')\nclass GitHub:\n    def __init__(self):\n        self.client = github\n",
+                    ),
+                    ("app/again.py", "from app.gh import github\n"),
+                    (
+                        "app/deps.py",
+                        "from app.gh import GitHub, github\ngh = GitHub()\ndef get_github():\n    return github\n",
+                    ),
+                    (
+                        "c.py",
+                        "from app.again import github\nfrom app.deps import get_github, gh\ngithub.get('/users')\nmade = get_github()\nmade.get('/users')\ngh.client.get('/users')\n",
+                    ),
+                ],
+                &[HOST, HOST, HOST],
+            ),
+            (
                 "based in another module",
                 &[
                     ("app/__init__.py", ""),
@@ -959,6 +979,24 @@ fn a_typescript_base_is_composed_when_it_is_known_and_refused_when_it_is_not() {
                 &[UNKNOWN],
             ),
             (
+                "handed on by a module that names no client",
+                &[
+                    (
+                        "api.ts",
+                        "import createClient from 'openapi-fetch';\nexport const api = createClient({ baseUrl: '/api/v1' });\n",
+                    ),
+                    (
+                        "held.ts",
+                        "import { api } from './api';\nexport const c = { svc: api };\nexport let http: any = { GET: (u: string) => u };\nexport function init() { http = api; }\n",
+                    ),
+                    (
+                        "c.ts",
+                        "import { c, http } from './held';\nc.svc.GET('/users');\nhttp.GET('/users');\n",
+                    ),
+                ],
+                &[COMPOSED, UNKNOWN],
+            ),
+            (
                 "middleware added by a module that names no client",
                 &[
                     (
@@ -1264,24 +1302,23 @@ fn the_documented_limits_are_the_ones_there_are() {
                 &[BARE],
             ),
             (
-                "forwarded by a module that names no client",
+                "returned through a local by a module that names no client",
                 &[
                     ("app/__init__.py", ""),
                     (
                         "app/gh.py",
-                        "import httpx\ngithub = httpx.Client(base_url='https://api.example.com')\n",
+                        "import httpx\ngithub = httpx.Client(base_url='https://api.example.com')\nclass GitHub:\n    def __init__(self):\n        self.client = github\n",
                     ),
-                    ("app/again.py", "from app.gh import github\n"),
                     (
                         "app/deps.py",
-                        "from app.gh import github\ndef get_github():\n    return github\n",
+                        "from app.gh import github\ndef get_github():\n    found = github\n    return found\n",
                     ),
                     (
                         "c.py",
-                        "from app.again import github\nfrom app.deps import get_github\ngithub.get('/users')\nget_github_2 = get_github()\nget_github_2.get('/users')\n",
+                        "from app.deps import get_github\ngh = get_github()\ngh.get('/users')\n",
                     ),
                 ],
-                &[HOST, BARE],
+                &[BARE],
             ),
             (
                 "handed over by a module that names no client",

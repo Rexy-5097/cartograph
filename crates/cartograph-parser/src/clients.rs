@@ -297,9 +297,8 @@ fn is_read(kind: &str) -> bool {
 /// Reads a file's facts from `nodes`, the nodes of [`KindsRead`] in source
 /// order, wherever they were collected, with the reader of its language.
 ///
-/// A file that makes no request on an object and [names no
-/// client](mentions_client) has nothing to say about one but what it imports
-/// and passes on to its own importers, and only that is read.
+/// Of a file that makes no request on an object and [names no
+/// client](mentions_client), only what may [hand one on](hands_on) is read.
 pub(crate) fn read_facts<'t>(
     nodes: impl IntoIterator<Item = Node<'t>>,
     source: &str,
@@ -336,15 +335,6 @@ pub(crate) fn read_facts<'t>(
     // The scopes around a node, each with where it ends.
     let mut around = vec![(0, usize::MAX)];
     for node in nodes {
-        if !whole {
-            if matches!(
-                node.kind(),
-                "import_statement" | "import_from_statement" | "export_statement"
-            ) {
-                read(&mut builder, node, 0);
-            }
-            continue;
-        }
         while around.len() > 1
             && around
                 .last()
@@ -356,9 +346,21 @@ pub(crate) fn read_facts<'t>(
         if opens(node.kind()).is_some() {
             around.push((builder.open(node, scope), node.end_byte()));
         }
-        read(&mut builder, node, scope);
+        if whole || hands_on(node.kind(), scope) {
+            read(&mut builder, node, scope);
+        }
     }
     analysis.clients = builder.facts;
+}
+
+/// Whether a module that names no client may still hand one on by a node of
+/// this kind: what it imports, exports, returns or binds at its top.
+fn hands_on(kind: &str, scope: usize) -> bool {
+    match kind {
+        "call" | "call_expression" | "new_expression" => false,
+        "assignment" | "lexical_declaration" => scope == 0,
+        _ => true,
+    }
 }
 
 /// Whether the source has a word a client, or a function that is handed one,
