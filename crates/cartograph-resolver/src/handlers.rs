@@ -416,7 +416,8 @@ fn assumption(stars: &[String], name: &str) -> Option<String> {
 
 /// Whether the package `specifier` names, imported in `from`, may bind `name`
 /// to something other than its own submodule of that name, as far as the
-/// project shows. Star imports from outside it that may are added to `stars`.
+/// project shows, or is loaded without having that submodule. Star imports from
+/// outside the project that may bind it are added to `stars`.
 ///
 /// `from app import client` takes the attribute `client` of `app` if it has
 /// one, and `client = Client()` in `app/__init__.py` gives it one. The module
@@ -436,7 +437,8 @@ fn package_binds(
         // A directory without `__init__.py` binds nothing.
         PythonModule::Outside => return false,
     };
-    let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
+    let dotted = join_specifier(specifier, name);
+    let submodule = modules.resolve_python_module(&dotted, &from.path);
     let question = Attribute {
         name,
         submodule: submodule.as_deref(),
@@ -454,6 +456,8 @@ fn package_binds(
                 deps,
             )
         })
+        || matches!((packages.as_slice(), &submodule), ([package], Some(submodule))
+            if modules.in_another_tree((specifier, package), (&dotted, submodule), &from.path))
 }
 
 /// The attribute [`binds_at_run_time`] asks about, and the file of the

@@ -88,8 +88,11 @@ not mean the helper:
   only a type checker sees binds nothing (`client: Client` without a value, an import under
   `if TYPE_CHECKING:`), nor does an import inside a function, nor the package
   importing the submodule itself, `from . import client`. Where several
-  packages of the project match `app`, one that binds `client` is enough to
-  refuse.
+  packages of the project match `app` and the importing file's place does not
+  say which is meant ([import resolution](imports.md)), one that binds `client`
+  is enough to refuse. Where it does say, that package alone decides, and if it
+  has no `client` either, a module `app/client.py` in another service's tree is
+  not taken for it.
 
   A star import from outside the project, in the package or in a module it
   star-imports, could bind any name, and nothing here shows whether it does.

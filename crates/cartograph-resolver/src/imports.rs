@@ -1222,6 +1222,31 @@ impl<'a> ModuleIndex<'a> {
             .is_some_and(init_extends_path)
     }
 
+    /// Whether the file found for `submodule` is in a tree that does not hold
+    /// the importing file `from`, while the one found for the package it is
+    /// imported from is in one that does. That package is then the one loaded,
+    /// and the submodule is not in it. Each is a dotted name and its file.
+    pub(crate) fn in_another_tree(
+        &self,
+        (package, package_file): (&str, &str),
+        (submodule, submodule_file): (&str, &str),
+        from: &str,
+    ) -> bool {
+        let Some(directory) = package_file.strip_suffix("__init__.py") else {
+            return false;
+        };
+        let holds_importer = |name: &str, path: &str| {
+            python_module_files(&name.replace('.', "/"))
+                .iter()
+                .find_map(|form| path.strip_suffix(form.as_str()))
+                .map(|root| from.starts_with(root))
+        };
+        !submodule_file.starts_with(directory)
+            && holds_importer(package, package_file) == Some(true)
+            && holds_importer(submodule, submodule_file) == Some(false)
+            && !self.extends_path(directory)
+    }
+
     fn imports_relatively(&self, path: &str) -> bool {
         self.file(path)
             .is_some_and(|file| file.imports.iter().any(|i| i.specifier.starts_with('.')))
