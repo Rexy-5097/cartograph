@@ -34,6 +34,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use cartograph_parser::model::{
     AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosPass, AxiosRequest, AxiosValue, ExportStatus,
@@ -120,6 +121,9 @@ pub struct AxiosBases<'a> {
     /// The base of each instance created from a constant another file exports,
     /// `None` when that cannot be read or may be written to.
     configured: HashMap<Instance, Option<String>>,
+    /// The files of each package read as a whole, with where each one's
+    /// `export *` leads out of the package.
+    packages: RefCell<HashMap<&'a str, Rc<Vec<PackageFile<'a>>>>>,
     /// What each package exports under a name; empty while it is being read.
     exported_by: RefCell<HashMap<(&'a str, String), Vec<Bound<'a>>>>,
     /// Whether each call asked about reaches an instance with a base.
@@ -139,6 +143,7 @@ impl<'a> AxiosBases<'a> {
             library_unsettled: analyses.iter().any(|a| a.axios.library_unsettled),
             unsettled: HashSet::new(),
             configured: HashMap::new(),
+            packages: RefCell::new(HashMap::new()),
             exported_by: RefCell::new(HashMap::new()),
             reached: RefCell::new(HashMap::new()),
             followed: RefCell::new(HashMap::new()),
@@ -518,9 +523,10 @@ impl<'a> AxiosBases<'a> {
             self.exported_by
                 .borrow_mut()
                 .insert(key.clone(), Vec::new());
-            let files = self.modules.package_files(dir);
+            let files = self.package(dir);
             let found: Vec<_> = files
-                .filter_map(|file| self.file_export(dir, file, name))
+                .iter()
+                .filter_map(|(file, outside)| self.file_export(file, outside, name))
                 .collect();
             self.exported_by.borrow_mut().insert(key, found.clone());
             found
@@ -532,10 +538,36 @@ impl<'a> AxiosBases<'a> {
         }
     }
 
-    /// What `file`, of the package in `dir`, itself exports as `name`; `None`
-    /// when it visibly exports nothing under it. What it forwards from a file
-    /// of the package is found there.
-    fn file_export(&self, dir: &str, file: &'a FileAnalysis, name: &str) -> Option<Bound<'a>> {
+    /// The files of the package in `dir`. What one forwards from another of
+    /// them is found there, so only what leads elsewhere is kept.
+    fn package(&self, dir: &'a str) -> Rc<Vec<PackageFile<'a>>> {
+        if let Some(known) = self.packages.borrow().get(dir) {
+            return Rc::clone(known);
+        }
+        let files = self.modules.package_files(dir).map(|file| {
+            let outside = star_exports(file)
+                .map(|import| self.module(file, &import.specifier))
+                .filter(|to| match to {
+                    Followed::Module(module) => !is_under(&module.path, dir),
+                    Followed::Source(other) => *other != dir,
+                    Followed::Package => false,
+                    Followed::Unknown => true,
+                });
+            (file, outside.collect())
+        });
+        let files = Rc::new(files.collect::<Vec<_>>());
+        self.packages.borrow_mut().insert(dir, Rc::clone(&files));
+        files
+    }
+
+    /// What a file of a package itself exports as `name`, or forwards from
+    /// `outside`; `None` when it visibly exports nothing under it.
+    fn file_export(
+        &self,
+        file: &'a FileAnalysis,
+        outside: &[Followed<'a>],
+        name: &str,
+    ) -> Option<Bound<'a>> {
         let instance = file.axios.instances.iter().find(|i| i.name == name);
         let renamed = instance.is_some_and(|i| matches!(i.binding, AxiosBinding::Exported { .. }));
         let other = file.axios.other_exports.iter().any(|other| other == name);
@@ -559,13 +591,11 @@ impl<'a> AxiosBases<'a> {
             // Its code uses no name that may lead to an instance.
             return Some(Bound::NotAxios);
         }
-        star_exports(file).find_map(|import| match self.module(file, &import.specifier) {
-            Followed::Module(module) if is_under(&module.path, dir) => None,
-            Followed::Package => None,
-            Followed::Unknown => Some(Bound::Unknown),
-            Followed::Source(other) if other == dir => None,
-            Followed::Source(other) => Some(self.package_export(other, name)),
-            Followed::Module(module) => Some(self.bound(module, name, 2)),
+        outside.first().map(|to| match to {
+            Followed::Module(module) => self.bound(module, name, 2),
+            Followed::Source(other) => self.package_export(other, name),
+            Followed::Package => Bound::NotAxios,
+            Followed::Unknown => Bound::Unknown,
         })
     }
 
@@ -855,6 +885,9 @@ impl<'a> AxiosBases<'a> {
         followed
     }
 }
+
+/// A file of a package, and what its `export *` reaches outside of it.
+type PackageFile<'a> = (&'a FileAnalysis, Vec<Followed<'a>>);
 
 /// Adds every instance `bound` may be to `out`.
 fn instances(bound: Bound<'_>, out: &mut HashSet<Instance>) {
