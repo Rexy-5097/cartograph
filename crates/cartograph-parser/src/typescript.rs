@@ -31,8 +31,10 @@
 //!   `Concatenation` fact rather than duplicated as individual facts.
 
 mod axios_flow;
+mod axios_through;
 mod outline;
 
+use axios_through::Target;
 use outline::Outline;
 use tree_sitter::{Node, Parser};
 
@@ -43,8 +45,10 @@ use crate::model::{
     AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosInstance, AxiosMember, AxiosPass,
     AxiosRequest, AxiosUse, AxiosValue, CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis,
     HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport, ParseStatus,
-    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact, UrlObservation,
+    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, ThisClass, UrlFact,
+    UrlObservation, ValueShape,
 };
+use crate::receivers::{Reading, assigned_value, member_write};
 use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
@@ -186,7 +190,8 @@ impl TypeScriptExtractor {
 
         let root = tree.root_node();
         let outline = Outline::new(root, source);
-        let (declared_names, hidden_names) = declared_and_hidden_names(&outline, source);
+        let (declared_names, module_names, hidden_names) =
+            declared_and_hidden_names(&outline, source);
         let mut walker = Walker {
             source,
             analysis: &mut analysis,
@@ -194,14 +199,17 @@ impl TypeScriptExtractor {
             concat_depth: 0,
             deferred_exports: Vec::new(),
             declared_names,
+            module_names,
             hidden_names,
-            reassigned: std::collections::HashSet::new(),
+            this: This::Unknown,
+            assigned: crate::receivers::Assigned::default(),
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
             axios_fields: std::collections::HashMap::new(),
             axios_configs: std::collections::HashMap::new(),
             axios_pending: std::collections::HashMap::new(),
             unsettled_locals: std::collections::HashSet::new(),
+            axios_through: axios_through::Fields::new(),
             local_fetch: module_binds(root, "fetch", source),
             library_fetch: binds_fetch_library(root, source),
             bound_global_objects: GLOBAL_OBJECTS
@@ -214,23 +222,19 @@ impl TypeScriptExtractor {
         walker.index_clients(root, &outline);
         walker.index_unsettled(&outline);
         walker.index_axios_values(root, &outline);
+        walker.index_field_targets(&outline);
         walker.walk(root);
-        let reassigned = |name: &str| walker.reassigned.contains(name);
-        walker.analysis.receivers.held = crate::receivers::held_values(root, source, reassigned);
+        walker.read_receivers(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
         record_url_shadows(&mut analysis, url_shadows);
         let nodes = outline.nodes.iter().copied();
-        crate::clients::read_facts(
-            nodes.filter(|node| kinds.contains(*node)),
-            source,
-            false,
-            &mut analysis,
-            |builder, node, scope| {
-                builder.read_typescript(node, scope);
-            },
-        );
+        let nodes = nodes.filter(|node| kinds.contains(*node));
+        let read = |builder: &mut crate::clients::Builder<'_>, node: Node<'_>, scope| {
+            builder.read_typescript(node, scope);
+        };
+        crate::clients::read_facts(nodes, source, false, &mut analysis, read);
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -277,6 +281,8 @@ struct Walker<'a> {
     /// The module-scope constants an instance's config may be; see
     /// [`AxiosConfig`].
     axios_configs: std::collections::HashMap<String, Vec<AxiosConfigPart>>,
+    /// What each class gives its fields, for requests on `this.api`.
+    axios_through: axios_through::Fields,
     /// The instances whose base an imported constant decides, and what of
     /// their config is read.
     axios_pending: std::collections::HashMap<String, Vec<AxiosConfigPart>>,
@@ -302,8 +308,12 @@ struct Walker<'a> {
     /// The names the module's top level binds and something below it binds
     /// too; see [`declared_and_hidden_names`].
     hidden_names: std::collections::HashSet<String>,
-    /// The module-scope names something in the file assigns a new value to.
-    reassigned: std::collections::HashSet<String>,
+    /// The names the module's top level binds.
+    module_names: std::collections::HashSet<String>,
+    /// What `this` is at the node being visited.
+    this: This,
+    /// What the file assigns to its names.
+    assigned: crate::receivers::Assigned,
     /// The module's own `var`s given a value so far: a second `var` of the
     /// name, in a block say, is the same variable given another.
     given_vars: std::collections::HashSet<String>,
@@ -321,11 +331,14 @@ enum PassedTo<'t> {
     Nothing,
 }
 
-/// The binding a request goes through; see [`Walker::request_target`].
-struct Target {
-    receiver: String,
-    path: Vec<String>,
-    made: bool,
+/// What `this` is somewhere in a file.
+#[derive(Clone, Copy, PartialEq)]
+enum This {
+    /// The module's, a plain function's, an object's: not a class known here.
+    Unknown,
+    /// Directly in the body of this class, whose members each have their own.
+    Members(crate::model::Span),
+    Class(ThisClass),
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -349,6 +362,8 @@ enum Step<'t> {
     Children(Node<'t>),
     /// Close the scope a named function or class opened.
     LeaveScope,
+    /// Leave what has a `this` of its own, back to what it was around it.
+    LeaveThis(This),
     /// Close a `+` chain already recorded as one concatenation.
     LeaveConcat,
 }
@@ -578,8 +593,8 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 /// a request on its file; counting less could credit it to a function that
 /// does not make it (#166 review).
 ///
-/// The second set is the module's own names that something below its top level
-/// binds too. The first are the names a call can be resolved through, so these
+/// The second is the names the module's top level binds, and the third those
+/// of them that something below its top level binds too. The second are the names a call can be resolved through, so these
 /// are the ones a parameter or a local may hide from it (#252). Asking where a
 /// name is bound reads every scope around the call, once per name, so asking
 /// it of each function a large module imports would cost their number times
@@ -589,6 +604,7 @@ fn declared_and_hidden_names(
     source: &str,
 ) -> (
     std::collections::HashMap<String, usize>,
+    std::collections::HashSet<String>,
     std::collections::HashSet<String>,
 ) {
     let module = module_names(outline.nodes[0], source);
@@ -669,7 +685,7 @@ fn declared_and_hidden_names(
             hidden_by(node, kind, top_level, source, &module, &mut hidden);
         }
     }
-    (names, hidden)
+    (names, module, hidden)
 }
 
 /// Adds to `hidden` each of the module's names that `node` binds: a parameter,
@@ -856,7 +872,7 @@ fn hoists_var(body: Node<'_>, name: &str, source: &str) -> bool {
 
 /// The identifier by which a `var` in this function body binds `name`; see
 /// [`hoists_var`].
-fn hoisted_var<'t>(body: Node<'t>, name: &str, source: &str) -> Option<Node<'t>> {
+pub(crate) fn hoisted_var<'t>(body: Node<'t>, name: &str, source: &str) -> Option<Node<'t>> {
     let mut stack = vec![body];
     while let Some(current) = stack.pop() {
         if current.kind() == "variable_declaration" {
@@ -1408,6 +1424,19 @@ impl<'src> Walker<'src> {
             .is_some()
     }
 
+    /// Reads what a member call on each name is followed by.
+    fn read_receivers(&mut self, root: Node<'_>) {
+        let mut receivers = std::mem::take(&mut self.analysis.receivers);
+        crate::receivers::Module {
+            source: self.source,
+            assigned: &self.assigned,
+            hides: &|name, node| self.hides(name, node),
+            results: std::cell::RefCell::default(),
+        }
+        .read(root, &mut receivers);
+        self.analysis.receivers = receivers;
+    }
+
     /// Walks the tree under `root` in pre-order, without recursion.
     fn walk(&mut self, root: Node<'_>) {
         let mut stack = vec![Step::Visit(root, ExportContext::None)];
@@ -1415,7 +1444,11 @@ impl<'src> Walker<'src> {
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(node, export) => {
+                    let around = self.this;
                     self.visit(node, export, &mut next);
+                    if self.this != around {
+                        next.push(Step::LeaveThis(around));
+                    }
                     // `next` is in execution order; the stack runs last-first.
                     stack.extend(next.drain(..).rev());
                 }
@@ -1432,6 +1465,7 @@ impl<'src> Walker<'src> {
                 Step::LeaveScope => {
                     self.scope.pop();
                 }
+                Step::LeaveThis(around) => self.this = around,
                 Step::LeaveConcat => self.concat_depth -= 1,
             }
         }
@@ -1439,7 +1473,7 @@ impl<'src> Walker<'src> {
 
     /// Extracts from one node and schedules, in order, what follows it.
     fn visit<'t>(&mut self, node: Node<'t>, export: ExportContext, next: &mut Vec<Step<'t>>) {
-        match node.kind() {
+        match self.enter(node) {
             "import_statement" => {
                 // Top-level imports were collected before client bindings.
                 // Do not descend: the specifier string is recorded on the
@@ -1578,6 +1612,34 @@ impl<'src> Walker<'src> {
         }
 
         next.push(Step::Children(node));
+    }
+
+    /// Notes what `this` is below `node`, whose kind it returns. An object
+    /// literal's method is no class's.
+    fn enter(&mut self, node: Node<'_>) -> &'static str {
+        let kind = node.kind();
+        self.this = match (kind, self.this) {
+            ("class_declaration" | "abstract_class_declaration" | "class", _) => {
+                This::Members(span_of(node))
+            }
+            (
+                "method_definition" | "public_field_definition" | "class_static_block",
+                This::Members(class),
+            ) => This::Class(ThisClass {
+                class,
+                is_static: kind == "class_static_block" || has_keyword_child(node, "static"),
+            }),
+            (
+                "method_definition"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "generator_function",
+                _,
+            ) => This::Unknown,
+            (_, around) => around,
+        };
+        kind
     }
 
     fn text(&self, node: Node<'_>) -> String {
@@ -2025,6 +2087,8 @@ impl<'src> Walker<'src> {
     fn index_axios_values(&mut self, root: Node<'_>, outline: &Outline<'_, 'src>) {
         let mut declared: Vec<(String, Node<'_>)> = Vec::new();
         let mut exported: Vec<AxiosValue> = Vec::new();
+        // `const { http } = Api.getInstance()`: some part of the value.
+        let mut destructured = std::collections::HashSet::new();
         // What an assignment may give a value: `let client;` as well.
         let mut assignable = std::collections::HashSet::new();
         let mut cursor = root.walk();
@@ -2052,6 +2116,11 @@ impl<'src> Walker<'src> {
                         let name = binding
                             .child_by_field_name("name")
                             .filter(|name| name.kind() == "identifier");
+                        if let Some(value) = binding.child_by_field_name("value") {
+                            let names = self.destructured(binding);
+                            destructured.extend(names.iter().cloned());
+                            declared.extend(names.into_iter().map(|name| (name, value)));
+                        }
                         match (name, binding.child_by_field_name("value")) {
                             (Some(name), Some(value)) => declared.push((self.text(name), value)),
                             (Some(name), None) => {
@@ -2085,7 +2154,14 @@ impl<'src> Walker<'src> {
         let mut values: Vec<AxiosValue> = declared
             .into_iter()
             .filter_map(|(name, node)| {
-                Some(self.axios_value(name, outline.find(node)?, outline, &known))
+                let part = destructured.contains(&name);
+                let mut value = self.axios_value(name, outline.find(node)?, outline, &known);
+                if part {
+                    value.of = None;
+                    value.members.clear();
+                    value.data = true;
+                }
+                Some(value)
             })
             .collect();
         assignable.extend(values.iter().map(|value| value.name.clone()));
@@ -3336,16 +3412,45 @@ impl<'src> Walker<'src> {
         let Some(target) = crate::receivers::assigned_target(node) else {
             return;
         };
+        let this = match self.this {
+            This::Class(this) => Some(this),
+            This::Unknown | This::Members(_) => None,
+        };
+        let hides = |name: &str| self.hides(name, node);
+        let reading = Reading::new(
+            self.source,
+            &hides,
+            // The class is the outermost scope, if it is one of the module's.
+            this.filter(|this| this.is_static)
+                .and_then(|_| self.scope.first().map(String::as_str)),
+        );
         if matches!(target.kind(), "member_expression" | "subscript_expression") {
-            let write = crate::receivers::member_write(node, self.source)
-                .filter(|write| self.hiding_binding(&write.path[0], node).is_none());
-            self.analysis.receivers.writes.extend(write);
+            if let Some(write) = member_write(node, &reading, this) {
+                self.assigned.note(&write.path[0]);
+                if self.hiding_binding(&write.path[0], node).is_none() {
+                    self.analysis.receivers.writes.push(write);
+                }
+            }
             return;
         }
         let mut names = Vec::new();
         collect_identifiers(target, self.source, &mut names);
-        names.retain(|name| self.hiding_binding(name, node).is_none());
-        self.reassigned.extend(names);
+        let value = if target.kind() == "identifier" {
+            assigned_value(node, &reading)
+        } else {
+            ValueShape::Unknown
+        };
+        for name in names {
+            self.assigned.note(&name);
+            if self.hiding_binding(&name, node).is_none() {
+                self.assigned.give(name, value.clone());
+            }
+        }
+    }
+
+    /// Whether `name`, used at `node`, is not the module's own.
+    fn hides(&self, name: &str, node: Node<'_>) -> bool {
+        !self.module_names.contains(name) || self.hiding_binding(name, node).is_some()
     }
 
     /// Notes the names a `var` of the module's own gives a value, in the
@@ -3363,6 +3468,9 @@ impl<'src> Walker<'src> {
             return;
         }
         let mut around = self.scopes.parent(node);
+        // One in a block may run after a function of the name is declared.
+        let in_a_block =
+            around.is_some_and(|a| !matches!(a.kind(), "program" | "export_statement"));
         while let Some(ancestor) = around {
             if is_function_like(ancestor.kind())
                 || matches!(ancestor.kind(), "generator_function" | "class_static_block")
@@ -3387,8 +3495,8 @@ impl<'src> Walker<'src> {
             }
         }
         for name in names {
-            if is_loop || self.given_vars.contains(&name) {
-                self.reassigned.insert(name);
+            if in_a_block || is_loop || self.given_vars.contains(&name) {
+                self.assigned.give(name, ValueShape::Unknown);
             } else {
                 self.given_vars.insert(name);
             }
@@ -3637,15 +3745,26 @@ impl<'src> Walker<'src> {
                 .filter(|n| n.kind() != "comment")
                 .collect()
         });
-        let Some(target) = self.request_target(callee, call) else {
-            return;
-        };
+        for target in self.request_targets(callee, call) {
+            self.record_request_on(target, callee, &args, call);
+        }
+    }
+
+    /// Records one binding a request goes through.
+    fn record_request_on(
+        &mut self,
+        target: Target,
+        callee: &Callee,
+        args: &[Node<'_>],
+        call: Node<'_>,
+    ) {
         // An instance takes its config, or a URL, first: a call that passes
         // something else first (`__request(OpenAPI, { url })`) is one on an
         // instance only if its callee turns out to be one (#246). A verb of a
         // module, `ns.get(url)`, was observed for the URL it is given.
         let property = target.path.last().map_or("", String::as_str);
         let itself = match target.path.as_slice() {
+            _ if target.through => false,
             [] => !target.made,
             [member] => {
                 self.is_module_object(&target.receiver)
@@ -3656,9 +3775,10 @@ impl<'src> Walker<'src> {
             }
             _ => false,
         };
-        let indirect = itself
-            && !self.is_axios_function(callee, call)
-            && args.first().is_none_or(|first| first.kind() != "object");
+        let indirect = target.given
+            || itself
+                && !self.is_axios_function(callee, call)
+                && args.first().is_none_or(|first| first.kind() != "object");
         let library_base = target.path.len() <= 1
             && !target.made
             && (self.bound_to_http_client(&target.receiver)
@@ -3671,7 +3791,7 @@ impl<'src> Walker<'src> {
             || target.made
             // The base another file states is composed on well-formed code only.
             || (call.has_error() && self.axios_pending.contains_key(&target.receiver))
-            || self.config_sets_base(property, &args);
+            || self.config_sets_base(property, args);
         self.analysis.axios.requests.push(AxiosRequest {
             span: request_location(call),
             receiver: target.receiver,
@@ -3679,41 +3799,54 @@ impl<'src> Walker<'src> {
             library_base,
             config_base,
             made: target.made,
+            through: target.through,
             indirect,
         });
     }
 
-    /// The module-scope binding a call goes through, and what of it is called.
-    fn request_target(&mut self, callee: &Callee, call: Node<'_>) -> Option<Target> {
+    /// The module-scope bindings a call goes through, and what of each is
+    /// called. One, unless it is on a local or a class's field.
+    fn request_targets(&mut self, callee: &Callee, call: Node<'_>) -> Vec<Target> {
         let (root, members, property) = match callee {
             Callee::Identifier { name } => (name, &[][..], None),
-            Callee::Member { object, property } => {
-                let (root, members) = object.split_first()?;
-                (root, members, Some(property))
-            }
+            Callee::Member { object, property } => match object.split_first() {
+                Some((root, members)) => (root, members, Some(property)),
+                None => return Vec::new(),
+            },
         };
         let callee_path: Vec<String> = members.iter().chain(property).cloned().collect();
+        if root == "this" {
+            return callee_path
+                .split_first()
+                .map_or_else(Vec::new, |(field, rest)| {
+                    self.field_targets(field, Some(rest))
+                });
+        }
         if self.is_shadowed(root, call) {
             if let Some((specifier, path)) = self.loaded_local(root, call) {
-                return Some(self.loaded_target(specifier, path, callee_path));
+                return vec![self.loaded_target(specifier, path, callee_path)];
             }
             // `const api = useApi()` in a function holds what the function
             // called returns, so that is what is followed.
-            return Some(Target {
-                receiver: self.made_by(root, call).filter(|_| members.is_empty())?,
-                path: Vec::new(),
-                made: true,
-            });
+            return self.behind_callee(call, &[]);
         }
         // `axios.CancelToken.source()` is no request on an instance.
         if self.bound_to_http_client(root) && !members.is_empty() {
-            return None;
+            return Vec::new();
         }
-        Some(Target {
+        vec![Target {
             receiver: root.clone(),
             path: callee_path,
             made: false,
-        })
+            through: false,
+            given: false,
+        }]
+    }
+
+    /// The bindings behind the callee of `call`, whatever its shape.
+    fn behind_callee(&self, call: Node<'_>, called: &[String]) -> Vec<Target> {
+        call.child_by_field_name("function")
+            .map_or_else(Vec::new, |function| self.targets_behind(function, called))
     }
 
     /// Whether `name` is all of a module, and not the library's own.
@@ -3740,6 +3873,8 @@ impl<'src> Walker<'src> {
             receiver: self.loaded_name(specifier, path),
             path: called,
             made: false,
+            through: false,
+            given: false,
         }
     }
 
@@ -3773,7 +3908,7 @@ impl<'src> Walker<'src> {
                 }
                 continue;
             }
-            if let Some(target) = self.request_target(&callee, outer) {
+            for target in self.request_targets(&callee, outer) {
                 self.analysis.axios.requests.push(AxiosRequest {
                     span: request_location(call),
                     receiver: target.receiver,
@@ -3781,21 +3916,11 @@ impl<'src> Walker<'src> {
                     library_base: false,
                     config_base: true,
                     made: target.made,
-                    indirect: !assigns,
+                    through: target.through,
+                    indirect: target.given || !assigns,
                 });
             }
         }
-    }
-
-    /// The module-scope function whose result `name` holds, when the binding
-    /// in scope at `node` is a declaration below module scope initialised
-    /// with a call of one: `useApi` for `const api = useApi()`.
-    fn made_by(&self, name: &str, node: Node<'_>) -> Option<String> {
-        let binding = self.scopes.shadowing_binding(name, node, self.source)?;
-        let declarator = parent_of(binding).filter(|p| {
-            p.kind() == "variable_declarator" && p.child_by_field_name("name") == Some(binding)
-        })?;
-        self.called_function(declarator.child_by_field_name("value")?)
     }
 
     /// The module-scope function `value` is a call of, by name.
@@ -3821,6 +3946,7 @@ impl<'src> Walker<'src> {
             library_base: true,
             config_base: false,
             made: false,
+            through: false,
             indirect: false,
         });
     }
@@ -3946,6 +4072,7 @@ impl<'src> Walker<'src> {
                 library_base: false,
                 config_base: true,
                 made: target.made,
+                through: false,
                 indirect: false,
             });
         } else if let Some(created_without) = self.creates_baseless_instance(callee_node) {
@@ -3956,6 +4083,14 @@ impl<'src> Walker<'src> {
                 self.record_baseless_request(call_node);
             } else {
                 request_context = Some(crate::model::RequestContext::AxiosBaseUnresolved);
+            }
+        } else {
+            // `Api.getInstance().request({ url })`.
+            for target in self.behind_callee(call_node, &[]) {
+                let callee = Callee::Identifier {
+                    name: "(unnamed)".to_owned(),
+                };
+                self.record_request_on(target, &callee, &arg_nodes, call_node);
             }
         }
         self.analysis.http_calls.push(HttpCallObservation {
@@ -5204,6 +5339,63 @@ mod tests {
         };
         assert_eq!(scopes_read(&source("other")), 0);
         assert!(scopes_read(&source("f1")) > 0, "`f1` is the parameter");
+    }
+
+    /// Reading what names hold and functions return reads each value and each
+    /// statement a bounded number of times (#252).
+    #[test]
+    fn values_and_returns_are_read_in_step_with_the_source() {
+        let read = |source: &str| {
+            crate::receivers::VALUES_READ.with(|v| v.set(0));
+            let ancestors = work(source).0;
+            ancestors + crate::receivers::VALUES_READ.with(std::cell::Cell::get)
+        };
+        let lines =
+            |n: usize, line: &dyn Fn(usize) -> String| -> String { (0..n).map(line).collect() };
+        let cases: [(&str, &dyn Fn(usize) -> String); 7] = [
+            ("returns", &|n| {
+                let cases = lines(n, &|i| format!("case {i}: return new A();\n"));
+                format!("class A {{}}\nfunction f(x) {{ switch (x) {{ {cases} }} }}\n")
+            }),
+            ("nested functions", &|n| {
+                format!(
+                    "{}return {{ f }};{}\n",
+                    lines(n, &|i| format!("function f{i}() {{ const a = {{ f }};\n")),
+                    "}".repeat(n)
+                )
+            }),
+            ("nested blocks", &|n| {
+                format!(
+                    "class A {{}}\nfunction f() {{ {}return new A();{} }}\n",
+                    "if (x) { ".repeat(n),
+                    "}".repeat(n)
+                )
+            }),
+            ("chained assignments", &|n| {
+                let targets = lines(n, &|i| format!("a.m{i} = "));
+                format!("const a = {{}};\n{targets}{{ b: 1 }};\n")
+            }),
+            ("locals naming locals", &|n| {
+                let locals = lines(n, &|i| {
+                    format!("const a{} = {{ x: a{i}, y: a{i} }};\n", i + 1)
+                });
+                format!("function f() {{ const a0 = {{}};\n{locals}return a{n}; }}\n")
+            }),
+            ("writes in a constructor", &|n| {
+                let writes = lines(n, &|i| format!("this.f{i} = new A();\n"));
+                format!("class A {{}}\nclass B {{ constructor(A) {{ {writes} }} }}\n")
+            }),
+            ("alternatives", &|n| {
+                format!("const a = {}b;\n", "b || ".repeat(n))
+            }),
+        ];
+        for (what, source) in cases {
+            let (small, large) = (read(&source(200)), read(&source(400)));
+            assert!(
+                large * 10 <= small * 25,
+                "{what}: {small} read for 200, {large} for 400"
+            );
+        }
     }
 
     /// Every form `binding_at` reads is one `hidden_by` finds, or a call

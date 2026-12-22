@@ -122,12 +122,14 @@ function returns as a string is known, and keeps the match.
   httpx.Client(base_url=base_url)` in `__init__` is refused, whatever the calls
   that build the object pass.
 - **Clients of `@hey-api` packages are read at the path of the specification**
-  they are generated from, whatever `baseUrl` their configuration holds.
+  they are generated from, whatever `baseUrl` their configuration holds. An SDK
+  whose axios client hey-api wrote into the project itself is refused.
 - **Which calls are requests is unchanged.** `client.request("GET", url)` and
   `client.stream("GET", url)` are not observed, nor is a call made directly on
   a constructor's result, and `billing.get("users")` on a ky client is observed
   only when the client is named `client`, `http`, `api` or `axios`, or the path
   starts with `/`.
 - **An axios instance built anywhere but at module scope** (in a function, or as
-  a class field), or passed to the function that uses it, is refused when it has
-  a `baseURL`, not composed.
+  a class field), assigned to a local after its declaration, passed to the
+  function that uses it, or inherited as a field, is refused when it has a
+  `baseURL`, not composed.

@@ -82,15 +82,31 @@ const RIVALS: [(&str, &str); 2] = [
     ("examples/basic/app/routes.py", ""),
 ];
 
+/// `main` in a tree of its own, so where it is does not say which `app` it
+/// imports.
 fn fastapi(main: &str, extra: &[(&str, &str)], client: &str) -> Tree {
     let mut files = vec![
-        ("app/__init__.py", ""),
-        ("app/routes.py", ROUTES),
-        ("app/main.py", main),
+        ("server/app/__init__.py", ""),
+        ("server/app/routes.py", ROUTES),
+        ("deploy/main.py", main),
         ("web/api.ts", client),
     ];
     files.extend_from_slice(extra);
     Tree::new("fastapi", &files)
+}
+
+/// `main` in the package it imports.
+fn fastapi_inside(root: &str, main: &str, extra: &[(&str, &str)], client: &str) -> Tree {
+    let tree = Tree::new("fastapi-inside", extra);
+    for (path, contents) in [
+        ("app/__init__.py", ""),
+        ("app/routes.py", ROUTES),
+        ("app/main.py", main),
+    ] {
+        tree.write(&format!("{root}{path}"), contents);
+    }
+    tree.write("web/api.ts", client);
+    tree
 }
 
 const FASTAPI_MOUNTS: [&str; 5] = [
@@ -121,18 +137,57 @@ fn a_router_that_an_ambiguous_import_may_mount_is_not_served_at_its_own_path() {
 }
 
 #[test]
+fn a_copy_elsewhere_does_not_unsettle_an_import_of_the_importers_own_package() {
+    let copies: [(&str, &[(&str, &str)]); 5] = [
+        ("", &RIVALS),
+        ("", &[("tests/app/routes/__init__.py", "")]),
+        ("", &[("vendor/app/routes.py", "")]),
+        ("backend/", &[("backend/tests/app/routes/__init__.py", "")]),
+        (
+            "services/api/",
+            &[
+                ("services/worker/app/__init__.py", ""),
+                ("services/worker/app/routes/__init__.py", ""),
+            ],
+        ),
+    ];
+    for main in FASTAPI_MOUNTS {
+        for (root, extra) in copies {
+            let at = |client| totals(&fastapi_inside(root, main, extra, client));
+            assert_eq!(at(MOUNTED), (1, 0), "{main} in {root:?} beside {extra:?}");
+            assert_eq!(at(OWN), (0, 0), "{main} in {root:?} beside {extra:?}");
+        }
+    }
+    // Flat files, and a package of the same name under `tests/`.
+    let main = "from fastapi import FastAPI\nfrom routers import router\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\n";
+    let flat = |client| {
+        totals(&Tree::new(
+            "flat",
+            &[
+                ("main.py", main),
+                ("routers.py", ROUTES),
+                ("tests/routers/__init__.py", ""),
+                ("web/api.ts", client),
+            ],
+        ))
+    };
+    assert_eq!(flat(MOUNTED), (1, 0));
+    assert_eq!(flat(OWN), (0, 0));
+}
+
+#[test]
 fn an_ambiguous_mount_refuses_only_the_routers_it_may_mean() {
     // `/health` is on a router no inclusion can mean, `/users` on one mounted
     // where it can be seen: both keep their edges.
-    let main = "from fastapi import FastAPI\nfrom app.routes import router\nfrom .users import router as users\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\napp.include_router(users, prefix=\"/v1\")\n";
+    let main = "from fastapi import FastAPI\nfrom app.routes import router\nfrom server.app.users import router as users\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\napp.include_router(users, prefix=\"/v1\")\n";
     let extra = [
         RIVALS[0],
         (
-            "app/users.py",
+            "server/app/users.py",
             "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get(\"/users\")\ndef users():\n    return []\n",
         ),
         (
-            "app/health.py",
+            "server/app/health.py",
             "from fastapi import APIRouter\nprobe = APIRouter()\n\n@probe.get(\"/health\")\ndef health():\n    return []\n",
         ),
     ];
@@ -145,7 +200,7 @@ fn an_ambiguous_mount_refuses_only_the_routers_it_may_mean() {
 #[test]
 fn a_router_mounted_where_it_can_be_seen_keeps_that_path() {
     // The second inclusion may mean the same router; the first certainly does.
-    let main = "from fastapi import FastAPI\nfrom .routes import router\nfrom app.routes import router as again\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\napp.include_router(again, prefix=\"/v2\")\n";
+    let main = "from fastapi import FastAPI\nfrom server.app.routes import router\nfrom app.routes import router as again\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\napp.include_router(again, prefix=\"/v2\")\n";
     assert_eq!(totals(&fastapi(main, &[RIVALS[0]], MOUNTED)), (1, 0));
 }
 
@@ -163,17 +218,17 @@ fn an_ambiguous_mount_that_adds_no_prefix_changes_no_path() {
 #[test]
 fn an_ambiguous_re_export_of_a_router_is_not_taken_for_a_package() {
     // The ambiguity is one import further on.
-    let main = "from fastapi import FastAPI\nfrom app.api import router\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\n";
-    let api = ("app/api.py", "from app.routes import router\n");
+    let main = "from fastapi import FastAPI\nfrom deploy.api import router\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\n";
+    let api = ("deploy/api.py", "from app.routes import router\n");
     assert_eq!(totals(&fastapi(main, &[api], MOUNTED)), (1, 0));
     assert_eq!(totals(&fastapi(main, &[api, RIVALS[0]], OWN)), (0, 1));
 }
 
 #[test]
 fn a_route_on_a_router_imported_from_an_ambiguous_module_is_refused() {
-    let main = "from fastapi import FastAPI\nfrom .routes import router\nfrom . import more\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\n";
+    let main = "from fastapi import FastAPI\nfrom server.app.routes import router\nfrom . import more\napp = FastAPI()\napp.include_router(router, prefix=\"/api\")\n";
     let more = (
-        "app/more.py",
+        "deploy/more.py",
         "from app.routes import router\n\n@router.get(\"/more\")\ndef more():\n    return []\n",
     );
     let client = "export async function own() { return fetch(\"/more\"); }\n";
@@ -191,7 +246,7 @@ fn a_route_on_a_router_imported_from_an_ambiguous_module_is_refused() {
                 "from flask import Flask\napp = Flask(__name__)\n",
             ),
             (
-                "one/app/views.py",
+                "views/more.py",
                 "from app import app\n\n@app.route(\"/more\")\ndef more():\n    return []\n",
             ),
             ("web/api.ts", client),
@@ -208,11 +263,11 @@ fn a_router_from_outside_the_project_still_refuses_nothing() {
 
 // ── Re-exported and factory-built routers (#250, #251) ───────────────
 
-/// `/items` on a router, reached from `app/main.py` through `app.api`.
-const VIEWS: (&str, &str) = ("app/views.py", ROUTES);
+/// `/items` on a router, reached from `deploy/main.py` through `app.api`.
+const VIEWS: (&str, &str) = ("server/app/views.py", ROUTES);
 /// A router no inclusion can mean, which no inclusion names either.
 const PROBE: (&str, &str) = (
-    "app/probe.py",
+    "server/app/probe.py",
     "from fastapi import APIRouter\nprobe = APIRouter()\n\n@probe.get(\"/health\")\ndef health():\n    return []\n",
 );
 const HEALTH: &str = "export async function health() { return fetch(\"/health\"); }\n";
@@ -228,13 +283,13 @@ fn main_with(import: &str, child: &str) -> String {
     )
 }
 
-/// `app/api.py` holding `api`, beside the router in `app/views.py` if it names
-/// one.
+/// `server/app/api.py` holding `api`, beside the router in `views.py` if it
+/// names one.
 fn through_api(main: &str, api: &str, rival: Option<(&str, &str)>, client: &str) -> Tree {
     let mut files = vec![
-        ("app/__init__.py", ""),
-        ("app/main.py", main),
-        ("app/api.py", api),
+        ("server/app/__init__.py", ""),
+        ("deploy/main.py", main),
+        ("server/app/api.py", api),
         PROBE,
         ("web/api.ts", client),
     ];
@@ -353,20 +408,20 @@ fn a_router_an_ambiguous_import_hands_to_a_call_is_refused() {
 #[test]
 fn a_re_exported_or_factory_built_router_keeps_the_mount_that_is_seen() {
     let again = "from app.api import router as again\napp.include_router(again, prefix=\"/v2\")\n";
-    let main = main_with("from .api import router", "router") + again;
+    let main = main_with("from server.app.api import router", "router") + again;
     let api = "from .views import router\n";
     let tree = through_api(&main, api, Some(API_RIVALS[0]), MOUNTED);
     assert_eq!(totals(&tree).0, 1);
 
     let again = "from app.api import make as again\napp.include_router(again(), prefix=\"/v2\")\n";
-    let main = main_with("from .api import make", "make()") + again;
+    let main = main_with("from server.app.api import make", "make()") + again;
     let tree = through_api(&main, MAKE, Some(API_RIVALS[0]), MOUNTED);
     assert_eq!(totals(&tree).0, 1);
 }
 
 #[test]
 fn an_ambiguous_mount_with_no_prefix_keeps_a_re_export_and_not_a_factorys_router() {
-    // `app/views.py` is served at `/items` whether this mounts it or not. The
+    // `views.py`'s router is served at `/items` whether this mounts it or not. The
     // router `make` builds is served only if this is the `make` called.
     let head = "from fastapi import FastAPI\nfrom app import api\napp = FastAPI()\n";
     for (child, api, edges) in [
@@ -383,7 +438,10 @@ fn an_ambiguous_mount_with_no_prefix_keeps_a_re_export_and_not_a_factorys_router
 #[test]
 fn a_route_on_a_re_exported_or_built_router_of_an_ambiguous_module_is_refused() {
     let client = "export async function more() { return fetch(\"/more\"); }\n";
-    let main = main_with("from .api import router\nfrom . import more", "router");
+    let main = main_with(
+        "from server.app.api import router\nfrom . import more",
+        "router",
+    );
     for (api, more) in [
         (
             "from .views import router\n",
@@ -396,7 +454,7 @@ fn a_route_on_a_re_exported_or_built_router_of_an_ambiguous_module_is_refused() 
     ] {
         let tree = through_api(&main, api, Some(API_RIVALS[0]), client);
         tree.write(
-            "app/more.py",
+            "deploy/more.py",
             &format!("{more}\n@router.get(\"/more\")\ndef more():\n    return []\n"),
         );
         let (edges, unresolved) = totals(&tree);
@@ -433,14 +491,20 @@ const URLS: &str = "from django.urls import path\nfrom . import views\nurlpatter
 const DJANGO_OWN: &str = "export async function own() { return fetch(\"/items/\"); }\n";
 const DJANGO_MOUNTED: &str = "export async function mounted() { return fetch(\"/api/items/\"); }\n";
 
+/// `app` in a tree the project's own URL conf is not in.
 fn django(project: &str, urls: &str, rival: Option<&str>, client: &str) -> Tree {
+    django_in("server/", project, urls, rival, client)
+}
+
+fn django_in(root: &str, project: &str, urls: &str, rival: Option<&str>, client: &str) -> Tree {
+    let app = ["app/__init__.py", "app/views.py", "app/urls.py"].map(|p| format!("{root}{p}"));
     let mut files = vec![
-        ("app/__init__.py", ""),
+        (app[0].as_str(), ""),
         (
-            "app/views.py",
+            app[1].as_str(),
             "def list_items(request):\n    return None\n",
         ),
-        ("app/urls.py", urls),
+        (app[2].as_str(), urls),
         ("project/__init__.py", ""),
         ("project/urls.py", project),
         ("web/api.ts", client),
@@ -498,6 +562,13 @@ fn a_url_conf_an_ambiguous_include_may_mount_is_not_served_at_the_root() {
             for client in [DJANGO_OWN, DJANGO_MOUNTED] {
                 let tree = django(mount, urls, Some(rival), client);
                 assert_eq!(totals(&tree).0, 0, "{mount} beside {rival}: {client}");
+                // `app` beside `project`, which one source root holds.
+                let settled = django_in("", mount, urls, Some(rival), client);
+                assert_eq!(
+                    totals(&settled).0,
+                    u64::from(client == DJANGO_MOUNTED),
+                    "{mount} in one tree beside {rival}: {client}"
+                );
             }
             // Refused where it is placed, and said so.
             let refused = django(mount, urls, Some(rival), DJANGO_OWN)
@@ -542,7 +613,7 @@ fn a_model_whose_base_is_ambiguous_is_given_no_default_table() {
         let tree = Tree::new(
             "model",
             &[
-                ("core/base.py", base),
+                ("lib/core/base.py", base),
                 ("shop/models.py", order),
                 (
                     "shop/apps.py",
@@ -553,6 +624,9 @@ fn a_model_whose_base_is_ambiguous_is_given_no_default_table() {
         assert!(tree.reaches_table("orders"), "one match, no option");
         tree.write(rival, "");
         assert!(!tree.reaches_table("orders"), "{rival}");
+        // In the tree the model is in, it is the base.
+        tree.write("core/base.py", base);
+        assert!(tree.reaches_table("orders"), "{rival}");
     }
 }
 
@@ -570,7 +644,7 @@ fn a_view_module_bound_twice_once_ambiguously_names_no_handler() {
                 "from django.db import models\n\nclass Order(models.Model):\n    class Meta:\n        db_table = \"orders\"\n",
             ),
             (
-                "app/views.py",
+                "server/app/views.py",
                 "def list_items(request):\n    return None\n",
             ),
             ("docs/app/views/__init__.py", ""),
@@ -580,4 +654,131 @@ fn a_view_module_bound_twice_once_ambiguously_names_no_handler() {
         ],
     );
     assert!(!tree.reaches_table("own"));
+}
+
+// ── A module only another service's package has (#252, #254) ──────────
+
+/// `files` in two services, each with a package `app`, and a web client.
+fn services(files: &[(&str, &str)], client: &str) -> Tree {
+    let mut all = vec![
+        ("svc_a/app/__init__.py", ""),
+        ("svc_b/app/__init__.py", ""),
+        ("svc_b/pkg/__init__.py", ""),
+        ("web/api.ts", client),
+    ];
+    all.extend_from_slice(files);
+    Tree::new("services", &all)
+}
+
+/// Where in `svc_b` the import is: in its `app`, and beside it.
+const IMPORTERS: [&str; 2] = ["svc_b/app/main.py", "svc_b/pkg/main.py"];
+
+const MODELS: &str = "from django.db import models\n\nclass Order(models.Model):\n    name = models.CharField(max_length=3)\n    class Meta:\n        db_table = \"orders\"\n";
+const HELPERS: &str =
+    "from .models import Order\n\ndef load_orders():\n    return Order.objects.all()\n";
+
+#[test]
+fn a_call_does_not_reach_a_helper_only_another_service_has() {
+    for view in [
+        "from app.helpers import load_orders\n\ndef view(r):\n    return load_orders()\n",
+        "import app.helpers\n\ndef view(r):\n    return app.helpers.load_orders()\n",
+        "import app.helpers as h\n\ndef view(r):\n    return h.load_orders()\n",
+        "from app import helpers\n\ndef view(r):\n    return helpers.load_orders()\n",
+    ] {
+        for from in IMPORTERS {
+            let tree = services(
+                &[
+                    ("svc_a/app/helpers.py", HELPERS),
+                    ("svc_a/app/models.py", MODELS),
+                    (from, view),
+                ],
+                "",
+            );
+            assert!(tree.reaches_table("load_orders"), "{from}: {view}");
+            assert!(!tree.reaches_table("view"), "{from}: {view}");
+        }
+        // The application's own, from a test package of the same name.
+        let tests = Tree::new(
+            "tests-app",
+            &[
+                ("app/__init__.py", ""),
+                ("app/helpers.py", HELPERS),
+                ("app/models.py", MODELS),
+                ("tests/app/__init__.py", ""),
+                ("tests/app/test_h.py", view),
+            ],
+        );
+        assert!(tests.reaches_table("view"), "{view}");
+    }
+}
+
+#[test]
+fn a_router_only_another_service_has_is_not_served_at_its_own_path() {
+    for main in FASTAPI_MOUNTS {
+        for from in IMPORTERS {
+            for client in [OWN, MOUNTED] {
+                let tree = services(&[("svc_a/app/routes.py", ROUTES), (from, main)], client);
+                assert_eq!(totals(&tree), (0, 1), "{from}: {main}{client}");
+            }
+        }
+        // The application's own, from a directory with an `app` of its own. (What
+        // a file under `tests/` mounts is not read as the application's.)
+        let above = |client| {
+            totals(&Tree::new(
+                "above-routes",
+                &[
+                    ("app/__init__.py", ""),
+                    ("app/routes.py", ROUTES),
+                    ("jobs/app/__init__.py", ""),
+                    ("jobs/app/main.py", main),
+                    ("web/api.ts", client),
+                ],
+            ))
+        };
+        assert_eq!(above(MOUNTED), (1, 0), "{main}");
+        assert_eq!(above(OWN), (0, 0), "{main}");
+    }
+}
+
+#[test]
+fn a_url_conf_only_another_service_has_is_not_served_at_its_own_path() {
+    let shop = "from django.urls import path\nfrom . import views\nurlpatterns = [path(\"items\", views.items)]\n";
+    let views = "def items(request):\n    return None\n";
+    for root in [
+        "from django.urls import include, path\nurlpatterns = [path(\"api/\", include(\"app.shop\"))]\n",
+        "from django.urls import include, path\nimport app.shop\nurlpatterns = [path(\"api/\", include(app.shop))]\n",
+        "from django.urls import include, path\nfrom app import shop\nurlpatterns = [path(\"api/\", include(shop))]\n",
+        "from django.urls import include, path\nfrom app.shop import urlpatterns as items\nurlpatterns = [path(\"api/\", include(items))]\n",
+    ] {
+        for from in ["svc_b/app/urls.py", "svc_b/pkg/urls.py"] {
+            for client in [OWN, MOUNTED] {
+                let tree = services(
+                    &[
+                        ("svc_a/app/shop.py", shop),
+                        ("svc_a/app/views.py", views),
+                        (from, root),
+                    ],
+                    client,
+                );
+                assert_eq!(totals(&tree).0, 0, "{from}: {root}{client}");
+            }
+        }
+        // The application's own, from a directory with an `app` of its own. (What
+        // a file under `tests/` mounts is not read as the application's.)
+        let above = |client| {
+            totals(&Tree::new(
+                "above-urls",
+                &[
+                    ("app/__init__.py", ""),
+                    ("app/shop.py", shop),
+                    ("app/views.py", views),
+                    ("jobs/app/__init__.py", ""),
+                    ("jobs/app/urls.py", root),
+                    ("web/api.ts", client),
+                ],
+            ))
+            .0
+        };
+        assert_eq!((above(MOUNTED), above(OWN)), (1, 0), "{root}");
+    }
 }

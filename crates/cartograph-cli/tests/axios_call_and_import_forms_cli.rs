@@ -2411,3 +2411,176 @@ fn an_instance_called_with_no_visible_url_records_no_request() {
         assert_eq!(recorded(code), 1, "{code}");
     }
 }
+
+// ── Receivers behind an expression, a local or a field ────────────────────
+
+/// Checks each body of `load` in `client.ts` with `sdk.ts` built on an
+/// instance with a base, on one without, and on `fetch`.
+fn behind(clients: &[&str]) {
+    for (http, expected) in [
+        (
+            "import axios from 'axios';\nconst make = () => axios.create({ baseURL: '/v2' });\nconst http = axios.create({ baseURL: '/v2' });\n",
+            REFUSED,
+        ),
+        (
+            "import axios from 'axios';\nconst make = () => axios.create();\nconst http = axios.create();\n",
+            "bare",
+        ),
+        (
+            "const make = () => (c: any) => fetch(c.url);\nconst http: any = (c: any) => fetch(c.url ?? c);\n",
+            "bare",
+        ),
+    ] {
+        let tree = Tree::new(&[(
+            "sdk.ts",
+            &format!(
+                "{http}export class Api {{\n  static shared: Api;\n  http = make();\n  static getInstance() {{ return Api.shared ??= new Api(); }}\n  static get instance() {{ return new Api(); }}\n  request(c: any) {{ return http(c); }}\n  get(c: any) {{ return http(c); }}\n}}\nexport const api = new Api();\nexport function createApi() {{ return new Api(); }}\nexport const sdk = {{ api }};\n"
+            ),
+        )]);
+        for client in clients {
+            tree.write(
+                "client.ts",
+                &format!("import {{ Api, api, createApi, sdk }} from './sdk';\nimport * as all from './sdk';\n{client}\n"),
+            );
+            assert_eq!(tree.decision("client.ts"), expected, "{http}{client}");
+        }
+    }
+}
+
+/// A wrapper is decided the same however the request reaches it: through a
+/// call, a getter, `new`, or either side of `??`, `||` and a conditional.
+#[test]
+fn a_request_on_what_an_expression_gives_is_decided_as_one_on_the_wrapper() {
+    behind(&[
+        "export const f = () => Api.getInstance().request({ url: '/orders', method: 'get' });",
+        "export const f = () => Api.getInstance().http({ url: '/orders', method: 'get' });",
+        "export const f = () => Api.getInstance().http.request({ url: '/orders', method: 'get' });",
+        "export const f = () => Api.instance.request({ url: '/orders', method: 'get' });",
+        "export const f = () => createApi().request({ url: '/orders', method: 'get' });",
+        "export const f = () => all.createApi().request({ url: '/orders', method: 'get' });",
+        "export const f = async () => (await createApi()).request({ url: '/orders', method: 'get' });",
+        "export const f = () => new Api().request({ url: '/orders', method: 'get' });",
+        "export const f = (o: any) => (o.api ?? api).request({ url: '/orders', method: 'get' });",
+        "export const f = (o: any) => (o.api || sdk.api).request({ url: '/orders', method: 'get' });",
+        "export const f = (o: any) => (o ? api : null).request({ url: '/orders', method: 'get' });",
+        "export const f = () => sdk['api'].request({ url: '/orders', method: 'get' });",
+    ]);
+}
+
+/// The same through a local, a destructured one, and a field of the class
+/// making the request.
+#[test]
+fn a_request_on_a_local_or_a_field_is_decided_as_one_on_what_it_holds() {
+    behind(&[
+        "export const f = () => { const a = Api.getInstance(); return a.get('/orders'); };",
+        "export const f = () => { const a = new Api(); return a.get('/orders'); };",
+        "export const f = () => { const a = all.createApi(); return a.get('/orders'); };",
+        "export const f = (o: any) => { const a = o ?? new Api(); return a.get('/orders'); };",
+        "export const f = () => { const a = Api.getInstance().http; return a.get('/orders'); };",
+        "export const f = () => { const { http } = Api.getInstance(); return http.get('/orders'); };",
+        "export const f = () => { const { api: a } = sdk; return a.get('/orders'); };",
+        "const { http } = Api.getInstance();\nexport const f = () => http.get('/orders');",
+        "export class S { a = new Api(); go() { return this.a.get('/orders'); } }",
+        "export class S { a; constructor() { this.a = createApi(); } go() { return this.a.get('/orders'); } }",
+        "class S { a; constructor() { this.a = Api.getInstance(); } }\nconst s = new S();\nexport const f = () => s.a.get('/orders');",
+    ]);
+}
+
+/// What the class or function does besides says nothing of the receiver, and
+/// neither does a value given to a call unless it is an instance.
+#[test]
+fn a_receiver_that_is_no_wrapper_of_an_instance_keeps_its_match() {
+    const FILES: [(&str, &str); 2] = [
+        (
+            "http.ts",
+            "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/v2' });\nexport const send = (c: any) => http(c);\nexport const make = () => axios.create({ baseURL: '/v2' });\nexport class Holder { a = make(); }\n",
+        ),
+        (
+            "plain.ts",
+            "export class Plain { get(url: string) { return fetch(url); } }\n",
+        ),
+    ];
+    let import = |code: &str| {
+        format!(
+            "import {{ Holder, http, make, send }} from './http';\nimport {{ Plain }} from './plain';\n{code}\n"
+        )
+    };
+    for (code, expected) in [
+        (
+            "export class S { a = new Plain(); up = send; go() { return this.a.get('/orders'); } }",
+            "bare",
+        ),
+        (
+            "export class S { constructor(private a: any) {} up() { return send({}); } go() { return this.a.get('/orders'); } }",
+            "bare",
+        ),
+        (
+            "export const f = () => { send({}); const a = new Plain(); return a.get('/orders'); };",
+            "bare",
+        ),
+        (
+            "import request from 'supertest';\nexport const f = () => { const a = request(send); return a.get('/orders'); };",
+            "bare",
+        ),
+        (
+            "import wrap from 'some-wrapper';\nexport const f = () => { const a = wrap(http); return a.get('/orders'); };",
+            REFUSED,
+        ),
+        // The same with the instance itself, which is followed.
+        (
+            "export const f = () => { let a; a = make(); return a.get('/orders'); };",
+            REFUSED,
+        ),
+        (
+            "const load = (a: any) => a.get('/orders');\nexport const f = () => load(http);",
+            REFUSED,
+        ),
+        (
+            "export class S extends Holder { go() { return this.a.get('/orders'); } }",
+            REFUSED,
+        ),
+        // A wrapper is not followed: see the resolver's documented limits.
+        (
+            "export const f = () => { let a; a = { get: send }; return a.get('/orders'); };",
+            "bare",
+        ),
+        ("export const f = (a: any) => a.get('/orders');", "bare"),
+        (
+            "class Base { a = { get: send }; }\nexport class S extends Base { go() { return this.a.get('/orders'); } }",
+            "bare",
+        ),
+    ] {
+        clients(&FILES, &[(&import(code), expected)]);
+    }
+}
+
+/// The client hey-api generates, `(options?.client ?? client).get({ url })`:
+/// its axios instance takes a config that is only known at run time, and its
+/// fetch client has none.
+#[test]
+fn a_generated_sdk_is_decided_by_the_client_it_was_generated_with() {
+    for (create, expected) in [
+        (
+            "import axios from 'axios';\nexport const createClient = (config: any = {}) => {\n  const instance = axios.create(config);\n  const request = async (o: any) => instance({ ...o });\n  return { get: (o: any) => request({ ...o, method: 'GET' }), request };\n};\n",
+            REFUSED,
+        ),
+        (
+            "export const createClient = (config: any = {}) => {\n  const request = async (o: any) => fetch(`${config.baseUrl ?? ''}${o.url}`);\n  return { get: (o: any) => request({ ...o, method: 'GET' }), request };\n};\n",
+            "bare",
+        ),
+    ] {
+        clients(
+            &[
+                ("gen/create.ts", create),
+                (
+                    "gen/client.gen.ts",
+                    "import { createClient } from './create';\nexport const client = createClient({});\n",
+                ),
+            ],
+            &[(
+                "import { client } from './gen/client.gen';\nexport const list = (options?: any) => (options?.client ?? client).get({ url: '/orders', ...options });\n",
+                expected,
+            )],
+        );
+    }
+}

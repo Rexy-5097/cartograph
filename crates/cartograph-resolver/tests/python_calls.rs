@@ -640,9 +640,9 @@ fn a_name_the_package_binds_is_not_its_submodule() {
         ("from .listing import *\n", false),
         ("from .extended import *\n", false),
         ("from .private import *\n", true),
-        // Outside the project: it may bind the name.
-        ("from toolkit import *\n", false),
-        ("from .outside import *\n", false),
+        // Outside the project: it is assumed not to bind the name.
+        ("from toolkit import *\n", true),
+        ("from .outside import *\n", true),
         ("from .outside_listed import *\n", true),
     ] {
         for views in [absolute, relative] {
@@ -707,6 +707,63 @@ fn a_name_one_of_several_matching_packages_binds_is_not_the_submodule() {
         ]);
         assert_eq!(!edges.is_empty(), reached, "{init:?}: {edges:?}");
     }
+}
+
+/// Where the importing file's place settles which `app` is imported, that
+/// package's `__init__.py` alone says what `helpers` is, and the submodule is
+/// one of its own.
+#[test]
+fn the_package_the_importing_file_reaches_is_the_one_asked() {
+    let binds = "helpers = make()\n";
+    let view = "from app import helpers\ndef v():\n    return helpers.load_orders()\n";
+    let own = "svc_b/pkg/use.py:v -> svc_b/app/helpers.py:load_orders";
+    for (init_a, init_b, helpers_in, expected) in [
+        ("", "", &["svc_a", "svc_b"][..], &[own][..]),
+        (binds, "", &["svc_a", "svc_b"], &[own]),
+        ("", binds, &["svc_a", "svc_b"], &[]),
+        // `svc_b/app` is loaded, and has no `helpers`.
+        ("", "", &["svc_a"], &[]),
+        // It adds directories to its path, so `helpers` may be in another.
+        (
+            "",
+            "__path__ = extend_path(__path__, __name__)\n",
+            &["svc_a"],
+            &["svc_b/pkg/use.py:v -> svc_a/app/helpers.py:load_orders"],
+        ),
+    ] {
+        // Each service has a model of its own name: `Order` twice is ambiguous.
+        let own_files: Vec<(String, String)> = helpers_in
+            .iter()
+            .flat_map(|service| {
+                let model = service.replace("svc_", "Order");
+                [
+                    (format!("{service}/app/helpers.py"), HELPERS),
+                    (format!("{service}/app/models.py"), MODELS),
+                ]
+                .map(|(path, source)| (path, source.replace("Order", &model)))
+            })
+            .collect();
+        let mut files = vec![
+            ("svc_a/app/__init__.py", init_a),
+            ("svc_b/app/__init__.py", init_b),
+            ("svc_b/pkg/__init__.py", ""),
+            ("svc_b/pkg/use.py", view),
+        ];
+        files.extend(own_files.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let edges = calls_with(&files, false);
+        assert_eq!(edges, expected, "{init_a:?} {init_b:?} {helpers_in:?}");
+    }
+    // The only `app` with an `__init__.py` is not on the importing file's
+    // path, so it does not stand for the one that is.
+    let edges = calls_with(
+        &[
+            ("tests/app/__init__.py", ""),
+            ("src/app/helpers.py", HELPERS),
+            ("src/use.py", view),
+        ],
+        false,
+    );
+    assert_eq!(edges, ["src/use.py:v -> src/app/helpers.py:load_orders"]);
 }
 
 /// What a star import takes from a module with an `__all__` is read once, for

@@ -245,9 +245,9 @@ fn a_dotted_path_matching_two_files_is_refused() {
         &[
             ("services/a/app/models.py", MODELS),
             ("services/b/app/models.py", MODELS),
-            ("services/a/views.py", "from app.models import Order\n"),
+            ("jobs/views.py", "from app.models import Order\n"),
         ],
-        "services/a/views.py",
+        "jobs/views.py",
         "Order",
     );
     assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
@@ -827,23 +827,16 @@ fn a_relative_import_does_not_stand_in_another_file_for_a_missing_one() {
 }
 
 #[test]
-fn a_module_and_a_package_in_different_directories_are_ambiguous() {
+fn a_module_and_a_package_in_trees_without_the_importer_are_ambiguous() {
     let a = "svc_a/app/services.py";
     let b = "svc_b/app/services/__init__.py";
-    for from in ["svc_a/app/views.py", "svc_b/app/views.py", "main.py"] {
+    let from = "tools/run.py";
+    assert_eq!(module_of(&[a, b, from], "app.services", from), None);
+    // Alone, each resolves.
+    for only in [a, b] {
         assert_eq!(
-            module_of(&[a, b, from], "app.services", from),
-            None,
-            "{from}"
-        );
-        // Alone, each resolves.
-        assert_eq!(
-            module_of(&[a, from], "app.services", from).as_deref(),
-            Some(a)
-        );
-        assert_eq!(
-            module_of(&[b, from], "app.services", from).as_deref(),
-            Some(b)
+            module_of(&[only, from], "app.services", from).as_deref(),
+            Some(only)
         );
     }
     // The same form twice, as before.
@@ -853,6 +846,432 @@ fn a_module_and_a_package_in_different_directories_are_ambiguous() {
     ] {
         assert_eq!(module_of(&twice, "app.x", "main.py"), None, "{twice:?}");
     }
+}
+
+/// (what it shows, the project's files, the importer, the module, the file).
+type Placed = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+);
+
+fn check_placed(cases: &[Placed]) {
+    for (tag, paths, from, module, expected) in cases {
+        let with: Vec<&str> = paths.iter().copied().chain([*from]).collect();
+        assert_eq!(
+            module_of(&with, module, from).as_deref(),
+            *expected,
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn an_import_of_the_importers_own_package_stays_in_that_package() {
+    check_placed(&[
+        (
+            "a copy under examples/",
+            &[
+                "app/__init__.py",
+                "app/routes.py",
+                "examples/basic/app/routes/__init__.py",
+            ],
+            "app/main.py",
+            "app.routes",
+            Some("app/routes.py"),
+        ),
+        (
+            "two services, the package",
+            &[
+                "a/app/__init__.py",
+                "a/app/s.py",
+                "b/app/__init__.py",
+                "b/app/s/__init__.py",
+            ],
+            "b/app/views.py",
+            "app.s",
+            Some("b/app/s/__init__.py"),
+        ),
+        (
+            "two services, the module",
+            &[
+                "a/app/__init__.py",
+                "a/app/s.py",
+                "b/app/__init__.py",
+                "b/app/s/__init__.py",
+            ],
+            "a/app/views.py",
+            "app.s",
+            Some("a/app/s.py"),
+        ),
+        (
+            "from a subpackage",
+            &[
+                "b/app/__init__.py",
+                "b/app/api/__init__.py",
+                "b/app/db.py",
+                "a/app/db.py",
+            ],
+            "b/app/api/v1.py",
+            "app.db",
+            Some("b/app/db.py"),
+        ),
+        (
+            "a src/ layout",
+            &["src/app/__init__.py", "src/app/db.py", "docs/app/db.py"],
+            "src/app/main.py",
+            "app.db",
+            Some("src/app/db.py"),
+        ),
+        (
+            "tests/ with its own copy of the package",
+            &[
+                "app/__init__.py",
+                "app/db.py",
+                "tests/app/__init__.py",
+                "tests/app/db.py",
+            ],
+            "tests/app/main.py",
+            "app.db",
+            Some("tests/app/db.py"),
+        ),
+        (
+            "a module that package does not have is not another tree's",
+            &["app/__init__.py", "examples/app/routes.py"],
+            "app/main.py",
+            "app.routes",
+            None,
+        ),
+        (
+            "the package itself",
+            &["app/__init__.py", "examples/app/__init__.py"],
+            "app/main.py",
+            "app",
+            Some("app/__init__.py"),
+        ),
+        (
+            "a directory of the package without an __init__.py",
+            &["app/__init__.py", "app/api/v1.py", "examples/app/api/v1.py"],
+            "app/main.py",
+            "app.api.v1",
+            Some("app/api/v1.py"),
+        ),
+    ]);
+}
+
+/// `app` is loaded from the importing file's own root, and has no `helpers`:
+/// that of a tree the file is not in is not what the import gets, and is
+/// still not a name from outside the project.
+#[test]
+fn a_module_the_importers_own_root_lacks_is_not_taken_from_another_tree() {
+    let elsewhere: &[&[&str]] = &[
+        &["svc_a/app/helpers.py"],
+        &["svc_a/app/helpers/__init__.py"],
+        &["svc_a/app/helpers.py", "svc_c/app/helpers/__init__.py"],
+    ];
+    let place = |matching: &[&str], from: &str, inits: &[&str], module: &str| {
+        let paths: Vec<&str> = [matching, inits, &[from]].concat();
+        let files: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "")).collect();
+        ModuleIndex::build(&analyze(&files)).python_module(module, from)
+    };
+    let refused =
+        |paths: &[&str]| PythonModule::Ambiguous(paths.iter().map(|p| (*p).to_owned()).collect());
+    for matching in elsewhere {
+        for (from, inits) in [
+            ("svc_b/app/views.py", &["svc_b/app/__init__.py"][..]),
+            (
+                "svc_b/app/api/v1.py",
+                &["svc_b/app/__init__.py", "svc_b/app/api/__init__.py"],
+            ),
+            (
+                "svc_b/pkg/use.py",
+                &["svc_b/app/__init__.py", "svc_b/pkg/__init__.py"],
+            ),
+            ("svc_b/run.py", &["svc_b/app/__init__.py"]),
+        ] {
+            assert_eq!(
+                place(matching, from, inits, "app.helpers"),
+                refused(matching),
+                "{from} {matching:?}"
+            );
+        }
+        // Without the `__init__.py`, `app` may be both directories.
+        let namespace = place(matching, "svc_b/app/views.py", &[], "app.helpers");
+        assert_eq!(
+            namespace == refused(matching),
+            matching.len() > 1,
+            "{matching:?}"
+        );
+    }
+    // Nothing matches: the module is not the project's.
+    assert_eq!(
+        place(
+            &[],
+            "svc_b/app/views.py",
+            &["svc_b/app/__init__.py"],
+            "app.x"
+        ),
+        PythonModule::Outside
+    );
+}
+
+/// `tests/app/__init__.py` makes `tests/app` the file's own package `app`, but
+/// tests run from the directory above, whose `app` is the one imported.
+#[test]
+fn a_module_the_importers_own_package_lacks_may_be_further_up() {
+    check_placed(&[
+        (
+            "tests/ mirroring the application",
+            &["app/__init__.py", "app/helpers.py", "tests/app/__init__.py"],
+            "tests/app/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "beside a copy in another tree",
+            &[
+                "app/helpers.py",
+                "tests/app/__init__.py",
+                "examples/app/helpers.py",
+            ],
+            "tests/app/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "a sibling of the package",
+            &[
+                "app/helpers.py",
+                "tests/app/__init__.py",
+                "tests/pkg/__init__.py",
+            ],
+            "tests/pkg/test_h.py",
+            "app.helpers",
+            Some("app/helpers.py"),
+        ),
+        (
+            "in one service of several",
+            &[
+                "svc_a/app/helpers.py",
+                "svc_b/app/helpers.py",
+                "svc_b/tests/app/__init__.py",
+            ],
+            "svc_b/tests/app/test_h.py",
+            "app.helpers",
+            Some("svc_b/app/helpers.py"),
+        ),
+        (
+            "two further up",
+            &[
+                "app/helpers.py",
+                "svc/app/helpers.py",
+                "svc/tests/app/__init__.py",
+            ],
+            "svc/tests/app/test_h.py",
+            "app.helpers",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn a_package_that_extends_its_path_may_have_modules_in_another_tree() {
+    // Airflow: every provider's distribution holds a part of `airflow`.
+    for init in [
+        "__path__ = __import__(\"pkgutil\").extend_path(__path__, __name__)\n",
+        "__import__(\"pkg_resources\").declare_namespace(__name__)\n",
+        "import pkg_resources\npkg_resources.declare_namespace(__name__)\n",
+    ] {
+        let parsed = analyze(&[
+            ("providers/x/air/__init__.py", init),
+            ("providers/x/air/providers/x.py", ""),
+            ("core/air/__init__.py", init),
+            ("core/air/models.py", ""),
+        ]);
+        assert_eq!(
+            ModuleIndex::build(&parsed)
+                .resolve_python_module("air.models", "providers/x/air/providers/x.py")
+                .as_deref(),
+            Some("core/air/models.py"),
+            "{init}"
+        );
+    }
+}
+
+#[test]
+fn an_import_from_the_importers_own_root_wins() {
+    check_placed(&[
+        (
+            "flat files",
+            &["database.py", "libs/orm/database/__init__.py"],
+            "models.py",
+            "database",
+            Some("database.py"),
+        ),
+        (
+            "a package beside a module",
+            &["app/__init__.py", "common.py", "vendor/common/__init__.py"],
+            "app/main.py",
+            "common",
+            Some("common.py"),
+        ),
+        (
+            "a flat module and tests/routers/",
+            &["routers.py", "tests/routers/__init__.py"],
+            "main.py",
+            "routers",
+            Some("routers.py"),
+        ),
+        (
+            "the module beside a script",
+            &["deploy/config.py", "examples/config/__init__.py"],
+            "deploy/run.py",
+            "config",
+            Some("deploy/config.py"),
+        ),
+        (
+            "a dotted name below a script",
+            &["x/a/b.py", "y/a/b/__init__.py"],
+            "x/run.py",
+            "a.b",
+            Some("x/a/b.py"),
+        ),
+        (
+            "a package's directory is not a root",
+            &[
+                "plugin/__init__.py",
+                "plugin/worker/plugin.py",
+                "plugin/worker/__init__.py",
+            ],
+            "plugin/worker/run.py",
+            "plugin",
+            Some("plugin/__init__.py"),
+        ),
+    ]);
+}
+
+/// Run as a script it gets the module beside it, run from the directory above
+/// (`python -m app.main`) the other one, and nothing says which it is.
+#[test]
+fn a_module_beside_a_file_in_no_package_and_another_above_are_both_possible() {
+    check_placed(&[
+        (
+            "a flat application directory",
+            &["app/config.py", "config.py"],
+            "app/main.py",
+            "config",
+            None,
+        ),
+        (
+            "two directories further up",
+            &["services/api/config.py", "config/__init__.py"],
+            "services/api/main.py",
+            "config",
+            None,
+        ),
+        (
+            "the directory above is a package, and may be run from too",
+            &[
+                "backend/__init__.py",
+                "backend/config.py",
+                "backend/app/config.py",
+            ],
+            "backend/app/main.py",
+            "config",
+            None,
+        ),
+        (
+            "a package around the module beside it",
+            &["plugin/__init__.py", "plugin/worker/plugin.py"],
+            "plugin/worker/run.py",
+            "plugin",
+            None,
+        ),
+        (
+            "a dotted name",
+            &["a/b/__init__.py", "a/b/x/a/b.py"],
+            "a/b/x/run.py",
+            "a.b",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn the_one_directory_above_the_importer_that_holds_the_module_wins() {
+    check_placed(&[
+        (
+            "no __init__.py anywhere",
+            &["svc_a/app/s.py", "svc_b/app/s/__init__.py"],
+            "svc_b/app/views.py",
+            "app.s",
+            Some("svc_b/app/s/__init__.py"),
+        ),
+        (
+            "a service's script",
+            &[
+                "services/api/app/db.py",
+                "services/worker/app/db/__init__.py",
+            ],
+            "services/api/scripts/seed.py",
+            "app.db",
+            Some("services/api/app/db.py"),
+        ),
+        (
+            // The installed package or an example's: neither tree holds the
+            // test.
+            "tests beside src/",
+            &["src/app/db.py", "examples/app/db/__init__.py"],
+            "tests/unit/test_db.py",
+            "app.db",
+            None,
+        ),
+        (
+            "a src/ beside the importer's own tree",
+            &["app/db.py", "src/app/db.py"],
+            "app/views.py",
+            "app.db",
+            Some("app/db.py"),
+        ),
+        // Nothing says which of two source roots the importer runs under.
+        (
+            "two directories above hold it",
+            &["app/db.py", "services/api/app/db.py"],
+            "services/api/scripts/seed.py",
+            "app.db",
+            None,
+        ),
+        // `pkg/models.py` is `pkg.models`: its directory is no source root.
+        (
+            "the directory above is a package",
+            &["pkg/__init__.py", "pkg/models.py", "other/models.py"],
+            "pkg/scripts/run.py",
+            "models",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn a_file_that_imports_relatively_is_not_a_script() {
+    // `from .x import` only works in a package, so `app/` is not on the path
+    // and `config` is not the file beside it. Without one, either may be.
+    let files = |body: &'static str| {
+        analyze(&[
+            ("app/main.py", body),
+            ("app/config.py", ""),
+            ("app/x.py", ""),
+            ("config.py", ""),
+        ])
+    };
+    let of = |body| ModuleIndex::build(&files(body)).resolve_python_module("config", "app/main.py");
+    assert_eq!(of("import config\n"), None);
+    assert_eq!(
+        of("from .x import y\nimport config\n").as_deref(),
+        Some("config.py")
+    );
 }
 
 #[test]
@@ -876,12 +1295,17 @@ fn a_module_inside_the_package_that_matches_does_not_compete_with_it() {
         module_of(&paths, "plugin.plugin", "src/part/models.py").as_deref(),
         Some("src/plugin/plugin.py")
     );
-    // A module outside the package still competes, and so does a second
-    // package, one inside the other included.
+    // Rivals in a tree that does not hold the importer decide nothing here,
+    // and leave an importer from yet another tree with no answer.
     for rival in ["tools/plugin.py", "src/plugin/plugin/__init__.py"] {
         let with: Vec<&str> = paths.iter().copied().chain([rival]).collect();
         assert_eq!(
-            module_of(&with, "plugin", "src/part/models.py"),
+            module_of(&with, "plugin", "src/part/models.py").as_deref(),
+            Some("src/plugin/__init__.py"),
+            "{rival}"
+        );
+        assert_eq!(
+            module_of(&with, "plugin", "docs/conf/x.py"),
             None,
             "{rival}"
         );
@@ -916,36 +1340,6 @@ fn a_name_a_relative_import_takes_from_the_package_init_is_found() {
         "h",
     );
     assert_eq!(r.declared_in(), Some("shop/__init__.py"), "{r:?}");
-}
-
-#[test]
-fn a_script_directory_holding_the_rival_leaves_the_package_unproven() {
-    // `python plugin/worker/run.py` puts `plugin/worker` first on the path, so
-    // `plugin` may be the `plugin.py` beside the script.
-    let script = [
-        "plugin/__init__.py",
-        "plugin/worker/plugin.py",
-        "plugin/worker/run.py",
-        "main.py",
-    ];
-    assert_eq!(module_of(&script, "plugin", "plugin/worker/run.py"), None);
-    // From anywhere else that file is `plugin.worker.plugin`.
-    assert_eq!(
-        module_of(&script, "plugin", "main.py").as_deref(),
-        Some("plugin/__init__.py")
-    );
-    // A directory with an `__init__.py` is a package, not a script directory.
-    let package: Vec<&str> = script
-        .into_iter()
-        .chain(["plugin/worker/__init__.py"])
-        .collect();
-    assert_eq!(
-        module_of(&package, "plugin", "plugin/worker/run.py").as_deref(),
-        Some("plugin/__init__.py")
-    );
-    // The same for a dotted name, whose root is above the module's directory.
-    let dotted = ["a/b/__init__.py", "a/b/x/a/b.py", "a/b/x/run.py"];
-    assert_eq!(module_of(&dotted, "a.b", "a/b/x/run.py"), None);
 }
 
 #[test]
@@ -986,14 +1380,14 @@ fn an_ambiguous_module_is_told_apart_from_one_outside_the_project() {
         ("a/cfg.py", ""),
         ("a/cfg/__init__.py", ""),
         (
-            "a/use.py",
+            "c/use.py",
             "from app.x import f\nfrom requests import get\n",
         ),
     ]);
     let index = ModuleIndex::build(&analyses);
     let ambiguous = |paths: [&str; 2]| PythonModule::Ambiguous(paths.map(str::to_owned).to_vec());
     assert_eq!(
-        index.python_module("app.x", "a/use.py"),
+        index.python_module("app.x", "c/use.py"),
         ambiguous(["a/app/x.py", "b/app/x/__init__.py"])
     );
     assert_eq!(
@@ -1008,7 +1402,7 @@ fn an_ambiguous_module_is_told_apart_from_one_outside_the_project() {
         );
     }
     // And the reason a name is refused says which it was.
-    let file = index.file("a/use.py").expect("analysed");
+    let file = index.file("c/use.py").expect("analysed");
     for (name, reason) in [
         ("f", "matches more than one file in this project"),
         ("get", "is not a module this project contains"),

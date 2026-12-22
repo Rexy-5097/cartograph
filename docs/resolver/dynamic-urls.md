@@ -152,7 +152,8 @@ forms bind the constant when every step is provable (#221):
 - the name resolves through [Import resolution](./imports.md) to one
   declaration in one project module, following at most the same four
   re-export hops (`pkg/__init__.py` re-exporting `from .config import API`
-  counts as one); a module that matches no file or two, a module `cfg.py`
+  counts as one); a module that matches no file, or several
+  that the importing file's place does not decide between, a module `cfg.py`
   with a package `cfg/` beside it (Python imports the package, and which file
   is meant is not decided here), or two imports of the name that disagree,
   bind nothing;

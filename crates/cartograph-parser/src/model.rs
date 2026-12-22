@@ -217,10 +217,13 @@ pub struct ModuleFacts {
 /// is no call to a function of the module that happens to be called `get`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiverFacts {
-    /// Each top-level class, and each top-level variable the file never
-    /// reassigns whose value is one of the forms [`ValueShape`] reads. A name that is not here holds
-    /// something whose members are not known, or a function.
+    /// Each top-level class whose name is given nothing else, and each
+    /// top-level variable every value of which is one of the forms
+    /// [`ValueShape`] reads. A name that is not here holds something whose
+    /// members are not known, or a function.
     pub held: Vec<HeldValue>,
+    /// What calling a function of the file gives, where its body says.
+    pub results: Vec<FunctionResult>,
     /// Assignments to a member of a module-scope name, or of `this`,
     /// anywhere in the file: after `api.get = other`, what `api` was created
     /// with no longer says what `api.get` is.
@@ -244,13 +247,53 @@ pub struct MemberWrite {
     pub path: Vec<String>,
     /// Where the assignment is.
     pub span: Span,
-    /// What a plain assignment that is a statement of the module's top level,
-    /// and so always runs, assigns. `None` for any other.
-    pub value: Option<ValueShape>,
+    /// What it assigns: [`ValueShape::Unknown`] for `+=` and the like, and
+    /// for a value that uses a name not the module's own.
+    pub value: ValueShape,
+    /// Whether it is a plain assignment that is a statement of the module's
+    /// top level, and so always runs.
+    pub always_runs: bool,
+    /// Whose member it is when the target starts with `this`, and is written
+    /// where `this` is known: in a method, a field or a static block of a
+    /// class, and the arrow functions in them.
+    pub this: Option<ThisClass>,
+}
+
+/// The class `this` belongs to; see [`MemberWrite::this`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThisClass {
+    /// The whole class, as in [`ClassShape::span`].
+    pub class: Span,
+    /// Whether `this` is the class itself rather than an instance.
+    pub is_static: bool,
+}
+
+/// What a call of a function gives: the value of each `return` in its body.
+///
+/// Recorded for a top-level function, a static method and a getter of a
+/// top-level class. An async function or a generator gives something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionResult {
+    /// The module-scope name, or `None` for a method.
+    pub name: Option<String>,
+    /// The method's [`Symbol`] span, as in [`ValueShape::Function`].
+    pub span: Span,
+    /// The value of each `return`, once.
+    pub returns: Vec<ValueShape>,
+    /// The class the return type names, when it names one type (besides
+    /// `null` and `undefined`). Without it, no value is
+    /// [`ValueShape::Unknown`].
+    pub declared: Option<String>,
+    /// Each expression returned that is read as [`ValueShape::Unknown`], as
+    /// written but on one line and without a call's arguments.
+    pub unread: Vec<String>,
+    /// Whether a value depends on `this` being the class that declares the
+    /// method, which a subclass it is called through is not.
+    pub uses_this: bool,
 }
 
 /// What a value is, read from its syntax with parentheses, type assertions
-/// and `Object.freeze(…)` looked through.
+/// and `Object.freeze(…)` looked through. An assignment is what it assigns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueShape {
     /// A method or a property function. The span is its [`Symbol`]'s, when
@@ -264,7 +307,17 @@ pub enum ValueShape {
     Object(Vec<ObjectMember>),
     /// A class.
     Class(ClassShape),
-    /// Anything else: a call's result, a literal, a getter's value.
+    /// What calling the function a property chain names gives:
+    /// `Api.getInstance()`.
+    Call(Vec<String>),
+    /// What reading a getter gives, by its [`FunctionResult`]'s span.
+    Getter(Span),
+    /// One of several: `a ?? b`, `a || b`, `c ? a : b`, or each value a
+    /// variable is given.
+    OneOf(Vec<ValueShape>),
+    /// `null`, `undefined` or `false`: no member can be called on it.
+    Nothing,
+    /// Anything else.
     Unknown,
 }
 
@@ -304,8 +357,9 @@ pub struct ClassMember {
     pub name: String,
     /// Whether it belongs to the class itself rather than to its instances.
     pub is_static: bool,
-    /// What it holds. A field holding a function is
-    /// [`ValueShape::Unknown`]: no symbol is recorded for it.
+    /// What it is declared with. A field holding a function is
+    /// [`ValueShape::Unknown`]: no symbol is recorded for it. So is what a
+    /// constructor's parameter property (`private api: Api`) is given.
     pub value: ValueShape,
 }
 
@@ -557,6 +611,10 @@ pub struct AxiosRequest {
     /// Whether what is called is something calling the binding returned: the
     /// binding is a factory.
     pub made: bool,
+    /// Whether the binding is one of those an expression leads to, rather than
+    /// named by the callee: `(options.client ?? client).get({ url })`, a local
+    /// or a class's field that holds it. Its base is not composed.
+    pub through: bool,
     /// Whether the call observed is only evidence of a request on the binding
     /// if that is an instance: `service(build({ url }))`, where `build` may
     /// send the request itself, or `service(options, { url })`.
@@ -814,8 +872,9 @@ pub struct Symbol {
     /// Python only: one entry for each base class that is not a name or a
     /// dotted name, which [`bases`](Self::bases) leaves out. For a call,
     /// `declarative_base()`, what it calls; `None` for anything else,
-    /// `Generic[T]`. Without them a class deriving from a call reads as one
-    /// with no base (#255). Not serialised either.
+    /// `Generic[T]`, and for a metaclass that is not `ABCMeta`. Without them
+    /// a class deriving from a call reads as one with no base (#255). Not
+    /// serialised either.
     #[serde(skip)]
     pub other_bases: Vec<Option<Callee>>,
 }
@@ -1336,12 +1395,58 @@ impl Default for RouterValue {
 /// import what they bind; the rest for files that declare, include, return or
 /// decorate with a router.
 /// The function each fact belongs to is the innermost one around its span.
+///
+/// The last three say what a function's parameter is given: a function may add
+/// routes to a router it is handed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouterFacts {
     /// Names bound in functions, and names assigned at module scope.
     pub bindings: Vec<RouterBinding>,
     /// What functions return, one entry per `return` with a value.
     pub returns: Vec<RouterReturn>,
+    /// Parameters that take one argument, in the files the rest is kept for.
+    pub parameters: Vec<RouterParameter>,
+    /// What calls pass. All of them in the files the rest is kept for; in
+    /// others, those passing something named as a router or an application, or
+    /// passing one imported name to another. A file with one of these has the
+    /// rest kept too.
+    pub passed: Vec<RouterArguments>,
+    /// Functions named other than to call them, `HOOKS = [register]`: names
+    /// this file imports, and in the files the rest is kept for any name or
+    /// attribute chain. A name that starts with a capital is left out.
+    pub referenced: Vec<RouterReference>,
+}
+
+/// A parameter; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterParameter {
+    /// The identifier that names it.
+    pub span: Span,
+    /// Its place among the parameters a positional argument reaches, `self`
+    /// included. `None` when only a keyword does.
+    pub position: Option<usize>,
+}
+
+/// The arguments of one call; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterArguments {
+    /// The call.
+    pub call: Span,
+    /// Positional arguments, in order.
+    pub positional: Vec<RouterValue>,
+    /// Keyword arguments by name.
+    pub keywords: Vec<(String, RouterValue)>,
+    /// Whether `*args` or `**options` may pass more.
+    pub unpacked: bool,
+}
+
+/// A name used as a value; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterReference {
+    /// The name or attribute chain, dotted.
+    pub name: String,
+    /// Where it is used.
+    pub span: Span,
 }
 
 /// One binding of a name; see [`RouterFacts`].

@@ -34,7 +34,7 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
-use crate::receivers::Receivers;
+use crate::receivers::{Function, Receivers};
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -110,6 +110,8 @@ struct ResolvedCall {
     to: FunctionId,
     at_file: String,
     at: Span,
+    /// What resolving it took for granted, as a clause of the evidence.
+    assumes: Option<String>,
 }
 
 /// Resolves every `TypeScript` call whose callee reaches a declaration.
@@ -117,7 +119,7 @@ struct ResolvedCall {
 /// Resolution is memoised per (file, name): a large frontend re-imports the
 /// same handful of modules thousands of times.
 fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<ResolvedCall> {
-    let mut memo: HashMap<(String, String), Option<(String, String)>> = HashMap::new();
+    let mut memo: HashMap<(String, String), Option<Function>> = HashMap::new();
     let mut receivers = Receivers::new(modules);
     let mut resolved = Vec::new();
 
@@ -126,6 +128,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             continue;
         }
         let callables = callable_spans(file);
+        let certain = |id: FunctionId| Function { id, assumes: None };
         for call in &file.calls {
             // The parser's scope, the one a request written here would get.
             // Which recorded symbol spans the line is not the same question:
@@ -152,8 +155,10 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 (Callee::Identifier { name }, None) => memo
                     .entry((file.path.clone(), name.clone()))
                     .or_insert_with(|| match modules.resolve_typescript(file, name) {
-                        Resolution::Declared { file: at, name, .. } => Some((at, name)),
-                        Resolution::Local { .. } => Some((file.path.clone(), name.clone())),
+                        Resolution::Declared { file: at, name, .. } => Some(certain((at, name))),
+                        Resolution::Local { .. } => {
+                            Some(certain((file.path.clone(), name.clone())))
+                        }
                         // Unresolved, ambiguous, unbound or a module: none of
                         // those names a declaration, and guessing which was
                         // meant is the defect this module exists to avoid.
@@ -172,7 +177,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                             && matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
                             && contains(s.span, binding)
                     })
-                    .then(|| (file.path.clone(), name.clone())),
+                    .then(|| certain((file.path.clone(), name.clone()))),
                 // `api.get()` reaches the member `get` of what `api` holds,
                 // and not a function that happens to be called `get` (#252).
                 (Callee::Member { object, property }, None) => {
@@ -184,7 +189,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 }
                 (Callee::Member { .. }, Some(_)) => None,
             };
-            let Some(to) = to else {
+            let Some(Function { id: to, assumes }) = to else {
                 continue;
             };
 
@@ -197,6 +202,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 to,
                 at_file: file.path.clone(),
                 at: call.span,
+                assumes,
             });
         }
     }
@@ -377,10 +383,13 @@ pub fn add_client_call_edges(
     // A call that names no single callee is dropped before reachability is
     // worked out, not only when edges are drawn: kept, it would let its caller
     // appear to reach another declaration's request.
-    let calls: Vec<ResolvedCall> = resolve_calls(files, modules)
+    let mut calls: Vec<ResolvedCall> = resolve_calls(files, modules)
         .into_iter()
         .filter(|call| callee_line(call, &declarations).is_some())
         .collect();
+    // Of several calls between two functions the first gives the evidence: one
+    // that assumes nothing, if there is one.
+    calls.sort_by_key(|call| call.assumes.is_some());
     let reaching = reaching_functions(&calls, &clients);
 
     let mut seen: std::collections::HashSet<(FunctionId, FunctionId)> =
@@ -422,7 +431,7 @@ pub fn add_client_call_edges(
             confidence: Provenance::StaticImportResolution.prior_confidence(),
             provenance: Provenance::StaticImportResolution,
             evidence: Evidence::new(format!(
-                "{} calls {} declared at {}:{}, which {}",
+                "{} calls {} declared at {}:{}, which {}{}",
                 call.from.1,
                 call.to.1,
                 call.to.0,
@@ -431,7 +440,9 @@ pub fn add_client_call_edges(
                     "issues an HTTP request"
                 } else {
                     "reaches one through a call it makes"
-                }
+                },
+                call.assumes
+                    .map_or_else(String::new, |assumes| format!("; {assumes}"))
             ))
             .map_err(|_| bad_node())?,
             location: SourceLocation::new(call.at_file, call.at.start_line)

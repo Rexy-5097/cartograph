@@ -209,7 +209,15 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   service.get(url)`); a member that another file replaces is not seen. An
   imported or local instance called with something other
   than an object literal, `service(Object.assign({ url }, options))`, is
-  refused as well, since the config may set another base. One called with
+  refused as well, since the config may set another base. A wrapper is decided
+  the same when it is reached through a call (`Api.getInstance().request({ url
+  })`), `new`, a getter, either side of `??`, `||` or a conditional, a `const`
+  in a function, destructured or not, or a field of the class making the
+  request (`this.api.get(url)`). A wrapper held by a
+  local assigned after its declaration, by a parameter, or by a field declared
+  by a class it extends is not followed, and such a request keeps its match; an
+  instance with a `baseURL` that is seen to reach one of these is, and the
+  request is refused ([client-bases.md](client-bases.md)). One called with
   nothing that shows a URL, such as a parameter (`service(config)`) or
   `service(error.config)`, is not recorded as a request. An instance held
   below module scope, by a local or a class member (`this.http`), is never
