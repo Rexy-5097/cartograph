@@ -19,14 +19,21 @@ through `defaults`, so every module that touches the instance is read.
 | has one literal absolute base | is composed to an absolute URL and refused as `ClientTargetsAbsoluteHost`, even when the host is this service |
 | has a base that is not known | keeps its path behind an unknown prefix, `GET /{*}/users`, and is refused as `ClientPrefixUnresolved` |
 
-A base counts as literal when it is a string, or a module-level constant that
-[constant propagation](dynamic-urls.md) resolves, imported ones included. An
-environment value, a settings attribute, a parameter, or a fallback
-(`process.env.API ?? '/api/v1'`) is not known. Neither is the base of a client
+A base counts as literal when it is a string, a module-level constant that
+[constant propagation](dynamic-urls.md) resolves, imported ones included, a
+local variable that holds one string, or what a pytest fixture or a function
+of the project returns when that is one string and no other. An environment
+value, a settings attribute, a parameter that is not a fixture, a class
+attribute, or a fallback (`process.env.API ?? '/api/v1'`) is not known. Neither is the base of a client
 that is given another later (`client.base_url = …`, in any module), or that may
 have been built in two ways with different bases.
 
 A URL that names its own host (`client.get("https://…")`) ignores the base.
+
+`window.location.origin`, `location.origin` and `self.origin` are the page's own
+origin, with no path: as the base of one of the TypeScript clients below they
+are no base, and `` `${location.origin}/api/v1` `` is `/api/v1`. (An axios
+instance with such a base stays refused.)
 
 ## Which clients are known
 
@@ -66,6 +73,12 @@ the base (`http://test/api/v1`) is composed. A `TestClient` whose base has a
 path is refused instead: Starlette has joined the two in different ways in
 different versions.
 
+The base may have a path, so it must be known here too. One that is a run-time
+value, `AsyncClient(app=app, base_url=settings.SERVER_HOST)`, is refused as
+`ClientPrefixUnresolved`, as an axios `baseURL` that is a run-time value is,
+although most such settings hold a host alone. A base that a fixture or a
+function returns as a string is known, and keeps the match.
+
 ## How a client is followed
 
 - a name in the function, the functions around it, or the module; in Python
@@ -76,18 +89,26 @@ different versions.
 - what a project function returns or yields;
 - a parameter: the pytest fixture it names, in the file, a `conftest.py` above
   it, or a module that these star-import or name in `pytest_plugins`;
-  `Depends(factory)`; otherwise what the calls to the function pass
-  for it. When none of these says, a parameter or attribute annotated as an
-  httpx or aiohttp client has an unknown base, since such a client cannot send
-  a bare path without one;
+  `Depends(factory)`, as its default or in `Annotated[…]`, also under a name
+  given to that annotation (`GitHub = Annotated[…]`, `type GitHub = …`), here or
+  in another module; otherwise what the calls to the function pass for it. An
+  annotation that only names the client's class says nothing of a base, so with
+  nothing else to go by the request is read at the path it wrote, as it is
+  without the annotation;
 - a property of an object literal (`{ users: createClient({ baseUrl }) }`);
 - imports, re-exports, and star imports of project modules.
 
 ## Known limitations
 
 - **A client that cannot be followed is read as if it had no base.** One kept
-  in `app.state` or taken out of a list still matches at the path it wrote. Refusing all of them would lose
-  every test client that comes from a plugin.
+  in `app.state` or taken out of a list still matches at the path it wrote.
+  Refusing all of them would lose every test client that comes from a plugin.
+- **A module that names no client is read for its imports and exports only.**
+  That is one that makes no request on an object, imports none of the
+  TypeScript libraries above, and has none of `client`, `session`, `base_url`,
+  `baseUrl`, `prefixUrl`, `transport`, `pytest`, `Depends(` and `.use(` in it,
+  in any case. A client re-exported by such a module is followed; one that a
+  function in it returns, or that it passes to a function, is not.
 - **`normalize` does not read these bases.** It prints each path as the call
   wrote it; `match` and the graph use the base.
 - **A project class's own request method is not read.** `self.get("/user")` on

@@ -310,6 +310,14 @@ fn a_python_base_is_composed_when_it_is_a_known_path_and_refused_when_it_is_not(
                 &[UNKNOWN],
             ),
             (
+                "a local, and what a function returns",
+                &[(
+                    "c.py",
+                    "import httpx\ndef where():\n    return '/api/v1'\ndef a():\n    base = '/api/v1'\n    client = httpx.Client(base_url=base)\n    client.get('/users')\ndef b():\n    client = httpx.Client(base_url=where())\n    client.get('/users')\ndef c(base='/api/v1'):\n    client = httpx.Client(base_url=base)\n    client.get('/users')\nclass S:\n    base = '/api/v1'\n    def d(self):\n        client = httpx.Client(base_url=self.base)\n        client.get('/users')\n",
+                )],
+                &[COMPOSED, COMPOSED, UNKNOWN, UNKNOWN],
+            ),
+            (
                 "environment",
                 &[(
                     "c.py",
@@ -504,6 +512,30 @@ fn a_python_client_of_an_application_object_addresses_the_application() {
                 &[HOST],
             ),
             (
+                "a base from a fixture",
+                &[(
+                    "tests/test_c.py",
+                    "import pytest\nfrom httpx import AsyncClient\nfrom service.main import app\n@pytest.fixture\ndef base_url():\n    return 'http://test'\n@pytest.fixture\nasync def client(base_url):\n    async with AsyncClient(app=app, base_url=base_url) as c:\n        yield c\nasync def test_a(client):\n    await client.get('/users')\n",
+                )],
+                &[BARE],
+            ),
+            (
+                "a base from a function",
+                &[(
+                    "c.py",
+                    "from httpx import ASGITransport, AsyncClient\nfrom service.main import app\ndef base():\n    return 'http://test/api/v1'\nasync def test_a():\n    async with AsyncClient(transport=ASGITransport(app=app), base_url=base()) as c:\n        await c.get('/users')\n",
+                )],
+                &[COMPOSED],
+            ),
+            (
+                "a base from settings, or from one of two",
+                &[(
+                    "c.py",
+                    "from httpx import AsyncClient\nfrom service.main import app\nfrom service.config import settings\nasync def test_a():\n    async with AsyncClient(app=app, base_url=settings.SERVER_HOST) as c:\n        await c.get('/users')\ndef base(v):\n    if v:\n        return 'http://test/api/v1'\n    return 'http://test'\nasync def test_b():\n    async with AsyncClient(app=app, base_url=base(1)) as c:\n        await c.get('/users')\n",
+                )],
+                &[UNKNOWN, UNKNOWN],
+            ),
+            (
                 "beside a client for another host",
                 &[(
                     "c.py",
@@ -667,7 +699,7 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                         "from httpx import AsyncClient\nasync def test_a(one: AsyncClient, two: AsyncClient, three: AsyncClient):\n    await one.get('/users')\n    await two.get('/users')\n    await three.get('/users')\n",
                     ),
                 ],
-                &[BARE, BARE, UNKNOWN],
+                &[BARE, BARE, BARE],
             ),
             (
                 "Depends",
@@ -676,6 +708,65 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                     "from typing import Annotated\nimport httpx\nfrom fastapi import Depends\nasync def github():\n    async with httpx.AsyncClient(base_url='https://api.example.com') as c:\n        yield c\nasync def a(client: httpx.AsyncClient = Depends(github)):\n    return await client.get('/users')\nasync def b(client: Annotated[httpx.AsyncClient, Depends(github)]):\n    return await client.get('/users')\n",
                 )],
                 &[HOST, HOST],
+            ),
+            (
+                "a name for Annotated",
+                &[(
+                    "c.py",
+                    "import httpx\nfrom typing import Annotated\nfrom fastapi import Depends\ndef get_client():\n    return httpx.AsyncClient(base_url='https://api.example.com')\nGH = Annotated[httpx.AsyncClient, Depends(get_client)]\nasync def r(client: GH):\n    return await client.get('/users')\n",
+                )],
+                &[HOST],
+            ),
+            (
+                "a name for Annotated, declared and wrapped",
+                &[(
+                    "c.py",
+                    "import httpx\nfrom typing import Annotated, TypeAlias\nfrom fastapi import Depends\ndef get_client():\n    return httpx.AsyncClient(base_url='https://api.example.com')\nGH: TypeAlias = Annotated[httpx.AsyncClient, Depends(get_client)]\nMaybe = Annotated[GH, 'doc']\nasync def r(client: GH):\n    return await client.get('/users')\nasync def q(client: Maybe):\n    return await client.get('/users')\n",
+                )],
+                &[HOST, HOST],
+            ),
+            (
+                "a type statement",
+                &[(
+                    "c.py",
+                    "import httpx\nfrom typing import Annotated\nfrom fastapi import Depends\ndef get_client():\n    return httpx.AsyncClient(base_url='https://api.example.com')\ntype GH = Annotated[httpx.AsyncClient, Depends(get_client)]\nasync def r(client: GH):\n    return await client.get('/users')\n",
+                )],
+                &[HOST],
+            ),
+            (
+                "a name for Annotated, imported",
+                &[
+                    ("app/__init__.py", ""),
+                    (
+                        "app/deps.py",
+                        "import httpx\nfrom typing import Annotated\nfrom fastapi import Depends\ndef get_client():\n    return httpx.AsyncClient(base_url='https://api.example.com')\nGH = Annotated[httpx.AsyncClient, Depends(get_client)]\n",
+                    ),
+                    (
+                        "app/one.py",
+                        "from app.deps import GH\nasync def r(client: GH):\n    return await client.get('/users')\n",
+                    ),
+                    (
+                        "app/two.py",
+                        "from app import deps\nasync def r(client: deps.GH):\n    return await client.get('/users')\n",
+                    ),
+                ],
+                &[HOST, HOST],
+            ),
+            (
+                "a dependency beside a call that passes another",
+                &[(
+                    "c.py",
+                    "import httpx\nfrom typing import Annotated\nfrom fastapi import Depends\ndef get_client():\n    return httpx.AsyncClient(base_url='https://api.example.com')\nGH = Annotated[httpx.AsyncClient, Depends(get_client)]\nasync def r(client: GH):\n    return await client.get('/users')\nasync def t():\n    await r(httpx.AsyncClient())\n",
+                )],
+                &[UNKNOWN],
+            ),
+            (
+                "a name for a type alone",
+                &[(
+                    "c.py",
+                    "import httpx\nfrom typing import Annotated\nGH = Annotated[httpx.AsyncClient, 'doc']\nasync def r(client: GH):\n    return await client.get('/users')\n",
+                )],
+                &[BARE],
             ),
             (
                 "passed to a function",
@@ -714,7 +805,7 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                     "c.py",
                     "import httpx\nclass Service:\n    def __init__(self, client: httpx.Client):\n        self.client = client\n    def a(self):\n        return self.client.get('/users')\nasync def b(client: 'httpx.AsyncClient | None'):\n    return await client.get('/users')\n",
                 )],
-                &[UNKNOWN, UNKNOWN],
+                &[BARE, BARE],
             ),
             (
                 "annotated attribute",
@@ -722,7 +813,7 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                     "c.py",
                     "from dataclasses import dataclass\nimport httpx\n@dataclass\nclass Service:\n    client: httpx.Client\n    def a(self):\n        return self.client.get('/users')\n",
                 )],
-                &[UNKNOWN],
+                &[BARE],
             ),
             (
                 "on an object",
@@ -780,6 +871,48 @@ fn a_typescript_base_is_composed_when_it_is_known_and_refused_when_it_is_not() {
                 &[COMPOSED],
             ),
             (
+                "the page's own origin",
+                &[
+                    (
+                        "a.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst a = createClient({ baseUrl: window.location.origin });\na.GET('/users');\n",
+                    ),
+                    (
+                        "b.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst api = ky.create({ prefixUrl: location.origin });\napi.get('/users');\n",
+                    ),
+                    (
+                        "c.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst c = createClient({ baseUrl: `${window.location.origin}/` });\nc.GET('/users');\n",
+                    ),
+                    (
+                        "d.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst d = createClient({ baseUrl: self.origin });\nd.GET('/users');\n",
+                    ),
+                    (
+                        "e.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst e = createClient({ baseUrl: `${location.origin}/api/v1` });\ne.GET('/users');\n",
+                    ),
+                ],
+                &[BARE, BARE, BARE, BARE, COMPOSED],
+            ),
+            (
+                "the page's own origin, for axios",
+                &[(
+                    "a.ts",
+                    "import axios from 'axios';\nconst a = axios.create({ baseURL: window.location.origin });\na.get('/users');\n",
+                )],
+                &[UNKNOWN],
+            ),
+            (
+                "something else called location",
+                &[(
+                    "a.ts",
+                    "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nimport { location } from './place';\nconst a = createClient({ baseUrl: location.origin });\na.GET('/users');\nconst b = createClient({ baseUrl: import.meta.env.API ?? window.location.origin });\nb.GET('/users');\n",
+                )],
+                &[UNKNOWN, UNKNOWN],
+            ),
+            (
                 "base with a fallback",
                 &[(
                     "c.ts",
@@ -810,6 +943,35 @@ fn a_typescript_base_is_composed_when_it_is_known_and_refused_when_it_is_not() {
                     "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst client = createClient();\nclient.GET('/users', { baseUrl: '/api/v1' });\nky.get('/users', { prefix: '/api/v1' });\nky.post('/users', { prefixUrl: '/api/v1' });\n",
                 )],
                 &[UNKNOWN, UNKNOWN, "POST /{*}/users ClientPrefixUnresolved"],
+            ),
+            (
+                "the base of a call on an imported instance itself",
+                &[
+                    (
+                        "service.ts",
+                        "import axios from 'axios';\nexport default axios.create({ timeout: 1 });\n",
+                    ),
+                    (
+                        "c.ts",
+                        "import service from './service';\nexport const f = () => service({ url: '/users', method: 'get', baseURL: base() });\n",
+                    ),
+                ],
+                &[UNKNOWN],
+            ),
+            (
+                "middleware added by a module that names no client",
+                &[
+                    (
+                        "api.ts",
+                        "import createClient from 'openapi-fetch';\nexport const api = createClient({ baseUrl: '/api/v1' });\n",
+                    ),
+                    (
+                        "start.ts",
+                        "import { api } from './api';\nimport { auth } from './auth';\napi.use(auth);\n",
+                    ),
+                    ("c.ts", "import { api } from './api';\napi.GET('/users');\n"),
+                ],
+                &[UNKNOWN],
             ),
             (
                 "ky prefix, 1 and 2",
@@ -1099,6 +1261,42 @@ fn the_documented_limits_are_the_ones_there_are() {
                     "c.py",
                     "import httpx\ndef start(app):\n    app.state.client = httpx.AsyncClient(base_url='https://api.example.com')\nasync def f(request):\n    return await request.app.state.client.get('/users')\n",
                 )],
+                &[BARE],
+            ),
+            (
+                "forwarded by a module that names no client",
+                &[
+                    ("app/__init__.py", ""),
+                    (
+                        "app/gh.py",
+                        "import httpx\ngithub = httpx.Client(base_url='https://api.example.com')\n",
+                    ),
+                    ("app/again.py", "from app.gh import github\n"),
+                    (
+                        "app/deps.py",
+                        "from app.gh import github\ndef get_github():\n    return github\n",
+                    ),
+                    (
+                        "c.py",
+                        "from app.again import github\nfrom app.deps import get_github\ngithub.get('/users')\nget_github_2 = get_github()\nget_github_2.get('/users')\n",
+                    ),
+                ],
+                &[HOST, BARE],
+            ),
+            (
+                "handed over by a module that names no client",
+                &[
+                    ("app/__init__.py", ""),
+                    (
+                        "app/gh.py",
+                        "import httpx\ngithub = httpx.Client(base_url='https://api.example.com')\n",
+                    ),
+                    ("app/run.py", "def run(gh):\n    gh.get('/users')\n"),
+                    (
+                        "app/main.py",
+                        "from app.gh import github\nfrom app.run import run\nrun(github)\n",
+                    ),
+                ],
                 &[BARE],
             ),
             (

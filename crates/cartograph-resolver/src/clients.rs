@@ -32,6 +32,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use cartograph_parser::clients::{
     BASE_KEYS, ClientBinding, ClientCall, ClientExpr, ClientFacts, ClientObject, ClientPass,
@@ -44,9 +45,8 @@ use cartograph_parser::model::{
 use crate::dynamic::{ExportedConstants, resolve_url, scope_for_file_in};
 use crate::{ModuleIndex, Scope};
 
-/// How many steps — names, attributes, calls, imports — are followed from a
-/// receiver to what built it.
-const MAX_STEPS: usize = 32;
+/// How many [`Question`]s deep a receiver is followed to what built it.
+const MAX_DEPTH: usize = 32;
 
 /// The Python packages whose clients are known here; see [`library_of`].
 const LIBRARY_PACKAGES: [&str; 5] = [
@@ -130,6 +130,8 @@ enum Value<'a> {
     Package(String),
     /// `httpx.ASGITransport(…)`: requests go to an application object.
     InProcess,
+    /// A string that is known: a base, returned or yielded.
+    Text(String),
     /// `None`: no request is sent on it.
     Nothing,
     /// Not followed.
@@ -171,21 +173,41 @@ impl<'a> Place<'a> {
 /// Every value an expression may have, without duplicates.
 type Values<'a> = Vec<Value<'a>>;
 
-fn add<'a>(values: &mut Values<'a>, more: Values<'a>) {
-    for value in more {
-        if !values.contains(&value) {
-            values.push(value);
-        }
-    }
-}
-
-/// A question asked while following a receiver, for not asking it twice.
+/// A question asked while following a receiver.
+///
+/// Whatever can lead back to itself — a name bound to itself, classes that
+/// extend each other, modules that star-import each other — or be reached in
+/// more ways than one is asked through [`ClientBases::ask`], which answers it
+/// once. An expression is known by its address in the facts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Question<'a> {
+    /// What a function's parameter holds.
     Param(&'a str, usize, usize),
+    /// What a function returns.
     Returns(&'a str, usize),
+    /// What a scope binds a name to.
     Name(&'a str, usize, String),
+    /// What one binding gives.
+    Binding(usize),
+    /// What a module gives another by a name.
+    Member(&'a str, String),
+    /// An attribute of a class.
     Attribute(&'a str, usize, String),
+    /// The client a class is, when the call at the address builds it.
+    Subclass(&'a str, usize, usize),
+    /// What a call gives.
+    Call(usize),
+    /// What a call that hands something over calls.
+    Callee(usize),
+}
+
+/// The answer to a [`Question`].
+#[derive(Debug)]
+struct Answer<'a> {
+    values: Values<'a>,
+    /// The depth of the outermost question it was reached under that was still
+    /// being answered, if it is partial for that: it holds until that one is.
+    until: Option<usize>,
 }
 
 /// What every module says about its clients, for deciding one request's base.
@@ -199,12 +221,26 @@ pub struct ClientBases<'a> {
     rebased: HashSet<Identity<'a>>,
     /// Clients something is added to that may rewrite their requests.
     rewritten: HashSet<Identity<'a>>,
-    constants: RefCell<HashMap<&'a str, std::rc::Rc<Scope>>>,
-    answers: RefCell<HashMap<Question<'a>, Values<'a>>>,
-    asking: RefCell<Vec<Question<'a>>>,
-    /// How often a question was met while it was being answered. An answer
-    /// reached that way is partial and is not kept.
-    cut: Cell<usize>,
+    /// Whether those two are complete, so that a client is what is known of its
+    /// base, and where it was built no longer matters.
+    settled: bool,
+    requests: HashMap<(&'a str, Span), &'a ClientRequest>,
+    /// The pytest fixtures of each file, by the name they are requested by.
+    fixtures: HashMap<(&'a str, &'a str), Vec<usize>>,
+    /// The files a test's fixtures are looked for in, by the test's file.
+    fixture_files: RefCell<HashMap<&'a str, Rc<Vec<&'a FileAnalysis>>>>,
+    constants: RefCell<HashMap<&'a str, Rc<Scope>>>,
+    answers: RefCell<HashMap<Question<'a>, Answer<'a>>>,
+    /// The questions being answered, with their depth.
+    asking: RefCell<HashMap<Question<'a>, usize>>,
+    /// The partial answers, in the order they were given.
+    partial: RefCell<Vec<Question<'a>>>,
+    /// The outermost question met again while it was being answered, by depth,
+    /// since the current one was asked.
+    met: Cell<Option<usize>>,
+    /// How many expressions were followed.
+    #[cfg(test)]
+    followed: Cell<usize>,
 }
 
 impl<'a> ClientBases<'a> {
@@ -222,12 +258,28 @@ impl<'a> ClientBases<'a> {
             passes: HashMap::new(),
             rebased: HashSet::new(),
             rewritten: HashSet::new(),
+            settled: false,
+            requests: HashMap::new(),
+            fixtures: HashMap::new(),
+            fixture_files: RefCell::default(),
             constants: RefCell::default(),
             answers: RefCell::default(),
             asking: RefCell::default(),
-            cut: Cell::new(0),
+            partial: RefCell::default(),
+            met: Cell::new(None),
+            #[cfg(test)]
+            followed: Cell::new(0),
         };
         for file in analyses {
+            for request in &file.clients.requests {
+                bases.requests.insert((&file.path, request.span), request);
+            }
+            for (index, scope) in file.clients.scopes.iter().enumerate() {
+                if let Some(name) = &scope.fixture {
+                    let named = bases.fixtures.entry((&file.path, name)).or_default();
+                    named.push(index);
+                }
+            }
             for pass in &file.clients.passes {
                 if let Some(name) = called_name(file, pass) {
                     bases.passes.entry(name).or_default().push((file, pass));
@@ -240,11 +292,11 @@ impl<'a> ClientBases<'a> {
                     file,
                     scope: change.scope,
                 };
-                for value in bases.follow(&change.client, place, Some(change.at), 0) {
+                for value in bases.follow(&change.client, place, Some(change.at)) {
                     let at = match value {
                         Value::Client { at, .. } => at,
                         // `self.base_url = …` in a client's own subclass.
-                        Value::Object(class) => match bases.as_client(class) {
+                        Value::Object(class) => match bases.subclass_client(class, None) {
                             Some(Value::Client { at, .. }) => at,
                             _ => continue,
                         },
@@ -258,6 +310,9 @@ impl<'a> ClientBases<'a> {
                 }
             }
         }
+        // What was found on the way names each client by where it was built.
+        bases.answers.borrow_mut().clear();
+        bases.settled = true;
         bases
     }
 
@@ -272,11 +327,7 @@ impl<'a> ClientBases<'a> {
         url: &UrlObservation,
     ) -> Option<RequestContext> {
         let file = *self.files.get(file.path.as_str())?;
-        let request = file
-            .clients
-            .requests
-            .iter()
-            .find(|request| request.span == call.span)?;
+        let request = *self.requests.get(&(file.path.as_str(), call.span))?;
         // The call names its own host, which no base comes before.
         if leading_text(url).is_some_and(is_absolute) {
             return None;
@@ -285,7 +336,7 @@ impl<'a> ClientBases<'a> {
             file,
             scope: request.scope,
         };
-        let mut values = self.follow(&request.receiver, place, Some(request.span), 0);
+        let mut values = self.follow(&request.receiver, place, Some(request.span));
         values.retain(|value| *value != Value::Nothing);
         let library = values.iter().find_map(|value| match value {
             Value::Client { library, .. } => *library,
@@ -324,7 +375,7 @@ impl<'a> ClientBases<'a> {
                 }
             }
             Value::Object(class) => self
-                .as_client(*class)
+                .subclass_client(*class, None)
                 .map_or(Base::None, |client| self.base_of(&client)),
             _ => Base::None,
         }
@@ -334,37 +385,19 @@ impl<'a> ClientBases<'a> {
 
     /// What `expr`, written in `place`, may be. `at` is where it is read, when
     /// that is inside the scope it is looked up in.
-    fn follow(
-        &self,
-        expr: &'a ClientExpr,
-        place: Place<'a>,
-        at: Option<Span>,
-        steps: usize,
-    ) -> Values<'a> {
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
-        }
-        let steps = steps + 1;
+    fn follow(&self, expr: &'a ClientExpr, place: Place<'a>, at: Option<Span>) -> Values<'a> {
+        #[cfg(test)]
+        self.followed.set(self.followed.get() + 1);
         match expr {
-            ClientExpr::Ref(chain) => {
-                let Some((head, attributes)) = chain.split_first() else {
-                    return vec![Value::Unknown];
-                };
-                let mut values = self.name(head, place, at, steps);
-                for attribute in attributes {
-                    values = self.attribute(&values, attribute, steps);
-                }
-                values
+            ClientExpr::Ref(chain) => self.chain(chain, place, at),
+            ClientExpr::Attr(object, name) => self.attribute(&self.follow(object, place, at), name),
+            ClientExpr::Call(call) => {
+                self.ask(Question::Call(address(&**call)), || self.call(call, place))
             }
-            ClientExpr::Attr(object, name) => {
-                let object = self.follow(object, place, at, steps);
-                self.attribute(&object, name, steps)
-            }
-            ClientExpr::Call(call) => self.call(call, place, at, steps),
             ClientExpr::Any(options) => {
                 let mut values = Vec::new();
                 for option in options {
-                    add(&mut values, self.follow(option, place, at, steps));
+                    self.add(&mut values, self.follow(option, place, at));
                 }
                 values
             }
@@ -377,37 +410,120 @@ impl<'a> ClientBases<'a> {
             }
             ClientExpr::Instance(class) => vec![Value::Object(place.at(*class))],
             ClientExpr::Import { module, name } => {
-                self.imported(place.file, module, name.as_deref(), steps)
+                self.imported(place.file, module, name.as_deref())
             }
-            ClientExpr::Param(index) => self.param(place, *index, steps),
-            ClientExpr::Typed(types) => self.typed(types, place, steps),
+            ClientExpr::Param(index) => self.param(place, *index),
+            ClientExpr::Typed(types) => self.typed(types, place),
             ClientExpr::Nothing => vec![Value::Nothing],
             ClientExpr::Object(object) => vec![Value::Record(object, place)],
-            ClientExpr::Text(_) | ClientExpr::Opaque => vec![Value::Unknown],
+            ClientExpr::Text(_) => vec![
+                self.constant(expr, place)
+                    .map_or(Value::Unknown, Value::Text),
+            ],
+            ClientExpr::Opaque => vec![Value::Unknown],
         }
     }
 
-    /// Answers `question` once.
-    fn ask(&self, question: Question<'a>, answer: impl FnOnce() -> Values<'a>) -> Values<'a> {
-        if let Some(known) = self.answers.borrow().get(&question) {
-            return known.clone();
-        }
-        if self.asking.borrow().contains(&question) {
-            self.cut.set(self.cut.get() + 1);
-            return Vec::new();
-        }
-        self.asking.borrow_mut().push(question.clone());
-        let before = self.cut.get();
-        let values = answer();
-        self.asking.borrow_mut().pop();
-        if self.cut.get() == before || self.asking.borrow().is_empty() {
-            self.answers.borrow_mut().insert(question, values.clone());
+    /// `client`, `self.client`, `httpx.Client`.
+    fn chain(&self, chain: &'a str, place: Place<'a>, at: Option<Span>) -> Values<'a> {
+        let mut names = chain.split('.');
+        let mut values = self.name(names.next().unwrap_or_default(), place, at);
+        for attribute in names {
+            values = self.attribute(&values, attribute);
         }
         values
     }
 
+    /// Adds values, without duplicates. Two clients that differ are one whose
+    /// base is not known, once nothing more can be learnt of either.
+    fn add(&self, values: &mut Values<'a>, more: Values<'a>) {
+        for value in more {
+            if self.settled {
+                if let Value::Client { base: other, .. } = &value {
+                    let known = values.iter_mut().find_map(|value| match value {
+                        Value::Client { base, .. } => Some(base),
+                        _ => None,
+                    });
+                    if let Some(base) = known {
+                        if base != other {
+                            *base = Base::Unknown;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+    }
+
+    /// Answers `question` once.
+    ///
+    /// Met again while it is being answered, a question adds nothing to its own
+    /// answer. Whatever was answered on that ground is partial. It holds for
+    /// the rest of that question, which is what keeps the work to one answer
+    /// per question asked, and is dropped with it.
+    fn ask(&self, question: Question<'a>, answer: impl FnOnce() -> Values<'a>) -> Values<'a> {
+        let meet = |depth: usize| {
+            self.met
+                .set(Some(self.met.get().map_or(depth, |met| met.min(depth))));
+        };
+        if let Some(known) = self.answers.borrow().get(&question) {
+            if let Some(depth) = known.until {
+                meet(depth);
+            }
+            return known.values.clone();
+        }
+        if let Some(depth) = self.asking.borrow().get(&question) {
+            meet(*depth);
+            return Vec::new();
+        }
+        let depth = self.asking.borrow().len();
+        if depth >= MAX_DEPTH {
+            // Another way to it may be shorter.
+            meet(0);
+            return vec![Value::Unknown];
+        }
+        self.asking.borrow_mut().insert(question.clone(), depth);
+        let met_before = self.met.take();
+        let given_before = self.partial.borrow().len();
+        let values = answer();
+        self.asking.borrow_mut().remove(&question);
+        let until = self.met.get().filter(|met| *met < depth);
+        let mut answers = self.answers.borrow_mut();
+        let mut partial = self.partial.borrow_mut();
+        if until.is_some() {
+            partial.push(question.clone());
+        } else {
+            for given in partial.drain(given_before..) {
+                answers.remove(&given);
+            }
+        }
+        answers.insert(
+            question,
+            Answer {
+                values: values.clone(),
+                until,
+            },
+        );
+        self.met.set(match (met_before, until) {
+            (Some(before), Some(until)) => Some(before.min(until)),
+            (before, until) => before.or(until),
+        });
+        values
+    }
+
+    /// Something not known, when nothing was found. When that is because the
+    /// question led back to one still being answered, that one will say.
+    fn unless_found(&self, values: &mut Values<'a>) {
+        if values.iter().all(|value| *value == Value::Nothing) && self.met.get().is_none() {
+            values.push(Value::Unknown);
+        }
+    }
+
     /// What `name` is where `place` reads it.
-    fn name(&self, name: &str, place: Place<'a>, at: Option<Span>, steps: usize) -> Values<'a> {
+    fn name(&self, name: &str, place: Place<'a>, at: Option<Span>) -> Values<'a> {
         let python = crate::imports::is_python(place.file);
         let mut current = Some(place.scope);
         while let Some(index) = current {
@@ -419,12 +535,16 @@ impl<'a> ClientBases<'a> {
                 || (python && index == place.scope);
             if visible {
                 if let Some(bindings) = scope.bindings.get(name) {
-                    return self.bindings(bindings, place.at(index), name, at, steps);
+                    return self.bindings(bindings, place.at(index), name, at);
                 }
             }
             current = scope.parent;
         }
-        self.starred(place.at(0), name, steps)
+        if python {
+            self.member(place.file, name)
+        } else {
+            vec![Value::Unknown]
+        }
     }
 
     /// Every value a scope binds a name to; or, inside a `with … as name`,
@@ -435,19 +555,25 @@ impl<'a> ClientBases<'a> {
         place: Place<'a>,
         name: &str,
         at: Option<Span>,
-        steps: usize,
     ) -> Values<'a> {
-        if let Some(at) = at {
-            let entered = bindings
+        if let Some(at) = at.filter(|_| place.get().entered.contains(name)) {
+            // In source order, so what is around `at` begins before it.
+            let begins = |b: &ClientBinding| (b.at.start_line, b.at.start_column);
+            let before = bindings.partition_point(|b| begins(b) < (at.start_line, at.start_column));
+            let entered = bindings[..before]
                 .iter()
-                .filter(|b| b.within.is_some_and(|within| contains(within, at)))
-                .max_by_key(|b| (b.at.start_line, b.at.start_column));
-            if let Some((binding, within)) = entered.and_then(|b| Some((b, b.within?))) {
+                .enumerate()
+                .rev()
+                .find_map(|(index, b)| {
+                    let within = b.within.filter(|within| contains(*within, at))?;
+                    Some((index, within))
+                });
+            if let Some((index, within)) = entered {
                 let rebound = bindings
-                    .iter()
-                    .any(|b| b.at != binding.at && contains(within, b.at));
+                    .get(index + 1)
+                    .is_some_and(|next| contains(within, next.at));
                 if !rebound {
-                    return self.binding(binding, place, steps);
+                    return self.binding(&bindings[index], place);
                 }
             }
         }
@@ -458,41 +584,44 @@ impl<'a> ClientBases<'a> {
                 .iter()
                 .partition(|b| matches!(b.value, ClientExpr::Typed(_)));
             for binding in assigned {
-                add(&mut values, self.binding(binding, place, steps));
+                self.add(&mut values, self.binding(binding, place));
             }
             // A declared type is what is known when no value is.
             if says_nothing(&values) {
                 for binding in declared {
-                    add(&mut values, self.binding(binding, place, steps));
+                    self.add(&mut values, self.binding(binding, place));
                 }
             }
             values
         })
     }
 
-    fn binding(&self, binding: &'a ClientBinding, place: Place<'a>, steps: usize) -> Values<'a> {
-        self.follow(
-            &binding.value,
-            place.at(binding.scope),
-            Some(binding.at),
-            steps,
-        )
+    fn binding(&self, binding: &'a ClientBinding, place: Place<'a>) -> Values<'a> {
+        self.ask(Question::Binding(address(binding)), || {
+            self.follow(&binding.value, place.at(binding.scope), Some(binding.at))
+        })
     }
 
-    /// What a module's star imports or re-exports give `name`.
-    fn starred(&self, module: Place<'a>, name: &str, steps: usize) -> Values<'a> {
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
-        }
-        for star in &module.get().stars {
-            if let Some(from) = self.module(module.file, star) {
-                let values = self.member(from, name, steps + 1);
-                if !says_nothing(&values) {
-                    return values;
-                }
+    /// `file` and the modules it star-imports, and those they do, each once.
+    /// What is under a module for which `stop` holds is not looked at.
+    fn starred(
+        &self,
+        file: &'a FileAnalysis,
+        stop: impl Fn(&FileAnalysis) -> bool,
+    ) -> Vec<&'a FileAnalysis> {
+        let mut seen = HashSet::from([file.path.as_str()]);
+        let mut files = vec![file];
+        let mut next = 0;
+        while let Some(file) = files.get(next).copied() {
+            next += 1;
+            if stop(file) {
+                continue;
+            }
+            for star in file.clients.scopes.iter().take(1).flat_map(|s| &s.stars) {
+                files.extend(self.module(file, star).filter(|f| seen.insert(&f.path)));
             }
         }
-        vec![Value::Unknown]
+        files
     }
 
     /// The project module a specifier in `file` names.
@@ -510,18 +639,12 @@ impl<'a> ClientBases<'a> {
         }
     }
 
-    fn imported(
-        &self,
-        file: &'a FileAnalysis,
-        module: &str,
-        name: Option<&str>,
-        steps: usize,
-    ) -> Values<'a> {
+    fn imported(&self, file: &'a FileAnalysis, module: &str, name: Option<&str>) -> Values<'a> {
         let found = self.module(file, module);
         match (found, name) {
             (Some(found), None) => vec![Value::Module(&found.path)],
             (Some(found), Some(name)) => {
-                let values = self.member(found, name, steps);
+                let values = self.member(found, name);
                 if says_nothing(&values) {
                     // `from package import module`.
                     if let Some(inner) = self.submodule(file, module, name) {
@@ -546,39 +669,49 @@ impl<'a> ClientBases<'a> {
         self.module(file, &format!("{module}{dot}{name}"))
     }
 
-    /// What a project module gives another by `name`.
-    fn member(&self, file: &'a FileAnalysis, name: &str, steps: usize) -> Values<'a> {
-        let place = Place { file, scope: 0 };
-        // A file that could not be read has no scopes.
-        let Some(module) = file.clients.scopes.first() else {
-            return vec![Value::Unknown];
-        };
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
-        }
-        for names in [&module.exports, &module.bindings] {
-            if let Some(bindings) = names.get(name) {
-                // Apart from the binding's own name: `export { a as b, b as a }`.
-                if std::ptr::eq(names, &raw const module.exports) {
-                    let mut values = Vec::new();
+    /// What a project module gives another by `name`: what it exports or binds
+    /// by it, or what the modules it star-imports do.
+    fn member(&self, file: &'a FileAnalysis, name: &str) -> Values<'a> {
+        self.ask(Question::Member(&file.path, name.to_owned()), || {
+            let binds = |file: &FileAnalysis| {
+                // A file that could not be read has no scopes.
+                file.clients.scopes.first().is_some_and(|module| {
+                    module.exports.contains_key(name) || module.bindings.contains_key(name)
+                })
+            };
+            let mut values = Vec::new();
+            // Its own names come before those it star-imports.
+            let files = if binds(file) {
+                vec![file]
+            } else {
+                self.starred(file, binds)
+            };
+            for file in files.into_iter().filter(|file| binds(file)) {
+                let place = Place { file, scope: 0 };
+                // Apart from the binding's own name:
+                // `export { a as b, b as a }`.
+                if let Some(bindings) = place.get().exports.get(name) {
                     for binding in bindings {
-                        add(&mut values, self.binding(binding, place, steps + 1));
+                        self.add(&mut values, self.binding(binding, place));
                     }
-                    return values;
+                } else if let Some(bindings) = place.get().bindings.get(name) {
+                    self.add(&mut values, self.bindings(bindings, place, name, None));
                 }
-                return self.bindings(bindings, place, name, None, steps + 1);
             }
-        }
-        self.starred(place, name, steps)
+            self.unless_found(&mut values);
+            values
+        })
     }
 
-    fn attribute(&self, objects: &Values<'a>, name: &str, steps: usize) -> Values<'a> {
+    /// An attribute of any of `objects`. A string an object holds is not taken
+    /// as known: whoever has the object may have set another.
+    fn attribute(&self, objects: &Values<'a>, name: &str) -> Values<'a> {
         let mut values = Vec::new();
         for object in objects {
-            let found = match object {
+            let mut found = match object {
                 Value::Module(path) => match self.files.get(path) {
                     Some(file) => {
-                        let found = self.member(file, name, steps);
+                        let found = self.member(file, name);
                         let inner = says_nothing(&found)
                             .then(|| self.package_module(file, name))
                             .flatten();
@@ -587,19 +720,22 @@ impl<'a> ClientBases<'a> {
                     None => vec![Value::Unknown],
                 },
                 Value::Package(package) => vec![Value::Package(format!("{package}.{name}"))],
-                Value::Object(class) => self.member_of_class(*class, name, true, steps),
-                Value::Class(class) => self.member_of_class(*class, name, false, steps),
+                Value::Object(class) => self.member_of_class(*class, name, true),
+                Value::Class(class) => self.member_of_class(*class, name, false),
                 Value::Record(record, place) => {
                     let mut entries = record.entries.iter().rev();
                     match entries.find(|(key, _)| key == name) {
-                        Some((_, value)) => self.follow(value, *place, None, steps),
+                        Some((_, value)) => self.follow(value, *place, None),
                         None => vec![Value::Unknown],
                     }
                 }
                 Value::Nothing => continue,
                 _ => vec![Value::Unknown],
             };
-            add(&mut values, found);
+            if !matches!(object, Value::Module(_)) {
+                forget_text(&mut found);
+            }
+            self.add(&mut values, found);
         }
         values
     }
@@ -617,122 +753,106 @@ impl<'a> ClientBases<'a> {
 
     /// An attribute of a project class or of an object of it, its project
     /// bases included.
-    fn member_of_class(
-        &self,
-        class: Place<'a>,
-        name: &str,
-        of_object: bool,
-        steps: usize,
-    ) -> Values<'a> {
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
-        }
+    fn member_of_class(&self, class: Place<'a>, name: &str, of_object: bool) -> Values<'a> {
         let question = Question::Attribute(&class.file.path, class.scope, name.to_owned());
         let found = self.ask(question, || {
             if let Some(bindings) = class.get().bindings.get(name) {
-                return self.bindings(bindings, class, name, None, steps + 1);
+                return self.bindings(bindings, class, name, None);
             }
             let mut values = Vec::new();
-            for base in self.bases(class, steps) {
+            for base in self.bases(class) {
                 if let Value::Class(base) = base {
-                    add(
-                        &mut values,
-                        self.member_of_class(base, name, false, steps + 1),
-                    );
+                    self.add(&mut values, self.member_of_class(base, name, false));
                 }
             }
-            if values.is_empty() {
-                values.push(Value::Unknown);
-            }
+            self.unless_found(&mut values);
             values
         });
+        if !of_object {
+            return found;
+        }
         let mut values = Vec::new();
         for value in found {
-            match value {
-                Value::Function(method, _) if of_object && method.get().property => {
-                    add(&mut values, self.returns(method, steps + 1));
+            let value = match value {
+                Value::Function(method, _) if method.get().property => self.returns(method),
+                Value::Function(method, _) => {
+                    vec![Value::Function(method, !method.get().is_static)]
                 }
-                Value::Function(method, _) if of_object => {
-                    add(
-                        &mut values,
-                        vec![Value::Function(method, !method.get().is_static)],
-                    );
-                }
-                other => add(&mut values, vec![other]),
-            }
+                other => vec![other],
+            };
+            self.add(&mut values, value);
         }
         values
     }
 
-    fn bases(&self, class: Place<'a>, steps: usize) -> Values<'a> {
+    fn bases(&self, class: Place<'a>) -> Values<'a> {
         let mut values = Vec::new();
         let outside = class.at(class.get().parent.unwrap_or_default());
         for base in &class.get().bases {
-            add(&mut values, self.follow(base, outside, None, steps + 1));
+            self.add(&mut values, self.follow(base, outside, None));
         }
         values
     }
 
     /// A project class that is itself a library client, as the client its
-    /// objects are: `class GitHub(httpx.Client)`.
-    fn as_client(&self, class: Place<'a>) -> Option<Value<'a>> {
-        self.subclass_client(class, None, 0)
-    }
-
+    /// objects are: `class GitHub(httpx.Client)`. `created` is the call that
+    /// builds the object, when that is seen.
     fn subclass_client(
         &self,
         class: Place<'a>,
         created: Option<(&'a ClientCall, Place<'a>)>,
-        steps: usize,
     ) -> Option<Value<'a>> {
-        if steps > MAX_STEPS {
-            return None;
-        }
-        // What this class hands its base's constructor: its own `super()`
-        // call, or, having no constructor, the call that builds the object.
-        let constructor = constructor_of(class);
-        let handed = match &class.get().super_init {
-            Some((scope, call)) => Some((call, class.at(*scope))),
-            None if constructor.is_none() => created,
-            None => None,
-        };
-        for base in self.bases(class, steps) {
-            let client = match base {
+        let building = created.map_or(0, |(call, _)| address(call));
+        let question = Question::Subclass(&class.file.path, class.scope, building);
+        let client = self.ask(question, || {
+            // What this class hands its base's constructor: its own `super()`
+            // call, or, having no constructor, the call that builds the object.
+            let constructor = constructor_of(class);
+            let handed = match &class.get().super_init {
+                Some((scope, call)) => Some((&**call, class.at(*scope))),
+                None if constructor.is_none() => created,
+                None => None,
+            };
+            let client = self.bases(class).into_iter().find_map(|base| match base {
                 Value::Package(name) => {
-                    let Some(library) = library_of(&name) else {
-                        continue;
-                    };
-                    let client = match handed {
-                        Some((call, place)) => self.constructed(library, call, place, steps + 1),
+                    let library = library_of(&name)?;
+                    let base = match handed {
+                        Some((call, place)) => self.constructed(library, call, place),
                         None if constructor.is_none() => Base::None,
                         None => Base::Unknown,
                     };
-                    Value::Client {
-                        at: (&class.file.path, NOWHERE, class.scope + 1),
-                        library: Some(library),
-                        base: client,
-                    }
+                    let at = (class.file.path.as_str(), NOWHERE, class.scope + 1);
+                    Some(self.client(at, Some(library), base))
                 }
-                Value::Class(base) => match self.subclass_client(base, handed, steps + 1) {
-                    Some(client) => client,
-                    None => continue,
-                },
-                _ => continue,
-            };
-            return Some(client);
-        }
-        None
+                Value::Class(base) => self.subclass_client(base, handed),
+                _ => None,
+            });
+            client.into_iter().collect()
+        });
+        client
+            .into_iter()
+            .find(|v| matches!(v, Value::Client { .. }))
     }
 
-    fn returns(&self, function: Place<'a>, steps: usize) -> Values<'a> {
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
+    /// A client built at `at`, with what is changed of it later.
+    fn client(&self, at: Identity<'a>, library: Option<Library>, base: Base) -> Value<'a> {
+        let client = Value::Client { at, library, base };
+        if !self.settled {
+            return client;
         }
+        Value::Client {
+            at: ("", NOWHERE, 0),
+            library,
+            base: self.base_of(&client),
+        }
+    }
+
+    fn returns(&self, function: Place<'a>) -> Values<'a> {
         let question = Question::Returns(&function.file.path, function.scope);
         self.ask(question, || {
             let mut values = Vec::new();
             for returned in &function.get().returns {
-                add(&mut values, self.binding(returned, function, steps));
+                self.add(&mut values, self.binding(returned, function));
             }
             values
         })
@@ -741,95 +861,105 @@ impl<'a> ClientBases<'a> {
     // ── Parameters ───────────────────────────────────────────────────
 
     /// What a parameter holds: the dependency it declares, the pytest fixture
-    /// it requests, or what the calls that can be seen pass for it. Only when
-    /// none of those says does its annotation decide.
-    fn param(&self, function: Place<'a>, index: usize, steps: usize) -> Values<'a> {
-        if steps > MAX_STEPS {
-            return vec![Value::Unknown];
-        }
+    /// it requests, or what the calls that can be seen pass for it.
+    fn param(&self, function: Place<'a>, index: usize) -> Values<'a> {
         let question = Question::Param(&function.file.path, function.scope, index);
         self.ask(question, || {
             let Some(param) = function.get().params.get(index) else {
                 return vec![Value::Unknown];
             };
+            let outside = function.at(function.get().parent.unwrap_or_default());
             let mut values = Vec::new();
             if let Some(default) = &param.default {
-                add(
-                    &mut values,
-                    self.default_value(default, function, steps + 1),
-                );
+                self.add(&mut values, self.default_value(default, outside));
             }
-            if let Some(fixtures) = self.fixture(function, &param.name, steps + 1) {
-                add(&mut values, fixtures);
+            if let Some(fixtures) = self.fixture(function, &param.name) {
+                self.add(&mut values, fixtures);
             } else {
-                add(&mut values, self.passed(function, index, steps + 1));
+                self.add(&mut values, self.passed(function, index));
+                // A call that is not seen may pass another string.
+                forget_text(&mut values);
             }
-            if says_nothing(&values) {
-                let typed = self.typed(&param.types, function, steps + 1);
-                if !says_nothing(&typed) {
-                    return typed;
-                }
+            // An annotation states a dependency whatever else is known, and an
+            // object of a project class only when nothing else is.
+            let mut declared = self.typed(&param.types, outside);
+            if !says_nothing(&values) {
+                declared.retain(|value| matches!(value, Value::Client { .. }));
             }
+            self.add(&mut values, declared);
             // `client=None`: whoever passes one cannot be seen.
-            if values.iter().all(|value| *value == Value::Nothing) {
-                values.push(Value::Unknown);
-            }
+            self.unless_found(&mut values);
             values
         })
     }
 
     /// A parameter's default, `Depends(factory)` read as what the factory
     /// gives.
-    fn default_value(
-        &self,
-        default: &'a ClientExpr,
-        function: Place<'a>,
-        steps: usize,
-    ) -> Values<'a> {
-        let outside = function.at(function.get().parent.unwrap_or_default());
-        if let ClientExpr::Call(call) = default {
-            let depends = match &call.callee {
-                ClientExpr::Ref(chain) => chain.last().is_some_and(|name| name == "Depends"),
-                _ => false,
+    fn default_value(&self, default: &'a ClientExpr, place: Place<'a>) -> Values<'a> {
+        let depends = match default {
+            ClientExpr::Call(call) if matches!(&call.callee, ClientExpr::Ref(chain) if chain.rsplit('.').next() == Some("Depends")) => {
+                call
+            }
+            _ => return self.follow(default, place, None),
+        };
+        let factory = keyword(depends, "dependency").or_else(|| positional(depends, 0));
+        let mut values = Vec::new();
+        for factory in factory.map_or_else(Vec::new, |f| self.follow(f, place, None)) {
+            let made = match factory {
+                Value::Function(factory, _) => self.returns(factory),
+                Value::Class(class) => vec![Value::Object(class)],
+                _ => vec![Value::Unknown],
             };
-            if depends {
-                let mut values = Vec::new();
-                for (keyword, factory) in &call.args {
-                    if keyword.as_deref().is_none_or(|k| k == "dependency") {
-                        for factory in self.follow(factory, outside, None, steps) {
-                            match factory {
-                                Value::Function(factory, _) => {
-                                    add(&mut values, self.returns(factory, steps));
-                                }
-                                Value::Class(class) => add(&mut values, vec![Value::Object(class)]),
-                                _ => add(&mut values, vec![Value::Unknown]),
-                            }
-                        }
-                    }
+            self.add(&mut values, made);
+        }
+        values
+    }
+
+    /// The files whose fixtures a test in `file` may request, nearest first:
+    /// its own, each `conftest.py` above it, and the modules their
+    /// `pytest_plugins` name, each with what it star-imports.
+    fn fixture_files(&self, file: &'a FileAnalysis) -> Rc<Vec<&'a FileAnalysis>> {
+        if let Some(known) = self.fixture_files.borrow().get(file.path.as_str()) {
+            return Rc::clone(known);
+        }
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        let mut add = |files: &mut Vec<_>, file| {
+            files.extend(
+                self.starred(file, |_| false)
+                    .into_iter()
+                    .filter(|file| seen.insert(file.path.as_str())),
+            );
+        };
+        add(&mut files, file);
+        let mut directory = file.path.as_str();
+        while !directory.is_empty() {
+            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+            let slash = if directory.is_empty() { "" } else { "/" };
+            let conftest = format!("{directory}{slash}conftest.py");
+            if let Some(file) = self.files.get(conftest.as_str()) {
+                add(&mut files, file);
+            }
+        }
+        // A plugin may name others: the list grows while it is read.
+        let mut next = 0;
+        while let Some(file) = files.get(next).copied() {
+            for plugin in &file.clients.plugins {
+                if let Some(from) = self.module(file, plugin) {
+                    add(&mut files, from);
                 }
-                return values;
             }
+            next += 1;
         }
-        self.follow(default, outside, None, steps)
+        let files = Rc::new(files);
+        self.fixture_files
+            .borrow_mut()
+            .insert(&file.path, Rc::clone(&files));
+        files
     }
 
-    /// Adds a file fixtures are looked for in, and those it star-imports.
-    fn add_fixture_file(&self, files: &mut Vec<&'a FileAnalysis>, file: &'a FileAnalysis) {
-        if files.iter().any(|known| known.path == file.path) {
-            return;
-        }
-        files.push(file);
-        for star in file.clients.scopes.iter().take(1).flat_map(|s| &s.stars) {
-            if let Some(from) = self.module(file, star) {
-                self.add_fixture_file(files, from);
-            }
-        }
-    }
-
-    /// What the pytest fixture `name` gives a test or another fixture: the
-    /// nearest one, in the file, then in each `conftest.py` above it, then in
-    /// the modules their `pytest_plugins` name.
-    fn fixture(&self, function: Place<'a>, name: &str, steps: usize) -> Option<Values<'a>> {
+    /// What the pytest fixture `name` gives a test or another fixture.
+    fn fixture(&self, function: Place<'a>, name: &str) -> Option<Values<'a>> {
         let scope = function.get();
         let requests = scope.fixture.is_some()
             || scope
@@ -839,55 +969,34 @@ impl<'a> ClientBases<'a> {
         if !requests || !crate::imports::is_python(function.file) {
             return None;
         }
-        let mut directory = function.file.path.as_str();
-        let mut files = Vec::new();
-        self.add_fixture_file(&mut files, function.file);
-        while let Some((parent, _)) = directory.rsplit_once('/') {
-            if let Some(file) = self.files.get(format!("{parent}/conftest.py").as_str()) {
-                self.add_fixture_file(&mut files, file);
-            }
-            directory = parent;
-        }
-        if let Some(file) = self.files.get("conftest.py") {
-            self.add_fixture_file(&mut files, file);
-        }
-        // A plugin may name others: the list grows while it is read.
-        let mut next = 0;
-        while let Some(file) = files.get(next).copied() {
-            for plugin in &file.clients.plugins {
-                if let Some(from) = self.module(file, plugin) {
-                    self.add_fixture_file(&mut files, from);
-                }
-            }
-            next += 1;
-        }
-        for file in files {
-            let mut found = Vec::new();
-            for (index, scope) in file.clients.scopes.iter().enumerate() {
+        for file in self.fixture_files(function.file).iter().copied() {
+            let module = Place { file, scope: 0 };
+            let named = self.fixtures.get(&(file.path.as_str(), name));
+            let mut found: Vec<_> = named
+                .into_iter()
+                .flatten()
+                .map(|scope| module.at(*scope))
                 // A fixture that overrides one of its own name requests the
                 // other.
-                let itself = file.path == function.file.path && index == function.scope;
-                if scope.fixture.as_deref() == Some(name) && !itself {
-                    found.push(Place { file, scope: index });
-                }
-            }
+                .filter(|place| *place != function)
+                .collect();
             if found.is_empty() {
                 // A fixture imported into the file is one of its own.
-                let imported = file.clients.scopes.first().and_then(|module| {
-                    let bindings = module.bindings.get(name)?;
-                    let values =
-                        self.bindings(bindings, Place { file, scope: 0 }, name, None, steps);
-                    values.into_iter().find_map(|value| match value {
-                        Value::Function(place, _) if place.get().fixture.is_some() => Some(place),
-                        _ => None,
-                    })
+                let bindings = file.clients.scopes.first()?.bindings.get(name);
+                let values = bindings.map_or_else(Vec::new, |bindings| {
+                    self.bindings(bindings, module, name, None)
                 });
-                found.extend(imported.filter(|place| *place != function));
+                found.extend(values.into_iter().find_map(|value| match value {
+                    Value::Function(place, _) if place.get().fixture.is_some() => {
+                        Some(place).filter(|place| *place != function)
+                    }
+                    _ => None,
+                }));
             }
             if !found.is_empty() {
                 let mut values = Vec::new();
                 for fixture in found {
-                    add(&mut values, self.returns(fixture, steps));
+                    self.add(&mut values, self.returns(fixture));
                 }
                 return Some(values);
             }
@@ -897,7 +1006,7 @@ impl<'a> ClientBases<'a> {
 
     /// What the calls to `function` that can be followed to it pass for its
     /// parameter `index`.
-    fn passed(&self, function: Place<'a>, index: usize, steps: usize) -> Values<'a> {
+    fn passed(&self, function: Place<'a>, index: usize) -> Values<'a> {
         let mut values = Vec::new();
         let scope = function.get();
         let param = &scope.params[index].name;
@@ -908,12 +1017,10 @@ impl<'a> ClientBases<'a> {
         let constructor =
             class.filter(|class| constructor_of(*class).is_some_and(|c| c == function));
         // An arrow function is called by the name it is bound to.
-        let names: Vec<&str> = match constructor {
-            Some(class) => class.get().name.as_deref().into_iter().collect(),
-            None => match scope.name.as_deref() {
-                Some(name) => vec![name],
-                None => bound_names(function),
-            },
+        let called_as = constructor.map_or(scope, Place::get);
+        let names: Vec<&str> = match called_as.name.as_deref() {
+            Some(name) => vec![name],
+            None => called_as.bound_to.iter().map(String::as_str).collect(),
         };
         for name in names {
             for (file, pass) in self.passes.get(name).into_iter().flatten() {
@@ -922,7 +1029,9 @@ impl<'a> ClientBases<'a> {
                     scope: pass.scope,
                 };
                 let at = Some(pass.call.span);
-                let called = self.follow(&pass.call.callee, place, at, steps);
+                let called = self.ask(Question::Callee(address(&*pass.call)), || {
+                    self.follow(&pass.call.callee, place, at)
+                });
                 let offset = called.iter().find_map(|value| match value {
                     Value::Function(target, bound) if *target == function => Some(usize::from(
                         *bound && crate::imports::is_python(target.file),
@@ -933,110 +1042,102 @@ impl<'a> ClientBases<'a> {
                     _ => None,
                 });
                 let Some(offset) = offset else { continue };
-                let positional = pass
-                    .call
-                    .args
-                    .iter()
-                    .filter(|(keyword, _)| keyword.is_none());
-                let argument = pass
-                    .call
-                    .args
-                    .iter()
-                    .find(|(keyword, _)| keyword.as_deref() == Some(param))
-                    .or_else(|| positional.into_iter().nth(index.checked_sub(offset)?));
-                if let Some((_, argument)) = argument {
-                    add(&mut values, self.follow(argument, place, at, steps));
+                let argument = keyword(&pass.call, param)
+                    .or_else(|| positional(&pass.call, index.checked_sub(offset)?));
+                if let Some(argument) = argument {
+                    self.add(&mut values, self.follow(argument, place, at));
                 }
             }
         }
         values
     }
 
-    /// What a declared type says: an object of a project class; or a client
-    /// whose base nothing here shows. A path alone can only be sent on an
-    /// httpx or aiohttp client that has one.
-    fn typed(&self, types: &'a [ClientExpr], place: Place<'a>, steps: usize) -> Values<'a> {
+    /// What an annotation says: an object of a project class, or what a
+    /// `Depends(…)` in it gives. That it names a library's client says nothing
+    /// of a base.
+    fn typed(&self, types: &'a [ClientExpr], place: Place<'a>) -> Values<'a> {
         let mut values = Vec::new();
         for declared in types {
-            for value in self.follow(declared, place, None, steps) {
-                match value {
-                    Value::Class(class) => add(&mut values, vec![Value::Object(class)]),
-                    Value::Package(name) => {
-                        let library = library_of(&name);
-                        if matches!(library, Some(Library::Httpx | Library::Link)) {
-                            add(
-                                &mut values,
-                                vec![Value::Client {
-                                    at: (&place.file.path, NOWHERE, 0),
-                                    library,
-                                    base: Base::Unknown,
-                                }],
-                            );
-                        }
-                    }
-                    _ => {}
-                }
+            if matches!(declared, ClientExpr::Call(_)) {
+                self.add(&mut values, self.default_value(declared, place));
+                continue;
+            }
+            for value in self.follow(declared, place, None) {
+                let value = match value {
+                    Value::Class(class) => Value::Object(class),
+                    // `GitHub = Annotated[…]` stands for what it states.
+                    Value::Client { .. } | Value::Object(_) => value,
+                    _ => continue,
+                };
+                self.add(&mut values, vec![value]);
             }
         }
-        if values.is_empty() {
-            values.push(Value::Unknown);
-        }
+        self.unless_found(&mut values);
         values
     }
 
     // ── Calls ────────────────────────────────────────────────────────
 
-    fn call(
-        &self,
-        call: &'a ClientCall,
-        place: Place<'a>,
-        at: Option<Span>,
-        steps: usize,
-    ) -> Values<'a> {
-        if let Some(value) = self.method_of_client(call, place, at, steps) {
-            return vec![value];
-        }
+    fn call(&self, call: &'a ClientCall, place: Place<'a>) -> Values<'a> {
+        let at = Some(call.span);
+        let (objects, method) = match &call.callee {
+            ClientExpr::Ref(chain) if chain.contains('.') => {
+                let (object, method) = chain.rsplit_once('.').unwrap_or_default();
+                (self.chain(object, place, at), Some(method))
+            }
+            ClientExpr::Attr(object, method) => {
+                (self.follow(object, place, at), Some(method.as_str()))
+            }
+            callee => (self.follow(callee, place, at), None),
+        };
+        let callees = match method {
+            Some(method) => {
+                if let Some(value) = self.method_of_client(&objects, method, call, place) {
+                    return vec![value];
+                }
+                self.attribute(&objects, method)
+            }
+            None => objects,
+        };
         let mut values = Vec::new();
-        for callee in self.follow(&call.callee, place, at, steps) {
-            let built = |library: Option<Library>, base: Base| Value::Client {
-                at: (&place.file.path, call.span, 0),
-                library,
-                base,
-            };
+        for callee in callees {
+            let based =
+                |library, base| self.client((&place.file.path, call.span, 0), library, base);
             let made = match callee {
                 Value::Package(name) if is_in_process_transport(&name) => vec![Value::InProcess],
                 Value::Package(name) => match constructor(&name) {
-                    Some(library) => vec![built(
-                        Some(library),
-                        self.constructed(library, call, place, steps),
-                    )],
-                    None => vec![self.foreign(call, place, at, steps, Some(&name))],
-                },
-                Value::Class(class) => {
-                    match self.subclass_client(class, Some((call, place)), steps) {
-                        Some(client) => vec![client],
-                        None if self.states_base(call, place)
-                            || self.states_base_by_position(class, call, place) =>
-                        {
-                            vec![built(None, Base::Unknown)]
-                        }
-                        None => vec![Value::Object(class)],
+                    Some(library) => {
+                        vec![based(Some(library), self.constructed(library, call, place))]
                     }
-                }
-                Value::Function(function, _) => {
-                    let made = self.returns(function, steps);
+                    None => vec![self.foreign(call, place, Some(&name))],
+                },
+                Value::Class(class) => match self.subclass_client(class, Some((call, place))) {
+                    Some(client) => vec![client],
+                    None if self.states_base(call, place)
+                        || self.states_base_by_position(class, call, place) =>
+                    {
+                        vec![based(None, Base::Unknown)]
+                    }
+                    None => vec![Value::Object(class)],
+                },
+                Value::Function(function, bound) => {
+                    let mut made = self.returns(function);
+                    if bound {
+                        // A subclass may return another.
+                        forget_text(&mut made);
+                    }
                     if says_nothing(&made) {
-                        vec![self.foreign(call, place, at, steps, None)]
+                        vec![self.foreign(call, place, None)]
                     } else {
                         made
                     }
                 }
                 // `partial(httpx.Client, base_url=…)()`.
-                based if self.is_based(&based) => vec![built(None, Base::Unknown)],
+                callee if self.is_based(&callee) => vec![based(None, Base::Unknown)],
                 Value::Nothing => continue,
-                _ => vec![self.foreign(call, place, at, steps, None)],
+                _ => vec![self.foreign(call, place, None)],
             };
-            add(&mut values, made);
+            self.add(&mut values, made);
         }
         values
     }
@@ -1045,103 +1146,67 @@ impl<'a> ClientBases<'a> {
     /// client made from another. `None` when the call is not one.
     fn method_of_client(
         &self,
+        objects: &Values<'a>,
+        method: &str,
         call: &'a ClientCall,
         place: Place<'a>,
-        at: Option<Span>,
-        steps: usize,
     ) -> Option<Value<'a>> {
-        let (objects, method) = match &call.callee {
-            ClientExpr::Ref(chain) if chain.len() > 1 => {
-                let (method, object) = chain.split_last()?;
-                let (head, attributes) = object.split_first()?;
-                let mut values = self.name(head, place, at, steps);
-                for attribute in attributes {
-                    values = self.attribute(&values, attribute, steps);
-                }
-                (values, method)
-            }
-            ClientExpr::Attr(object, method) => (self.follow(object, place, at, steps), method),
-            _ => return None,
-        };
-        let [Value::Client { library, base, at }] = objects.as_slice() else {
+        let [object @ Value::Client { library, .. }] = objects.as_slice() else {
             return None;
         };
-        let base = match (library, method.as_str()) {
+        let base = match (library, method) {
             (Some(library @ (Library::Ky | Library::Got)), "extend" | "create") => {
-                match self.constructed(*library, call, place, steps) {
+                match self.constructed(*library, call, place) {
                     // Only `extend` keeps what the client it extends had.
-                    Base::None if method == "extend" => self.base_of(&objects[0]).clone(),
+                    Base::None if method == "extend" => self.base_of(object),
                     own => own,
                 }
             }
             (Some(Library::Wretch), "url") => Base::Unknown,
             (Some(Library::Wretch), _) | (_, "__enter__" | "__aenter__") => {
-                return Some(Value::Client {
-                    at: *at,
-                    library: *library,
-                    base: base.clone(),
-                });
+                return Some(object.clone());
             }
             _ => return None,
         };
-        Some(Value::Client {
-            at: (&place.file.path, call.span, 0),
-            library: *library,
-            base,
-        })
+        Some(self.client((&place.file.path, call.span, 0), *library, base))
     }
 
     /// What a call to something not known gives. A `base_url=` or
     /// `{ baseUrl }` it is given, or a client with a base handed to it, is
     /// evidence that what it gives has a base too; how that base is joined is
     /// not known.
-    fn foreign(
-        &self,
-        call: &'a ClientCall,
-        place: Place<'a>,
-        at: Option<Span>,
-        steps: usize,
-        package: Option<&str>,
-    ) -> Value<'a> {
+    fn foreign(&self, call: &'a ClientCall, place: Place<'a>, package: Option<&str>) -> Value<'a> {
         // Generated clients (`@hey-api/client-fetch`) are read at the paths
         // of the specification they are generated from.
         if package.is_some_and(|name| name.starts_with("@hey-api/")) {
             return Value::Unknown;
         }
-        let in_process = self.in_process(call, place, steps) == Some(true);
-        let states = if in_process {
+        let wraps = |argument: &'a ClientExpr| {
+            let given = match argument {
+                ClientExpr::Call(_) | ClientExpr::Ref(_) => {
+                    self.follow(argument, place, Some(call.span))
+                }
+                // `useMemo(() => createClient({ baseUrl }), [])`.
+                ClientExpr::Scope(function)
+                    if place.at(*function).get().kind == ScopeKind::Function =>
+                {
+                    self.returns(place.at(*function))
+                }
+                _ => return false,
+            };
+            given.iter().any(|value| self.is_based(value))
+        };
+        let based = if self.in_process(call, place) == Some(true) {
             // Only a base with a path of its own moves the request.
-            keyword(call, "base_url")
-                .is_some_and(|base| !matches!(self.text(base, place).as_deref(), Some(b) if path_of(b).is_empty()))
-        } else {
-            self.states_base(call, place)
-        };
-        let wraps = || {
-            call.args.iter().any(|(_, argument)| {
-                let argument = match argument {
-                    ClientExpr::Call(_) | ClientExpr::Ref(_) => argument,
-                    // `useMemo(() => createClient({ baseUrl }), [])`.
-                    ClientExpr::Scope(function) => {
-                        let function = place.at(*function);
-                        return function.get().kind == ScopeKind::Function
-                            && self
-                                .returns(function, steps)
-                                .iter()
-                                .any(|value| self.is_based(value));
-                    }
-                    _ => return false,
-                };
-                self.follow(argument, place, at, steps)
-                    .iter()
-                    .any(|value| self.is_based(value))
+            keyword(call, "base_url").is_some_and(|base| {
+                self.text(base, place)
+                    .is_none_or(|base| !path_of(&base).is_empty())
             })
+        } else {
+            self.states_base(call, place) || call.args.iter().any(|(_, argument)| wraps(argument))
         };
-        if states || (!in_process && wraps()) {
-            Value::Client {
-                at: (&place.file.path, call.span, 0),
-                library: None,
-                base: Base::Unknown,
-            }
+        if based {
+            self.client((&place.file.path, call.span, 0), None, Base::Unknown)
         } else {
             Value::Unknown
         }
@@ -1153,22 +1218,20 @@ impl<'a> ClientBases<'a> {
 
     /// Whether a call is given a base under one of its usual names.
     fn states_base(&self, call: &'a ClientCall, place: Place<'a>) -> bool {
-        let given = |value: &'a ClientExpr| match value {
-            ClientExpr::Nothing => false,
-            _ => self.text(value, place).as_deref() != Some(""),
-        };
+        let states = |key: &str, value| BASE_KEYS.contains(&key) && self.not_empty(value, place);
         call.args.iter().any(|(keyword, value)| match value {
-            ClientExpr::Object(object) => object
-                .entries
-                .iter()
-                .any(|(key, value)| BASE_KEYS.contains(&key.as_str()) && given(value)),
-            _ => {
-                keyword
-                    .as_deref()
-                    .is_some_and(|keyword| BASE_KEYS.contains(&keyword))
-                    && given(value)
+            ClientExpr::Object(object) => {
+                object.entries.iter().any(|(key, value)| states(key, value))
             }
+            _ => keyword.as_deref().is_some_and(|key| states(key, value)),
         })
+    }
+
+    fn not_empty(&self, base: &'a ClientExpr, place: Place<'a>) -> bool {
+        self.given(Some(base), place, |text| match text {
+            "" => Base::None,
+            _ => Base::Unknown,
+        }) != Base::None
     }
 
     /// Whether a call builds a project class with a base its constructor names:
@@ -1183,30 +1246,24 @@ impl<'a> ClientBases<'a> {
             return false;
         };
         let offset = usize::from(crate::imports::is_python(class.file));
-        constructor
-            .get()
-            .params
-            .iter()
-            .skip(offset)
-            .enumerate()
+        let params = constructor.get().params.iter().skip(offset).enumerate();
+        params
             .filter(|(_, param)| BASE_KEYS.contains(&param.name.as_str()))
             .filter_map(|(index, _)| positional(call, index))
-            .any(|value| {
-                *value != ClientExpr::Nothing && self.text(value, place).as_deref() != Some("")
-            })
+            .any(|value| self.not_empty(value, place))
     }
 
     /// Whether a client calls an application object rather than the network:
     /// `Some(true)` when it is given one, `None` when its transport is not
     /// followed.
-    fn in_process(&self, call: &'a ClientCall, place: Place<'a>, steps: usize) -> Option<bool> {
+    fn in_process(&self, call: &'a ClientCall, place: Place<'a>) -> Option<bool> {
         if keyword(call, "app").is_some_and(|app| *app != ClientExpr::Nothing) {
             return Some(true);
         }
         let Some(transport) = keyword(call, "transport") else {
             return Some(false);
         };
-        let values = self.follow(transport, place, Some(call.span), steps);
+        let values = self.follow(transport, place, Some(call.span));
         if !values.is_empty() && values.iter().all(|v| *v == Value::InProcess) {
             Some(true)
         } else if values.contains(&Value::InProcess) {
@@ -1217,13 +1274,7 @@ impl<'a> ClientBases<'a> {
     }
 
     /// The base a library's constructor is called with.
-    fn constructed(
-        &self,
-        library: Library,
-        call: &'a ClientCall,
-        place: Place<'a>,
-        steps: usize,
-    ) -> Base {
+    fn constructed(&self, library: Library, call: &'a ClientCall, place: Place<'a>) -> Base {
         match library {
             Library::Httpx | Library::TestClient => {
                 let base = keyword(call, "base_url").or_else(|| {
@@ -1235,48 +1286,31 @@ impl<'a> ClientBases<'a> {
                 let in_process = if library == Library::TestClient {
                     Some(true)
                 } else {
-                    self.in_process(call, place, steps)
+                    self.in_process(call, place)
                 };
-                let Some(base) = base else {
-                    // `**options` may hold one, and a path needs one.
-                    return if call.open && in_process != Some(true) {
-                        Base::Unknown
-                    } else {
-                        Base::None
-                    };
-                };
-                if *base == ClientExpr::Nothing {
-                    return Base::None;
-                }
-                let Some(text) = self.text(base, place) else {
+                // `**options` may hold one, and a path needs one.
+                if base.is_none() && call.open && in_process != Some(true) {
                     return Base::Unknown;
-                };
-                match in_process {
+                }
+                self.given(base, place, |text| match in_process {
                     None => Base::Unknown,
-                    Some(false) => literal(&text, Join::Slash),
-                    Some(true) => match path_of(&text) {
+                    Some(false) => literal(text, Join::Slash),
+                    Some(true) => match path_of(text) {
                         "" => Base::None,
                         // Starlette before 0.37 joined as a link, and since
                         // then as httpx does.
                         _ if library == Library::TestClient => Base::Unknown,
                         path => literal(path, Join::Slash),
                     },
-                }
+                })
             }
             Library::Link => match keyword(call, "base_url").or_else(|| positional(call, 0)) {
-                Some(ClientExpr::Nothing) => Base::None,
-                Some(base) => self
-                    .text(base, place)
-                    .map_or(Base::Unknown, |text| literal(&text, Join::Link)),
                 None if call.open => Base::Unknown,
-                None => Base::None,
+                base => self.given(base, place, |text| literal(text, Join::Link)),
             },
-            Library::Wretch => match positional(call, 0) {
-                None | Some(ClientExpr::Nothing) => Base::None,
-                Some(base) => self
-                    .text(base, place)
-                    .map_or(Base::Unknown, |text| literal(&text, Join::Text)),
-            },
+            Library::Wretch => {
+                self.given(positional(call, 0), place, |text| literal(text, Join::Text))
+            }
             Library::OpenApiFetch | Library::Ky | Library::Got => {
                 let mut base = Base::None;
                 for (_, config) in &call.args {
@@ -1291,6 +1325,21 @@ impl<'a> ClientBases<'a> {
                 }
                 base
             }
+        }
+    }
+
+    /// The base an argument gives, its text read by `read`.
+    fn given(
+        &self,
+        base: Option<&'a ClientExpr>,
+        place: Place<'a>,
+        read: impl Fn(&str) -> Base,
+    ) -> Base {
+        match base {
+            None | Some(ClientExpr::Nothing) => Base::None,
+            Some(base) => self
+                .text(base, place)
+                .map_or(Base::Unknown, |text| read(&text)),
         }
     }
 
@@ -1317,16 +1366,10 @@ impl<'a> ClientBases<'a> {
         if config.open {
             return Base::Unknown;
         }
-        let base = match found {
-            None | Some(ClientExpr::Nothing) => Base::None,
-            Some(value) => match self.text(value, place) {
-                None => Base::Unknown,
-                Some(text) if library == Library::OpenApiFetch => {
-                    literal(text.strip_suffix('/').unwrap_or(&text), Join::Text)
-                }
-                Some(text) => literal(&text, Join::Slash),
-            },
-        };
+        let base = self.given(found, place, |text| match library {
+            Library::OpenApiFetch => literal(text.strip_suffix('/').unwrap_or(text), Join::Text),
+            _ => literal(text, Join::Slash),
+        });
         // A hook may replace the request, as an axios interceptor may.
         if base != Base::None && config.entries.iter().any(|(key, _)| key == "hooks") {
             return Base::Unknown;
@@ -1334,18 +1377,37 @@ impl<'a> ClientBases<'a> {
         base
     }
 
-    /// The text of a base, when it is a literal or a constant this analysis
-    /// resolves. Every name it reads must be the module's own or imported: a
-    /// local or a parameter of the same name is not the constant.
-    fn text(&self, expr: &ClientExpr, place: Place<'a>) -> Option<String> {
-        let url = match expr {
+    /// The text of a base: a literal, a constant this analysis resolves, or
+    /// what a fixture or function gives when it is one string and no other.
+    fn text(&self, expr: &'a ClientExpr, place: Place<'a>) -> Option<String> {
+        self.constant(expr, place)
+            .or_else(|| match self.follow(expr, place, None).as_slice() {
+                [Value::Text(text)] => Some(text.clone()),
+                _ => None,
+            })
+    }
+
+    /// The text of a literal or a constant. Every name it reads must be the
+    /// module's own or imported: a local or a parameter of the same name is not
+    /// the constant.
+    fn constant(&self, expr: &ClientExpr, place: Place<'a>) -> Option<String> {
+        let mut url = match expr {
             ClientExpr::Text(UrlObservation::Literal { value }) => return Some(value.clone()),
             ClientExpr::Text(url) => url.clone(),
+            ClientExpr::Ref(chain) if is_page_origin(chain, place) => {
+                return Some(String::new());
+            }
             ClientExpr::Ref(chain) => UrlObservation::Dynamic {
-                source: chain.join("."),
+                source: chain.clone(),
             },
             _ => return None,
         };
+        if let UrlObservation::Template { parts } = &mut url {
+            if matches!(parts.first(), Some(TemplatePart::Expression { source, .. }) if is_page_origin(source, place))
+            {
+                parts.remove(0);
+            }
+        }
         let sources: Vec<&str> = match &url {
             UrlObservation::Literal { .. } => Vec::new(),
             UrlObservation::Dynamic { source } => vec![source],
@@ -1364,12 +1426,12 @@ impl<'a> ClientBases<'a> {
         if local {
             return None;
         }
-        let constants = std::rc::Rc::clone(
+        let constants = Rc::clone(
             self.constants
                 .borrow_mut()
                 .entry(&place.file.path)
                 .or_insert_with(|| {
-                    std::rc::Rc::new(scope_for_file_in(place.file, self.exported, self.modules))
+                    Rc::new(scope_for_file_in(place.file, self.exported, self.modules))
                 }),
         );
         let resolved = resolve_url(
@@ -1392,7 +1454,7 @@ impl<'a> ClientBases<'a> {
 /// imported alias is the name it is imported by.
 fn called_name<'a>(file: &'a FileAnalysis, pass: &'a ClientPass) -> Option<&'a str> {
     let last = match &pass.call.callee {
-        ClientExpr::Ref(chain) => chain.last()?,
+        ClientExpr::Ref(chain) => chain.rsplit('.').next()?,
         ClientExpr::Attr(_, name) => name,
         _ => return None,
     };
@@ -1407,27 +1469,31 @@ fn called_name<'a>(file: &'a FileAnalysis, pass: &'a ClientPass) -> Option<&'a s
             _ => None,
         });
     Some(match (&pass.call.callee, imported) {
-        (ClientExpr::Ref(chain), Some(name)) if chain.len() == 1 => name,
+        (ClientExpr::Ref(chain), Some(name)) if !chain.contains('.') => name,
         _ => last,
     })
 }
 
-/// The names a function without one of its own is bound to in the scope
-/// around it.
-fn bound_names(function: Place<'_>) -> Vec<&str> {
-    let Some(parent) = function.get().parent else {
-        return Vec::new();
-    };
-    function.facts().scopes[parent]
-        .bindings
-        .iter()
-        .filter(|(_, bindings)| {
-            bindings
-                .iter()
-                .any(|b| b.value == ClientExpr::Scope(function.scope))
-        })
-        .map(|(name, _)| name.as_str())
-        .collect()
+/// Where a fact is, to tell it from the others.
+fn address<T>(fact: &T) -> usize {
+    std::ptr::from_ref(fact).addr()
+}
+
+/// Whether an expression is the origin of the page a script runs in. A request
+/// sent there goes where one with no base does.
+fn is_page_origin(source: &str, place: Place<'_>) -> bool {
+    let global = source.split('.').next().unwrap_or_default();
+    let path = source
+        .strip_prefix("window.")
+        .or_else(|| source.strip_prefix("globalThis."))
+        .or_else(|| source.strip_prefix("document."))
+        .unwrap_or(source);
+    let origin = path == "location.origin" || matches!(source, "self.origin" | "window.origin");
+    let module = place.facts().scopes.first();
+    origin
+        && !crate::imports::is_python(place.file)
+        && !is_local(global, place)
+        && module.is_some_and(|module| !module.bindings.contains_key(global))
 }
 
 /// Whether `word` is bound between `place` and its module.
@@ -1515,6 +1581,15 @@ fn says_nothing(values: &Values<'_>) -> bool {
     values
         .iter()
         .all(|value| matches!(value, Value::Unknown | Value::Nothing))
+}
+
+/// Reads every known string as unknown.
+fn forget_text(values: &mut Values<'_>) {
+    for value in values {
+        if matches!(value, Value::Text(_)) {
+            *value = Value::Unknown;
+        }
+    }
 }
 
 fn contains(outer: Span, inner: Span) -> bool {
@@ -1620,4 +1695,175 @@ fn options_set_base(
 /// Whether the call's own options hold a spread, which may give a base.
 fn options_are_open(request: &ClientRequest) -> bool {
     request.objects.iter().any(|(_, object)| object.open)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use cartograph_parser::Analyzer;
+
+    use super::*;
+
+    /// What each request of `files` is sent on, and how many expressions were
+    /// followed to say so.
+    fn contexts(files: &[(String, String)]) -> (Vec<Option<RequestContext>>, usize) {
+        let mut analyzer = Analyzer::new().unwrap();
+        let analyses: Vec<FileAnalysis> = files
+            .iter()
+            .map(|(path, source)| analyzer.analyze_source(path, source).unwrap())
+            .collect();
+        let modules = ModuleIndex::build(&analyses);
+        let exported = crate::dynamic::collect_exported_constants(&analyses);
+        let bases = ClientBases::build(&analyses, &modules, &exported);
+        let mut found = Vec::new();
+        for file in &analyses {
+            for call in &file.http_calls {
+                found.push(bases.context(file, call, &call.url));
+            }
+        }
+        (found, bases.followed.get())
+    }
+
+    fn file(path: &str, source: &str) -> (String, String) {
+        (path.to_owned(), source.to_owned())
+    }
+
+    const GITHUB: &str = "import httpx\nclient = httpx.Client(base_url='https://a.example')\n";
+
+    fn github() -> RequestContext {
+        RequestContext::ClientBase("https://a.example".to_owned())
+    }
+
+    /// `count` modules that each star-import every other, one of which has the
+    /// client when `built`.
+    fn star_cycle(count: usize, built: bool) -> Vec<(String, String)> {
+        let mut files = vec![
+            file("pkg/__init__.py", ""),
+            file("c.py", "from pkg.m0 import *\nclient.get('/user')\n"),
+        ];
+        for module in 0..count {
+            let mut source = String::new();
+            for other in (0..count).filter(|other| *other != module) {
+                let _ = writeln!(source, "from pkg.m{other} import *");
+            }
+            if built && module == count - 1 {
+                source.push_str(GITHUB);
+            }
+            files.push((format!("pkg/m{module}.py"), source));
+        }
+        files
+    }
+
+    #[test]
+    fn star_imports_in_a_cycle_are_each_read_once() {
+        assert_eq!(contexts(&star_cycle(3, true)).0, [Some(github())]);
+        let (found, work) = contexts(&star_cycle(40, false));
+        assert_eq!(found, [None]);
+        assert!(work < 20, "{work} expressions followed");
+        // A package whose modules star-import the package itself.
+        let mut files = vec![file("c.py", "from models import *\nclient.get('/user')\n")];
+        let mut package = String::new();
+        for module in 0..5 {
+            let _ = writeln!(package, "from .s{module} import *");
+            files.push((
+                format!("models/s{module}.py"),
+                "from models import *\n".to_owned(),
+            ));
+        }
+        files.push(("models/__init__.py".to_owned(), package));
+        let (found, work) = contexts(&files);
+        assert_eq!(found, [None]);
+        assert!(work < 20, "{work} expressions followed");
+    }
+
+    #[test]
+    fn a_ladder_of_star_imports_is_read_once_per_module() {
+        let mut files = vec![
+            file("pkg/__init__.py", ""),
+            file("pkg/m30a.py", GITHUB),
+            file("pkg/m30b.py", ""),
+            file("c.py", "from pkg.m0a import *\nclient.get('/user')\n"),
+        ];
+        for level in 0..30 {
+            for side in ["a", "b"] {
+                let next = level + 1;
+                files.push((
+                    format!("pkg/m{level}{side}.py"),
+                    format!("from pkg.m{next}a import *\nfrom pkg.m{next}b import *\n"),
+                ));
+            }
+        }
+        let (found, work) = contexts(&files);
+        assert_eq!(found, [Some(github())]);
+        assert!(work < 50, "{work} expressions followed");
+    }
+
+    #[test]
+    fn classes_that_extend_each_other_are_each_read_once() {
+        let mut source = String::new();
+        for class in 0..12 {
+            let bases: Vec<String> = (0..12)
+                .filter(|other| *other != class)
+                .map(|other| format!("C{other}"))
+                .collect();
+            let _ = writeln!(source, "class C{class}({}):\n    pass", bases.join(", "));
+        }
+        source.push_str("c = C0()\nc.get('/user')\nc.client.get('/user')\n");
+        let (found, work) = contexts(&[file("c.py", &source)]);
+        assert_eq!(found, [None, None]);
+        assert!(work < 12 * 12 * 40, "{work} expressions followed");
+    }
+
+    #[test]
+    fn a_ladder_of_classes_is_read_once_per_class() {
+        let mut source =
+            "import httpx\nclass A20(httpx.Client):\n    pass\nclass B20:\n    pass\n".to_owned();
+        for level in (0..20).rev() {
+            let next = level + 1;
+            for side in ["A", "B"] {
+                let _ = writeln!(source, "class {side}{level}(A{next}, B{next}):\n    pass");
+            }
+        }
+        source.push_str("c = A0(base_url='https://a.example')\nc.get('/user')\nc.x.get('/user')\n");
+        let (found, work) = contexts(&[file("c.py", &source)]);
+        assert_eq!(found[0], Some(github()));
+        assert!(work < 1000, "{work} expressions followed");
+    }
+
+    /// Functions that return, pass and call each other both ways.
+    #[test]
+    fn functions_in_a_cycle_are_each_read_once() {
+        let mut source = String::new();
+        for function in 0..12 {
+            let _ = writeln!(source, "def f{function}(client):\n    client.get('/user')");
+            for other in 0..12 {
+                let _ = writeln!(source, "    if client:\n        return f{other}(client)");
+            }
+        }
+        source.push_str("import httpx\nf0(httpx.Client(base_url='https://a.example'))\n");
+        let (found, work) = contexts(&[file("c.py", &source)]);
+        assert_eq!(found, vec![Some(github()); 12]);
+        assert!(work < 12 * 12 * 12 * 10, "{work} expressions followed");
+    }
+
+    /// A chain of calls is followed once a link, not once for its method and
+    /// once for its object at every link.
+    #[test]
+    fn a_chain_of_calls_is_followed_once_a_link() {
+        let links = ".with_retry()".repeat(14);
+        let source = format!("client = make(){links}\nclient.get('/user')\n");
+        let (found, work) = contexts(&[file("c.py", &source)]);
+        assert_eq!(found, [None]);
+        assert!(work < 100, "{work} expressions followed");
+    }
+
+    /// Many clients of one name, and many requests on it.
+    #[test]
+    fn requests_on_one_name_share_its_answer() {
+        let pairs = "client = httpx.Client()\nclient.get('/user')\n".repeat(300);
+        let (found, work) = contexts(&[file("c.py", &format!("import httpx\n{pairs}"))]);
+        assert_eq!(found, vec![None; 300]);
+        assert!(work < 300 * 5, "{work} expressions followed");
+    }
 }

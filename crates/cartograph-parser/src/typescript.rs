@@ -31,6 +31,7 @@
 
 use tree_sitter::{Node, Parser};
 
+use crate::clients::KindsRead;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
@@ -100,31 +101,41 @@ impl TsFlavor {
 pub(crate) struct TypeScriptExtractor {
     typescript: Parser,
     tsx: Parser,
+    /// The node kinds [`crate::clients`] reads, in each grammar.
+    client_kinds: [KindsRead; 2],
 }
 
 impl TypeScriptExtractor {
     pub(crate) fn new() -> Result<Self, ParserError> {
+        let languages = [
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+        ];
         let mut typescript = Parser::new();
         typescript
-            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .set_language(&languages[0])
             .map_err(|e| ParserError::Grammar {
                 language: "typescript",
                 detail: e.to_string(),
             })?;
         let mut tsx = Parser::new();
-        tsx.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+        tsx.set_language(&languages[1])
             .map_err(|e| ParserError::Grammar {
                 language: "tsx",
                 detail: e.to_string(),
             })?;
-        Ok(Self { typescript, tsx })
+        Ok(Self {
+            typescript,
+            tsx,
+            client_kinds: [0, 1].map(|grammar| KindsRead::of(&languages[grammar])),
+        })
     }
 
     pub(crate) fn extract(&mut self, path: &str, flavor: TsFlavor, source: &str) -> FileAnalysis {
         let language = flavor.language();
-        let parser = match flavor {
-            TsFlavor::TypeScript => &mut self.typescript,
-            TsFlavor::Tsx => &mut self.tsx,
+        let (parser, kinds) = match flavor {
+            TsFlavor::TypeScript => (&mut self.typescript, &self.client_kinds[0]),
+            TsFlavor::Tsx => (&mut self.tsx, &self.client_kinds[1]),
         };
 
         let mut analysis = FileAnalysis {
@@ -184,13 +195,20 @@ impl TypeScriptExtractor {
         };
         walker.index_clients(root);
         walker.index_unsettled(root);
-        walker.walk(root);
+        let nodes = walker.walk(root, kinds);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
         record_url_shadows(&mut analysis, url_shadows);
-        let requests = analysis.http_calls.iter().map(|call| call.span).collect();
-        analysis.clients = crate::typescript_clients::client_facts(root, source, &requests);
+        crate::clients::read_facts(
+            &nodes,
+            source,
+            false,
+            &mut analysis,
+            |builder, node, scope| {
+                builder.read_typescript(node, scope);
+            },
+        );
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -1009,12 +1027,16 @@ impl Walker<'_> {
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
-    fn walk(&mut self, root: Node<'_>) {
+    fn walk<'t>(&mut self, root: Node<'t>, client_kinds: &KindsRead) -> Vec<Node<'t>> {
+        let mut client_nodes = Vec::new();
         let mut stack = vec![Step::Visit(root, ExportContext::None)];
         let mut next = Vec::new();
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(node, export) => {
+                    if client_kinds.contains(node) {
+                        client_nodes.push(node);
+                    }
                     self.visit(node, export, &mut next);
                     // `next` is in execution order; the stack runs last-first.
                     stack.extend(next.drain(..).rev());
@@ -1035,6 +1057,7 @@ impl Walker<'_> {
                 Step::LeaveConcat => self.concat_depth -= 1,
             }
         }
+        client_nodes
     }
 
     /// Extracts from one node and schedules, in order, what follows it.

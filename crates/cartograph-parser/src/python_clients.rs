@@ -1,101 +1,18 @@
 //! The client facts of a Python file; see [`crate::clients`].
 
-use std::collections::{HashMap, HashSet};
-
 use tree_sitter::Node;
 
 use crate::clients::{
-    BASE_KEYS, BaseChange, ClientBinding, ClientCall, ClientExpr, ClientFacts, ClientParam,
-    ClientPass, ClientRequest, ClientScope, MAX_EXPRESSION_DEPTH, ScopeKind, visit,
+    BASE_KEYS, BaseChange, Builder, ClientExpr, ClientParam, ClientRequest, MAX_EXPRESSION_DEPTH,
+    ScopeKind, attribute_of, children, ends,
 };
 use crate::model::{Span, UrlObservation};
-use crate::python::{is_plus_operator, url_observation};
-use crate::syntax::{request_span, span_of, text_of};
-
-/// Reads the facts of the file under `root`. `requests` are the spans of the
-/// HTTP calls the extractor observed in it.
-pub(crate) fn client_facts(root: Node<'_>, source: &str, requests: &HashSet<Span>) -> ClientFacts {
-    let mut facts = ClientFacts::default();
-    facts
-        .scopes
-        .push(ClientScope::new(ScopeKind::Module, None, None));
-    let mut builder = Builder {
-        source,
-        facts,
-        scope_of: HashMap::new(),
-        globals: HashSet::new(),
-        requests,
-    };
-    visit(root, |node, scope| builder.read(node, scope));
-    builder.facts
-}
-
-struct Builder<'a> {
-    source: &'a str,
-    facts: ClientFacts,
-    /// The scope each function, class, lambda or comprehension node opens.
-    scope_of: HashMap<usize, usize>,
-    /// Names a function declares `global`, with that function's scope.
-    globals: HashSet<(usize, String)>,
-    requests: &'a HashSet<Span>,
-}
-
-fn opens(kind: &str) -> Option<ScopeKind> {
-    match kind {
-        "function_definition"
-        | "lambda"
-        | "list_comprehension"
-        | "set_comprehension"
-        | "dictionary_comprehension"
-        | "generator_expression" => Some(ScopeKind::Function),
-        "class_definition" => Some(ScopeKind::Class),
-        _ => None,
-    }
-}
-
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment")
-        .collect()
-}
+use crate::python::url_observation;
+use crate::syntax::{request_span, span_of};
 
 impl Builder<'_> {
-    fn text(&self, node: Node<'_>) -> String {
-        text_of(node, self.source)
-    }
-
-    fn field(&self, node: Node<'_>, field: &str) -> Option<String> {
-        node.child_by_field_name(field).map(|n| self.text(n))
-    }
-
-    /// The scope `node` opens in `scope`, or `scope` itself. An expression
-    /// may name a lambda before the walk reaches it, so it is opened once by
-    /// whichever comes first.
-    fn open(&mut self, node: Node<'_>, scope: usize) -> usize {
-        let Some(kind) = opens(node.kind()) else {
-            return scope;
-        };
-        if let Some(known) = self.scope_of.get(&node.id()) {
-            return *known;
-        }
-        let inner = self.facts.scopes.len();
-        let name = self.field(node, "name");
-        self.facts
-            .scopes
-            .push(ClientScope::new(kind, Some(scope), name));
-        self.scope_of.insert(node.id(), inner);
-        inner
-    }
-
-    /// Reads one node; gives the scope of what is under it.
-    fn read(&mut self, node: Node<'_>, scope: usize) -> usize {
-        let inner = self.open(node, scope);
-        self.read_node(node, scope);
-        inner
-    }
-
-    fn read_node(&mut self, node: Node<'_>, scope: usize) {
+    /// Reads one Python node, in `scope`.
+    pub(crate) fn read_python(&mut self, node: Node<'_>, scope: usize) {
         match node.kind() {
             // Python requires it before the name is used.
             "global_statement" => {
@@ -134,16 +51,27 @@ impl Builder<'_> {
                     self.bind(target, None, scope, None);
                 }
             }
-            "assignment" => {
+            // `type GitHub = Annotated[…]` is the assignment it replaces.
+            "assignment" | "type_alias_statement" => {
                 if let Some(target) = node.child_by_field_name("left") {
                     let value = node.child_by_field_name("right");
+                    let target = match target.kind() {
+                        "type" => children(target).pop().unwrap_or(target),
+                        _ => target,
+                    };
                     if scope == 0 && self.text(target) == "pytest_plugins" {
                         self.read_plugins(value);
                     }
-                    if let Some(annotation) = node.child_by_field_name("type") {
-                        self.bind_typed(target, annotation, value, scope);
-                    } else {
+                    let annotation = node.child_by_field_name("type");
+                    if value.is_some() || annotation.is_none() {
                         self.bind(target, value, scope, None);
+                    }
+                    if let Some(annotation) = annotation {
+                        let mut declared = Vec::new();
+                        types(self, annotation, scope, &mut declared, 0);
+                        if !declared.is_empty() {
+                            self.bind_value(target, ClientExpr::Typed(declared), scope, None);
+                        }
                     }
                 }
             }
@@ -155,13 +83,7 @@ impl Builder<'_> {
                 }
             }
             "with_statement" => self.read_with(node, scope),
-            "return_statement" | "yield" => {
-                if let Some(value) = children(node).into_iter().next() {
-                    if let Some(function) = self.facts.nearest(scope, ScopeKind::Function) {
-                        self.push_return(value, scope, function);
-                    }
-                }
-            }
+            "return_statement" | "yield" => self.read_return(node, scope),
             "call" => self.read_call(node, scope),
             _ => {}
         }
@@ -183,45 +105,33 @@ impl Builder<'_> {
 
     fn bind_scope(&mut self, node: Node<'_>, scope: usize, inner: usize) {
         if let Some(name) = self.field(node, "name") {
-            let target = self.target_scope(scope, &name);
-            self.facts.bind(
-                target,
-                name,
-                ClientBinding {
-                    value: ClientExpr::Scope(inner),
-                    scope,
-                    at: span_of(node),
-                    within: None,
-                },
-            );
+            self.bind_local(name, ClientExpr::Scope(inner), scope, (span_of(node), None));
         }
     }
 
-    /// The scope an assignment to `name` in `scope` binds it in.
-    fn target_scope(&self, scope: usize, name: &str) -> usize {
-        if self.globals.contains(&(scope, name.to_owned())) {
-            0
-        } else {
-            scope
-        }
+    /// Binds a name a statement in `scope` assigns: there, or in the module
+    /// when the function declares it `global`.
+    fn bind_local(
+        &mut self,
+        name: String,
+        value: ClientExpr,
+        scope: usize,
+        at: (Span, Option<Span>),
+    ) {
+        let global = !self.globals.is_empty() && self.globals.contains(&(scope, name.clone()));
+        self.bind_within(if global { 0 } else { scope }, name, value, scope, at);
     }
 
     fn read_import(&mut self, node: Node<'_>, scope: usize) {
         for child in children(node) {
-            let (module, local) = if child.kind() == "aliased_import" {
-                let (Some(name), Some(alias)) =
-                    (self.field(child, "name"), self.field(child, "alias"))
-                else {
-                    continue;
-                };
-                (name, alias)
-            } else {
-                // `import a.b` binds `a`.
-                let name = self.text(child);
-                let head = name.split('.').next().unwrap_or_default().to_owned();
-                (head.clone(), head)
-            };
-            self.bind_import(node, scope, local, module, None);
+            // `import a.b` binds `a`.
+            let written = self.text(child);
+            let head = written.split('.').next().unwrap_or_default().to_owned();
+            let alias = self.field(child, "alias");
+            let module = self.field(child, "name").filter(|_| alias.is_some());
+            let (module, local) = (module.unwrap_or(head.clone()), alias.unwrap_or(head));
+            let value = ClientExpr::Import { module, name: None };
+            self.bind_local(local, value, scope, (span_of(node), None));
         }
     }
 
@@ -234,43 +144,20 @@ impl Builder<'_> {
             if Some(child) == module_node {
                 continue;
             }
-            match child.kind() {
-                "wildcard_import" => self.facts.scopes[scope].stars.push(module.clone()),
-                "aliased_import" => {
-                    if let (Some(name), Some(alias)) =
-                        (self.field(child, "name"), self.field(child, "alias"))
-                    {
-                        self.bind_import(node, scope, alias, module.clone(), Some(name));
-                    }
+            let (name, alias) = match child.kind() {
+                "wildcard_import" => {
+                    self.facts.scopes[scope].stars.push(module.clone());
+                    continue;
                 }
-                "dotted_name" | "identifier" => {
-                    let name = self.text(child);
-                    self.bind_import(node, scope, name.clone(), module.clone(), Some(name));
-                }
-                _ => {}
+                "aliased_import" => (self.field(child, "name"), self.field(child, "alias")),
+                _ => (Some(self.text(child)), Some(self.text(child))),
+            };
+            if let (Some(_), Some(alias)) = (&name, alias) {
+                let module = module.clone();
+                let value = ClientExpr::Import { module, name };
+                self.bind_local(alias, value, scope, (span_of(node), None));
             }
         }
-    }
-
-    fn bind_import(
-        &mut self,
-        node: Node<'_>,
-        scope: usize,
-        local: String,
-        module: String,
-        name: Option<String>,
-    ) {
-        let target = self.target_scope(scope, &local);
-        self.facts.bind(
-            target,
-            local,
-            ClientBinding {
-                value: ClientExpr::Import { module, name },
-                scope,
-                at: span_of(node),
-                within: None,
-            },
-        );
     }
 
     /// `@pytest.fixture`, `@property` and `@staticmethod` change what a
@@ -283,39 +170,31 @@ impl Builder<'_> {
             return;
         };
         let inner = self.open(definition, scope);
-        for decorator in children(node)
-            .into_iter()
-            .filter(|n| n.kind() == "decorator")
-        {
-            let Some(expression) = children(decorator).into_iter().next() else {
+        for decorator in children(node) {
+            let Some(expression) = children(decorator)
+                .into_iter()
+                .next()
+                .filter(|_| decorator.kind() == "decorator")
+            else {
                 continue;
             };
-            let (named, call) = if expression.kind() == "call" {
-                (
-                    expression.child_by_field_name("function"),
-                    match self.expr(expression, scope, 0) {
-                        ClientExpr::Call(call) => Some(call),
-                        _ => None,
-                    },
-                )
-            } else {
-                (Some(expression), None)
-            };
-            let name = named.map(|n| self.text(n)).unwrap_or_default();
-            match name.rsplit('.').next().unwrap_or_default() {
+            let named = expression
+                .child_by_field_name("function")
+                .unwrap_or(expression);
+            match self.text(named).rsplit('.').next().unwrap_or_default() {
                 // `pytest.fixture`, `pytest_asyncio.fixture`.
                 "fixture" => {
-                    let renamed = call.and_then(|call| {
-                        call.args.into_iter().find_map(|(key, value)| {
-                            match (key.as_deref(), value) {
-                                (
-                                    Some("name"),
-                                    ClientExpr::Text(UrlObservation::Literal { value }),
-                                ) => Some(value),
-                                _ => None,
-                            }
-                        })
-                    });
+                    let arguments = expression.child_by_field_name("arguments");
+                    let renamed = arguments
+                        .map(children)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(ends)
+                        .find(|(name, _)| self.str(*name) == "name")
+                        .and_then(|(_, value)| match url_observation(value, self.source) {
+                            UrlObservation::Literal { value } => Some(value),
+                            _ => None,
+                        });
                     self.facts.scopes[inner].fixture =
                         renamed.or_else(|| self.field(definition, "name"));
                 }
@@ -347,18 +226,18 @@ impl Builder<'_> {
                 }
                 continue;
             }
-            let mut types = Vec::new();
-            let mut default = parameter
+            let default = parameter
                 .child_by_field_name("value")
                 .map(|value| self.expr(value, scope, 0));
+            let mut declared = Vec::new();
             if let Some(annotation) = parameter.child_by_field_name("type") {
-                self.types(annotation, scope, &mut types, &mut default, 0);
+                types(self, annotation, scope, &mut declared, 0);
             }
             let name = self.text(named);
             let index = self.facts.scopes[inner].params.len();
             self.facts.scopes[inner].params.push(ClientParam {
                 name: name.clone(),
-                types,
+                types: declared,
                 default,
             });
             let method_of = self.facts.scopes[inner].parent.filter(|parent| {
@@ -366,88 +245,8 @@ impl Builder<'_> {
                     && !self.facts.scopes[inner].is_static
                     && self.facts.scopes[*parent].kind == ScopeKind::Class
             });
-            self.facts.bind(
-                inner,
-                name,
-                ClientBinding {
-                    value: method_of.map_or(ClientExpr::Param(index), ClientExpr::Instance),
-                    scope: inner,
-                    at: span_of(named),
-                    within: None,
-                },
-            );
-        }
-    }
-
-    /// The types an annotation names, through `Optional`, `Union`, `|` and
-    /// `Annotated`; a dependency in `Annotated[…]` is the parameter's value.
-    fn types(
-        &mut self,
-        annotation: Node<'_>,
-        scope: usize,
-        types: &mut Vec<ClientExpr>,
-        default: &mut Option<ClientExpr>,
-        depth: usize,
-    ) {
-        if depth > MAX_EXPRESSION_DEPTH {
-            return;
-        }
-        match annotation.kind() {
-            "identifier" | "attribute" | "member_type" => {
-                types.push(ClientExpr::Ref(
-                    self.text(annotation)
-                        .split('.')
-                        .map(|part| part.trim().to_owned())
-                        .collect(),
-                ));
-            }
-            // `"httpx.Client"`: a forward reference.
-            "string" => {
-                if let UrlObservation::Literal { value } = url_observation(annotation, self.source)
-                {
-                    let value = value.trim();
-                    let value = value
-                        .strip_prefix("Optional[")
-                        .and_then(|inner| inner.strip_suffix(']'))
-                        .unwrap_or(value);
-                    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
-                    types.extend(
-                        value
-                            .split('|')
-                            .map(str::trim)
-                            .filter(|name| name.chars().all(is_name))
-                            .map(|name| {
-                                ClientExpr::Ref(name.split('.').map(str::to_owned).collect())
-                            }),
-                    );
-                }
-            }
-            "subscript" | "generic_type" => {
-                let parts = children(annotation);
-                let Some((head, rest)) = parts.split_first() else {
-                    return;
-                };
-                let head = self.text(*head);
-                if matches!(
-                    head.rsplit('.').next(),
-                    Some("Optional" | "Union" | "Annotated")
-                ) {
-                    for part in rest {
-                        self.types(*part, scope, types, default, depth + 1);
-                    }
-                }
-            }
-            "call" => {
-                if default.is_none() {
-                    *default = Some(self.expr(annotation, scope, 0));
-                }
-            }
-            "type" | "type_parameter" | "binary_operator" | "union_type" => {
-                for part in children(annotation) {
-                    self.types(part, scope, types, default, depth + 1);
-                }
-            }
-            _ => {}
+            let value = method_of.map_or(ClientExpr::Param(index), ClientExpr::Instance);
+            self.bind_name(inner, name, value, inner, span_of(named));
         }
     }
 
@@ -457,48 +256,19 @@ impl Builder<'_> {
             .filter(|n| n.kind() == "with_clause")
             .flat_map(children);
         for item in items {
-            let Some(value) = item.child_by_field_name("value") else {
-                continue;
-            };
-            if value.kind() != "as_pattern" {
-                continue;
-            }
-            let Some(target) = value
-                .child_by_field_name("alias")
-                .and_then(|alias| children(alias).into_iter().next())
+            let Some(value) = item
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "as_pattern")
             else {
                 continue;
             };
-            let entered = children(value).into_iter().next();
-            self.bind(target, entered, scope, Some(span_of(node)));
-        }
-    }
-
-    fn push_return(&mut self, value: Node<'_>, scope: usize, function: usize) {
-        let binding = ClientBinding {
-            value: self.expr(value, scope, 0),
-            scope,
-            at: span_of(value),
-            within: None,
-        };
-        self.facts.scopes[function].returns.push(binding);
-    }
-
-    /// `client: httpx.Client`, with a value or without one.
-    fn bind_typed(
-        &mut self,
-        target: Node<'_>,
-        annotation: Node<'_>,
-        value: Option<Node<'_>>,
-        scope: usize,
-    ) {
-        if let Some(value) = value {
-            self.bind(target, Some(value), scope, None);
-        }
-        let mut types = Vec::new();
-        self.types(annotation, scope, &mut types, &mut None, 0);
-        if !types.is_empty() {
-            self.bind_value(target, ClientExpr::Typed(types), scope, None);
+            let target = value
+                .child_by_field_name("alias")
+                .and_then(|alias| children(alias).into_iter().next());
+            if let Some(target) = target {
+                let entered = children(value).into_iter().next();
+                self.bind(target, entered, scope, Some(span_of(node)));
+            }
         }
     }
 
@@ -549,17 +319,11 @@ impl Builder<'_> {
         scope: usize,
         within: Option<Span>,
     ) {
-        let binding = ClientBinding {
-            value,
-            scope,
-            at: span_of(target),
-            within,
-        };
+        let at = span_of(target);
         match target.kind() {
             "identifier" => {
                 let name = self.text(target);
-                let bound_in = self.target_scope(scope, &name);
-                self.facts.bind(bound_in, name, binding);
+                self.bind_local(name, value, scope, (at, within));
             }
             "attribute" => {
                 let (Some(object), Some(name)) = (
@@ -573,13 +337,13 @@ impl Builder<'_> {
                     self.facts.changes.push(BaseChange {
                         client,
                         scope,
-                        at: span_of(target),
+                        at,
                         sets: true,
                     });
                 }
                 if object.kind() == "identifier" {
-                    if let Some(class) = self.class_of_self(&self.text(object), scope) {
-                        self.facts.bind(class, name, binding);
+                    if let Some(class) = self.class_of(&self.text(object), scope) {
+                        self.bind_within(class, name, value, scope, (at, within));
                     }
                 }
             }
@@ -587,162 +351,74 @@ impl Builder<'_> {
         }
     }
 
-    /// The class whose object `name` is in `scope`: the first parameter of
-    /// the method around it.
-    fn class_of_self(&self, name: &str, scope: usize) -> Option<usize> {
-        let mut current = Some(scope);
-        while let Some(index) = current {
-            let found = &self.facts.scopes[index];
-            if found.kind == ScopeKind::Function
-                && found.params.iter().any(|param| param.name == name)
-            {
-                return found.bindings.get(name)?.iter().find_map(|binding| {
-                    if let ClientExpr::Instance(class) = binding.value {
-                        Some(class)
-                    } else {
-                        None
-                    }
-                });
-            }
-            current = found.parent;
-        }
-        None
-    }
-
     fn read_call(&mut self, node: Node<'_>, scope: usize) {
-        let Some(function) = node.child_by_field_name("function") else {
-            return;
-        };
-        let method = (function.kind() == "attribute")
-            .then(|| function.child_by_field_name("attribute"))
-            .flatten();
-        let span = request_span(node, method);
-        if let (true, Some(object)) = (
-            self.requests.contains(&span),
-            function.child_by_field_name("object"),
-        ) {
-            let receiver = self.expr(object, scope, 0);
-            self.facts.requests.push(ClientRequest {
-                span,
-                scope,
-                receiver,
-                objects: Vec::new(),
-            });
-            return;
-        }
-        let ClientExpr::Call(call) = self.expr(node, scope, 0) else {
-            return;
-        };
-        // `super().__init__(base_url=…)` configures the class around it.
-        if let ClientExpr::Attr(object, name) = &call.callee {
-            let of_super = matches!(
-                &**object,
-                ClientExpr::Call(inner)
-                    if matches!(&inner.callee, ClientExpr::Ref(chain) if chain == &["super"])
-            );
-            if of_super && name == "__init__" {
-                if let Some(class) = self.facts.nearest(scope, ScopeKind::Class) {
-                    self.facts.scopes[class].super_init = Some((scope, *call));
-                }
+        let callee = ends(node).map(|(callee, _)| callee);
+        if let Some((object, method)) = callee.and_then(attribute_of) {
+            let span = request_span(node, Some(method));
+            if self.requests.contains(&span) {
+                let receiver = self.expr(object, scope, 0);
+                self.facts.requests.push(ClientRequest {
+                    span,
+                    scope,
+                    receiver,
+                    objects: Vec::new(),
+                });
+                return;
+            }
+            // `super().__init__(base_url=…)`.
+            if object.kind() == "call"
+                && self.str(object).starts_with("super(")
+                && self.str(method) == "__init__"
+            {
+                self.read_super(node, scope);
                 return;
             }
         }
-        if ClientFacts::hands_over(&call) {
-            self.facts.passes.push(ClientPass { scope, call: *call });
-        }
+        self.read_pass(node, scope);
     }
+}
 
-    fn expr(&mut self, node: Node<'_>, scope: usize, depth: usize) -> ClientExpr {
-        if depth > MAX_EXPRESSION_DEPTH {
-            return ClientExpr::Opaque;
-        }
-        let depth = depth + 1;
-        match node.kind() {
-            "identifier" => ClientExpr::Ref(vec![self.text(node)]),
-            "attribute" => {
-                let (Some(object), Some(name)) = (
-                    node.child_by_field_name("object"),
-                    self.field(node, "attribute"),
-                ) else {
-                    return ClientExpr::Opaque;
-                };
-                match self.expr(object, scope, depth) {
-                    ClientExpr::Ref(mut chain) => {
-                        chain.push(name);
-                        ClientExpr::Ref(chain)
-                    }
-                    ClientExpr::Opaque => ClientExpr::Opaque,
-                    other => ClientExpr::Attr(Box::new(other), name),
-                }
-            }
-            "call" => self.call(node, scope, depth),
-            "await" | "parenthesized_expression" | "type" => children(node)
-                .into_iter()
-                .next()
-                .map_or(ClientExpr::Opaque, |inner| self.expr(inner, scope, depth)),
-            // `x if condition else y`: the condition is the second child.
-            "conditional_expression" => ClientExpr::Any(
-                children(node)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(index, _)| *index != 1)
-                    .map(|(_, value)| self.expr(value, scope, depth))
-                    .collect(),
-            ),
-            "boolean_operator" => ClientExpr::Any(
-                children(node)
-                    .into_iter()
-                    .map(|value| self.expr(value, scope, depth))
-                    .collect(),
-            ),
-            // `a = b = value`, `(a := value)`, `yield value`.
-            "assignment" => node
-                .child_by_field_name("right")
-                .map_or(ClientExpr::Opaque, |value| self.expr(value, scope, depth)),
-            "named_expression" => node
-                .child_by_field_name("value")
-                .map_or(ClientExpr::Opaque, |value| self.expr(value, scope, depth)),
-            "lambda" => ClientExpr::Scope(self.open(node, scope)),
-            "none" => ClientExpr::Nothing,
-            "string" | "concatenated_string" => {
-                ClientExpr::Text(url_observation(node, self.source))
-            }
-            "binary_operator" if is_plus_operator(node, self.source) => {
-                ClientExpr::Text(url_observation(node, self.source))
-            }
-            _ => ClientExpr::Opaque,
-        }
+/// The types an annotation names, through `Optional`, `Union`, `|` and
+/// `Annotated`, and the dependency `Annotated[…, Depends(…)]` states.
+pub(crate) fn types(
+    b: &mut Builder<'_>,
+    annotation: Node<'_>,
+    scope: usize,
+    out: &mut Vec<ClientExpr>,
+    depth: usize,
+) {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return;
     }
-
-    fn call(&mut self, node: Node<'_>, scope: usize, depth: usize) -> ClientExpr {
-        let Some(function) = node.child_by_field_name("function") else {
-            return ClientExpr::Opaque;
-        };
-        let mut args = Vec::new();
-        let mut open = false;
-        if let Some(arguments) = node.child_by_field_name("arguments") {
-            if arguments.kind() == "argument_list" {
-                for argument in children(arguments) {
-                    match argument.kind() {
-                        "keyword_argument" => {
-                            if let (Some(name), Some(value)) = (
-                                self.field(argument, "name"),
-                                argument.child_by_field_name("value"),
-                            ) {
-                                args.push((Some(name), self.expr(value, scope, depth)));
-                            }
-                        }
-                        "list_splat" | "dictionary_splat" => open = true,
-                        _ => args.push((None, self.expr(argument, scope, depth))),
-                    }
+    let named = |name: &str| ClientExpr::Ref(name.split_whitespace().collect());
+    match annotation.kind() {
+        "identifier" | "attribute" | "member_type" => out.push(named(&b.text(annotation))),
+        // `"httpx.Client"`: a forward reference.
+        "string" => {
+            if let UrlObservation::Literal { value } = url_observation(annotation, b.source) {
+                let apart = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.'));
+                let words = value.split(apart).filter(|word| !word.is_empty());
+                out.extend(words.map(named));
+            }
+        }
+        "subscript" | "generic_type" => {
+            let parts = children(annotation);
+            let head = parts.first().map(|head| b.text(*head)).unwrap_or_default();
+            if matches!(
+                head.rsplit('.').next(),
+                Some("Optional" | "Union" | "Annotated")
+            ) {
+                for part in &parts[1..] {
+                    types(b, *part, scope, out, depth + 1);
                 }
             }
         }
-        ClientExpr::Call(Box::new(ClientCall {
-            callee: self.expr(function, scope, depth),
-            span: span_of(node),
-            args,
-            open,
-        }))
+        "call" => out.push(b.expr(annotation, scope, 0)),
+        "type" | "type_parameter" | "binary_operator" | "union_type" => {
+            for part in children(annotation) {
+                types(b, part, scope, out, depth + 1);
+            }
+        }
+        _ => {}
     }
 }
