@@ -154,9 +154,65 @@ then `class Order(TimeStamped)`, #203), through
 `ModuleIndex::resolve_python_star`. A use-site star import is otherwise still
 `NotBound`.
 
+## What an axios instance's import names
+
+An axios `baseURL` is lost, and the request matched at the wrong path, if the
+module that creates the instance is taken for a third-party package. So for
+that question only, an import that is not relative is also read through the
+project's own configuration (#249), in this order:
+
+1. a Vite alias, as above;
+2. `paths` and `baseUrl` in the nearest `tsconfig.json` or `jsconfig.json`
+   above the file, as TypeScript reads them. `extends` (one or several,
+   `${configDir}` included) is applied, and so are the projects it
+   `references`; comments and trailing commas are allowed. A configuration
+   further up that the nearest does not extend maps nothing;
+3. a package whose `package.json` is in the repository, when a workspace of
+   npm, Yarn or pnpm links it, or the dependency is a `file:`, `link:` or
+   `portal:` path. It is followed when `exports`, `main`, `types` and the other
+   entry fields lead to one analysed source file between them. A build they name
+   that is not in the repository agrees with that file when it has the same path
+   below its first directory, and no other file of the package does:
+   `dist/index.js` is built from `src/index.ts`, not from `src/types.ts`.
+   When the fields name only a build that agrees with no file, or name nothing,
+   or no workspace links the package, which file is imported is not known. The
+   base is then the one that every file of the package exporting that name
+   agrees on;
+4. a third-party package, whether or not a `package.json` declares it.
+
+A request is refused as `ClientPrefixUnresolved` when the import may be the
+project's own and leads to no one file:
+
+- a pattern that covers the specifier but leads to no analysed source: a
+  missing file, JavaScript, or only a `.d.ts`;
+- two projects of one directory that send it to different files;
+- a repository package that names two sources, or no such subpath; one whose
+  version the declared range does not accept, or whose name two packages share;
+  and one read as a whole whose files do not agree on the name, export it from
+  no file, or include JavaScript other than its build (`dist/`, `build/`,
+  `out/`) and its tools' configuration (`vite.config.js`). One that cannot be followed is
+  still read as third-party when none of its files imports axios or another
+  repository package, and it holds no JavaScript: it exports no instance;
+- a specifier npm would not accept as a package name, such as `@/api`, `~/api`
+  or `#services/api`, that nothing above maps;
+- a package name no `package.json` above the file declares, when there is
+  evidence that it is the project's: a pattern in a configuration further up
+  covers it, or its first segment, without the `@` of a scope, is a package of
+  the repository or a directory anywhere in it that holds TypeScript or
+  JavaScript (`src/api`, `@services/api` with a `services/` directory). An
+  alias stated only in a webpack or Babel configuration in JavaScript, which is
+  not read, is met this way. A `package.json` or `tsconfig.json` that does not
+  parse is not evidence.
+
+`require('./http')` and `import('./http')` name a module the same way. What they
+give is refused when it is an instance, or may be, and never composed.
+
+Every other use of imports, such as `Call` edges and constants, still reads a
+Vite alias only.
+
 ## What is out of scope
 
 `sys.path` manipulation, namespace packages, editable installs, `node_modules`
-resolution, `tsconfig` path mapping, conditional exports, and any resolution
-that depends on runtime state. Each is a different mechanism; none is guessed
-at.
+resolution, `tsconfig` path mapping and workspace packages (outside the case
+above), conditional exports, and any resolution that depends on runtime state.
+Each is a different mechanism; none is guessed at.

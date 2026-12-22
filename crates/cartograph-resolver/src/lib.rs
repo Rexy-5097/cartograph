@@ -117,6 +117,7 @@ pub mod matching;
 mod model_base;
 pub mod normalize;
 pub mod orm;
+pub mod packages;
 pub mod python_calls;
 pub mod routers;
 pub mod symbolic;
@@ -154,6 +155,7 @@ pub use orm::{
     OrmFlavor, OrmModel, PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set,
     discover_accesses, discover_accesses_tracked, discover_models,
 };
+pub use packages::{Followed, ProjectConfig};
 pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use symbolic::SymbolicValue;

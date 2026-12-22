@@ -52,7 +52,11 @@ observations. On the client side, in TypeScript and TSX:
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
-- axios called as a function, `axios(url, config)`, under any import name;
+- axios called as a function, `axios(url, config)`, under any import name, and
+  an instance the same file creates, `service(url, config)`. An imported
+  instance called with a URL first is not observed, because where the call is
+  read nothing says the name is an instance; called with a config object,
+  `request({ url })`, it is;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
   read, because frontend router tables use it. Only a config-first call is
@@ -167,21 +171,56 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   composed only when it is provable for the call: a literal (or no
   `baseURL`) on an instance created once with `axios.create(…)` and bound by
   `const`, which no module unsettles. The instance may be imported, under any
-  name, through re-exports or a namespace import. A module unsettles it by
+  name, through re-exports, a namespace import, a `tsconfig.json` path or a
+  workspace package ([imports.md](imports.md)), and may be called itself,
+  `request({ url })`, as well as through its methods (#246). A module unsettles it by
   writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
   any condition), replacing, destructuring or passing on `defaults`, using
   its `interceptors`, or passing, storing, returning or destructuring the
-  instance itself. The base is also unknown for a base that is not a literal
+  instance itself. The config may be a `const` object literal, or spread one,
+  of the same file or imported from another: its `baseURL` is used, and it has
+  none when every entry can be read and none is a `baseURL`. A constant that
+  any file writes to, passes on or copies to another name is not read, nor is
+  one of a module that another file imports as a namespace. The base is also
+  unknown for a base that is not a literal
   (`import.meta.env.VITE_API_URL`), a `baseURL` or a spread in the call's own
   config, a request through an alias (`const client = api`), a receiver
   imported from a project module that cannot be followed (a specifier that
-  resolves to no analysed file, an unconfigured `@/` alias), and, once any
+  resolves to no analysed file, an unconfigured `@/` alias, a package of the
+  repository whose source does not agree, an undeclared package name whose first
+  segment is a directory of the project; #249), and, once any
   module unsettles the library (`axios.defaults.baseURL = …`,
   `axios.interceptors`, `axios` passed on), every request on the library and
   on instances created without a `baseURL` (#175). Such a request keeps the
   path it wrote behind an unknown prefix (`GET /{*}/api/orders`) and is
-  refused as `ClientPrefixUnresolved` (#218). An instance built by a factory
-  in a module that does not itself import axios is not recognised.
+  refused as `ClientPrefixUnresolved` (#218). So is a request through a
+  function, object or class that may pass the URL it is given to an instance
+  with a base (`const request = config => service(config)`): the base may
+  apply, and is not composed. A wrapper that sends the URL with `fetch` keeps
+  its match, whatever else it does with an instance (signing out on a 401, or
+  another method of the same object), unless it is an object from a module that
+  imports axios itself: that may be an instance, and is refused. Where the code does not say what gets the
+  URL, any instance it uses counts: what a function returns
+  (`const api = createApi('/v2')`), or a URL the wrapper stores
+  (`this.url = url`). The object may be a module (`import * as http`,
+  `export * as http`), hold others (`clients.v2.get(url)`), or be given its
+  value or a member later in its own file (`http.get = url =>
+  service.get(url)`); a member that another file replaces is not seen. An
+  imported or local instance called with something other
+  than an object literal, `service(Object.assign({ url }, options))`, is
+  refused as well, since the config may set another base. A wrapper is decided
+  the same when it is reached through a call (`Api.getInstance().request({ url
+  })`), `new`, a getter, either side of `??`, `||` or a conditional, a `const`
+  in a function, destructured or not, or a field of the class making the
+  request (`this.api.get(url)`). A local assigned after its declaration, a
+  parameter, and a field declared by a class it extends are not followed, and
+  such a request keeps its match. One called with
+  nothing that shows a URL, such as a parameter (`service(config)`) or
+  `service(error.config)`, is not recorded as a request. An instance held
+  below module scope, by a local or a class member (`this.http`), is never
+  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
+  a wrapper does with the URL itself, such as putting a prefix before it, is
+  not read.
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
 - **A client URL with an absolute host never matches**, even when it addresses

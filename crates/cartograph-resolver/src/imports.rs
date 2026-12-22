@@ -23,6 +23,7 @@
 //! - **Rank candidates.** There is no "best" match. There is a match, or a
 //!   refusal.
 
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
@@ -30,6 +31,7 @@ use cartograph_parser::model::{
 };
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
+use crate::packages::ProjectConfig;
 
 /// Where a name's declaration is, or why that is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +122,9 @@ impl Resolution {
     }
 }
 
+/// Reads the project's configuration, when it is needed.
+type ReadConfig = Box<dyn FnOnce() -> ProjectConfig>;
+
 /// Every analysed file, addressable by path.
 ///
 /// Built once per analysis. Holds borrows rather than copies: an analysis of a
@@ -141,6 +146,13 @@ pub struct ModuleIndex<'a> {
     /// names one: `./config.js` is `config.ts` only when no `config.js` sits
     /// beside it (#221). Empty unless the caller supplies it.
     javascript: HashSet<String>,
+    /// What the project's configuration files say its import specifiers mean.
+    /// Only [`follow_import`](Self::follow_import) consults it, and it is read
+    /// on the first question. Empty unless the caller supplies it.
+    config: LazyCell<ProjectConfig, ReadConfig>,
+    /// The names of the directories that hold TypeScript or JavaScript,
+    /// collected on the first question.
+    code_directories: OnceCell<HashSet<String>>,
 }
 
 /// How far a re-export chain is followed.
@@ -205,7 +217,52 @@ impl<'a> ModuleIndex<'a> {
             by_suffix,
             aliases,
             javascript: HashSet::new(),
+            config: LazyCell::new(Box::new(ProjectConfig::default)),
+            code_directories: OnceCell::new(),
         }
+    }
+
+    /// The same index, told what the project's `tsconfig.json`,
+    /// `package.json` and `pnpm-workspace.yaml` files say (#249). `read` runs
+    /// when an import first needs them, if one does.
+    #[must_use]
+    pub fn with_project_config(mut self, read: impl FnOnce() -> ProjectConfig + 'static) -> Self {
+        self.config = LazyCell::new(Box::new(read));
+        self
+    }
+
+    pub(crate) fn config(&self) -> &ProjectConfig {
+        &self.config
+    }
+
+    /// Every analysed file, in no particular order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &'a FileAnalysis> + '_ {
+        self.by_path.values().copied()
+    }
+
+    pub(crate) fn javascript_files(&self) -> impl Iterator<Item = &str> {
+        self.javascript.iter().map(String::as_str)
+    }
+
+    /// Whether a directory called `name` holds TypeScript or JavaScript, at any
+    /// depth, anywhere in the project.
+    pub(crate) fn has_code_directory(&self, name: &str) -> bool {
+        self.code_directories
+            .get_or_init(|| {
+                self.files()
+                    .filter(|file| file.language != SourceLanguage::Python)
+                    .map(|file| file.path.as_str())
+                    .chain(self.javascript_files())
+                    .filter_map(|path| path.rsplit_once('/'))
+                    .flat_map(|(dir, _)| dir.split('/'))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .contains(name)
+    }
+
+    pub(crate) fn has_javascript(&self, path: &str) -> bool {
+        self.javascript.contains(path)
     }
 
     /// The same index, told which JavaScript files exist beside the analysed

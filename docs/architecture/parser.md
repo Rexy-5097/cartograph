@@ -123,7 +123,8 @@ call sites `foo()` / `a.b.c()` / `new Foo()` · string literals · template
 literals with substitution structure · `+` concatenation chains · HTTP-shaped
 calls (the global `fetch`, `axios.*`, known client verbs, any receiver bound by an
 import to axios's default or namespace export — `import Axios from 'axios'` —
-whatever its local name, path-like heuristic).
+whatever its local name, an axios instance the file creates, called through a
+method or itself, path-like heuristic).
 
 An `export { a as b }` clause exports the name `b`, not `a` (#193). `b` is
 recorded as a symbol of its own, `exported`, with the kind, span and value of

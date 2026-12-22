@@ -39,6 +39,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cartograph_parser::model::SourceLanguage;
+use cartograph_resolver::ProjectConfig;
 
 use crate::error::{CliError, ErrorCode};
 
@@ -83,7 +84,7 @@ pub const MANIFEST_RULE: &str = "manifest-path/1";
 ///
 /// A manifest is a *fact about the tree*, not a claim about what the folder
 /// is. Nothing here says the folder is built, run or deployed on its own, and
-/// a manifest's contents are never read — so a template `package.json` still
+/// a manifest's contents never decide it — so a template `package.json` still
 /// counts. That is an accepted limitation of v1, not an oversight.
 pub const PROJECT_MANIFESTS: [&str; 2] = ["package.json", "pyproject.toml"];
 
@@ -146,6 +147,11 @@ pub struct Sources {
     /// `./config.js` is followed to `config.ts` only when no `config.js`
     /// exists to be the file it runs (#221).
     pub javascript: Vec<String>,
+    /// Repository-relative files that configure how the project's imports
+    /// resolve ([`ProjectConfig::reads`]), sorted. The walk records them by
+    /// path; the pipeline reads them to tell a project import from a package
+    /// (#249).
+    pub module_config: Vec<String>,
 }
 
 impl Sources {
@@ -157,6 +163,7 @@ impl Sources {
         self.read_build_named.sort();
         self.unlistable.sort();
         self.javascript.sort();
+        self.module_config.sort();
         // The walk collects every manifest in one list; the analysed folder's
         // own are the repository's, never a project inside it.
         let (mut root, mut nested): (Vec<String>, Vec<String>) =
@@ -462,6 +469,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             manifests: ManifestInventory::default(),
             unlistable: Vec::new(),
             javascript: Vec::new(),
+            module_config: Vec::new(),
         });
     }
 
@@ -480,6 +488,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         manifests: ManifestInventory::default(),
         unlistable: Vec::new(),
         javascript: Vec::new(),
+        module_config: Vec::new(),
     };
     walk(path, path, &mut sources)?;
     sources.sort();
@@ -602,8 +611,16 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
                 // Forward slashes: these are repository-relative fact paths.
                 out.files.push(rel.to_string_lossy().replace('\\', "/"));
             }
-        } else if PROJECT_MANIFESTS.contains(&name) {
-            // Recorded by path and never opened (manifest-path/1).
+            continue;
+        }
+        if ProjectConfig::reads(name) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.module_config
+                    .push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if PROJECT_MANIFESTS.contains(&name) {
+            // As a project boundary, a path only (manifest-path/1).
             if let Ok(rel) = path.strip_prefix(root) {
                 out.manifests
                     .project_manifests
@@ -1365,10 +1382,12 @@ mod tests {
             },
             unlistable: vec!["web/pgdata".to_owned(), "data/postgres".to_owned()],
             javascript: vec!["web/b.js".to_owned(), "web/a.mjs".to_owned()],
+            module_config: vec!["web/tsconfig.json".to_owned(), "package.json".to_owned()],
         };
         sources.sort();
         assert_eq!(sources.unlistable, ["data/postgres", "web/pgdata"]);
         assert_eq!(sources.javascript, ["web/a.mjs", "web/b.js"]);
+        assert_eq!(sources.module_config, ["package.json", "web/tsconfig.json"]);
         // The walk collects every manifest in one list; sorting separates the
         // analysed folder's own from those of projects inside it.
         assert_eq!(sources.manifests.root_manifests, ["package.json"]);
