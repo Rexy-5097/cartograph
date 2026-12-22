@@ -493,18 +493,9 @@ pub enum AxiosBinding {
     },
 }
 
-/// What an [`AxiosRequest`] calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AxiosCall {
-    /// The binding itself, `api({ url })` (#246).
-    Itself,
-    /// A method of it, `api.get(url)`.
-    Method(String),
-    /// Something calling the binding returned: the binding is a factory.
-    Result,
-}
-
 /// An HTTP call made through a module-scope binding; see [`AxiosFacts`].
+// Independent facts of one call, not a state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxiosRequest {
     /// The call, as [`HttpCallObservation::span`].
@@ -514,9 +505,9 @@ pub struct AxiosRequest {
     /// useApi()`), that function; for an instance no module-scope name holds,
     /// `this`, which names no binding.
     pub receiver: String,
-    /// For a namespace import, the member called on: `api` in
-    /// `ns.api.get(…)`.
-    pub member: Option<String>,
+    /// The members it is called through, the method last: `["api", "get"]` in
+    /// `ns.api.get(…)`, and none in `api({ url })` (#246).
+    pub path: Vec<String>,
     /// Whether the base it is sent on comes from the library's defaults: a
     /// request on the library itself (`axios.get(…)`, `axios(…)`), or on an
     /// instance this file created without a `baseURL` of its own.
@@ -524,8 +515,9 @@ pub struct AxiosRequest {
     /// Whether the call's own config may set its base (`{ baseURL }`, or a
     /// spread that could carry one).
     pub config_base: bool,
-    /// What of the binding is called.
-    pub call: AxiosCall,
+    /// Whether what is called is something calling the binding returned: the
+    /// binding is a factory.
+    pub made: bool,
     /// Whether the call observed is only evidence of a request on the binding
     /// if that is an instance: `service(build({ url }))`, where `build` may
     /// send the request itself, or `service(options, { url })`.

@@ -62,6 +62,16 @@ impl Tree {
             .collect()
     }
 
+    /// What `trace <symbol>` prints.
+    fn trace(&self, symbol: &str) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_cartograph"))
+            .args(["trace", symbol, "--path"])
+            .arg(&self.root)
+            .output()
+            .expect("the binary runs");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     /// The decision about the last request in `file`, in short: `bare` or
     /// `based` for an edge to that handler, else the reason it was refused.
     fn decision(&self, file: &str) -> String {
@@ -1734,5 +1744,188 @@ fn an_instance_loaded_by_require_or_a_dynamic_import_is_refused() {
     for body in bodies {
         clients(&[("s.ts", instance)], &[(body, REFUSED)]);
         clients(&[("s.ts", plain)], &[(body, "bare")]);
+    }
+}
+
+// ── Wrappers beyond an object literal ─────────────────────────────────────
+
+const FETCHES: &str = "export function get(u: string) { return fetch(u); }\n";
+const SENDS: &str =
+    "import { api } from './http';\nexport function get(u: string) { return api.get(u); }\n";
+
+/// A module used as an object is one: its function decides the request, and an
+/// instance it exports is composed as through any import.
+#[test]
+fn a_request_through_a_module_object_is_decided_by_its_member() {
+    const NAMESPACE: &str =
+        "import * as m from './wrap';\nexport const f = () => m.get('/orders');\n";
+    const REEXPORTED: &str =
+        "import { m } from './index';\nexport const f = () => m.get('/orders');\n";
+    for (wrap, expected) in [(SENDS, REFUSED), (FETCHES, "bare")] {
+        clients(
+            &[
+                ("http.ts", INSTANCE),
+                ("wrap.ts", wrap),
+                ("index.ts", "export * as m from './wrap';\n"),
+            ],
+            &[(NAMESPACE, expected), (REEXPORTED, expected)],
+        );
+        clients(
+            &[
+                ("http.ts", INSTANCE),
+                ("wrap.ts", wrap),
+                ("index.ts", "import * as m from './wrap';\nexport { m };\n"),
+            ],
+            &[(REEXPORTED, expected)],
+        );
+    }
+    clients(
+        &[
+            ("http.ts", INSTANCE),
+            ("index.ts", "export * as m from './http';\n"),
+        ],
+        &[(
+            "import { m } from './index';\nexport const f = () => m.api.get('/orders');\n",
+            "based",
+        )],
+    );
+    // A package's module is no project value.
+    clients(
+        &[],
+        &[(
+            "import * as m from 'superagent';\nexport const f = () => m.get('/orders');\n",
+            "bare",
+        )],
+    );
+}
+
+/// `clients.v2.get(url)` is decided by what `clients` holds under `v2`.
+#[test]
+fn a_request_through_an_object_in_an_object_is_decided_by_the_inner_one() {
+    let holds = |clients_ts: &str, member: &str, expected: &str| {
+        let tree = Tree::new(&[("http.ts", INSTANCE), ("clients.ts", clients_ts)]);
+        tree.write(
+            "client.ts",
+            &format!(
+                "import {{ clients }} from './clients';\nexport const f = () => clients.{member}.get('/orders');\n"
+            ),
+        );
+        assert_eq!(
+            tree.decision("client.ts"),
+            expected,
+            "{member}: {clients_ts}"
+        );
+    };
+    let created = "import axios from 'axios';\nexport const clients = { plain: axios.create(), v2: axios.create({ baseURL: '/v2' }) };\n";
+    holds(created, "v2", REFUSED);
+    holds(created, "plain", "bare");
+    let named = "import { api } from './http';\nconst raw = { get: (u: string) => fetch(u) };\nconst sent = { get: (u: string) => api.get(u) };\nexport const clients = { raw, sent, out: () => api.post('/logout') };\n";
+    holds(named, "sent", REFUSED);
+    holds(named, "raw", "bare");
+    holds(
+        "import { api } from './http';\nexport const clients = { v2: { get: (u: string) => api.get(u) } };\n",
+        "v2",
+        REFUSED,
+    );
+    // One a package exports is not the project's.
+    clients(
+        &[],
+        &[(
+            "import sdk from 'some-sdk';\nexport const f = () => sdk.http.get('/orders');\n",
+            "bare",
+        )],
+    );
+}
+
+/// What a file assigns to its own wrapper, or to a member of it, counts beside
+/// what it was declared as.
+#[test]
+fn a_wrapper_given_its_code_after_its_declaration_is_read() {
+    let http = |code: &str, expected: &str| {
+        let tree = Tree::new(&[("instance.ts", INSTANCE)]);
+        tree.write(
+            "http.ts",
+            &format!("import {{ api }} from './instance';\n{code}\n"),
+        );
+        tree.write(
+            "client.ts",
+            "import { http } from './http';\nexport const f = () => http.get('/orders');\n",
+        );
+        assert_eq!(tree.decision("client.ts"), expected, "{code}");
+    };
+    for code in [
+        "export const http: any = {};\nhttp.get = (u: string) => api.get(u);",
+        "const send = (u: string) => api.get(u);\nexport const http: any = {};\nhttp.get = send;",
+        "export const http: any = { get: (u: string) => fetch(u) };\nhttp.get = (u: string) => api.get(u);",
+        "export const http: any = { get: (u: string) => fetch(u) };\nhttp['get'] = (u: string) => api.get(u);",
+        "class Http { get(u: string) { return fetch(u); } }\nexport const http: any = new Http();\nhttp.get = (u: string) => api.get(u);",
+        "class Http { get(u: string) { return api.get(u); } }\nexport const http: any = new Http();\nhttp.get = (u: string) => fetch(u);",
+        "export let http: any = { get: (u: string) => fetch(u) };\nexport function init() { http = api; }",
+        "let http: any;\nexport function init() { http = api; }\nexport { http };",
+    ] {
+        http(code, REFUSED);
+    }
+    for code in [
+        "export const http: any = {};\nhttp.get = (u: string) => fetch(u);\nexport const out = () => api.post('/logout');",
+        "export const http: any = { get: (u: string) => fetch(u) };\nhttp.post = (u: string) => api.post(u);",
+        "class Http { get(u: string) { return fetch(u); } }\nexport const http: any = new Http();\nhttp.post = (u: string) => api.post(u);",
+        "export const http: any = { get: (u: string) => fetch(u) };\nexport function f(http: any) { http.get = (u: string) => api.get(u); }",
+    ] {
+        http(code, "bare");
+    }
+    // A known limit: what another file assigns is not read.
+    clients(
+        &[
+            ("instance.ts", INSTANCE),
+            (
+                "http.ts",
+                "export const http: any = { get: (u: string) => fetch(u) };\n",
+            ),
+        ],
+        &[(
+            "import { http } from './http';\nimport { api } from './instance';\nhttp.get = (u: string) => api.get(u);\nexport const f = () => http.get('/orders');\n",
+            "bare",
+        )],
+    );
+    // Declared and given in the file that calls it.
+    clients(
+        &[],
+        &[(
+            "import axios from 'axios';\nlet client: any;\nexport function init() { client = axios.create({ baseURL: '/v2' }); }\nexport const f = () => client.get('/orders');\n",
+            REFUSED,
+        )],
+    );
+}
+
+/// A wrapper's member is both what a call reaches (#252) and what decides the
+/// request made through it (#246). A function that is only called `get` is
+/// neither.
+#[test]
+fn a_wrapper_keeps_its_call_edges_and_its_base() {
+    let tree = Tree::new(&[
+        (
+            "service.ts",
+            "import axios from 'axios';\nexport const service = axios.create({ baseURL: '/v2' });\nexport function get() { return fetch('/orders'); }\n",
+        ),
+        (
+            "http.ts",
+            "import { service } from './service';\nexport const http = { get: (u: string) => service.get(u), list: () => service.get('/orders') };\n",
+        ),
+        (
+            "client.ts",
+            "import { http } from './http';\nimport { service } from './service';\nexport function direct() { return service.get('/orders'); }\nexport function listed() { return http.list(); }\nexport function wrapped() { return http.get('/orders'); }\n",
+        ),
+    ]);
+    assert_eq!(tree.decision("client.ts"), REFUSED);
+    assert_eq!(tree.decision("http.ts"), "based");
+    let listed = tree.trace("listed");
+    assert!(
+        listed.contains("http.ts") && listed.contains("based"),
+        "{listed}"
+    );
+    let direct = tree.trace("direct");
+    assert!(direct.contains("based"), "{direct}");
+    for trace in [listed, direct, tree.trace("wrapped")] {
+        assert!(!trace.contains("bare"), "{trace}");
     }
 }

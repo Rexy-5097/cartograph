@@ -197,7 +197,11 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   imports axios itself: that may be an instance, and is refused. Where the code does not say what gets the
   URL, any instance it uses counts: what a function returns
   (`const api = createApi('/v2')`), or a URL the wrapper stores
-  (`this.url = url`). An imported or local instance called with something other
+  (`this.url = url`). The object may be a module (`import * as http`,
+  `export * as http`), hold others (`clients.v2.get(url)`), or be given its
+  value or a member later in its own file (`http.get = url =>
+  service.get(url)`); a member that another file replaces is not seen. An
+  imported or local instance called with something other
   than an object literal, `service(Object.assign({ url }, options))`, is
   refused as well, since the config may set another base. An instance held
   below module scope, by a local or a class member (`this.http`), is never

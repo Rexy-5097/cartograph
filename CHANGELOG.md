@@ -23,6 +23,9 @@ it is not known: a wrapper that passes the URL to the instance, what a factory
 returns, an instance held by a local or a class member, one loaded with
 `require` or `import()`, and one called through a type assertion or with a
 config that is not an object literal (`service(Object.assign({ url }, o))`). A
+wrapper may be an object, a class, a module (`import * as http`,
+`export * as http`), an object inside another (`clients.v2.get(url)`) or one
+given its value or a member later (`http.get = url => service.get(url)`). A
 wrapper that sends the URL with `fetch`, in a module that does not import axios,
 keeps its match, whatever else it does with an instance. An instance created under one (`axios.create(…) as Client`)
 is now an instance.

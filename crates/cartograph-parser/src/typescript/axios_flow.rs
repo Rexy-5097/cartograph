@@ -311,6 +311,16 @@ impl<'s> Walker<'s> {
         if is_function_like(value.kind()) || value.kind() == "generator_function" {
             return self.member(owner, key, value, outline, known);
         }
+        // `{ v2: axios.create({ baseURL: '/v2' }) }`: an instance itself.
+        if let Some(AxiosBinding::Created { base }) = self.created(value) {
+            return Some(AxiosMember {
+                name: key.to_owned(),
+                passes: Vec::new(),
+                keeps: 0,
+                library: true,
+                based: base.as_deref() != Some(""),
+            });
+        }
         match self.root(value) {
             (Root::Name(name, _), path) if known.contains(name) => {
                 Some(forwards(key, name.to_owned(), path))

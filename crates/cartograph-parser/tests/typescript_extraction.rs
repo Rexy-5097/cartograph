@@ -1884,13 +1884,13 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     // A write through `shared` reaches its alias `client` too.
     assert_eq!(unsettled, ["api", "client", "passed", "shared"]);
     assert!(facts.library_unsettled);
-    let requests: Vec<(&str, Option<&str>, bool, bool)> = facts
+    let requests: Vec<(&str, String, bool, bool)> = facts
         .requests
         .iter()
         .map(|r| {
             (
                 r.receiver.as_str(),
-                r.member.as_deref(),
+                r.path.join("."),
                 r.library_base,
                 r.config_base,
             )
@@ -1899,11 +1899,11 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     assert_eq!(
         requests,
         [
-            ("api", None, false, false),
-            ("fixed", None, false, false),
-            ("client", None, false, false),
-            ("axios", None, true, false),
-            ("ns", Some("api"), false, true),
+            ("api", "get".to_owned(), false, false),
+            ("fixed", "get".to_owned(), false, false),
+            ("client", "get".to_owned(), false, false),
+            ("axios", "get".to_owned(), true, false),
+            ("ns", "api.get".to_owned(), false, true),
         ]
     );
     let contexts: Vec<_> = analysis
