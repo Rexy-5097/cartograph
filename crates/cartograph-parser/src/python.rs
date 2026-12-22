@@ -1079,6 +1079,7 @@ impl<'a> Walker<'a> {
                 "false" => Some(false),
                 _ => None,
             };
+            symbol.value_name = dotted_name(value, self.source);
         }
     }
 
@@ -1204,6 +1205,7 @@ impl<'a> Walker<'a> {
             span: span_of(node),
             value_span: None,
             value_bool: None,
+            value_name: None,
         });
     }
 
@@ -2415,6 +2417,23 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
             span: None,
         });
     }
+}
+
+/// The text of a plain dotted name, `a` or `a.b.c`: `None` when any part is a
+/// call, a subscript or anything else that is not a name.
+fn dotted_name(node: Node<'_>, source: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current = node;
+    while current.kind() == "attribute" {
+        parts.push(&source[current.child_by_field_name("attribute")?.byte_range()]);
+        current = current.child_by_field_name("object")?;
+    }
+    if current.kind() != "identifier" {
+        return None;
+    }
+    parts.push(&source[current.byte_range()]);
+    parts.reverse();
+    Some(parts.join("."))
 }
 
 /// The value inside any parentheses, and at the end of a chained assignment:

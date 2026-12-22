@@ -647,6 +647,8 @@ fn a_shared_model_base_with_a_tablename_is_sqlalchemy() {
     let analysis = orm(&[(
         "superset/models.py",
         r#"
+from flask_appbuilder import Model
+
 class TableColumn(AuditMixinNullable, ImportExportMixin, Model):
     __tablename__ = "table_columns"
 "#,
@@ -667,6 +669,8 @@ fn a_shared_model_base_with_meta_db_table_is_django() {
     let analysis = orm(&[(
         "app/models.py",
         r#"
+from django.db.models import Model
+
 class Invoice(Model):
     class Meta:
         db_table = "invoice_records"
@@ -679,11 +683,18 @@ class Invoice(Model):
 
 #[test]
 fn a_shared_model_base_declaring_neither_table_attribute_says_so() {
-    // `Model` alone does not identify an ORM, and neither declaration is
-    // present. Naming one would be a guess, and the table stays unresolved.
+    // `Model` is an ORM's either way, but not one ORM's, and neither
+    // declaration is present. Naming one would be a guess, and the table
+    // stays unresolved. Bound to no ORM's base, it is no evidence at all
+    // (#255, `orm_model_base_identity.rs`).
     let analysis = orm(&[(
         "app/models.py",
         r"
+if USE_DJANGO:
+    from django.db.models import Model
+else:
+    from flask_appbuilder import Model
+
 class Ambiguous(Model):
     pass
 ",

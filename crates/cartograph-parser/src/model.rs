@@ -525,6 +525,16 @@ pub struct Symbol {
     /// model, and reading the assignment alone refused its table (issue #161).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_bool: Option<bool>,
+    /// For a Python variable whose value *is* a name or a dotted name
+    /// (parentheses and an annotation looked through), that name: `db.Model`
+    /// for `Model = db.Model`. `None` for any other value, and for
+    /// TypeScript, where nothing reads it yet.
+    ///
+    /// Recorded because an assignment is one of the ways a base class gets
+    /// its name, and what it is can only be read from what it was assigned
+    /// (#255). Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub value_name: Option<String>,
 }
 
 /// The callee shape of a call site, as written.

@@ -1203,6 +1203,26 @@ fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
     assert_eq!(json["value_bool"], serde_json::json!(false));
 }
 
+// ── Issue #255: a value that is a name is recorded ───────────────────
+
+#[test]
+fn a_variable_assigned_a_name_records_it_and_nothing_else_does() {
+    let analysis = analyze_source(
+        "A = db.Model\nB = Base\nC: type = (db . Model)\nD = E = a.b.c\nF = make()\nG = make().Model\nH = bases[0]\nI = \"db.Model\"\nJ = True\nK = x or y\n",
+    );
+    let value = |name: &str| find(&analysis, name).value_name.as_deref();
+    assert_eq!(value("A"), Some("db.Model"));
+    assert_eq!(value("B"), Some("Base"));
+    assert_eq!(value("C"), Some("db.Model"));
+    assert_eq!(value("D"), Some("a.b.c"));
+    for name in ["F", "G", "H", "I", "J", "K"] {
+        assert_eq!(value(name), None, "`{name}` is not a name");
+    }
+    // The `parse --json` document does not change.
+    let json = serde_json::to_value(find(&analysis, "A")).unwrap();
+    assert!(json.get("value_name").is_none(), "{json}");
+}
+
 #[test]
 fn a_value_decided_option_bound_in_a_form_not_read_is_recorded_without_a_value() {
     let analysis = analyze_source(

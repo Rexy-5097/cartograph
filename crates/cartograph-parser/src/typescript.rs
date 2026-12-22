@@ -1990,6 +1990,7 @@ impl Walker<'_> {
             value_span: None,
             // Read only from Python `Meta` options so far (issue #161).
             value_bool: None,
+            value_name: None,
         });
     }
 

@@ -34,7 +34,8 @@ use crate::access_cache::{AccessCache, AccessCacheError, GlobalFingerprints};
 use crate::dependencies::ResolutionContext;
 use crate::imports::{ModuleIndex, Resolution};
 use cartograph_parser::model::{
-    CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
+    CallSite, Callee, ExportStatus, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol,
+    SymbolKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,20 +48,21 @@ pub enum OrmFlavor {
     SqlAlchemy,
     /// A `Django` model.
     Django,
-    /// A model whose base is used by more than one ORM, declaring neither
+    /// A model whose base is bound to more than one ORM's, declaring neither
     /// ORM's table attribute.
     ///
-    /// `Model` is the base name used by `Django`, `Flask-SQLAlchemy` and
-    /// `Flask-AppBuilder`. When a class inheriting it declares neither
-    /// `__tablename__` nor `Meta.db_table`, the source does not say which ORM
-    /// it belongs to, and naming one would be a guess.
+    /// `Model` imported from `Django` in one branch and from
+    /// `Flask-AppBuilder` in the other is a model either way. When a class
+    /// inheriting it declares neither `__tablename__` nor `Meta.db_table`,
+    /// the source does not say which ORM it belongs to, and naming one would
+    /// be a guess.
     Unspecified,
 }
 
 /// Base classes that mark a `SQLAlchemy` declarative model and nothing else.
 ///
 /// `DeclarativeBase` is the 2.0 style and `db.Model` the `Flask-SQLAlchemy`
-/// one. A bare `Model` is deliberately absent — see [`SHARED_BASES`].
+/// one. A bare `Model` is deliberately absent — see [`SHARED_BASE`].
 ///
 /// `Base` is absent too, although it is the near-universal name for
 /// `declarative_base()`'s result: it is just as natural a name for a Django
@@ -82,15 +84,18 @@ const DECLARATIVE_FACTORIES: [&str; 2] = ["declarative_base", "automap_base"];
 /// `@as_declarative() class Base: ...`.
 const DECLARATIVE_DECORATOR: &str = "as_declarative";
 
-/// Base classes more than one ORM uses, so the name alone decides nothing.
+/// The base name more than one ORM uses, and plenty of other libraries too,
+/// so the name alone decides nothing.
 ///
 /// `Model` is `Django`'s conventional import (`from django.db.models import
 /// Model`) and equally `Flask-SQLAlchemy`'s and `Flask-AppBuilder`'s. Reading
 /// it as `Django` cost every Superset and Airflow model its table at M07: the
 /// class was searched for a `Meta.db_table` it does not have while its
-/// `__tablename__` sat one line below. Which ORM it is has to be read from
-/// what the class declares, not from what the base is called.
-const SHARED_BASES: [&str; 1] = ["Model"];
+/// `__tablename__` sat one line below. It is also what Keras calls a neural
+/// network, and reading it as *some* ORM's made each of those a phantom model
+/// that removed a real namesake as ambiguous (#255). Whether it is an ORM's,
+/// and which, is read from what binds it — see [`traced_model_base`].
+const SHARED_BASE: &str = "Model";
 
 /// How a model's table name was determined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -867,11 +872,14 @@ fn imported_from_package(file: &FileAnalysis, name: &str, package: &str) -> bool
 
 /// Whether `import` imports from `package` or one of its submodules.
 fn import_is_from(import: &Import, package: &str) -> bool {
-    import.specifier == package
-        || import
-            .specifier
-            .strip_prefix(package)
-            .is_some_and(|rest| rest.starts_with('.'))
+    module_is_in(&import.specifier, package)
+}
+
+/// Whether `module` is `package` or one of its submodules.
+fn module_is_in(module: &str, package: &str) -> bool {
+    module
+        .strip_prefix(package)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Whether `import` binds `name`: by name or alias, as a namespace, or as the
@@ -1135,8 +1143,8 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
     // What a base resolves to does not change between rounds; only which
     // classes are known to be models does. Resolved once per (file, base).
     let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
-    // Whether each file's `Base` is a declarative base, likewise fixed.
-    let mut declarative: HashMap<usize, bool> = HashMap::new();
+    // What each file's `Base` and `Model` are bound to, likewise fixed.
+    let mut traced: HashMap<(usize, String), Option<BaseEvidence>> = HashMap::new();
     loop {
         let known: HashMap<(&str, &str), OrmFlavor> = models
             .iter()
@@ -1163,29 +1171,35 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
                         .or_insert_with(|| project_base(index, file, base))
                         .as_ref()
                     {
-                        if let Some(flavor) = known.get(&(declared_in.as_str(), name.as_str())) {
-                            return Some((base.clone(), *flavor));
+                        match known.get(&(declared_in.as_str(), name.as_str())) {
+                            Some(OrmFlavor::Django) => {
+                                return Some((base.clone(), BaseEvidence::Django));
+                            }
+                            Some(OrmFlavor::SqlAlchemy) => {
+                                return Some((base.clone(), BaseEvidence::SqlAlchemy));
+                            }
+                            Some(OrmFlavor::Unspecified) | None => {}
                         }
                     }
                     // `from app.db import Base`, where `app/db.py` says
                     // `Base = declarative_base()`, or re-exports one from
                     // `sqlalchemy`: not a model itself, but what makes its
-                    // subclasses SQLAlchemy ones (#202).
-                    (base == TRACED_BASE
-                        && *declarative.entry(file_index).or_insert_with(|| {
-                            traces_to_declarative_base(file, TRACED_BASE, Some(index), 0)
-                        }))
-                    .then(|| (base.clone(), OrmFlavor::SqlAlchemy))
+                    // subclasses SQLAlchemy ones (#202). `Model` likewise,
+                    // for either ORM (#255).
+                    traced
+                        .entry((file_index, base.clone()))
+                        .or_insert_with(|| {
+                            if base == TRACED_BASE
+                                && traces_to_declarative_base(file, TRACED_BASE, Some(index), 0)
+                            {
+                                return Some(BaseEvidence::SqlAlchemy);
+                            }
+                            traced_model_base(file, base, Some(index))
+                        })
+                        .map(|evidence| (base.clone(), evidence))
                 });
-                if let Some((base, flavor)) = inherited {
-                    added.push(OrmModel {
-                        name: class.name.clone(),
-                        flavor,
-                        base,
-                        table: resolve_table(file, class, flavor),
-                        file: file.path.clone(),
-                        span: class.span,
-                    });
+                if let Some((base, evidence)) = inherited {
+                    added.push(model_with_base(file, class, evidence, base));
                 }
             }
         }
@@ -1207,12 +1221,13 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
 // Which classes qualify is deliberately narrow. Forms, serializers, filter
 // sets, factories, enums, exceptions and test cases all subclass an imported
 // name, so that alone says nothing. A candidate must also say something only a
-// Django model says: assign a field class from `django.db.models` in its body,
-// or set a `Meta` option only a model's `Meta` takes. A bare `Meta` does not
-// count — forms, serializers, filter sets and factories each have one — and
-// neither does use with `.objects`, which mongoengine documents share. A class
-// inheriting, inside the project, from a candidate is one too: it inherits the
-// fields that made its base one.
+// model says: assign a field class from `django.db.models` in its body, set a
+// `Meta` option only a model's `Meta` takes, or assign SQLAlchemy's
+// `__tablename__` (#255). A bare `Meta` does not count — forms, serializers,
+// filter sets and factories each have one — and neither does use with
+// `.objects`, which mongoengine documents share. A class inheriting, inside
+// the project, from a candidate is one too: it inherits the fields that made
+// its base one.
 
 /// `Meta` options that only a Django model's `Meta` takes.
 ///
@@ -1340,9 +1355,13 @@ fn unresolved_candidate(
     let first = outside.first()?;
     Some(OrmModel {
         name: class.name.clone(),
-        // What made it a candidate is Django's vocabulary; whether it is a
-        // model at all is what the reason leaves open.
-        flavor: OrmFlavor::Django,
+        // Whose vocabulary made it a candidate; whether it is a model at all
+        // is what the reason leaves open.
+        flavor: if declares_tablename(file, class) {
+            OrmFlavor::SqlAlchemy
+        } else {
+            OrmFlavor::Django
+        },
         base: first.base.clone(),
         table: TableName::Unresolved {
             reason: outside_reason(&outside),
@@ -1503,8 +1522,9 @@ fn outside_reason(outside: &[OutsideBase]) -> String {
     )
 }
 
-/// Whether a class says something only a Django model says: a model field
-/// assigned in its body, or a model-only option in its own `Meta`.
+/// Whether a class says something only a model says: a Django model field
+/// assigned in its body, a model-only option in its own `Meta`, or
+/// `SQLAlchemy`'s `__tablename__`.
 fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
     let declares_field = file
         .symbols
@@ -1524,6 +1544,7 @@ fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
             })
         });
     declares_field
+        || declares_tablename(file, class)
         || metas_of(file, class).any(|meta| {
             file.symbols.iter().any(|s| {
                 s.kind == SymbolKind::Variable
@@ -1533,6 +1554,16 @@ fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
                     && MODEL_ONLY_META_OPTIONS.contains(&s.name.as_str())
             })
         })
+}
+
+/// Whether a class assigns `__tablename__` in its body.
+fn declares_tablename(file: &FileAnalysis, class: &Symbol) -> bool {
+    file.symbols.iter().any(|s| {
+        s.kind == SymbolKind::Variable
+            && s.name == "__tablename__"
+            && s.enclosing.as_deref() == Some(class.name.as_str())
+            && within(s.span, class.span)
+    })
 }
 
 /// Whether a call constructs a Django model field: `models.CharField(…)`,
@@ -1561,11 +1592,9 @@ fn is_model_field(file: &FileAnalysis, callee: &Callee) -> bool {
 
 /// Whether `module` is one of [`MODEL_FIELD_MODULES`] or inside one.
 fn is_field_module(module: &str) -> bool {
-    MODEL_FIELD_MODULES.iter().any(|fields| {
-        module
-            .strip_prefix(fields)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    })
+    MODEL_FIELD_MODULES
+        .iter()
+        .any(|fields| module_is_in(module, fields))
 }
 
 /// The module a dotted callee's object names, through the file's imports:
@@ -1621,28 +1650,38 @@ fn discover_direct_models(file: &FileAnalysis) -> Vec<OrmModel> {
         .iter()
         .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
         .filter_map(|class| {
-            let (evidence, base_name) = model_base(file, class)?;
-            let (flavor, table) = match evidence {
-                BaseEvidence::Django => (
-                    OrmFlavor::Django,
-                    resolve_table(file, class, OrmFlavor::Django),
-                ),
-                BaseEvidence::SqlAlchemy => (
-                    OrmFlavor::SqlAlchemy,
-                    resolve_table(file, class, OrmFlavor::SqlAlchemy),
-                ),
-                BaseEvidence::Either => resolve_shared_base(file, class),
-            };
-            Some(OrmModel {
-                name: class.name.clone(),
-                flavor,
-                base: base_name,
-                table,
-                file: file.path.clone(),
-                span: class.span,
-            })
+            let (evidence, base) = model_base(file, class)?;
+            Some(model_with_base(file, class, evidence, base))
         })
         .collect()
+}
+
+/// The model `class` is, given what its base proves.
+fn model_with_base(
+    file: &FileAnalysis,
+    class: &Symbol,
+    evidence: BaseEvidence,
+    base: String,
+) -> OrmModel {
+    let (flavor, table) = match evidence {
+        BaseEvidence::Django => (
+            OrmFlavor::Django,
+            resolve_table(file, class, OrmFlavor::Django),
+        ),
+        BaseEvidence::SqlAlchemy => (
+            OrmFlavor::SqlAlchemy,
+            resolve_table(file, class, OrmFlavor::SqlAlchemy),
+        ),
+        BaseEvidence::Either => resolve_shared_base(file, class),
+    };
+    OrmModel {
+        name: class.name.clone(),
+        flavor,
+        base,
+        table,
+        file: file.path.clone(),
+        span: class.span,
+    }
 }
 
 /// What a recognised base tells us about which ORM a class belongs to.
@@ -1652,8 +1691,16 @@ enum BaseEvidence {
     Django,
     /// The base belongs to `SQLAlchemy` alone.
     SqlAlchemy,
-    /// The base name is shared; the class's own declarations decide.
+    /// The base is an ORM's by every binding, but not by every one the same
+    /// ORM's; the class's own declarations decide.
     Either,
+}
+
+impl BaseEvidence {
+    /// What two bindings that may each be the one that runs prove together.
+    fn or(self, other: Self) -> Self {
+        if self == other { self } else { Self::Either }
+    }
 }
 
 /// The ORM base a class inherits from, if any.
@@ -1661,27 +1708,297 @@ enum BaseEvidence {
 /// Only an exact base name counts: a class named `OrderBase` is not a model,
 /// and neither is one inheriting from an unrelated class. A base written
 /// `Base` counts only when this file shows it is a declarative base
-/// ([`is_declarative_base`]); one imported from elsewhere in the project is
-/// traced by [`discover_project_models`].
+/// ([`is_declarative_base`]), and one written `Model` only when this file
+/// shows it is an ORM's ([`traced_model_base`]); either imported from
+/// elsewhere in the project is traced by [`discover_project_models`].
 fn model_base(file: &FileAnalysis, class: &Symbol) -> Option<(BaseEvidence, String)> {
-    for base in &class.bases {
-        if base == "models.Model" {
-            return Some((BaseEvidence::Django, base.clone()));
-        }
+    let spelled = |evidence: BaseEvidence| {
+        class
+            .bases
+            .iter()
+            .find(|base| spelled_model_base(base) == Some(evidence))
+    };
+    if let Some(base) = spelled(BaseEvidence::Django) {
+        return Some((BaseEvidence::Django, base.clone()));
     }
     for base in &class.bases {
-        if SQLALCHEMY_BASES.contains(&base.as_str())
+        if spelled_model_base(base) == Some(BaseEvidence::SqlAlchemy)
             || (base == TRACED_BASE && is_declarative_base(file, base))
         {
             return Some((BaseEvidence::SqlAlchemy, base.clone()));
         }
     }
-    for base in &class.bases {
-        if SHARED_BASES.contains(&base.as_str()) {
-            return Some((BaseEvidence::Either, base.clone()));
+    class
+        .bases
+        .iter()
+        .find_map(|base| traced_model_base(file, base, None).map(|e| (e, base.clone())))
+}
+
+/// The ORM a base belongs to by its spelling alone.
+///
+/// These are the only bases read without looking at what binds them.
+fn spelled_model_base(base: &str) -> Option<BaseEvidence> {
+    if base == "models.Model" {
+        Some(BaseEvidence::Django)
+    } else if SQLALCHEMY_BASES.contains(&base) {
+        Some(BaseEvidence::SqlAlchemy)
+    } else {
+        None
+    }
+}
+
+/// The ORM whose model base `module` exports as `name`.
+///
+/// `Flask-SQLAlchemy`'s and `Flask-AppBuilder`'s `Model` are `SQLAlchemy`'s
+/// declarative base under their own name.
+fn exported_model_base(module: &str, name: &str) -> Option<BaseEvidence> {
+    let within = |packages: &[&str]| packages.iter().any(|p| module_is_in(module, p));
+    match name {
+        "Model" if within(&["django.db.models", "django.contrib.gis.db.models"]) => {
+            Some(BaseEvidence::Django)
+        }
+        "Model" if within(&["flask_appbuilder", "flask_sqlalchemy"]) => {
+            Some(BaseEvidence::SqlAlchemy)
+        }
+        "DeclarativeBase" | "DeclarativeBaseNoMeta" if within(&["sqlalchemy"]) => {
+            Some(BaseEvidence::SqlAlchemy)
+        }
+        _ => None,
+    }
+}
+
+/// Modules whose `import *` binds their ORM's `Model`. Exact, because a
+/// submodule need not: `django.db.models.fields` lists only fields.
+const MODEL_STAR_MODULES: [&str; 5] = [
+    "django.db.models",
+    "django.db.models.base",
+    "django.contrib.gis.db.models",
+    "flask_appbuilder",
+    "flask_appbuilder.models.sqla",
+];
+
+/// The ORM a base written `Model`, or imported under that name and renamed
+/// (`from django.db.models import Model as M`), belongs to (#255).
+///
+/// Read from what binds the name, never from the name; see [`ModelTrace`].
+/// `None` for any other base. With `index` the name is followed through the
+/// project's modules, without it only this file is read.
+fn traced_model_base(
+    file: &FileAnalysis,
+    base: &str,
+    index: Option<&ModuleIndex<'_>>,
+) -> Option<BaseEvidence> {
+    let imported_as_model = || {
+        file.imports
+            .iter()
+            .flat_map(|import| &import.named)
+            .any(|n| n.imported == SHARED_BASE && n.local.as_deref() == Some(base))
+    };
+    if base != SHARED_BASE && !imported_as_model() {
+        return None;
+    }
+    let mut trace = ModelTrace {
+        index,
+        answers: HashMap::new(),
+    };
+    match trace.name(file, base, 0) {
+        Bound::Orm(evidence) => Some(evidence),
+        Bound::Nothing | Bound::Unproven => None,
+    }
+}
+
+/// What a name turned out to be bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// Nothing in the module binds it.
+    Nothing,
+    /// Something this analysis does not show to be an ORM's model base.
+    Unproven,
+    /// An ORM's model base, whichever of its bindings runs last.
+    Orm(BaseEvidence),
+}
+
+/// How deep [`ModelTrace`] follows a name. Every module and name is looked at
+/// once, so this only bounds the recursion.
+const MAX_MODEL_TRACE_DEPTH: usize = 64;
+
+/// Follows a name to an ORM's model base (#255).
+///
+/// Every module-level binding that runs must be one, and there must be at
+/// least one. A binding is an ORM's model base when it is:
+///
+/// - an import [`exported_model_base`] knows, or, with an index, an import
+///   from a project module in which the name is one;
+/// - an assignment of such a name (`Model = db.Model`), or of what
+///   [`declares_declarative_base`] accepts;
+/// - a class with such a base, or one `declares_declarative_base` accepts.
+///   `class Model(Model)` extends whatever bound `Model` before it, so the
+///   other bindings decide;
+/// - with none of these, a star import ([`Self::star`]).
+///
+/// An import inside a function or a class binds nothing at module level, and
+/// one under `if TYPE_CHECKING:` does not run; neither is counted.
+struct ModelTrace<'i, 'f> {
+    index: Option<&'i ModuleIndex<'f>>,
+    /// Answers by file and name. One still being worked out reads as
+    /// [`Bound::Nothing`]: a cycle adds no binding.
+    answers: HashMap<(String, String), Bound>,
+}
+
+impl<'f> ModelTrace<'_, 'f> {
+    fn name(&mut self, file: &FileAnalysis, name: &str, depth: usize) -> Bound {
+        if depth >= MAX_MODEL_TRACE_DEPTH {
+            return Bound::Unproven;
+        }
+        let key = (file.path.clone(), name.to_owned());
+        if let Some(known) = self.answers.get(&key) {
+            return *known;
+        }
+        self.answers.insert(key.clone(), Bound::Nothing);
+        let answer = self.bindings(file, name, depth);
+        self.answers.insert(key, answer);
+        answer
+    }
+
+    /// [`name`](Self::name), and the dotted forms a class or an assignment
+    /// can use besides.
+    fn expression(&mut self, file: &FileAnalysis, written: &str, depth: usize) -> Bound {
+        if let Some(evidence) = spelled_model_base(written) {
+            return Bound::Orm(evidence);
+        }
+        let Some((object, attribute)) = written.rsplit_once('.') else {
+            return self.name(file, written, depth);
+        };
+        let object: Vec<String> = object.split('.').map(str::to_owned).collect();
+        object_module(file, &object)
+            .and_then(|module| exported_model_base(&module, attribute))
+            .map_or(Bound::Unproven, Bound::Orm)
+    }
+
+    fn bindings(&mut self, file: &FileAnalysis, name: &str, depth: usize) -> Bound {
+        if file
+            .name_bindings
+            .iter()
+            .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
+        {
+            return Bound::Unproven;
+        }
+        let mut proven: Option<BaseEvidence> = None;
+        for declaration in runtime_declarations(file, name) {
+            // `class Model(Model)`, `Model = Model`.
+            if declaration.bases.iter().any(|base| base == name)
+                || declaration.value_name.as_deref() == Some(name)
+            {
+                continue;
+            }
+            let Bound::Orm(evidence) = self.declaration(file, declaration, depth) else {
+                return Bound::Unproven;
+            };
+            proven = Some(proven.map_or(evidence, |known| known.or(evidence)));
+        }
+        for import in module_imports(file).filter(|import| import_binds(import, name)) {
+            let Bound::Orm(evidence) = self.import(file, import, name, depth) else {
+                return Bound::Unproven;
+            };
+            proven = Some(proven.map_or(evidence, |known| known.or(evidence)));
+        }
+        proven.map_or_else(|| self.star(file, name, depth), Bound::Orm)
+    }
+
+    fn declaration(&mut self, file: &FileAnalysis, declaration: &Symbol, depth: usize) -> Bound {
+        if declares_declarative_base(file, declaration) {
+            return Bound::Orm(BaseEvidence::SqlAlchemy);
+        }
+        if let Some(value) = &declaration.value_name {
+            return self.expression(file, value, depth + 1);
+        }
+        declaration
+            .bases
+            .iter()
+            .map(|base| self.expression(file, base, depth + 1))
+            .find(|bound| matches!(bound, Bound::Orm(_)))
+            .unwrap_or(Bound::Unproven)
+    }
+
+    fn import(&mut self, file: &FileAnalysis, import: &Import, name: &str, depth: usize) -> Bound {
+        // `import Model` and `import m as Model` bind a module.
+        let Some(named) = import
+            .named
+            .iter()
+            .find(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name)
+        else {
+            return Bound::Unproven;
+        };
+        if let Some(evidence) = exported_model_base(&import.specifier, &named.imported) {
+            return Bound::Orm(evidence);
+        }
+        match self.module(file, import) {
+            Some(module) => self.name(module, &named.imported, depth + 1),
+            None => Bound::Unproven,
         }
     }
-    None
+
+    /// What the star imports of `file` bind `name` to: the last one that
+    /// binds it, as in Python. One whose module is not read may bind it too,
+    /// so nothing written before such an import is believed.
+    fn star(&mut self, file: &FileAnalysis, name: &str, depth: usize) -> Bound {
+        let mut stars: Vec<&Import> = module_imports(file)
+            .filter(|import| import.namespace_name.as_deref() == Some("*"))
+            .collect();
+        stars.sort_by_key(|import| std::cmp::Reverse(import.span.start_line));
+        for import in stars {
+            let bound =
+                if name == SHARED_BASE && MODEL_STAR_MODULES.contains(&import.specifier.as_str()) {
+                    exported_model_base(&import.specifier, name).map_or(Bound::Unproven, Bound::Orm)
+                } else {
+                    match self.module(file, import) {
+                        None => Bound::Unproven,
+                        Some(module) => match self.name(module, name, depth + 1) {
+                            Bound::Orm(_) if !star_exports(module, name) => Bound::Unproven,
+                            bound => bound,
+                        },
+                    }
+                };
+            match bound {
+                Bound::Nothing => {}
+                // Under an `if` or a `try` it may not run.
+                Bound::Orm(_) if import.span.start_column != 1 => return Bound::Unproven,
+                bound => return bound,
+            }
+        }
+        Bound::Nothing
+    }
+
+    /// The project module an import names.
+    fn module(&self, file: &FileAnalysis, import: &Import) -> Option<&'f FileAnalysis> {
+        let index = self.index?;
+        index.file(&index.resolve_python_module(&import.specifier, &file.path)?)
+    }
+}
+
+/// The imports that run at a file's module level: not those inside a function
+/// or a class, nor those under `if TYPE_CHECKING:`.
+fn module_imports(file: &FileAnalysis) -> impl Iterator<Item = &Import> {
+    file.imports.iter().filter(|import| {
+        !checker_only(file, import.span)
+            && !file.symbols.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                ) && within(import.span, s.span)
+            })
+    })
+}
+
+/// Whether `from <module> import *` is known to bind `name`, which the module
+/// binds: it has no `__all__`, or one that lists a `name` it declares.
+fn star_exports(module: &FileAnalysis, name: &str) -> bool {
+    let mut declared = module.symbols.iter().filter(|s| s.enclosing.is_none());
+    if declared.clone().any(|s| s.name == "__all__") {
+        declared.any(|s| s.name == name && s.export == ExportStatus::Exported)
+    } else {
+        !name.starts_with('_')
+    }
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -1908,7 +2225,7 @@ fn is_registry_call(file: &FileAnalysis, call: &CallSite) -> bool {
 /// Decides a shared-base class's ORM from what it declares.
 ///
 /// `__tablename__` is `SQLAlchemy`'s and `Meta.db_table` is Django's, so either
-/// one settles the question the base name left open. When the class declares
+/// one settles the question the base left open. When the class declares
 /// neither, the flavour stays [`OrmFlavor::Unspecified`] rather than being
 /// guessed, and the table is unresolved either way.
 fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, TableName) {
@@ -1921,8 +2238,8 @@ fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, Table
     (
         OrmFlavor::Unspecified,
         TableName::Unresolved {
-            reason: "base `Model` is used by Django and SQLAlchemy alike, and the class \
-                     declares neither __tablename__ nor Meta.db_table"
+            reason: "the base is bound to a Django model base and a SQLAlchemy one, and the \
+                     class declares neither __tablename__ nor Meta.db_table"
                 .into(),
         },
     )
