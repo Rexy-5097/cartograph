@@ -36,12 +36,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    AxiosBinding, AxiosPass, AxiosRequest, AxiosValue, FileAnalysis, HttpCallObservation, Import,
-    RequestContext,
+    AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosPass, AxiosRequest, AxiosValue, ExportStatus,
+    FileAnalysis, HttpCallObservation, Import, RequestContext,
 };
 
 use crate::ModuleIndex;
-use crate::packages::Followed;
+use crate::packages::{Followed, is_under};
 
 /// How many aliases, imports and re-exports are followed to an instance.
 const MAX_HOPS: usize = 8;
@@ -79,6 +79,11 @@ enum Bound<'a> {
     /// A module itself, `import * as api` or `export * as api`: its members
     /// are what is called.
     Module(&'a FileAnalysis),
+    /// All that the package in this directory may export.
+    Source(&'a str),
+    /// What a package may export under one name, when which of its files is
+    /// imported is not known: a request is decided if all of them agree.
+    Several(Vec<Bound<'a>>),
     /// A value that is not an axios instance.
     NotAxios,
     /// It could not be followed, so it may be one.
@@ -112,6 +117,11 @@ pub struct AxiosBases<'a> {
     library_unsettled: bool,
     /// Instances some module may change, or lose track of.
     unsettled: HashSet<Instance>,
+    /// The base of each instance created from a constant another file exports,
+    /// `None` when that cannot be read or may be written to.
+    configured: HashMap<Instance, Option<String>>,
+    /// What each package exports under a name; empty while it is being read.
+    exported_by: RefCell<HashMap<(&'a str, String), Vec<Bound<'a>>>>,
     /// Whether each call asked about reaches an instance with a base.
     reached: RefCell<HashMap<Called, bool>>,
     /// What each import that is not relative names, by the directory of the
@@ -128,17 +138,178 @@ impl<'a> AxiosBases<'a> {
             modules,
             library_unsettled: analyses.iter().any(|a| a.axios.library_unsettled),
             unsettled: HashSet::new(),
+            configured: HashMap::new(),
+            exported_by: RefCell::new(HashMap::new()),
             reached: RefCell::new(HashMap::new()),
             followed: RefCell::new(HashMap::new()),
         };
+        bases.configured = bases.configured_bases(analyses);
         for file in analyses {
             for name in &file.axios.unsettled {
-                if let Bound::Instance { at, .. } = bases.bound(file, name, 0) {
-                    bases.unsettled.insert(at);
-                }
+                let bound = bases.bound(file, name, 0);
+                instances(bound, &mut bases.unsettled);
             }
         }
         bases
+    }
+
+    /// Reads the base of every instance whose config another file states.
+    fn configured_bases(&self, analyses: &'a [FileAnalysis]) -> HashMap<Instance, Option<String>> {
+        let mut waiting = analyses.iter().flat_map(|file| {
+            let created = file.axios.instances.iter();
+            created.filter_map(move |instance| match &instance.binding {
+                AxiosBinding::Created { config, .. } if !config.is_empty() => {
+                    Some((file, &instance.name, config))
+                }
+                _ => None,
+            })
+        });
+        let Some(first) = waiting.next() else {
+            return HashMap::new();
+        };
+        let written = self.written_configs(analyses);
+        std::iter::once(first)
+            .chain(waiting)
+            .map(|(file, name, config)| {
+                let stated = self.stated_base(file, config, &written, String::new(), 0);
+                ((file.path.clone(), name.clone()), stated)
+            })
+            .collect()
+    }
+
+    /// The constants that a file importing them may write to. What the file
+    /// declaring one does with it, the extractor has read.
+    fn written_configs(&self, analyses: &'a [FileAnalysis]) -> HashSet<Instance> {
+        let mut written = HashSet::new();
+        for file in analyses {
+            let passed = file.axios.unsettled.iter();
+            let passed = passed.filter(|name| !file.axios.only_spread.contains(name));
+            let assigned = file.receivers.writes.iter().map(|write| &write.path[0]);
+            let copied = file
+                .axios
+                .instances
+                .iter()
+                .filter_map(|i| match &i.binding {
+                    AxiosBinding::Alias { of } => Some(of),
+                    _ => None,
+                });
+            for name in passed.chain(assigned).chain(copied) {
+                if let Some((module, config)) = self.imported_config(file, name) {
+                    written.insert((module.path.clone(), config.name.clone()));
+                }
+            }
+            // Through the module itself, any of its constants.
+            let modules = file.imports.iter().filter(|import| {
+                !import.type_only && import.namespace_name.as_deref().is_some_and(|n| n != "*")
+            });
+            let loaded = file
+                .axios
+                .instances
+                .iter()
+                .filter_map(|i| match &i.binding {
+                    AxiosBinding::Loaded { specifier, .. } => Some(specifier),
+                    _ => None,
+                });
+            let specifiers = modules.map(|import| &import.specifier).chain(loaded);
+            let mut pending: Vec<_> = specifiers.map(|specifier| (file, specifier)).collect();
+            let mut seen = HashSet::new();
+            while let Some((from, specifier)) = pending.pop() {
+                let Followed::Module(module) = self.module(from, specifier) else {
+                    continue;
+                };
+                if seen.insert(&module.path) {
+                    let configs = module.axios.configs.iter();
+                    written.extend(configs.map(|c| (module.path.clone(), c.name.clone())));
+                    pending.extend(star_exports(module).map(|import| (module, &import.specifier)));
+                }
+            }
+        }
+        written
+    }
+
+    /// The base left after a config's entries are applied, in order, over
+    /// `base`: `None` when a constant it is made from cannot be read, or may be
+    /// written to.
+    fn stated_base(
+        &self,
+        file: &'a FileAnalysis,
+        config: &'a [AxiosConfigPart],
+        written: &HashSet<Instance>,
+        base: String,
+        hops: usize,
+    ) -> Option<String> {
+        if hops > MAX_HOPS {
+            return None;
+        }
+        config.iter().try_fold(base, |base, part| match part {
+            AxiosConfigPart::Base(stated) => Some(stated.clone()),
+            AxiosConfigPart::Of(name) => {
+                let (module, constant) = self.imported_config(file, name)?;
+                if written.contains(&(module.path.clone(), constant.name.clone())) {
+                    return None;
+                }
+                self.stated_base(module, &constant.parts, written, base, hops + 1)
+            }
+        })
+    }
+
+    /// The constant `name` is in `file`, followed through imports, re-exports
+    /// and the names it is exported under.
+    fn imported_config(
+        &self,
+        file: &'a FileAnalysis,
+        name: &'a str,
+    ) -> Option<(&'a FileAnalysis, &'a AxiosConfig)> {
+        let mut seen = HashSet::new();
+        let mut pending = vec![(file, name)];
+        while let Some((file, name)) = pending.pop() {
+            if !seen.insert((&file.path, name)) {
+                continue;
+            }
+            if let Some(config) = file.axios.configs.iter().find(|c| c.name == name) {
+                match config.parts.as_slice() {
+                    // `export default common`.
+                    [AxiosConfigPart::Of(of)]
+                        if file.axios.configs.iter().any(|c| &c.name == of) =>
+                    {
+                        pending.push((file, of));
+                    }
+                    _ => return Some((file, config)),
+                }
+            } else if let Some(of) = file.axios.instances.iter().find_map(|i| match &i.binding {
+                AxiosBinding::Exported { of } if i.name == name => Some(of),
+                _ => None,
+            }) {
+                pending.push((file, of));
+            } else if let Some((import, exported)) = binding_import(file, name) {
+                if let (Some(exported), Followed::Module(module)) =
+                    (exported, self.module(file, &import.specifier))
+                {
+                    pending.push((module, exported));
+                }
+            } else {
+                pending.extend(star_exports(file).filter_map(|import| {
+                    match self.module(file, &import.specifier) {
+                        Followed::Module(module) => Some((module, name)),
+                        _ => None,
+                    }
+                }));
+            }
+        }
+        None
+    }
+
+    /// The base an instance is created with, as far as the project says.
+    fn creation_base(
+        &self,
+        at: &Instance,
+        base: Option<&String>,
+        config: &[AxiosConfigPart],
+    ) -> Option<String> {
+        if config.is_empty() {
+            return base.cloned();
+        }
+        self.configured.get(at).cloned().flatten()
     }
 
     /// The request context `call`, in `file`, is sent on when another module
@@ -152,30 +323,55 @@ impl<'a> AxiosBases<'a> {
         let mut decided = None;
         for request in file.axios.requests.iter().filter(|r| r.span == call.span) {
             match self.request_context(file, request) {
-                Some(RequestContext::AxiosBaseUnresolved) => {
+                Some(Some(RequestContext::AxiosBaseUnresolved)) => {
                     return Some(Some(RequestContext::AxiosBaseUnresolved));
                 }
                 context => decided = decided.or(context),
             }
         }
-        decided.map(Some)
+        decided
     }
 
     /// The same for one binding the call goes through.
+    #[allow(clippy::option_option)] // As in `context`.
     fn request_context(
         &self,
         file: &'a FileAnalysis,
         request: &'a AxiosRequest,
-    ) -> Option<RequestContext> {
-        let unresolved = Some(RequestContext::AxiosBaseUnresolved);
+    ) -> Option<Option<RequestContext>> {
         if request.library_base && self.library_unsettled {
-            return unresolved;
+            return Some(Some(RequestContext::AxiosBaseUnresolved));
         }
         let (bound, path) = self.called(file, &request.receiver, &request.path);
+        self.decide(file, request, bound, path)
+    }
+
+    /// The context of a request made on `bound`, through the members `path`.
+    #[allow(clippy::option_option)] // As in `context`.
+    fn decide(
+        &self,
+        file: &'a FileAnalysis,
+        request: &'a AxiosRequest,
+        bound: Bound<'a>,
+        path: &'a [String],
+    ) -> Option<Option<RequestContext>> {
+        let unresolved = Some(Some(RequestContext::AxiosBaseUnresolved));
         // What an instance is called as; `api.orders.get(…)` is no method of one.
         let method = path.len() == 1;
         let (at, base, aliased) = match bound {
-            Bound::NotAxios | Bound::Module(_) => return None,
+            Bound::Several(all) => {
+                let mut contexts = all.into_iter().map(|bound| {
+                    let (bound, path) = self.member(bound, path);
+                    self.decide(file, request, bound, path)
+                });
+                let first = contexts.next().flatten();
+                return if contexts.all(|context| context == first) {
+                    first
+                } else {
+                    unresolved
+                };
+            }
+            Bound::NotAxios | Bound::Module(_) | Bound::Source(_) => return None,
             Bound::Instance { .. } if path.len() > 1 => return None,
             Bound::Instance { at, base, aliased } => (at, base, aliased),
             _ if request.indirect => return None,
@@ -210,11 +406,13 @@ impl<'a> AxiosBases<'a> {
             }
             _ => return unresolved,
         };
-        // In its own module the extractor has composed it already.
-        if at.0 == file.path || settled.is_empty() {
-            return None;
+        // In its own module the extractor has composed it already, unless the
+        // base is another's to say.
+        let composed = (!settled.is_empty()).then_some(RequestContext::AxiosBase(settled));
+        if at.0 == file.path {
+            return self.configured.contains_key(&at).then_some(composed);
         }
-        Some(RequestContext::AxiosBase(settled))
+        composed.map(Some)
     }
 
     /// What `name`, a binding in `file`, is followed to.
@@ -224,11 +422,14 @@ impl<'a> AxiosBases<'a> {
         }
         if let Some(instance) = file.axios.instances.iter().find(|i| i.name == name) {
             return match &instance.binding {
-                AxiosBinding::Created { base } => Bound::Instance {
-                    at: (file.path.clone(), name.to_owned()),
-                    base: base.clone(),
-                    aliased: false,
-                },
+                AxiosBinding::Created { base, config } => {
+                    let at = (file.path.clone(), name.to_owned());
+                    Bound::Instance {
+                        base: self.creation_base(&at, base.as_ref(), config),
+                        at,
+                        aliased: false,
+                    }
+                }
                 AxiosBinding::Exported { of } => self.bound(file, of, hops + 1),
                 AxiosBinding::Alias { of } => match self.bound(file, of, hops + 1) {
                     Bound::Instance { at, base, .. } => Bound::Instance {
@@ -247,12 +448,14 @@ impl<'a> AxiosBases<'a> {
             let Some(exported) = exported else {
                 return match self.module(file, &import.specifier) {
                     Followed::Module(module) => Bound::Module(module),
+                    Followed::Source(dir) => Bound::Source(dir),
                     Followed::Package => Bound::NotAxios,
                     Followed::Unknown => Bound::Unknown,
                 };
             };
             return match self.module(file, &import.specifier) {
                 Followed::Module(module) => self.bound(module, exported, hops + 1),
+                Followed::Source(dir) => self.package_export(dir, exported),
                 Followed::Package => Bound::NotAxios,
                 Followed::Unknown => Bound::Unknown,
             };
@@ -282,15 +485,17 @@ impl<'a> AxiosBases<'a> {
         let mut unknown = false;
         let mut unread = imports_library(file);
         for import in star_exports(file) {
-            match self.module(file, &import.specifier) {
-                Followed::Module(module) => match self.bound(module, name, hops + 1) {
-                    Bound::NotAxios => {}
-                    Bound::Unknown => unknown = true,
-                    Bound::Unread => unread = true,
-                    found => return found,
-                },
-                Followed::Package => {}
-                Followed::Unknown => unknown = true,
+            let forwarded = match self.module(file, &import.specifier) {
+                Followed::Module(module) => self.bound(module, name, hops + 1),
+                Followed::Source(dir) => self.package_export(dir, name),
+                Followed::Package => Bound::NotAxios,
+                Followed::Unknown => Bound::Unknown,
+            };
+            match forwarded {
+                Bound::NotAxios => {}
+                Bound::Unknown => unknown = true,
+                Bound::Unread => unread = true,
+                found => return found,
             }
         }
         if unknown {
@@ -300,6 +505,68 @@ impl<'a> AxiosBases<'a> {
         } else {
             Bound::NotAxios
         }
+    }
+
+    /// What the package in `dir` may export as `name`, when all of its source
+    /// is read and which file of it is imported is not known: what each file
+    /// that exports the name has under it. Unknown when none visibly does.
+    fn package_export(&self, dir: &'a str, name: &str) -> Bound<'a> {
+        let key = (dir, name.to_owned());
+        let known = self.exported_by.borrow().get(&key).cloned();
+        let found = known.unwrap_or_else(|| {
+            // Packages may import each other.
+            self.exported_by
+                .borrow_mut()
+                .insert(key.clone(), Vec::new());
+            let files = self.modules.package_files(dir);
+            let found: Vec<_> = files
+                .filter_map(|file| self.file_export(dir, file, name))
+                .collect();
+            self.exported_by.borrow_mut().insert(key, found.clone());
+            found
+        });
+        if found.is_empty() {
+            Bound::Unknown
+        } else {
+            Bound::Several(found)
+        }
+    }
+
+    /// What `file`, of the package in `dir`, itself exports as `name`; `None`
+    /// when it visibly exports nothing under it. What it forwards from a file
+    /// of the package is found there.
+    fn file_export(&self, dir: &str, file: &'a FileAnalysis, name: &str) -> Option<Bound<'a>> {
+        let instance = file.axios.instances.iter().find(|i| i.name == name);
+        let renamed = instance.is_some_and(|i| matches!(i.binding, AxiosBinding::Exported { .. }));
+        let other = file.axios.other_exports.iter().any(|other| other == name);
+        let exported = name == "default"
+            || value(file, name).is_some_and(|value| value.of.is_some())
+            || file.symbols.iter().any(|symbol| {
+                symbol.name == name
+                    && symbol.enclosing.is_none()
+                    && symbol.export != ExportStatus::NotExported
+            });
+        if renamed || binding_import(file, name).is_some() {
+            return Some(self.bound(file, name, 1));
+        }
+        if instance.is_some() || value(file, name).is_some() {
+            return exported.then(|| self.bound(file, name, 1));
+        }
+        if other && imports_library(file) {
+            return Some(Bound::Unread);
+        }
+        if other || (exported && name != "default") {
+            // Its code uses no name that may lead to an instance.
+            return Some(Bound::NotAxios);
+        }
+        star_exports(file).find_map(|import| match self.module(file, &import.specifier) {
+            Followed::Module(module) if is_under(&module.path, dir) => None,
+            Followed::Package => None,
+            Followed::Unknown => Some(Bound::Unknown),
+            Followed::Source(other) if other == dir => None,
+            Followed::Source(other) => Some(self.package_export(other, name)),
+            Followed::Module(module) => Some(self.bound(module, name, 2)),
+        })
     }
 
     /// What `require('./m').member` or `import('./m')` gives. An instance is
@@ -313,7 +580,7 @@ impl<'a> AxiosBases<'a> {
     ) -> Bound<'a> {
         match (self.module(file, specifier), member) {
             (Followed::Package, _) => Bound::NotAxios,
-            (Followed::Unknown, _) => Bound::Unknown,
+            (Followed::Unknown | Followed::Source(_), _) => Bound::Unknown,
             (Followed::Module(module), Some(member)) => {
                 match self.bound(module, member, hops + 1) {
                     Bound::Instance { at, base, .. } => Bound::Instance {
@@ -388,8 +655,9 @@ impl<'a> AxiosBases<'a> {
             }
             if let Some(instance) = file.axios.instances.iter().find(|i| i.name == name) {
                 match &instance.binding {
-                    AxiosBinding::Created { base } => {
+                    AxiosBinding::Created { base, config } => {
                         let at = (file.path.clone(), name.to_owned());
+                        let base = self.creation_base(&at, base.as_ref(), config);
                         let based = base.as_deref() != Some("")
                             || self.library_unsettled
                             || self.unsettled.contains(&at);
@@ -423,7 +691,7 @@ impl<'a> AxiosBases<'a> {
                     }
                 }
             } else if let Some((import, exported)) = binding_import(file, name) {
-                if let Followed::Module(module) = self.module(file, &import.specifier) {
+                for module in self.sources(file, &import.specifier) {
                     match exported {
                         Some(exported) => pending.push(Step {
                             file: module,
@@ -439,7 +707,7 @@ impl<'a> AxiosBases<'a> {
                 }
             } else {
                 for import in star_exports(file) {
-                    if let Followed::Module(module) = self.module(file, &import.specifier) {
+                    for module in self.sources(file, &import.specifier) {
                         pending.push(Step {
                             file: module,
                             ..step
@@ -527,12 +795,21 @@ impl<'a> AxiosBases<'a> {
             i.name == name
                 && matches!(&i.binding, AxiosBinding::Loaded { path, .. } if path.is_empty())
         });
-        let (mut bound, mut path) = match path.split_first() {
+        let (bound, path) = match path.split_first() {
             Some((member, rest)) if loaded => (self.namespace_member(file, name, member), rest),
             _ => (self.bound(file, name, 0), path),
         };
-        while let (Bound::Module(module), Some((member, rest))) = (&bound, path.split_first()) {
-            bound = self.bound(module, member, 1);
+        self.member(bound, path)
+    }
+
+    /// Reads members of a module out of `path`.
+    fn member(&self, mut bound: Bound<'a>, mut path: &'a [String]) -> (Bound<'a>, &'a [String]) {
+        while let Some((member, rest)) = path.split_first() {
+            bound = match bound {
+                Bound::Module(module) => self.bound(module, member, 1),
+                Bound::Source(dir) => self.package_export(dir, member),
+                _ => break,
+            };
             path = rest;
         }
         (bound, path)
@@ -548,6 +825,15 @@ impl<'a> AxiosBases<'a> {
         loaded.map_or(Bound::NotAxios, |specifier| {
             self.loaded(file, specifier, Some(member), 0)
         })
+    }
+
+    /// The files an import may reach: one, all of a package's source, or none.
+    fn sources(&self, file: &FileAnalysis, specifier: &str) -> Vec<&'a FileAnalysis> {
+        match self.module(file, specifier) {
+            Followed::Module(module) => vec![module],
+            Followed::Source(dir) => self.modules.package_files(dir).collect(),
+            Followed::Package | Followed::Unknown => Vec::new(),
+        }
     }
 
     /// The module an import names. The library's own is the package whatever
@@ -567,6 +853,17 @@ impl<'a> AxiosBases<'a> {
         let followed = self.modules.follow_import(file, specifier);
         self.followed.borrow_mut().insert(key, followed);
         followed
+    }
+}
+
+/// Adds every instance `bound` may be to `out`.
+fn instances(bound: Bound<'_>, out: &mut HashSet<Instance>) {
+    match bound {
+        Bound::Instance { at, .. } => {
+            out.insert(at);
+        }
+        Bound::Several(all) => all.into_iter().for_each(|bound| instances(bound, out)),
+        _ => {}
     }
 }
 

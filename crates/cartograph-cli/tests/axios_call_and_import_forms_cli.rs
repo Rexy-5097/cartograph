@@ -1037,12 +1037,7 @@ fn a_repository_package_that_cannot_be_followed_is_refused() {
     );
     let built = r#"{ "name": "@acme/api", "main": "dist/index.js" }"#;
     imports(&[
-        // Only its build is named, or a subpath it does not export.
-        (
-            &[SRC, NPM, ("packages/api/package.json", built)],
-            "@acme/api",
-            REFUSED,
-        ),
+        // A subpath it does not export.
         (
             &[
                 SRC,
@@ -1069,20 +1064,7 @@ fn a_repository_package_that_cannot_be_followed_is_refused() {
             "@acme/api",
             REFUSED,
         ),
-        // Not in a workspace, excluded from it, or a published version.
-        (&[SRC, MAIN, ("package.json", "{}")], "@acme/api", REFUSED),
-        (
-            &[
-                SRC,
-                MAIN,
-                (
-                    "package.json",
-                    r#"{ "workspaces": ["packages/*", "!packages/api"] }"#,
-                ),
-            ],
-            "@acme/api",
-            REFUSED,
-        ),
+        // A published version.
         (
             &[
                 SRC,
@@ -1356,7 +1338,7 @@ fn an_undeclared_package_is_refused_only_on_evidence() {
                 ("packages/sdk/src/index.ts", INSTANCE),
             ],
             "some-sdk",
-            REFUSED,
+            "based",
         ),
         // A name npm does not accept.
         (&[UNDECLARED], "@/services/api", REFUSED),
@@ -1927,5 +1909,505 @@ fn a_wrapper_keeps_its_call_edges_and_its_base() {
     assert!(direct.contains("based"), "{direct}");
     for trace in [listed, direct, tree.trace("wrapped")] {
         assert!(!trace.contains("bare"), "{trace}");
+    }
+}
+
+// ── What an instance is created from ──────────────────────────────────────
+
+/// Checks both `api.get('/orders')` and `api({ url: '/orders' })` in another
+/// file, for each `(http.ts, expected)`.
+fn creations(files: &[(&str, &str)], cases: &[(&str, &str)]) {
+    for (http, expected) in cases {
+        for call in [
+            "api.get('/orders')",
+            "api({ url: '/orders', method: 'get' })",
+        ] {
+            let tree = Tree::new(files);
+            tree.write("http.ts", &format!("import axios from 'axios';\n{http}\n"));
+            tree.write(
+                "client.ts",
+                &format!("import {{ api }} from './http';\nexport const f = () => {call};\n"),
+            );
+            assert_eq!(tree.decision("client.ts"), *expected, "{call}: {http}");
+        }
+    }
+}
+
+/// A config held by a constant of the same file is read as if it were written
+/// in place, unless something may write to it.
+#[test]
+fn a_config_constant_gives_the_base_it_states() {
+    creations(
+        &[],
+        &[
+            (
+                "const cfg = { timeout: 1 };\nexport const api = axios.create(cfg);",
+                "bare",
+            ),
+            (
+                "const cfg = { timeout: 1 } as const;\nexport const api = axios.create({ ...cfg, responseType: 'json' });",
+                "bare",
+            ),
+            (
+                "const a = { timeout: 1 };\nconst b = { ...a, withCredentials: true };\nexport const api = axios.create(b);\nexport const limit = b.timeout;",
+                "bare",
+            ),
+            (
+                "const cfg = { baseURL: '/v2' };\nexport const api = axios.create(cfg);",
+                "based",
+            ),
+            // A parameter of the same name is not the constant.
+            (
+                "const cfg = { baseURL: '/v2' };\nexport const api = axios.create(cfg);\nexport const log = (cfg: any) => console.log(cfg);",
+                "based",
+            ),
+            (
+                "const cfg = { baseURL: '/v2' };\nexport const api = axios.create({ timeout: 1, ...cfg });",
+                "based",
+            ),
+            (
+                "const cfg = { baseURL: '/v1' };\nexport const api = axios.create({ ...cfg, baseURL: '/v2' });",
+                "based",
+            ),
+            (
+                "const cfg = { baseURL: '/v2' };\nexport const api = axios.create({ baseURL: '/v1', ...cfg });",
+                "based",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_config_constant_must_be_readable_and_unwritten() {
+    creations(
+        &[],
+        &[
+            // Not fully readable.
+            (
+                "const cfg = { timeout: 1, ...rest() };\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg = { baseURL: process.env.API };\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg = { [key]: 1 };\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg = options();\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "let cfg = { timeout: 1 };\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            // Written to, or handed to code that may.
+            (
+                "const cfg: any = { timeout: 1 };\ncfg.baseURL = '/v2';\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\ncfg['baseURL'] = '/v2';\nexport const api = axios.create({ ...cfg });",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { baseURL: '/v2' };\ndelete cfg.baseURL;\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\nsetup(cfg);\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\nconst same = cfg;\nsame.baseURL = '/v2';\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\ncfg.baseURL = '/v2';\nconst all = { ...cfg };\nexport const api = axios.create(all);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\n(cfg.baseURL as any) = '/v2';\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\nsetup({ cfg });\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\n({ a: cfg.baseURL = '/v2' } = {} as any);\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            (
+                "const cfg: any = { timeout: 1 };\n[cfg.baseURL] = ['/v2'];\nexport const api = axios.create(cfg);",
+                REFUSED,
+            ),
+            // Another `cfg`.
+            (
+                "const cfg = { timeout: 1 };\nconst make = (cfg: any) => axios.create(cfg);\nexport const api = make({ baseURL: '/v2' });",
+                REFUSED,
+            ),
+        ],
+    );
+}
+
+const EMPTY: (&str, &str) = ("config.ts", "export const common = { timeout: 2 };\n");
+const BASED: (&str, &str) = ("config.ts", "export const common = { baseURL: '/v2' };\n");
+const WHOLE: &str = "import { common } from './config';\nexport const api = axios.create(common);";
+const SPREAD: &str = "import { common } from './config';\nexport const api = axios.create({ timeout: 1, ...common });";
+
+/// The same for a constant another file of the project exports, whichever way
+/// it is exported.
+#[test]
+fn an_imported_config_constant_gives_the_base_it_states() {
+    creations(&[EMPTY], &[(WHOLE, "bare"), (SPREAD, "bare")]);
+    creations(&[BASED], &[(WHOLE, "based"), (SPREAD, "based")]);
+    for config in [
+        "const c = { baseURL: '/v2' };\nexport { c as common };\n",
+        "import { d } from './deep';\nexport const common = { ...d };\n",
+        "export { d as common } from './deep';\n",
+        "export * from './deep';\n",
+    ] {
+        creations(
+            &[
+                ("config.ts", config),
+                (
+                    "deep.ts",
+                    "export const d = { baseURL: '/v2' };\nexport const common = { ...d };\n",
+                ),
+            ],
+            &[(WHOLE, "based")],
+        );
+    }
+    for config in [
+        "export default { baseURL: '/v2' };\n",
+        "const c = { baseURL: '/v2' };\nexport default c;\n",
+    ] {
+        creations(
+            &[("config.ts", config)],
+            &[(
+                "import common from './config';\nexport const api = axios.create(common);",
+                "based",
+            )],
+        );
+    }
+}
+
+/// Requests in the creating file are decided by the other file too, and no
+/// file of the project may write to the constant.
+#[test]
+fn an_imported_config_constant_must_be_readable_and_unwritten() {
+    for (config, expected) in [(EMPTY, "bare"), (BASED, "based")] {
+        clients(
+            &[config],
+            &[
+                (
+                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\nexport const f = () => api.get('/orders');\n",
+                    expected,
+                ),
+                (
+                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\nexport const f = () => api({ url: '/orders', method: 'get' });\n",
+                    expected,
+                ),
+                (
+                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\nexport const f = (o: any) => api.get('/orders', o);\n",
+                    REFUSED,
+                ),
+                (
+                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\napi.interceptors.request.use(c => c);\nexport const f = () => api.get('/orders');\n",
+                    REFUSED,
+                ),
+            ],
+        );
+    }
+    // Not readable, or no file of the project.
+    for config in [
+        "export const common = { baseURL: process.env.API };\n",
+        "export const common = options();\n",
+        "export let common = { timeout: 1 };\n",
+        "export const common: any = { timeout: 1 };\nexport function init() { common.baseURL = '/v2'; }\n",
+    ] {
+        creations(
+            &[("config.ts", config)],
+            &[(WHOLE, REFUSED), (SPREAD, REFUSED)],
+        );
+    }
+    creations(
+        &[],
+        &[(
+            "import { common } from 'some-sdk';\nexport const api = axios.create(common);",
+            REFUSED,
+        )],
+    );
+    // A third file may write to it.
+    for (other, expected) in [
+        (
+            "import { common } from './config';\ncommon.baseURL = '/v2';\n",
+            REFUSED,
+        ),
+        (
+            "import { common } from './config';\ndelete common.timeout;\n",
+            REFUSED,
+        ),
+        (
+            "import { common } from './config';\n(common as any)['baseURL'] = '/v2';\n",
+            REFUSED,
+        ),
+        (
+            "import { common } from './config';\nsetup({ common });\n",
+            REFUSED,
+        ),
+        (
+            "import { common } from './config';\nObject.assign(common, { baseURL: '/v2' });\n",
+            REFUSED,
+        ),
+        (
+            "import * as config from './config';\nObject.assign(config.common, { baseURL: '/v2' });\n",
+            REFUSED,
+        ),
+        (
+            "import { common } from './config';\nexport const mine = { ...common, a: common.timeout };\n",
+            "bare",
+        ),
+        (
+            "import axios from 'axios';\nimport { common } from './config';\nexport const other = axios.create(common);\n",
+            "bare",
+        ),
+        (
+            "import { common } from './config';\nexport const mine = { ...common };\nsetup(common);\n",
+            REFUSED,
+        ),
+    ] {
+        creations(&[EMPTY, ("other.ts", other)], &[(WHOLE, expected)]);
+    }
+}
+
+// ── Packages whose fields do not name their source ────────────────────────
+
+/// A package's build is of its source, so what every file of the source that
+/// exports the name agrees on is what the import is.
+#[test]
+fn a_package_that_names_only_its_build_is_read_by_its_whole_source() {
+    const NPM: (&str, &str) = (
+        "package.json",
+        r#"{ "private": true, "workspaces": ["packages/*", "web"] }"#,
+    );
+    const UNLINKED: (&str, &str) = ("package.json", "{}");
+    const PLAIN: &str =
+        "import axios from 'axios';\nexport const api = axios.create({ timeout: 1 });\n";
+    let main = r#"{ "name": "@acme/api", "main": "dist/index.js", "types": "dist/index.d.ts" }"#;
+    let exports = r#"{ "name": "@acme/api", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.js" } } }"#;
+    let source = r#"{ "name": "@acme/api", "main": "src/index.ts" }"#;
+    let check = |root: (&str, &str), manifest: &str, files: &[(&str, &str)], expected: &str| {
+        let mut all = vec![root, ("packages/api/package.json", manifest)];
+        all.extend_from_slice(files);
+        imports(&[(&all, "@acme/api", expected)]);
+    };
+    for (root, manifest) in [
+        (NPM, main),
+        (NPM, exports),
+        (NPM, r#"{ "name": "@acme/api" }"#),
+        (UNLINKED, main),
+        (UNLINKED, source),
+        (
+            (
+                "package.json",
+                r#"{ "workspaces": ["packages/*", "!packages/api"] }"#,
+            ),
+            source,
+        ),
+    ] {
+        let src = "packages/api/src/index.ts";
+        check(root, manifest, &[(src, PLAIN)], "bare");
+        check(root, manifest, &[(src, INSTANCE)], "based");
+        // Through the package's own files, beside other instances.
+        check(
+            root,
+            manifest,
+            &[
+                (
+                    src,
+                    "export { http as api } from './http';\nexport * from './admin';\n",
+                ),
+                (
+                    "packages/api/src/http.ts",
+                    "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/v2' });\n",
+                ),
+                (
+                    "packages/api/src/admin.ts",
+                    "import axios from 'axios';\nexport const admin = axios.create({ baseURL: '/admin' });\n",
+                ),
+                (
+                    "packages/api/test/api.test.ts",
+                    "import axios from 'axios';\nconst api = axios.create({ baseURL: '/test' });\napi.get('/x');\n",
+                ),
+                ("packages/api/vite.config.js", "export default {};\n"),
+                ("packages/api/dist/index.js", "module.exports = {};\n"),
+                ("packages/api/build/index.js", "module.exports = {};\n"),
+                ("packages/api/out/index.js", "module.exports = {};\n"),
+            ],
+            "based",
+        );
+        // Two of one name that differ, and one that cannot be read.
+        for other in [
+            "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v1' });\n",
+            "import axios from 'axios';\nexport const api = axios.create();\n",
+            "import axios from 'axios';\nexport const api = axios.create({ baseURL: process.env.API });\n",
+            "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v2' });\napi.interceptors.request.use(c => c);\n",
+            "export const api = { get: (url: string) => fetch(url) };\n",
+        ] {
+            check(
+                root,
+                manifest,
+                &[(src, INSTANCE), ("packages/api/src/node.ts", other)],
+                REFUSED,
+            );
+        }
+        for other in [
+            "export const { api } = clients();\n",
+            "export const api = makeClient();\n",
+            "export namespace api {}\n",
+        ] {
+            check(
+                root,
+                manifest,
+                &[(src, INSTANCE), ("packages/api/src/node.ts", other)],
+                REFUSED,
+            );
+        }
+        // Nothing visible under the name, or source that is not analysed.
+        check(
+            root,
+            manifest,
+            &[(
+                src,
+                "import axios from 'axios';\nexport const { api } = { api: axios.create() };\n",
+            )],
+            REFUSED,
+        );
+        check(
+            root,
+            manifest,
+            &[
+                (src, PLAIN),
+                ("packages/api/src/legacy.js", "export const api = null;\n"),
+            ],
+            REFUSED,
+        );
+        // Changed by a file that imports it.
+        check(
+            root,
+            manifest,
+            &[
+                (src, PLAIN),
+                (
+                    "web/src/setup.ts",
+                    "import { api } from '@acme/api';\napi.defaults.baseURL = '/v2';\n",
+                ),
+            ],
+            REFUSED,
+        );
+    }
+}
+
+/// The same for the default export, which any file may have, and for the
+/// package imported whole.
+#[test]
+fn a_package_that_names_only_its_build_agrees_on_its_default_export() {
+    const FILES: [(&str, &str); 2] = [
+        ("package.json", r#"{ "workspaces": ["packages/*", "web"] }"#),
+        (
+            "packages/api/package.json",
+            r#"{ "name": "@acme/api", "main": "dist/index.js" }"#,
+        ),
+    ];
+    let default = "import axios from 'axios';\nconst http = axios.create({ baseURL: '/v2' });\nexport default http;\n";
+    let named =
+        "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v2' });\n";
+    let use_default = "import api from '@acme/api';\nexport const f = () => api.get('/orders');\n";
+    let use_whole =
+        "import * as sdk from '@acme/api';\nexport const f = () => sdk.api.get('/orders');\n";
+    for (index, other, client, expected) in [
+        (default, "export const x = 1;\n", use_default, "based"),
+        (
+            default,
+            "export default makeClient();\n",
+            use_default,
+            REFUSED,
+        ),
+        (
+            default,
+            "export default function request(c: any) {}\n",
+            use_default,
+            REFUSED,
+        ),
+        (
+            default,
+            "export default { get() {} };\n",
+            use_default,
+            REFUSED,
+        ),
+        (named, "export const x = 1;\n", use_whole, "based"),
+        (
+            named,
+            "export const api = makeClient();\n",
+            use_whole,
+            REFUSED,
+        ),
+    ] {
+        let tree = Tree::new(&FILES);
+        tree.write("packages/api/src/index.ts", index);
+        tree.write("packages/api/src/other.ts", other);
+        tree.write("web/src/client.ts", client);
+        assert_eq!(
+            tree.decision("web/src/client.ts"),
+            expected,
+            "{other}{client}"
+        );
+    }
+}
+
+// ── What is recorded ──────────────────────────────────────────────────────
+
+/// A wrapper that hands its own parameter to an instance states no request of
+/// its own. One whose URL is written is recorded, and decided.
+#[test]
+fn an_instance_called_with_no_visible_url_records_no_request() {
+    let recorded = |code: &str| {
+        let tree = Tree::new(&[(
+            "http.ts",
+            &format!(
+                "import axios from 'axios';\nconst service = axios.create({{ baseURL: '/v2' }});\n{code}\n"
+            ),
+        )]);
+        tree.requests("http.ts").len()
+    };
+    for code in [
+        "export function request(c: any) { return service(c); }",
+        "export const request = (c: any) => service(c as any);",
+        "export const customInstance = <T>(config: any): Promise<T> => service(config).then(({ data }) => data);",
+        "export const customInstance = <T>(config: any, options?: any): Promise<T> => service({ ...config, ...options }).then(r => r.data);",
+        "export const retry = (e: any) => service(e.config);",
+        "export const retry = (e: any) => { const original = e.config; return service(original); };",
+        "export const retry = (e: any) => service(withToken(e.config));",
+        "export class Http { config: any; send() { return service(this.config); } }",
+    ] {
+        assert_eq!(recorded(code), 0, "{code}");
+    }
+    for code in [
+        "export const f = () => service('/orders');",
+        "const ORDERS = '/orders';\nexport const f = () => service(ORDERS);",
+        "export const f = (id: string) => { const url = `/orders/${id}`; return service(url); };",
+        "export const f = (id: string) => service('/orders/' + id);",
+        "export const f = (o: any) => service(o.url ?? '/orders');",
+        "export const f = (o: any) => { const c = { url: '/orders', ...o }; return service(c); };",
+        "export const f = (id: string) => service('/orders/'.concat(id));",
+        "export const f = (id: string) => service(withId('/orders', id));",
+        "export const f = () => service({ url: '/orders' });",
+        "export const f = (o: any) => service(Object.assign({ url: '/orders' }, o));",
+    ] {
+        assert_eq!(recorded(code), 1, "{code}");
     }
 }

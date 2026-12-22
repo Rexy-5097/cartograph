@@ -359,6 +359,15 @@ pub struct AxiosFacts {
     /// returned or destructured. The library's own binding is
     /// [`library_unsettled`](Self::library_unsettled) instead.
     pub unsettled: Vec<String>,
+    /// Those of [`unsettled`](Self::unsettled) that are only copied, spread
+    /// into an object: that may keep an instance, and changes no config.
+    pub only_spread: Vec<String>,
+    /// Exported names that no other fact speaks of: a default export written in
+    /// place, `export const { api } = …`, `export namespace api`.
+    pub other_exports: Vec<String>,
+    /// The constants another object could be created from; see
+    /// [`AxiosConfig`].
+    pub configs: Vec<AxiosConfig>,
     /// The same for the library's own binding (`axios.defaults.baseURL = …`,
     /// `axios.interceptors…`): it reaches every module's requests on the
     /// library and on instances created without a `baseURL`.
@@ -451,6 +460,28 @@ pub struct AxiosPass {
     pub whole: bool,
 }
 
+/// A module-scope `const` holding an object literal whose effect on a base is
+/// fully readable, and which this file only reads: what
+/// `axios.create(config)` in this file or another takes its base from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosConfig {
+    /// The constant's name, or the one it is exported under.
+    pub name: String,
+    /// What it says of the base, in order; empty when it names none.
+    pub parts: Vec<AxiosConfigPart>,
+}
+
+/// One entry of a config that says, or may say, which base is used. The last
+/// that states one wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxiosConfigPart {
+    /// `baseURL: '/v2'`.
+    Base(String),
+    /// All of another constant, `...common` or `common` itself, by its name in
+    /// this file: an imported one, for the resolver to read.
+    Of(String),
+}
+
 /// A binding to an axios instance; see [`AxiosFacts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxiosInstance {
@@ -467,8 +498,11 @@ pub enum AxiosBinding {
     /// with the base its requests are sent on as far as this file can tell:
     /// `Some("")` for none, `None` when not known.
     Created {
-        /// The creation base, or `None` when it is not provable.
+        /// The creation base, or `None` when this file cannot prove it.
         base: Option<String>,
+        /// What the base is read from when only an imported constant is
+        /// missing; empty otherwise.
+        config: Vec<AxiosConfigPart>,
     },
     /// `export default api` or `export { api as client }`: the same instance
     /// under another exported name.

@@ -177,12 +177,17 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
   any condition), replacing, destructuring or passing on `defaults`, using
   its `interceptors`, or passing, storing, returning or destructuring the
-  instance itself. The base is also unknown for a base that is not a literal
+  instance itself. The config may be a `const` object literal, or spread one,
+  of the same file or imported from another: its `baseURL` is used, and it has
+  none when every entry can be read and none is a `baseURL`. A constant that
+  any file writes to, passes on or copies to another name is not read, nor is
+  one of a module that another file imports as a namespace. The base is also
+  unknown for a base that is not a literal
   (`import.meta.env.VITE_API_URL`), a `baseURL` or a spread in the call's own
   config, a request through an alias (`const client = api`), a receiver
   imported from a project module that cannot be followed (a specifier that
   resolves to no analysed file, an unconfigured `@/` alias, a package of the
-  repository that names no source, an undeclared package name whose first
+  repository whose source does not agree, an undeclared package name whose first
   segment is a directory of the project; #249), and, once any
   module unsettles the library (`axios.defaults.baseURL = …`,
   `axios.interceptors`, `axios` passed on), every request on the library and
@@ -203,7 +208,9 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   service.get(url)`); a member that another file replaces is not seen. An
   imported or local instance called with something other
   than an object literal, `service(Object.assign({ url }, options))`, is
-  refused as well, since the config may set another base. An instance held
+  refused as well, since the config may set another base. One called with
+  nothing that shows a URL, such as a parameter (`service(config)`) or
+  `service(error.config)`, is not recorded as a request. An instance held
   below module scope, by a local or a class member (`this.http`), is never
   composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
   a wrapper does with the URL itself, such as putting a prefix before it, is

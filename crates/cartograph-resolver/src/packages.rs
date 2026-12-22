@@ -35,6 +35,10 @@ pub enum Followed<'a> {
     Module(&'a FileAnalysis),
     /// A package from outside the project.
     Package,
+    /// The package of the repository in this directory, whose fields do not
+    /// say which of its files is imported. All of its source is analysed, so
+    /// what every file of it that exports a name agrees on is known.
+    Source(&'a str),
     /// Not known: the project may hold it in a file that was not found.
     Unknown,
 }
@@ -588,11 +592,22 @@ impl<'a> ModuleIndex<'a> {
             .chain(other)
             .chain(named)
             .all(|dir| !self.may_hold_axios(dir));
-        Some(if holds_none {
-            Followed::Package
-        } else {
-            Followed::Unknown
-        })
+        if holds_none {
+            return Some(Followed::Package);
+        }
+        // No workspace says that it is linked, and nothing says that another
+        // version is meant.
+        let may_link = other.is_none()
+            && !config.packages[package].targets(subpath).is_empty()
+            && declared.is_none_or(|(_, range)| {
+                links_version(range, config.packages[package].version.as_deref())
+            });
+        Some(
+            may_link
+                .then_some(package)
+                .and_then(|dir| self.analysed_source(dir, subpath))
+                .unwrap_or(Followed::Unknown),
+        )
     }
 
     /// The analysed file that importing `subpath` of the package in `dir`
@@ -621,7 +636,7 @@ impl<'a> ModuleIndex<'a> {
                     found = Some(module);
                 }
                 Some(_) => settled = false,
-                None if self.is_javascript_module(&path) => settled = false,
+                None if self.is_javascript_module(&path) && !is_build(&target) => settled = false,
                 None => absent.push(target),
             }
         }
@@ -634,9 +649,41 @@ impl<'a> ModuleIndex<'a> {
             {
                 Followed::Module(module)
             }
-            _ if self.may_hold_axios(dir) => Followed::Unknown,
-            _ => Followed::Package,
+            _ if !self.may_hold_axios(dir) => Followed::Package,
+            // Only a build is named, or nothing is.
+            None if settled && !absent.is_empty() => self
+                .analysed_source(dir, subpath)
+                .unwrap_or(Followed::Unknown),
+            _ => Followed::Unknown,
         }
+    }
+
+    /// The package in `dir` as its whole source, when all of that is analysed:
+    /// it holds TypeScript, and no JavaScript but its build's and its tools'
+    /// configuration. A `subpath` is one its `exports` name, or one of its
+    /// build.
+    fn analysed_source(&self, dir: &str, subpath: &str) -> Option<Followed<'a>> {
+        let exports = &self.config().packages[dir].exports;
+        if !subpath.is_empty() && exports.is_none() && !is_build(subpath) {
+            return None;
+        }
+        let not_analysed = self.javascript_files().any(|path| {
+            relative_to(path, dir).is_some_and(|path| !is_build(path) && !is_tool_config(path))
+        });
+        if not_analysed {
+            return None;
+        }
+        let file = self.package_files(dir).next()?;
+        Some(Followed::Source(&file.path[..dir.len()]))
+    }
+
+    /// The analysed TypeScript of the package in `dir`, declarations left out.
+    pub(crate) fn package_files(&self, dir: &str) -> impl Iterator<Item = &'a FileAnalysis> {
+        self.files().filter(move |file| {
+            file.language != SourceLanguage::Python
+                && is_under(&file.path, dir)
+                && !is_declaration(&file.path)
+        })
     }
 
     /// Whether `built`, an entry of the package in `dir` that is not in the
@@ -650,7 +697,8 @@ impl<'a> ModuleIndex<'a> {
             .map(|file| file.path.as_str())
             .chain(self.javascript_files())
             .filter(|path| {
-                relative_to(path, dir).is_some_and(|path| below_first_directory(path) == built)
+                relative_to(path, dir)
+                    .is_some_and(|path| !is_build(path) && below_first_directory(path) == built)
             });
         sources.next() == Some(source) && sources.next().is_none()
     }
@@ -686,10 +734,11 @@ impl<'a> ModuleIndex<'a> {
             return None;
         }
         let found = self.resolve_relative_module(path, "")?;
-        let declares = [".d.ts", ".d.mts", ".d.cts"]
-            .iter()
-            .any(|suffix| found.ends_with(suffix));
-        if declares { None } else { self.file(&found) }
+        if is_declaration(&found) {
+            None
+        } else {
+            self.file(&found)
+        }
     }
 
     /// Whether `path` names a JavaScript file of the project, with extension
@@ -712,6 +761,25 @@ fn is_project_file(name: &str) -> bool {
     })
 }
 
+/// Whether a path is of a file that only declares types.
+fn is_declaration(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// Whether a path within a package is in a directory builds are written to.
+fn is_build(path: &str) -> bool {
+    let first = path.trim_start_matches("./").split('/').next();
+    matches!(first, Some("dist" | "build" | "out")) && path.contains('/')
+}
+
+/// Whether a path within a package is a tool's configuration, which no import
+/// of the package reaches: `vite.config.js`, `.eslintrc.js`.
+fn is_tool_config(path: &str) -> bool {
+    !path.contains('/') && (path.starts_with('.') || path.contains(".config."))
+}
+
 /// Whether an entry of a package names code: not a declaration file, a style
 /// sheet or data.
 fn may_run(target: &str) -> bool {
@@ -722,10 +790,7 @@ fn may_run(target: &str) -> bool {
         // No extension: one is tried.
         return true;
     }
-    let declares = [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix));
-    !declares
+    !is_declaration(name)
         && !matches!(
             extension,
             "json" | "css" | "scss" | "less" | "node" | "wasm"
@@ -1019,7 +1084,7 @@ fn relative_to<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
     path.strip_prefix(dir)?.strip_prefix('/')
 }
 
-fn is_under(path: &str, dir: &str) -> bool {
+pub(crate) fn is_under(path: &str, dir: &str) -> bool {
     relative_to(path, dir).is_some()
 }
 

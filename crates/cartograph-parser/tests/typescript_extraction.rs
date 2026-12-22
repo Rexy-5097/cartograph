@@ -1858,6 +1858,7 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     };
     let created = |base: Option<&str>| AxiosBinding::Created {
         base: base.map(str::to_owned),
+        config: Vec::new(),
     };
     assert_eq!(
         facts.instances,

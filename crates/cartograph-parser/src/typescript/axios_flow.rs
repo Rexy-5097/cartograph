@@ -312,7 +312,7 @@ impl<'s> Walker<'s> {
             return self.member(owner, key, value, outline, known);
         }
         // `{ v2: axios.create({ baseURL: '/v2' }) }`: an instance itself.
-        if let Some(AxiosBinding::Created { base }) = self.created(value) {
+        if let Some(AxiosBinding::Created { base, .. }) = self.created(value) {
             return Some(AxiosMember {
                 name: key.to_owned(),
                 passes: Vec::new(),
@@ -530,7 +530,7 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
                 self.outline.kinds[at] == "call_expression"
                     && matches!(
                         self.walker.created(self.outline.nodes[at]),
-                        Some(AxiosBinding::Created { base }) if base.as_deref() != Some("")
+                        Some(AxiosBinding::Created { base, .. }) if base.as_deref() != Some("")
                     )
             });
         member

@@ -39,10 +39,10 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    AxiosBinding, AxiosInstance, AxiosMember, AxiosPass, AxiosRequest, AxiosUse, AxiosValue,
-    CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint,
-    Import, ModuleAlias, NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, UrlFact, UrlObservation,
+    AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosInstance, AxiosMember, AxiosPass,
+    AxiosRequest, AxiosUse, AxiosValue, CallSite, Callee, ConcatPart, ExportStatus, FileAnalysis,
+    HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport, ParseStatus,
+    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact, UrlObservation,
 };
 use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
@@ -187,6 +187,8 @@ impl TypeScriptExtractor {
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
             axios_fields: std::collections::HashMap::new(),
+            axios_configs: std::collections::HashMap::new(),
+            axios_pending: std::collections::HashMap::new(),
             unsettled_locals: std::collections::HashSet::new(),
             local_fetch: module_binds(root, "fetch", source),
             library_fetch: binds_fetch_library(root, source),
@@ -250,6 +252,12 @@ struct Walker<'a> {
     /// `<name>.fetch(…)` is not the global Fetch API.
     bound_global_objects: Vec<&'static str>,
     axios_bases: std::collections::HashMap<String, Option<String>>,
+    /// The module-scope constants an instance's config may be; see
+    /// [`AxiosConfig`].
+    axios_configs: std::collections::HashMap<String, Vec<AxiosConfigPart>>,
+    /// The instances whose base an imported constant decides, and what of
+    /// their config is read.
+    axios_pending: std::collections::HashMap<String, Vec<AxiosConfigPart>>,
     /// Class members that hold an instance (`this.http = axios.create(…)`),
     /// by member name, each with its creation base (#246).
     axios_fields: std::collections::HashMap<String, Option<String>>,
@@ -1084,6 +1092,32 @@ fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
     }
 }
 
+/// The base a config's entries give, `Some("")` for none; `None` when one of
+/// them is another file's to say.
+fn stated_base(parts: &[AxiosConfigPart]) -> Option<String> {
+    let mut base = "";
+    for part in parts {
+        match part {
+            AxiosConfigPart::Base(stated) => base = stated,
+            AxiosConfigPart::Of(_) => return None,
+        }
+    }
+    Some(base.to_owned())
+}
+
+/// Whether a node is spread into an object literal, `{ ...node }`.
+fn is_object_spread(at: usize, outline: &Outline<'_, '_>) -> bool {
+    let spread = outline.parent(at);
+    outline.kinds[spread] == "spread_element" && outline.kinds[outline.parent(spread)] == "object"
+}
+
+/// Whether a unary expression is `delete …`.
+fn is_delete(unary: Node<'_>) -> bool {
+    unary
+        .child_by_field_name("operator")
+        .is_some_and(|operator| operator.kind() == "delete")
+}
+
 /// Whether a node is the target of an assignment.
 fn is_assigned(at: usize, outline: &Outline<'_, '_>) -> bool {
     outline.parent_node(at).is_some_and(|parent| {
@@ -1542,6 +1576,7 @@ impl<'src> Walker<'src> {
             self.extract_import(node);
             self.index_import_require(node);
         }
+        self.index_axios_configs(root, outline);
         for node in root.named_children(&mut cursor) {
             let declaration = node.child_by_field_name("declaration").unwrap_or(node);
             if !matches!(
@@ -1552,7 +1587,12 @@ impl<'src> Walker<'src> {
             }
             let mut inner = declaration.walk();
             for binding in declaration.named_children(&mut inner) {
-                if let Some((name, base)) = self.axios_binding(binding) {
+                if let Some((name, base, config)) = self.axios_binding(binding) {
+                    if self.axios_bases.contains_key(&name) {
+                        self.axios_pending.remove(&name);
+                    } else if !config.is_empty() {
+                        self.axios_pending.insert(name.clone(), config);
+                    }
                     self.axios_bases
                         .entry(name)
                         .and_modify(|b| *b = None)
@@ -1603,14 +1643,28 @@ impl<'src> Walker<'src> {
                     continue;
                 }
                 let value = unwrap_typescript_value(value);
-                if value.kind() == "identifier" {
+                if value.kind() == "object" && !value.has_error() {
+                    self.other_export("default");
+                    if let Some(parts) = self.config_parts(value, true) {
+                        self.analysis.axios.configs.push(AxiosConfig {
+                            name: "default".to_owned(),
+                            parts,
+                        });
+                    }
+                } else if value.kind() == "identifier" {
                     exports.push(("default".to_owned(), self.text(value)));
                 } else if let Some(binding) = self.created(value) {
                     self.analysis.axios.instances.push(AxiosInstance {
                         name: "default".to_owned(),
                         binding,
                     });
+                } else {
+                    self.other_export("default");
                 }
+                continue;
+            }
+            if let Some(declaration) = node.child_by_field_name("declaration") {
+                self.index_other_exports(node, declaration);
                 continue;
             }
             let mut inner = node.walk();
@@ -1631,6 +1685,13 @@ impl<'src> Walker<'src> {
             }
         }
         for (name, of) in exports {
+            if self.axios_configs.contains_key(&of) {
+                self.analysis.axios.configs.push(AxiosConfig {
+                    name,
+                    parts: vec![AxiosConfigPart::Of(of)],
+                });
+                continue;
+            }
             if self.axios_bases.contains_key(&of) || self.imports_value(&of) {
                 self.analysis.axios.instances.push(AxiosInstance {
                     name,
@@ -1638,6 +1699,36 @@ impl<'src> Walker<'src> {
                 });
             }
         }
+    }
+
+    fn other_export(&mut self, name: &str) {
+        self.analysis.axios.other_exports.push(name.to_owned());
+    }
+
+    /// Records the names a declaration exports that are no plain constant,
+    /// function or class of that name.
+    fn index_other_exports(&mut self, export: Node<'_>, declaration: Node<'_>) {
+        if has_keyword_child(export, "default") {
+            self.other_export("default");
+            return;
+        }
+        if declaration.kind() == "internal_module" {
+            if let Some(name) = declaration.child_by_field_name("name") {
+                self.other_export(self.slice(name));
+            }
+            return;
+        }
+        let mut names = Vec::new();
+        let mut cursor = declaration.walk();
+        for declarator in declaration.named_children(&mut cursor) {
+            if let Some(pattern) = declarator
+                .child_by_field_name("name")
+                .filter(|name| matches!(name.kind(), "object_pattern" | "array_pattern"))
+            {
+                collect_identifiers(pattern, self.source, &mut names);
+            }
+        }
+        self.analysis.axios.other_exports.extend(names);
     }
 
     /// `export default <library>.create(…)`, with its base read as a `const`
@@ -1660,13 +1751,17 @@ impl<'src> Walker<'src> {
             .named_children(&mut cursor)
             .filter(|n| n.kind() != "comment")
             .collect();
-        let base = match args.as_slice() {
+        let parts = match args.as_slice() {
             _ if value.has_error() => None,
-            [] => Some(String::new()),
-            [config] => self.config_base(*config),
+            [] => Some(Vec::new()),
+            [config] => self.creation_config(*config),
             _ => None,
         };
-        Some(AxiosBinding::Created { base })
+        let base = parts.as_deref().and_then(stated_base);
+        Some(AxiosBinding::Created {
+            config: parts.filter(|_| base.is_none()).unwrap_or_default(),
+            base,
+        })
     }
 
     /// Records every `const client = api` that copies an axios instance or an
@@ -1888,7 +1983,7 @@ impl<'src> Walker<'src> {
         let (Some(member), Some(value)) = (member, value) else {
             return;
         };
-        if let Some(AxiosBinding::Created { base }) = self.created(value) {
+        if let Some(AxiosBinding::Created { base, .. }) = self.created(value) {
             self.axios_fields
                 .entry(self.text(member))
                 .and_modify(|known| *known = None)
@@ -2128,7 +2223,7 @@ impl<'src> Walker<'src> {
                 outline.kinds[at] == "call_expression"
                     && matches!(
                         self.created(outline.nodes[at]),
-                        Some(AxiosBinding::Created { base }) if base.as_deref() != Some("")
+                        Some(AxiosBinding::Created { base, .. }) if base.as_deref() != Some("")
                     )
             });
         let mut uses = std::collections::BTreeSet::new();
@@ -2210,6 +2305,28 @@ impl<'src> Walker<'src> {
         })
     }
 
+    /// The module-scope names that may hold an instance: those created here,
+    /// their other names, and every import.
+    fn tracked_names(&self) -> std::collections::HashSet<String> {
+        let mut tracked: std::collections::HashSet<String> =
+            self.axios_bases.keys().cloned().collect();
+        tracked.extend(
+            self.analysis
+                .imports
+                .iter()
+                .filter(|i| !i.type_only)
+                .flat_map(|i| {
+                    i.default_name.iter().cloned().chain(
+                        i.named
+                            .iter()
+                            .map(|n| n.local.clone().unwrap_or_else(|| n.imported.clone())),
+                    )
+                }),
+        );
+        tracked.extend(self.analysis.axios.instances.iter().map(|i| i.name.clone()));
+        tracked
+    }
+
     /// Finds every place the file may change an axios base, or lose track of
     /// the instance that holds one (#175), before any request is read.
     ///
@@ -2227,22 +2344,7 @@ impl<'src> Walker<'src> {
     /// The library's own binding is read the same way: `axios.defaults` is
     /// the base of its requests and of instances created without a `baseURL`.
     fn index_unsettled(&mut self, outline: &Outline<'_, '_>) {
-        let mut tracked: std::collections::HashSet<String> =
-            self.axios_bases.keys().cloned().collect();
-        tracked.extend(
-            self.analysis
-                .imports
-                .iter()
-                .filter(|i| !i.type_only)
-                .flat_map(|i| {
-                    i.default_name.iter().cloned().chain(
-                        i.named
-                            .iter()
-                            .map(|n| n.local.clone().unwrap_or_else(|| n.imported.clone())),
-                    )
-                }),
-        );
-        tracked.extend(self.analysis.axios.instances.iter().map(|i| i.name.clone()));
+        let tracked = self.tracked_names();
         // Only a file that imports the library can hold an instance below
         // module scope that this reading knows.
         let imports_library = self.imports_library();
@@ -2250,6 +2352,7 @@ impl<'src> Walker<'src> {
         // of the whole file.
         let bound = outline.bound_names();
         let mut unsettled: Vec<String> = Vec::new();
+        let mut spread: Vec<String> = Vec::new();
         for at in 0..outline.len() {
             let node = outline.nodes[at];
             let name = match outline.kinds[at] {
@@ -2288,7 +2391,10 @@ impl<'src> Walker<'src> {
                     let name = self.slice(node);
                     let module_scope = tracked.contains(name)
                         || (imports_library && self.bound_to_http_client(name));
-                    if !(module_scope || imports_library) || !escapes(at, outline) {
+                    if !(module_scope || imports_library)
+                        || !escapes(at, outline)
+                        || (imports_library && self.is_creation_config(at, outline))
+                    {
                         continue;
                     }
                     if !module_scope {
@@ -2296,6 +2402,18 @@ impl<'src> Walker<'src> {
                         continue;
                     }
                     name.to_owned()
+                }
+                // `delete common.baseURL`, of an imported constant.
+                "unary_expression" if is_delete(node) => {
+                    let object = node
+                        .child_by_field_name("argument")
+                        .and_then(|member| member.child_by_field_name("object"))
+                        .filter(|object| object.kind() == "identifier")
+                        .map(|object| self.text(object));
+                    match object {
+                        Some(name) if self.imports_value(&name) => name,
+                        _ => continue,
+                    }
                 }
                 _ => continue,
             };
@@ -2318,10 +2436,15 @@ impl<'src> Walker<'src> {
             }
             if library {
                 self.analysis.axios.library_unsettled = true;
-            } else if !unsettled.contains(&name) {
+            } else if !is_object_spread(at, outline) {
                 unsettled.push(name);
+            } else if !spread.contains(&name) {
+                spread.push(name);
             }
         }
+        spread.retain(|name| !unsettled.contains(name));
+        unsettled.extend(spread.iter().cloned());
+        self.analysis.axios.only_spread = spread;
         self.settle_instances(unsettled);
     }
 
@@ -2365,7 +2488,10 @@ impl<'src> Walker<'src> {
             })
             .map(|(name, base)| AxiosInstance {
                 name: name.clone(),
-                binding: AxiosBinding::Created { base: base.clone() },
+                binding: AxiosBinding::Created {
+                    base: base.clone(),
+                    config: self.axios_pending.get(name).cloned().unwrap_or_default(),
+                },
             })
             .collect();
         created.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2414,27 +2540,64 @@ impl<'src> Walker<'src> {
         }
     }
 
-    fn axios_binding(&self, binding: Node<'_>) -> Option<(String, Option<String>)> {
+    /// The instance a declarator creates: its name, its base, and the config
+    /// that decides it when that is another file's to say.
+    fn axios_binding(
+        &self,
+        binding: Node<'_>,
+    ) -> Option<(String, Option<String>, Vec<AxiosConfigPart>)> {
         let name = binding.child_by_field_name("name")?;
         let value = binding.child_by_field_name("value")?;
         if name.kind() != "identifier" {
             return None;
         }
-        let AxiosBinding::Created { base } = self.created(value)? else {
+        let AxiosBinding::Created { base, mut config } = self.created(value)? else {
             return None;
         };
         let name = self.text(name);
-        let base = base.filter(|_| is_top_level_declarator(binding));
-        Some((name, base))
+        let top_level = is_top_level_declarator(binding);
+        config.retain(|_| top_level);
+        Some((name, base.filter(|_| top_level), config))
     }
 
-    // A spread, computed key or duplicate can change which base is effective.
+    /// The base a request's own config states, `Some("")` for none.
+    ///
+    /// A spread, computed key or duplicate can change which base is effective.
     fn config_base(&self, config: Node<'_>) -> Option<String> {
         if config.kind() != "object" {
             return None;
         }
+        self.config_parts(config, false)
+            .as_deref()
+            .and_then(stated_base)
+    }
+
+    /// What the config an instance is created with says of its base: an object
+    /// literal, or a constant that holds one. `None` when it cannot be read.
+    fn creation_config(&self, config: Node<'_>) -> Option<Vec<AxiosConfigPart>> {
+        let config = unwrap_typescript_value(config);
+        if config.kind() == "object" {
+            return self.config_parts(config, true);
+        }
+        if config.kind() != "identifier" {
+            return None;
+        }
+        let name = self.slice(config);
+        if self.hidden_names.contains(name) && self.is_shadowed(name, config) {
+            return None;
+        }
+        self.axios_configs.get(name).cloned().or_else(|| {
+            (self.imports_value(name) && !self.is_namespace(name))
+                .then(|| vec![AxiosConfigPart::Of(name.to_owned())])
+        })
+    }
+
+    /// The entries of an object literal that decide a base, in order. Spreads
+    /// are read when `spreads` says so, and refused otherwise.
+    fn config_parts(&self, config: Node<'_>, spreads: bool) -> Option<Vec<AxiosConfigPart>> {
         let mut cursor = config.walk();
-        let mut base = None;
+        let mut parts = Vec::new();
+        let mut stated = false;
         for pair in config.named_children(&mut cursor) {
             if pair.kind() == "comment" {
                 continue;
@@ -2446,6 +2609,10 @@ impl<'src> Walker<'src> {
                 if self.text(pair) == "baseURL" {
                     return None;
                 }
+                continue;
+            }
+            if spreads && pair.kind() == "spread_element" {
+                parts.extend(self.creation_config(pair.named_child(0)?)?);
                 continue;
             }
             if pair.kind() != "pair" {
@@ -2464,7 +2631,7 @@ impl<'src> Walker<'src> {
                 continue;
             }
             let val = pair.child_by_field_name("value")?;
-            if val.kind() != "string" || base.is_some() {
+            if val.kind() != "string" || stated {
                 return None;
             }
             let path = string_content(val, self.source);
@@ -2476,9 +2643,146 @@ impl<'src> Walker<'src> {
             {
                 return None;
             }
-            base = Some(path);
+            stated = true;
+            parts.push(AxiosConfigPart::Base(path));
         }
-        Some(base.unwrap_or_default())
+        Some(parts)
+    }
+
+    /// Reads the module's constants that a config may be, or be spread from:
+    /// each `const` holding an object literal that nothing here may write to.
+    fn index_axios_configs(&mut self, root: Node<'_>, outline: &Outline<'_, '_>) {
+        let mut constants: Vec<(String, Node<'_>)> = Vec::new();
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            let declaration = node.child_by_field_name("declaration").unwrap_or(node);
+            if declaration.kind() != "lexical_declaration"
+                || !has_keyword_child(declaration, "const")
+            {
+                continue;
+            }
+            let mut inner = declaration.walk();
+            for binding in declaration.named_children(&mut inner) {
+                if let (Some(name), Some(value)) = (
+                    binding
+                        .child_by_field_name("name")
+                        .filter(|name| name.kind() == "identifier"),
+                    binding.child_by_field_name("value"),
+                ) {
+                    let value = unwrap_typescript_value(value);
+                    if value.kind() == "object" && !value.has_error() {
+                        constants.push((self.text(name), value));
+                    }
+                }
+            }
+        }
+        if constants.is_empty() {
+            return;
+        }
+        let names: std::collections::HashSet<&str> =
+            constants.iter().map(|(name, _)| name.as_str()).collect();
+        let changed: std::collections::HashSet<&str> = outline
+            .reads(&outline.range(0))
+            .iter()
+            .filter(|(at, name)| {
+                names.contains(name)
+                    && !self.only_reads(*at, outline)
+                    // `(config) => service(config)` uses a name of its own.
+                    && !(self.hidden_names.contains(*name)
+                        && self.is_shadowed(name, outline.nodes[*at]))
+            })
+            .map(|(_, name)| *name)
+            .collect();
+        for (name, value) in &constants {
+            if changed.contains(name.as_str()) {
+                continue;
+            }
+            // In source order: what a constant spreads is declared above it.
+            if let Some(parts) = self.config_parts(value.to_owned(), true) {
+                self.axios_configs.insert(name.clone(), parts);
+            }
+        }
+        let mut configs: Vec<AxiosConfig> = self
+            .axios_configs
+            .iter()
+            .map(|(name, parts)| AxiosConfig {
+                name: name.clone(),
+                parts: parts.clone(),
+            })
+            .collect();
+        configs.sort_by(|a, b| a.name.cmp(&b.name));
+        self.analysis.axios.configs = configs;
+    }
+
+    /// Whether this use of a constant leaves the object it holds as it is: a
+    /// member read, a copy by spreading, the config of a new instance, or an
+    /// export. Anything else may write to it, here or through another name.
+    fn only_reads(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+        let mut at = at;
+        loop {
+            let node = outline.nodes[at];
+            let Some(parent) = outline.parent_node(at) else {
+                return false;
+            };
+            let holder = outline.parent(at);
+            let field_is = |field: &str| parent.child_by_field_name(field) == Some(node);
+            match parent.kind() {
+                "parenthesized_expression"
+                | "as_expression"
+                | "satisfies_expression"
+                | "non_null_expression"
+                | "type_assertion" => at = holder,
+                "variable_declarator" => return field_is("name"),
+                "export_statement" | "export_specifier" | "type_query" => return true,
+                "spread_element" => return is_object_spread(at, outline),
+                "arguments" => return self.is_creation_config(at, outline),
+                "member_expression" | "subscript_expression" => {
+                    let is_member = field_is("object");
+                    let (mut member, mut parent) = (holder, parent);
+                    // `(cfg.baseURL as string) = …`.
+                    while let Some(wrapper) = outline
+                        .parent_node(member)
+                        .filter(|wrapper| unwrap_typescript_value(*wrapper) != *wrapper)
+                    {
+                        (member, parent) = (outline.parent(member), wrapper);
+                    }
+                    return is_member
+                        && outline.parent_node(member).is_some_and(|user| {
+                            let written =
+                                |field: &str| user.child_by_field_name(field) == Some(parent);
+                            match user.kind() {
+                                "assignment_expression"
+                                | "augmented_assignment_expression"
+                                | "assignment_pattern"
+                                | "object_assignment_pattern" => !written("left"),
+                                "unary_expression" => !is_delete(user),
+                                // A method of it may write to `this`.
+                                "call_expression" => !written("function"),
+                                "update_expression" | "array_pattern" | "pair_pattern"
+                                | "rest_pattern" | "for_in_statement" => false,
+                                _ => true,
+                            }
+                        });
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether a node is an argument of `<library>.create(…)`, which copies
+    /// its config.
+    fn is_creation_config(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+        let arguments = outline.parent(at);
+        outline.kinds[arguments] == "arguments"
+            && outline
+                .parent_node(arguments)
+                .and_then(|call| call.child_by_field_name("function"))
+                .and_then(|callee| self.callee_shape(callee))
+                .is_some_and(|callee| {
+                    matches!(&callee, Callee::Member { object, property }
+                        if property == "create" && object.len() == 1
+                            && self.bound_to_http_client(&object[0]))
+                })
     }
 
     fn axios_context(
@@ -2557,7 +2861,7 @@ impl<'src> Walker<'src> {
             Some((format!("this.{member}"), base))
         };
         let local = |name: &str| match self.local_creation(name, call)? {
-            AxiosBinding::Created { base } => Some((name.to_owned(), base)),
+            AxiosBinding::Created { base, .. } => Some((name.to_owned(), base)),
             _ => None,
         };
         let ((key, base), property) = match callee {
@@ -3186,8 +3490,10 @@ impl<'src> Walker<'src> {
                     .get(1)
                     .and_then(|n| self.literal_method_property(*n)),
             ),
-            Callee::Identifier { .. } if self.is_axios_function(callee, call_node) => (
-                true,
+            // An instance handed a config that came from elsewhere,
+            // `const request = config => service(config)`, states no request.
+            Callee::Identifier { name } if self.is_axios_function(callee, call_node) => (
+                self.bound_to_http_client(name) || self.may_show_url(first, 0),
                 arg_nodes
                     .get(1)
                     .and_then(|n| self.literal_method_property(*n)),
@@ -3341,6 +3647,8 @@ impl<'src> Walker<'src> {
         let config_base = indirect
             // Were the maker an instance, this is not a request on it.
             || target.made
+            // The base another file states is composed on well-formed code only.
+            || (call.has_error() && self.axios_pending.contains_key(&target.receiver))
             || self.config_sets_base(property, &args);
         self.analysis.axios.requests.push(AxiosRequest {
             span: request_location(call),
@@ -3676,7 +3984,7 @@ impl<'src> Walker<'src> {
             callee
         };
         match self.created(made)? {
-            AxiosBinding::Created { base } => Some(base.as_deref() == Some("")),
+            AxiosBinding::Created { base, .. } => Some(base.as_deref() == Some("")),
             _ => None,
         }
     }
@@ -3731,6 +4039,79 @@ impl<'src> Walker<'src> {
         matches!(callee, Callee::Identifier { name }
             if (self.bound_to_http_client(name) || self.axios_bases.contains_key(name))
                 && !self.is_shadowed(name, call_node))
+    }
+
+    /// Whether an instance's first argument may be a URL the source shows: it
+    /// has text of its own, or is a constant or an import that may have. A
+    /// parameter, a member of one, or what a call returns shows none.
+    fn may_show_url(&self, argument: Node<'_>, depth: usize) -> bool {
+        const MAX_NAMES: usize = 4;
+        let node = unwrap_typescript_value(argument);
+        match node.kind() {
+            "string" | "template_string" => true,
+            "identifier" | "shorthand_property_identifier" if depth < MAX_NAMES => {
+                let name = self.slice(node);
+                let Some(binding) = self.scopes.shadowing_binding(name, node, self.source) else {
+                    return true;
+                };
+                parent_of(binding)
+                    .filter(|holder| {
+                        holder.kind() == "variable_declarator"
+                            && holder.child_by_field_name("name") == Some(binding)
+                    })
+                    .and_then(|holder| holder.child_by_field_name("value"))
+                    .is_some_and(|value| self.may_show_url(value, depth + 1))
+            }
+            "member_expression" | "subscript_expression" => {
+                let mut root = node;
+                while let Some(object) = root.child_by_field_name("object") {
+                    root = unwrap_typescript_value(object);
+                }
+                root.kind() == "identifier" && !self.is_shadowed(self.slice(root), root)
+            }
+            "binary_expression" => ["left", "right"].iter().any(|side| {
+                node.child_by_field_name(side)
+                    .is_some_and(|side| self.may_show_url(side, depth))
+            }),
+            "ternary_expression" => ["consequence", "alternative"].iter().any(|branch| {
+                node.child_by_field_name(branch)
+                    .is_some_and(|branch| self.may_show_url(branch, depth))
+            }),
+            "await_expression" => node
+                .named_child(0)
+                .is_some_and(|value| self.may_show_url(value, depth)),
+            // `const c = { url: '/orders' }; service(c)`.
+            "object" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor).any(|entry| {
+                    let url = match entry.kind() {
+                        "pair" => entry
+                            .child_by_field_name("key")
+                            .filter(|key| self.slice(*key).trim_matches(['"', '\'']) == "url")
+                            .and_then(|_| entry.child_by_field_name("value")),
+                        "shorthand_property_identifier" => {
+                            Some(entry).filter(|name| self.slice(*name) == "url")
+                        }
+                        _ => None,
+                    };
+                    url.is_some_and(|url| self.may_show_url(url, depth))
+                })
+            }
+            // `withParams('/orders', page)`, `'/orders/'.concat(id)`.
+            "call_expression" | "new_expression" => {
+                let shows = |node: Node<'_>| matches!(node.kind(), "string" | "template_string");
+                let on_text = node
+                    .child_by_field_name("function")
+                    .and_then(|function| function.child_by_field_name("object"))
+                    .is_some_and(shows);
+                on_text
+                    || node.child_by_field_name("arguments").is_some_and(|given| {
+                        let mut cursor = given.walk();
+                        given.named_children(&mut cursor).any(shows)
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// The arguments that may be a request configuration object (#173).

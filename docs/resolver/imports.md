@@ -145,7 +145,11 @@ project's own configuration (#249), in this order:
    entry fields lead to one analysed source file between them. A build they name
    that is not in the repository agrees with that file when it has the same path
    below its first directory, and no other file of the package does:
-   `dist/index.js` is built from `src/index.ts`, not from `src/types.ts`;
+   `dist/index.js` is built from `src/index.ts`, not from `src/types.ts`.
+   When the fields name only a build that agrees with no file, or name nothing,
+   or no workspace links the package, which file is imported is not known. The
+   base is then the one that every file of the package exporting that name
+   agrees on;
 4. a third-party package, whether or not a `package.json` declares it.
 
 A request is refused as `ClientPrefixUnresolved` when the import may be the
@@ -154,9 +158,11 @@ project's own and leads to no one file:
 - a pattern that covers the specifier but leads to no analysed source: a
   missing file, JavaScript, or only a `.d.ts`;
 - two projects of one directory that send it to different files;
-- a repository package that names only its build, two sources, or no such
-  subpath; one that no workspace links, whose version the declared range does
-  not accept, or whose name two packages share. One that cannot be followed is
+- a repository package that names two sources, or no such subpath; one whose
+  version the declared range does not accept, or whose name two packages share;
+  and one read as a whole whose files do not agree on the name, export it from
+  no file, or include JavaScript other than its build (`dist/`, `build/`,
+  `out/`) and its tools' configuration (`vite.config.js`). One that cannot be followed is
   still read as third-party when none of its files imports axios or another
   repository package, and it holds no JavaScript: it exports no instance;
 - a specifier npm would not accept as a package name, such as `@/api`, `~/api`

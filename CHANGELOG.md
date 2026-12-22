@@ -30,6 +30,21 @@ wrapper that sends the URL with `fetch`, in a module that does not import axios,
 keeps its match, whatever else it does with an instance. An instance created under one (`axios.create(…) as Client`)
 is now an instance.
 
+**Requests that lose an edge.** A call-form request on an instance that has an
+interceptor (`service.interceptors.request.use(…)`), or whose base is set at run
+time (`import.meta.env.VITE_API_URL`, `process.env.API`), had an edge at the
+bare path and no longer has one: it is refused as `ClientPrefixUnresolved`, as
+`service.get(…)` on the same instance already was. An interceptor may change the
+URL, and the base is not in the source. Many Vue and React applications set up
+their client in exactly this way, so all their call-form requests are refused.
+
+An instance created from a constant config, `axios.create(config)` or
+`axios.create({ ...common })`, now has the base the constant states, or none if
+it states none, in this file or imported from another. It is refused, as before,
+when an entry cannot be read or any file may write to the constant. An instance
+called with a config that shows no URL, `const request = config =>
+service(config)`, is not recorded as a request.
+
 For an axios receiver, `tsconfig.json` and `jsconfig.json` (`paths`, `baseUrl`,
 `extends`, `references`), `package.json` and `pnpm-workspace.yaml` are now
 read. An import they lead to one source file is followed, and the base composed
@@ -38,6 +53,8 @@ leads to no one file is refused rather than read as having no base: it matches
 an alias or a workspace package, is no name npm accepts (`@/api`), or starts
 with the name of a directory or package of the project (`src/api`). Any other is
 a third-party package, declared or not, as before.
+A workspace package whose fields name only its build, or that no workspace links,
+has the base that every file of its source exporting the name agrees on.
 [Import resolution](docs/resolver/imports.md) lists what is followed and what
 is not. No match on the InvenTree evaluation checkout changes.
 
