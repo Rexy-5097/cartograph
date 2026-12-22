@@ -642,23 +642,44 @@ fn a_star_import_cycle_terminates() {
 }
 
 #[test]
-fn a_name_a_star_module_re_exports_through_its_dunder_all_is_refused() {
-    // `__all__` is read through the parser's export marks, which cover only
-    // names the module declares. A re-export it lists cannot be told apart
-    // from one it omits, so it is refused rather than claimed (a known limit:
-    // the ORM's old star walk ignored `__all__` and followed it).
-    let r = through_package(
-        "from .a import *\n",
-        &[
-            (
-                "shop/models/a.py",
-                "from .order import Order\n\n__all__ = [\"Order\"]\n",
-            ),
-            ORDER_MODULE,
-        ],
-        "Order",
-    );
-    assert!(matches!(r, Resolution::Unresolved { .. }), "{r:?}");
+fn a_name_a_star_module_re_exports_through_its_dunder_all_is_followed() {
+    // A literal `__all__` says what the star import binds, whether the module
+    // declares the name, imports it, or star-imports it in turn.
+    for import in ["from .order import Order\n", "from .order import *\n"] {
+        let resolved = |all: &str| {
+            through_package(
+                "from .a import *\n",
+                &[
+                    ("shop/models/a.py", &format!("{import}\n{all}")),
+                    ORDER_MODULE,
+                ],
+                "Order",
+            )
+        };
+        for all in ["__all__ = [\"Order\"]\n", "__all__ = (\"x\", \"Order\")\n"] {
+            let r = resolved(all);
+            assert_eq!(
+                r.declared_in(),
+                Some("shop/models/order.py"),
+                "{import}{all}{r:?}"
+            );
+        }
+        // Not listed, or not a list that is read.
+        for all in [
+            "__all__ = [\"x\"]\n",
+            "__all__ = names() + [\"Order\"]\n",
+            "__all__ = [\"Order\"]\n__all__ = [\"x\"]\n",
+            "__all__ = [\"Order\"]\n__all__ += names()\n",
+            "if x:\n    __all__ = [\"Order\"]\n",
+            "__all__ = names()\n\nclass C:\n    __all__ = [\"Order\"]\n",
+        ] {
+            let r = resolved(all);
+            assert!(
+                matches!(r, Resolution::Unresolved { .. }),
+                "{import}{all}{r:?}"
+            );
+        }
+    }
 }
 
 #[test]

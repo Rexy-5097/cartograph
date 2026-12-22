@@ -28,6 +28,23 @@ neither shown to be an ORM's nor shown to be something else is reported as an
 unresolved candidate, not left out silently, and so is one that assigns
 `__tablename__` under any base from outside the analysed tree.
 
+### Fixed — a class whose base import matches several project files is reported
+
+`class Order(Stamped)`, with `Stamped` imported from a module that two
+directories hold, was left out of `match --json` without a word. It is now an
+unresolved candidate when it declares what only a model declares, or when
+`Stamped` is a model in one of those files, and so is what inherits from it.
+The reason names the module that is ambiguous, and no longer calls one bound by
+`import core.base as b` or `from core import base` absent from the analysed
+tree. No table is claimed.
+
+### Fixed — a star import binds the imported names a literal `__all__` lists
+
+`from .orders import *` was refused for a name that `orders.py` lists in
+`__all__` but imports from elsewhere: only names the module declares itself
+were followed, so a model, handler or router re-exported that way was lost. An
+`__all__` in a class body is no longer read as the module's.
+
 ### Fixed — a Python import is no longer bound to a same-named file in another directory
 
 A relative import was looked up by path ending, so with a second copy of a

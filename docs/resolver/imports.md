@@ -116,7 +116,7 @@ when that is known:
 | `Declared` | exactly one star module, in the project, binds the name, by declaration or by a named import that resolves; through further star modules, up to eight hops from the use. Named and star hops count alike, and a named import is followed only within the first four, so eight is the limit for star imports alone |
 | `Ambiguous` | two star modules declare the name. Python takes the last one, but that makes the answer import order |
 | `Unresolved` | a star import leaves the project, or matches several files: it may bind the name too |
-| `Unresolved` | the star module has an `__all__` and the name is not a class, function or variable it declares and its literal `__all__` lists. `__all__` is read from the parser's export marks, which cover only names a literal list or tuple holds and the module declares, so a name it re-exports, a computed `__all__` (`BASE + ["Order"]`), one assigned conditionally or more than once, and one extended later are refused rather than assumed |
+| `Unresolved` | the star module has an `__all__` that is not a literal list or tuple holding the name. A listed name is followed whether the module declares it, imports it or star-imports it in turn. A name that is not listed, a computed `__all__` (`BASE + ["Order"]`), one assigned conditionally or more than once, and one extended later are refused rather than assumed |
 | `Unresolved` | the star module binds the name more than once, conditionally (under `if`, `try` or `with`), in a form not read, or binds it and then star-imports a module that may bind it again |
 | `Unresolved` | as before, `does not declare or re-export`, when no star module binds the name; a name starting with `_` is never bound by a star import from a module without `__all__` |
 

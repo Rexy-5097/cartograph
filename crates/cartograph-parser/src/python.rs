@@ -1252,7 +1252,7 @@ impl<'a> Walker<'a> {
                 self.extract_urlpatterns_spreads(right);
             }
         }
-        if name == "__all__" {
+        if name == "__all__" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
                 self.collect_dunder_all(right);
             }

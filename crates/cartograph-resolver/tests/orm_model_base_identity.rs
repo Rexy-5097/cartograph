@@ -925,3 +925,279 @@ fn issue_255_packages_that_hand_on_djangos_model_are_django() {
         );
     }
 }
+
+// ── A base whose import matches several project files (#254 follow-up) ──
+
+const ABSTRACT: &str = "from django.db import models\n\nclass Stamped(models.Model):\n    at = models.DateTimeField()\n    class Meta:\n        abstract = True\n";
+const PLAIN: &str = "class Stamped:\n    pass\n";
+const FIELD: &str = "    total = models.IntegerField()\n";
+
+/// `shop/models.py` holding `source`, beside two files that are both
+/// `core.base`.
+fn beside_two_bases(source: &str, one: &str, two: &str) -> OrmAnalysis {
+    orm(&[
+        ("svc_a/core/__init__.py", ""),
+        ("svc_a/core/base.py", one),
+        ("svc_b/core/__init__.py", ""),
+        ("svc_b/core/base/__init__.py", two),
+        ("shop/__init__.py", ""),
+        ("shop/models.py", source),
+    ])
+}
+
+/// The name, ORM and reason of each candidate.
+fn candidates(a: &OrmAnalysis) -> Vec<(&str, OrmFlavor, &str)> {
+    a.unresolved_candidates
+        .iter()
+        .map(|c| match &c.table {
+            TableName::Unresolved { reason } => (c.name.as_str(), c.flavor, reason.as_str()),
+            table => panic!("{} has a table: {table:?}", c.name),
+        })
+        .collect()
+}
+
+fn ambiguous_reason(base: &str, module: &str) -> String {
+    format!(
+        "base `{base}` is imported from `{module}`, which matches more than one file in this \
+         project, so whether the class is a model, and its table, are unknown"
+    )
+}
+
+#[test]
+fn a_class_whose_base_matches_two_project_files_is_a_candidate_that_says_so() {
+    for (binding, base) in [
+        ("from core.base import Stamped", "Stamped"),
+        ("from core.base import Stamped as S", "S"),
+        ("from core import base", "base.Stamped"),
+        ("import core.base as b", "b.Stamped"),
+        ("import core.base", "core.base.Stamped"),
+    ] {
+        let django = format!("from django.db import models\n{binding}\n\nclass Order({base}):\n");
+        let reason = ambiguous_reason(base, "core.base");
+        // It says something only a model says, whatever the two files hold.
+        for (one, two) in [(ABSTRACT, ABSTRACT), (PLAIN, ""), ("", "")] {
+            let a = beside_two_bases(&format!("{django}{FIELD}"), one, two);
+            assert!(!a.models.contains_key("Order"), "{binding}");
+            assert_eq!(
+                candidates(&a),
+                vec![("Order", OrmFlavor::Django, reason.as_str())],
+                "{binding}"
+            );
+            assert_eq!(edges(&a), 0, "{binding}");
+        }
+        // It says nothing itself, but one of the two bases is a model.
+        for (one, two) in [(ABSTRACT, ABSTRACT), (ABSTRACT, PLAIN), (PLAIN, ABSTRACT)] {
+            let a = beside_two_bases(&format!("{django}    pass\n"), one, two);
+            assert_eq!(
+                candidates(&a),
+                vec![("Order", OrmFlavor::Django, reason.as_str())],
+                "{binding}"
+            );
+        }
+        // Neither is: an ordinary class, as with any other base.
+        let a = beside_two_bases(&format!("{django}    pass\n"), PLAIN, PLAIN);
+        assert!(candidates(&a).is_empty(), "{binding}");
+    }
+}
+
+#[test]
+fn a_base_that_is_one_project_file_is_still_a_model() {
+    let source = format!(
+        "from django.db import models\nfrom svc_a.core.base import Stamped\n\nclass Order(Stamped):\n{FIELD}"
+    );
+    let a = beside_two_bases(&source, ABSTRACT, ABSTRACT);
+    assert_eq!(a.models["Order"].flavor, OrmFlavor::Django);
+    assert!(candidates(&a).is_empty());
+}
+
+#[test]
+fn what_inherits_from_a_class_with_an_ambiguous_base_is_a_candidate_too() {
+    let a = beside_two_bases(
+        "from core.base import Stamped\n\nclass Order(Stamped):\n    pass\n\nclass Rush(Order):\n    pass\n",
+        ABSTRACT,
+        PLAIN,
+    );
+    let through = "base `Stamped` (inherited through `Order`) is imported from `core.base`, which \
+                   matches more than one file in this project, so whether the class is a model, and its \
+                   table, are unknown";
+    assert_eq!(
+        candidates(&a),
+        vec![
+            (
+                "Order",
+                OrmFlavor::Django,
+                ambiguous_reason("Stamped", "core.base").as_str()
+            ),
+            ("Rush", OrmFlavor::Django, through),
+        ]
+    );
+}
+
+#[test]
+fn an_ambiguous_import_behind_a_re_export_names_the_module_that_is_ambiguous() {
+    let a = orm(&[
+        ("svc_a/core/base.py", ABSTRACT),
+        ("svc_b/core/base.py", ABSTRACT),
+        ("shop/__init__.py", ""),
+        ("shop/mixins.py", "from core.base import Stamped\n"),
+        (
+            "shop/models.py",
+            "from .mixins import Stamped\n\nclass Order(Stamped):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(
+        candidates(&a),
+        vec![(
+            "Order",
+            OrmFlavor::Django,
+            ambiguous_reason("Stamped", "core.base").as_str()
+        )]
+    );
+}
+
+#[test]
+fn a_base_outside_the_tree_and_an_ambiguous_one_are_each_said_as_they_are() {
+    let a = beside_two_bases(
+        &format!(
+            "from django.db import models\nfrom auditlog.models import Entry\nfrom core.base import Stamped\n\nclass Order(Entry, Stamped):\n{FIELD}"
+        ),
+        PLAIN,
+        PLAIN,
+    );
+    assert_eq!(
+        candidates(&a),
+        vec![(
+            "Order",
+            OrmFlavor::Django,
+            "base `Entry` (imported from `auditlog.models`) is not in the analysed tree, and base \
+             `Stamped` is imported from `core.base`, which matches more than one file in this project, so \
+             whether the class is a model, and its table, are unknown"
+        )]
+    );
+}
+
+#[test]
+fn an_ambiguous_model_or_declarative_base_is_reported_as_ambiguous() {
+    let flask = "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\nModel = db.Model\n";
+    let a = beside_two_bases(
+        "from core.base import Model\n\nclass Order(Model):\n    pass\n",
+        flask,
+        flask,
+    );
+    assert_eq!(
+        candidates(&a)
+            .iter()
+            .map(|(name, _, reason)| (*name, *reason))
+            .collect::<Vec<_>>(),
+        vec![("Order", ambiguous_reason("Model", "core.base").as_str())]
+    );
+
+    let declarative = "from sqlalchemy.orm import declarative_base\nBase = declarative_base()\n";
+    for body in ["    __tablename__ = \"orders\"\n", "    pass\n"] {
+        let a = beside_two_bases(
+            &format!("from core.base import Base\n\nclass Order(Base):\n{body}"),
+            declarative,
+            "",
+        );
+        assert!(a.models.is_empty(), "{body}");
+        assert_eq!(
+            candidates(&a),
+            vec![(
+                "Order",
+                OrmFlavor::SqlAlchemy,
+                ambiguous_reason("Base", "core.base").as_str()
+            )],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_base_star_imported_from_a_module_that_lists_it_in_dunder_all_is_followed() {
+    let files = |all: &str| {
+        orm(&[
+            ("core/__init__.py", ""),
+            ("core/stamped.py", ABSTRACT),
+            (
+                "core/base.py",
+                &format!("from .stamped import Stamped\n\n__all__ = {all}\n"),
+            ),
+            ("shop/__init__.py", ""),
+            (
+                "shop/models.py",
+                "from core.base import *\n\nclass Order(Stamped):\n    pass\n",
+            ),
+        ])
+    };
+    assert_eq!(
+        files("[\"Stamped\"]").models["Order"].flavor,
+        OrmFlavor::Django
+    );
+    assert!(!files("[\"other\"]").models.contains_key("Order"));
+}
+
+#[test]
+fn an_ambiguous_base_of_a_namespace_package_is_not_said_to_be_outside() {
+    // No `core/__init__.py`, so `core` itself is no file, in either form.
+    let files = |source: &str| {
+        orm(&[
+            ("svc_a/core/base.py", ABSTRACT),
+            ("svc_b/core/base.py", ABSTRACT),
+            ("shop/__init__.py", ""),
+            ("shop/models.py", source),
+        ])
+    };
+    let a = files(&format!(
+        "from django.db import models\nfrom core import base\n\nclass Order(base.Stamped):\n{FIELD}"
+    ));
+    let reason = ambiguous_reason("base.Stamped", "core.base");
+    assert_eq!(
+        candidates(&a),
+        vec![("Order", OrmFlavor::Django, reason.as_str())]
+    );
+    // Beside a model base it leaves the class a model with no default table.
+    let a = files(
+        "from django.db import models\nfrom core import base\n\nclass Order(base.Stamped, models.Model):\n    pass\n",
+    );
+    assert_eq!(a.models["Order"].table.name(), None);
+}
+
+#[test]
+fn an_abstract_class_with_an_ambiguous_base_passes_the_doubt_on() {
+    let a = beside_two_bases(
+        "from core.base import Stamped\n\nclass Shared(Stamped):\n    class Meta:\n        abstract = True\n\nclass Order(Shared):\n    pass\n",
+        ABSTRACT,
+        PLAIN,
+    );
+    let listed = candidates(&a);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].0, "Order");
+    assert!(
+        listed[0].2.starts_with(
+            "base `Stamped` (inherited through `Shared`) is imported from `core.base`"
+        ),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn a_base_from_an_ambiguous_star_import_leaves_no_candidate() {
+    let source = format!(
+        "from django.db import models\nfrom core.base import *\n\nclass Order(Stamped):\n{FIELD}"
+    );
+    assert!(candidates(&beside_two_bases(&source, ABSTRACT, ABSTRACT)).is_empty());
+}
+
+#[test]
+fn an_ambiguous_base_that_is_a_candidate_in_one_file_makes_a_candidate() {
+    let entry = format!(
+        "from django.db import models\nfrom auditlog.models import Entry\n\nclass Stamped(Entry):\n{FIELD}"
+    );
+    let a = beside_two_bases(
+        "from core.base import Stamped\n\nclass Order(Stamped):\n    pass\n",
+        &entry,
+        PLAIN,
+    );
+    let names: Vec<&str> = candidates(&a).iter().map(|c| c.0).collect();
+    assert_eq!(names, vec!["Order", "Stamped"]);
+}

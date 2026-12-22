@@ -162,7 +162,8 @@ same file, or in another file through the class's own imports, across any
 number of files (`class Order(TimeStamped)` with
 `from core.models import TimeStamped`). It takes that model's ORM. Resolution
 is by import, never by name: a base that merely shares a model's name, an
-ambiguous import and an import that leaves the project make nothing a model.
+ambiguous import and an import that leaves the project make nothing a model;
+the last two may leave a candidate ([below](#a-base-outside-the-analysed-tree-162)).
 A star import is followed under the rules of
 [import resolution](imports.md): in the package the base is imported from
 (`core/models/__init__.py: from .base import *`, #190) and in the model's own
@@ -222,8 +223,8 @@ Subclassing an imported name is what forms, serializers, filter sets,
 factories, enums, exceptions and test cases all do, so that alone makes
 nothing a candidate. A class qualifies only when it is not a recognised model,
 some class it inherits from (directly, or through classes in the project) is
-imported from a module outside the project, and it says something only a
-model says. A class whose base is spelled `Model`, `models.Model` or
+imported from a module outside the project, or from one that matches several
+project files, and it says something only a model says. A class whose base is spelled `Model`, `models.Model` or
 `db.Model` but not shown to be an ORM's (above, #255) qualifies without either,
 with the reason ``base `Model` is not shown to be an ORM's model base`` when no
 base outside the tree explains it:
@@ -235,13 +236,22 @@ base outside the tree explains it:
 | `__tablename__` assigned in its body (#255) | reported as SQLAlchemy's | a class with a `__tablename__` and no base outside the tree |
 | — | | `abstract = True` on the class itself: an abstract class never has a table, so it is not reported whatever else it declares. Read by value, as above: `abstract = False` or a non-literal leaves it reported |
 | inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)`, reported as the same ORM's unless it says otherwise itself | |
+| a base whose import matches several project files, in one of which it is a model, a candidate or a declarative base | `class Order(Stamped): pass`, where two directories hold a `core/base.py` and `Stamped` is a model in either | the same class when `Stamped` is an ordinary class in both |
+
+A base whose module matches several project files is said to do so, not to be
+outside the tree, and the module named is the one that is ambiguous, however
+many re-exports lie before it:
+
+> base `Stamped` is imported from `core.base`, which matches more than one file
+> in this project, so whether the class is a model, and its table, are unknown
 
 A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
 says nothing a model says and is not reported, while a subclass declaring a
-field is. Use with `.objects` is not evidence: mongoengine documents have it
-too. A base
-inside the project that does not resolve to one class is not named as leaving
-the tree.
+field is. The exception is an abstract class with an ambiguous base that may be
+a model: what inherits from it is reported. Use with `.objects` is not
+evidence: mongoengine documents have it too. A base inside the project that
+does not resolve to one class for another reason, such as an ambiguous star
+import, is not named at all, and leaves no candidate by itself.
 
 ## Handler → model access
 

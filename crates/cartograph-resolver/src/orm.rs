@@ -32,7 +32,7 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 
 use crate::access_cache::{AccessCache, AccessCacheError, GlobalFingerprints};
 use crate::dependencies::ResolutionContext;
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::model_base::{
     BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
 };
@@ -400,9 +400,9 @@ impl OrmAnalysis {
             .collect();
         let mut trace = ModelTrace::new(Some(&index));
         let discovered = discover_project_models(&declaring, &index, &mut trace);
-        let recognised: HashSet<(String, String)> = discovered
+        let recognised: HashMap<(String, String), OrmFlavor> = discovered
             .iter()
-            .map(|m| (m.file.clone(), m.name.clone()))
+            .map(|m| ((m.file.clone(), m.name.clone()), m.flavor))
             .collect();
         analysis.unresolved_candidates =
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
@@ -723,6 +723,11 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
         StarBase::Class(declared_in, name) => return BaseKind::Project(declared_in, name),
         StarBase::Unreadable => return BaseKind::Unreadable,
         StarBase::NotStarImported => {}
+    }
+    // `from core import base`, where two directories hold a `core/base.py`,
+    // is not an import that leaves the project.
+    if index.ambiguous_python(at, base).is_some() {
+        return BaseKind::Unreadable;
     }
     let head = base.split('.').next().unwrap_or(base);
     match index.resolve_python(at, head) {
@@ -1260,20 +1265,24 @@ struct Taken {
     /// shown to be an ORM's, and the class inheriting it directly when that is
     /// not this one.
     unproven: Option<(String, Option<String>)>,
+    /// Taken for a base that may be a model, because its import matches a
+    /// file where it is one and another file too.
+    ambiguous: bool,
 }
 
 /// Classes that may be models although nothing proves it, each as an
 /// [`OrmModel`] whose table is unresolved with the reason: those that speak a
 /// model's vocabulary and inherit from a class outside the analysed tree
-/// (#162), and those whose base is spelled as an ORM's but not shown to be one
-/// (#255).
+/// (#162) or from one that several project files may hold, those whose base is
+/// spelled as an ORM's but not shown to be one (#255), and those with a base
+/// that is a model in one of the files its import matches.
 ///
 /// `recognised` holds every class already found to be a model, which is never
 /// also a candidate.
 fn discover_unresolved_candidates(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
-    recognised: &HashSet<(String, String)>,
+    recognised: &HashMap<(String, String), OrmFlavor>,
     trace: &mut ModelTrace<'_, '_>,
 ) -> Vec<OrmModel> {
     let mut candidates: Vec<OrmModel> = Vec::new();
@@ -1283,29 +1292,11 @@ fn discover_unresolved_candidates(
     for file in python {
         for class in top_level(file) {
             let key = (file.path.clone(), class.name.clone());
-            if recognised.contains(&key) || taken.contains_key(&key) {
+            if recognised.contains_key(&key) || taken.contains_key(&key) {
                 continue;
             }
-            let unproven = class
-                .bases
-                .iter()
-                .find(|base| {
-                    is_model_spelling(base) && trace.base(file, base) == Some(BaseVerdict::Unproven)
-                })
-                .cloned();
-            let spoken = spoken_orm(file, class);
-            let flavor = match (spoken, &unproven) {
-                (Some(flavor), _) => flavor,
-                (None, Some(base)) => match conventional_evidence(base) {
-                    Some(BaseEvidence::Django) => OrmFlavor::Django,
-                    Some(BaseEvidence::SqlAlchemy) => OrmFlavor::SqlAlchemy,
-                    _ => OrmFlavor::Unspecified,
-                },
-                (None, None) => continue,
-            };
-            let this = Taken {
-                flavor,
-                unproven: unproven.map(|base| (base, None)),
+            let Some(this) = taken_for_itself(file, class, trace) else {
+                continue;
             };
             let candidate = unresolved_candidate(python, index, file, class, &this);
             // An abstract class is not listed, but what inherits from it is
@@ -1317,15 +1308,17 @@ fn discover_unresolved_candidates(
         }
     }
 
-    // Classes inheriting, through the project's imports, from a candidate,
-    // repeated until nothing is added. Each base is resolved once.
+    // Classes inheriting, through the project's imports, from a candidate, or
+    // from what may be one or a model, repeated until nothing is added. Each
+    // base is resolved once.
     let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    let mut possible: HashMap<(usize, String), Vec<(String, String)>> = HashMap::new();
     loop {
         let mut added: Vec<((String, String), Taken, Option<OrmModel>)> = Vec::new();
         for (file_index, file) in python.iter().enumerate() {
             for class in top_level(file) {
                 let key = (file.path.clone(), class.name.clone());
-                if recognised.contains(&key) || taken.contains_key(&key) {
+                if recognised.contains_key(&key) || taken.contains_key(&key) {
                     continue;
                 }
                 let parent = class.bases.iter().find_map(|base| {
@@ -1335,18 +1328,37 @@ fn discover_unresolved_candidates(
                         .as_ref()?;
                     Some((target.1.clone(), taken.get(target)?))
                 });
-                let Some((parent_name, parent)) = parent else {
-                    continue;
-                };
-                let this = Taken {
-                    flavor: spoken_orm(file, class).unwrap_or(parent.flavor),
-                    unproven: parent.unproven.as_ref().map(|(base, through)| {
-                        let through = through.clone().unwrap_or(parent_name);
-                        (base.clone(), Some(through))
-                    }),
+                let this = if let Some((parent_name, parent)) = parent {
+                    Taken {
+                        flavor: spoken_orm(file, class).unwrap_or(parent.flavor),
+                        unproven: parent.unproven.as_ref().map(|(base, through)| {
+                            let through = through.clone().unwrap_or(parent_name);
+                            (base.clone(), Some(through))
+                        }),
+                        ambiguous: parent.ambiguous,
+                    }
+                } else {
+                    let flavor = class.bases.iter().find_map(|base| {
+                        let declarations = possible
+                            .entry((file_index, base.clone()))
+                            .or_insert_with(|| {
+                                index
+                                    .ambiguous_python(file, base)
+                                    .map_or_else(Vec::new, |found| found.declarations)
+                            });
+                        possible_flavor(declarations, index, recognised, &taken)
+                    });
+                    let Some(flavor) = flavor else {
+                        continue;
+                    };
+                    Taken {
+                        flavor: spoken_orm(file, class).unwrap_or(flavor),
+                        unproven: None,
+                        ambiguous: true,
+                    }
                 };
                 let candidate = unresolved_candidate(python, index, file, class, &this);
-                if candidate.is_some() || this.unproven.is_some() {
+                if candidate.is_some() || this.unproven.is_some() || this.ambiguous {
                     added.push((key, this, candidate));
                 }
             }
@@ -1367,6 +1379,66 @@ fn discover_unresolved_candidates(
     candidates
 }
 
+/// What makes a class a candidate whatever its bases turn out to be: it speaks
+/// a model's vocabulary, or has a base spelled as an ORM's and not shown to be
+/// one.
+fn taken_for_itself(
+    file: &FileAnalysis,
+    class: &Symbol,
+    trace: &mut ModelTrace<'_, '_>,
+) -> Option<Taken> {
+    let unproven = class
+        .bases
+        .iter()
+        .find(|base| {
+            is_model_spelling(base) && trace.base(file, base) == Some(BaseVerdict::Unproven)
+        })
+        .cloned();
+    let flavor = match (spoken_orm(file, class), &unproven) {
+        (Some(flavor), _) => flavor,
+        (None, Some(base)) => match conventional_evidence(base) {
+            Some(BaseEvidence::Django) => OrmFlavor::Django,
+            Some(BaseEvidence::SqlAlchemy) => OrmFlavor::SqlAlchemy,
+            _ => OrmFlavor::Unspecified,
+        },
+        (None, None) => return None,
+    };
+    Some(Taken {
+        flavor,
+        unproven: unproven.map(|base| (base, None)),
+        ambiguous: false,
+    })
+}
+
+/// The ORM of the models among `declarations`, each a class a base may be;
+/// `None` when none is a model or a candidate. `SQLAlchemy`'s when one is a
+/// declarative base, which is no model but makes its subclasses ones.
+fn possible_flavor(
+    declarations: &[(String, String)],
+    index: &ModuleIndex<'_>,
+    recognised: &HashMap<(String, String), OrmFlavor>,
+    taken: &HashMap<(String, String), Taken>,
+) -> Option<OrmFlavor> {
+    let mut flavors = declarations.iter().filter_map(|at| {
+        recognised
+            .get(at)
+            .copied()
+            .or_else(|| taken.get(at).map(|t| t.flavor))
+            .or_else(|| {
+                index
+                    .file(&at.0)
+                    .is_some_and(|file| traces_to_declarative_base(file, &at.1, Some(index), 0))
+                    .then_some(OrmFlavor::SqlAlchemy)
+            })
+    });
+    let first = flavors.next()?;
+    Some(if flavors.all(|flavor| flavor == first) {
+        first
+    } else {
+        OrmFlavor::Unspecified
+    })
+}
+
 /// The module-level classes of a file.
 fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
     file.symbols
@@ -1375,7 +1447,8 @@ fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
 }
 
 /// The candidate `class` is, when some class it inherits from is outside the
-/// analysed tree or its base is not shown to be an ORM's.
+/// analysed tree or in one of several files, or its base is not shown to be an
+/// ORM's.
 fn unresolved_candidate(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
@@ -1388,9 +1461,9 @@ fn unresolved_candidate(
     if declares_abstract(file, class) {
         return None;
     }
-    let outside = outside_bases(python, index, file, class);
+    let outside = unread_bases(python, index, file, class);
     let (base, reason) = match &taken.unproven {
-        // A base outside the tree says it better, unless it stands beside the
+        // A base that is not read says it better, unless it stands beside the
         // unproven one: a library mixin.
         Some((base, through))
             if !outside
@@ -1409,7 +1482,7 @@ fn unresolved_candidate(
                 ),
             )
         }
-        _ => (outside.first()?.base.clone(), outside_reason(&outside)),
+        _ => (outside.first()?.base.clone(), unread_reason(&outside)),
     };
     Some(OrmModel {
         name: class.name.clone(),
@@ -1440,8 +1513,9 @@ fn declares_abstract(file: &FileAnalysis, class: &Symbol) -> bool {
     })
 }
 
-/// A base class whose import leaves the project.
-struct OutsideBase {
+/// A base class whose import leaves the project, or matches several files in
+/// it.
+struct UnreadBase {
     /// The base as written where it is inherited.
     base: String,
     /// The module its import names.
@@ -1449,54 +1523,56 @@ struct OutsideBase {
     /// The project class that inherits it directly — the nearest one to the
     /// unread base — when that is not the class itself.
     through: Option<String>,
+    /// Whether that module matches more than one file in the project, rather
+    /// than none.
+    ambiguous: bool,
 }
 
 /// Every base, at any depth through classes in the project, whose import
-/// leaves the project; in the order Python lists them, nearest first.
+/// leaves the project or matches several files in it; in the order Python
+/// lists them, nearest first.
 ///
-/// `object` is not one: it is the absence of a base. A base inside the
-/// project that does not resolve to one class is not followed, and is not
-/// named either, since it is not known to leave the tree.
-fn outside_bases(
+/// `object` is not one: it is the absence of a base. A base that does not
+/// resolve to one class for any other reason is not followed, and is not
+/// named either, since neither is known of it.
+fn unread_bases(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
     file: &FileAnalysis,
     class: &Symbol,
-) -> Vec<OutsideBase> {
-    let mut out: Vec<OutsideBase> = Vec::new();
+) -> Vec<UnreadBase> {
+    let mut out: Vec<UnreadBase> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut pending: std::collections::VecDeque<(&FileAnalysis, &Symbol, Option<String>)> =
         std::collections::VecDeque::from([(file, class, None)]);
     while let Some((at, current, through)) = pending.pop_front() {
         for base in current.bases.iter().filter(|b| b.as_str() != "object") {
+            let mut add = |module: String, ambiguous: bool| {
+                if !out.iter().any(|o| o.base == *base && o.module == module) {
+                    out.push(UnreadBase {
+                        base: base.clone(),
+                        module,
+                        through: through.clone(),
+                        ambiguous,
+                    });
+                }
+            };
             match classify_base(index, at, base) {
                 BaseKind::External => {
                     let head = base.split('.').next().unwrap_or(base);
-                    let Resolution::Unresolved { module, .. } = index.resolve_python(at, head)
-                    else {
-                        continue;
-                    };
-                    if !out.iter().any(|o| o.base == *base && o.module == module) {
-                        out.push(OutsideBase {
-                            base: base.clone(),
-                            module,
-                            through: through.clone(),
-                        });
+                    if let Resolution::Unresolved { module, .. } = index.resolve_python(at, head) {
+                        add(module, false);
                     }
                 }
                 BaseKind::Unreadable => {
-                    // `import polymorphic.models as poly` then
-                    // `class M(poly.PolymorphicModel)`: a module import, which
-                    // `classify_base` does not follow, of a module the
-                    // project does not contain.
-                    if let Some(module) = outside_module_import(index, at, base)
-                        && !out.iter().any(|o| o.base == *base && o.module == module)
-                    {
-                        out.push(OutsideBase {
-                            base: base.clone(),
-                            module,
-                            through: through.clone(),
-                        });
+                    if let Some(found) = index.ambiguous_python(at, base) {
+                        add(found.module, true);
+                    } else if let Some(module) = outside_module_import(index, at, base) {
+                        // `import polymorphic.models as poly` then
+                        // `class M(poly.PolymorphicModel)`: a module import,
+                        // which `classify_base` does not follow, of a module
+                        // the project does not contain.
+                        add(module, false);
                     }
                 }
                 BaseKind::Project(declared_in, name) => {
@@ -1546,16 +1622,15 @@ fn outside_module_import(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str)
     let (Some(import), None, false) = (bindings.next(), bindings.next(), named_elsewhere) else {
         return None;
     };
-    index
-        .resolve_python_module(&import.specifier, &at.path)
-        .is_none()
+    (index.python_module(&import.specifier, &at.path) == PythonModule::Outside)
         .then(|| import.specifier.clone())
 }
 
 /// Why a candidate's table, and whether it is a model, are unknown.
-fn outside_reason(outside: &[OutsideBase]) -> String {
-    let named: Vec<String> = outside
+fn unread_reason(unread: &[UnreadBase]) -> String {
+    let outside: Vec<String> = unread
         .iter()
+        .filter(|o| !o.ambiguous)
         .map(|o| match &o.through {
             None => format!("`{}` (imported from `{}`)", o.base, o.module),
             Some(via) => format!(
@@ -1564,13 +1639,30 @@ fn outside_reason(outside: &[OutsideBase]) -> String {
             ),
         })
         .collect();
-    let (subject, verb) = match named.split_last() {
-        Some((only, [])) => (format!("base {only}"), "is"),
-        Some((last, init)) => (format!("bases {} and {last}", init.join(", ")), "are"),
-        None => ("its base".to_owned(), "is"),
-    };
+    let mut clauses: Vec<String> = Vec::new();
+    match outside.split_last() {
+        Some((only, [])) => clauses.push(format!("base {only} is not in the analysed tree")),
+        Some((last, init)) => clauses.push(format!(
+            "bases {} and {last} are not in the analysed tree",
+            init.join(", ")
+        )),
+        None => {}
+    }
+    clauses.extend(unread.iter().filter(|o| o.ambiguous).map(|o| {
+        let through = o
+            .through
+            .as_ref()
+            .map(|class| format!(" (inherited through `{class}`)"))
+            .unwrap_or_default();
+        format!(
+            "base `{}`{through} is imported from `{}`, which matches more than one file in this \
+             project",
+            o.base, o.module
+        )
+    }));
     format!(
-        "{subject} {verb} not in the analysed tree, so whether the class is a model, and its table, are unknown"
+        "{}, so whether the class is a model, and its table, are unknown",
+        clauses.join(", and ")
     )
 }
 

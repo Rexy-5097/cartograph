@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
+use cartograph_parser::model::{FileAnalysis, SourceLanguage, Symbol, SymbolKind};
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
 
@@ -492,10 +492,9 @@ impl<'a> ModuleIndex<'a> {
     /// leaves the project or what a star module exports cannot be read.
     ///
     /// A star import binds what the module's `__all__` lists, or, without
-    /// one, every module-level name not starting with `_`. `__all__` is read
-    /// only through the parser's export marks, which cover the names a
-    /// literal `__all__` lists **and** the module declares; anything else a
-    /// module with an `__all__` binds is refused, never assumed exported.
+    /// one, every module-level name not starting with `_`. Only a literal
+    /// `__all__`, assigned once, is read; a name it does not list is refused,
+    /// never assumed exported.
     ///
     /// [`resolve_python`](Self::resolve_python) leaves a name that only a star
     /// import in the using file binds [`Resolution::NotBound`], because its
@@ -717,10 +716,7 @@ impl<'a> ModuleIndex<'a> {
         }
         match all {
             DunderAll::Absent => binding,
-            // Exported means a literal `__all__` lists the name.
-            DunderAll::Single if matches!(declared.as_slice(), [only] if only.export == ExportStatus::Exported) => {
-                binding
-            }
+            DunderAll::Single if module.dunder_all.iter().any(|listed| listed == name) => binding,
             DunderAll::Single | DunderAll::Unreadable => refused(format!(
                 "declares `__all__`, and whether it lists `{name}` is not read"
             )),
@@ -1167,7 +1163,7 @@ impl<'a> ModuleIndex<'a> {
                 }
             }
         }
-        found.ambiguous.then_some(found.name)
+        (!found.name.module.is_empty()).then_some(found.name)
     }
 
     /// Adds the declarations `name` may have, as seen in `file`.
@@ -1213,7 +1209,9 @@ impl<'a> ModuleIndex<'a> {
             PythonModule::Outside => return,
             PythonModule::File(path) => vec![path],
             PythonModule::Ambiguous(paths) => {
-                found.ambiguous = true;
+                if found.name.module.is_empty() {
+                    specifier.clone_into(&mut found.name.module);
+                }
                 paths
             }
         };
@@ -1247,6 +1245,9 @@ impl PythonModule {
 /// [`ModuleIndex::ambiguous_python`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmbiguousName {
+    /// The first import on the way that matches more than one file, as it is
+    /// written there.
+    pub module: String,
     /// The file and name of each. A matching file that does not bind the name
     /// contributes none: importing it from there would fail.
     pub declarations: Vec<(String, String)>,
@@ -1256,10 +1257,10 @@ pub struct AmbiguousName {
     pub complete: bool,
 }
 
-/// [`AmbiguousName`] while it is collected.
+/// [`AmbiguousName`] while it is collected. Its `module` is empty until an
+/// ambiguous import is met.
 struct Reached {
     name: AmbiguousName,
-    ambiguous: bool,
 }
 
 impl Reached {
@@ -1274,10 +1275,10 @@ impl Default for Reached {
     fn default() -> Self {
         Self {
             name: AmbiguousName {
+                module: String::new(),
                 declarations: Vec::new(),
                 complete: true,
             },
-            ambiguous: false,
         }
     }
 }
@@ -1406,8 +1407,8 @@ fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
 enum DunderAll {
     /// No `__all__`: every module-level name not starting with `_`.
     Absent,
-    /// One unconditional module-level assignment. The parser marks the
-    /// declared names a literal list or tuple holds as exported.
+    /// One unconditional module-level assignment. When it is a literal list
+    /// or tuple, `FileAnalysis::dunder_all` holds its names.
     Single,
     /// Assigned more than once, conditionally, or bound some other way.
     Unreadable,
