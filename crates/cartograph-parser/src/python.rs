@@ -98,6 +98,7 @@ impl PythonExtractor {
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
+            module_facts: crate::model::ModuleFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -801,7 +802,23 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Records a binding a statement makes, for the module's importers too
+    /// when it is the module's own.
     fn push_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
+        if matches!(owner, Owner::File) {
+            self.analysis.module_facts.bindings.push(NameBinding {
+                name: name.clone(),
+                function: None,
+                class: None,
+                span: span_of(node),
+            });
+        }
+        self.push_local_binding(name, owner, node);
+    }
+
+    /// [`Self::push_binding`], for a binding of an expression's own: a
+    /// comprehension at module scope leaves its target bound to nothing.
+    fn push_local_binding(&mut self, name: String, owner: &Owner, node: Node<'_>) {
         let (function, class) = match owner {
             Owner::File => (None, None),
             Owner::Function(f) => (Some(f.clone()), None),
@@ -1064,6 +1081,7 @@ impl<'a> Walker<'a> {
         if name == "__all__" {
             if let Some(right) = node.child_by_field_name("right") {
                 self.collect_dunder_all(right);
+                self.analysis.module_facts.all = self.literal_names(right);
             }
         }
         self.push_symbol(SymbolKind::Variable, &name, false, Vec::new(), node);
@@ -1143,6 +1161,25 @@ impl<'a> Walker<'a> {
         if let Some(right) = node.child_by_field_name("right") {
             self.extract_urlpatterns_spreads(right);
         }
+    }
+
+    /// The strings of a list or tuple that holds nothing else.
+    fn literal_names(&self, node: Node<'_>) -> Option<Vec<String>> {
+        if !matches!(node.kind(), "list" | "tuple") {
+            return None;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter(|child| child.kind() != "comment")
+            .map(|child| {
+                let mut cursor = child.walk();
+                let plain = child.kind() == "string"
+                    && !child
+                        .named_children(&mut cursor)
+                        .any(|part| part.kind() == "interpolation");
+                plain.then(|| string_content(child, self.source))
+            })
+            .collect()
     }
 
     fn collect_dunder_all(&mut self, node: Node<'_>) {
@@ -2010,7 +2047,7 @@ impl<'a> Walker<'a> {
                             Some(definition) => self.owner(Some(definition)),
                             None => self.binding_owner(),
                         };
-                        self.push_binding(name, &owner, binding);
+                        self.push_local_binding(name, &owner, binding);
                     }
                 }
                 continue;

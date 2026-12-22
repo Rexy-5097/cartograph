@@ -1,4 +1,4 @@
-//! What a TypeScript module's names hold, read for [`ReceiverFacts`].
+//! What a TypeScript module's names hold, read for [`ReceiverFacts`](crate::model::ReceiverFacts).
 //!
 //! `api.get(…)` reaches the member `get` of whatever `api` is. This reads the
 //! values whose members the syntax states: object literals, classes,
@@ -7,10 +7,8 @@
 
 use tree_sitter::Node;
 
-use crate::model::{
-    ClassMember, ClassShape, HeldValue, MemberWrite, ObjectMember, ReceiverFacts, ValueShape,
-};
-use crate::syntax::{has_keyword_child, span_of, text_of};
+use crate::model::{ClassMember, ClassShape, HeldValue, MemberWrite, ObjectMember, ValueShape};
+use crate::syntax::{has_keyword_child, parent_of, span_of, text_of};
 use crate::typescript::{function_value, string_content, unwrap_typescript_value};
 
 /// How deeply nested a literal is read. Deeper members are
@@ -18,9 +16,16 @@ use crate::typescript::{function_value, string_content, unwrap_typescript_value}
 /// than a stack allows.
 const MAX_DEPTH: usize = 16;
 
-/// What each top-level class and `const` of the module holds.
-pub(crate) fn held_values(root: Node<'_>, source: &str) -> ReceiverFacts {
-    let mut facts = ReceiverFacts::default();
+/// What each top-level class and variable of the module holds.
+///
+/// A `let` or `var` holds its first value as long as nothing assigns another,
+/// which the walk over the file finds out and `reassigned` answers.
+pub(crate) fn held_values(
+    root: Node<'_>,
+    source: &str,
+    reassigned: impl Fn(&str) -> bool,
+) -> Vec<HeldValue> {
+    let mut held = Vec::new();
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
         let declaration = if statement.kind() == "export_statement" {
@@ -28,7 +33,7 @@ pub(crate) fn held_values(root: Node<'_>, source: &str) -> ReceiverFacts {
             // named `default`.
             let value = statement.child_by_field_name("value");
             if let Some(class) = value.filter(|value| value.kind() == "class") {
-                facts.held.push(HeldValue {
+                held.push(HeldValue {
                     name: "default".to_owned(),
                     value: ValueShape::Class(class_shape(class, source, 0)),
                 });
@@ -43,15 +48,14 @@ pub(crate) fn held_values(root: Node<'_>, source: &str) -> ReceiverFacts {
         match declaration.kind() {
             "class_declaration" | "abstract_class_declaration" => {
                 if let Some(name) = declaration.child_by_field_name("name") {
-                    facts.held.push(HeldValue {
+                    held.push(HeldValue {
                         name: text_of(name, source),
                         value: ValueShape::Class(class_shape(declaration, source, 0)),
                     });
                 }
             }
-            // `const` only: a `let` may hold something else by the time of
-            // the call.
-            "lexical_declaration" if has_keyword_child(declaration, "const") => {
+            "lexical_declaration" | "variable_declaration" => {
+                let constant = has_keyword_child(declaration, "const");
                 let mut cursor = declaration.walk();
                 for declarator in declaration.named_children(&mut cursor) {
                     let (Some(name), Some(value)) = (
@@ -63,19 +67,20 @@ pub(crate) fn held_values(root: Node<'_>, source: &str) -> ReceiverFacts {
                     if name.kind() != "identifier" {
                         continue;
                     }
+                    let name = text_of(name, source);
+                    if !constant && reassigned(&name) {
+                        continue;
+                    }
                     let value = value_shape(value, source, 0);
                     if value != ValueShape::Unknown {
-                        facts.held.push(HeldValue {
-                            name: text_of(name, source),
-                            value,
-                        });
+                        held.push(HeldValue { name, value });
                     }
                 }
             }
             _ => {}
         }
     }
-    facts
+    held
 }
 
 fn value_shape(node: Node<'_>, source: &str, depth: usize) -> ValueShape {
@@ -233,7 +238,7 @@ fn key_name(key: Node<'_>, source: &str) -> Option<String> {
 /// The member an assignment writes to, unless what it assigns is the same
 /// member bound to a receiver: `this.get = this.get.bind(this)`.
 pub(crate) fn member_write(assignment: Node<'_>, source: &str) -> Option<MemberWrite> {
-    let target = assignment.child_by_field_name("left")?;
+    let target = unwrap_typescript_value(assignment.child_by_field_name("left")?);
     let path = match target.kind() {
         "member_expression" => property_chain(target, source)?,
         "subscript_expression" => {
@@ -243,8 +248,10 @@ pub(crate) fn member_write(assignment: Node<'_>, source: &str) -> Option<MemberW
         }
         _ => return None,
     };
-    let rebinds_itself = assignment
+    let right = assignment
         .child_by_field_name("right")
+        .map(unwrap_typescript_value);
+    let rebinds_itself = right
         .filter(|value| value.kind() == "call_expression")
         .and_then(|call| property_chain(call.child_by_field_name("function")?, source))
         .is_some_and(|callee| {
@@ -252,10 +259,33 @@ pub(crate) fn member_write(assignment: Node<'_>, source: &str) -> Option<MemberW
                 .split_last()
                 .is_some_and(|(last, object)| last == "bind" && object == path)
         });
-    (!rebinds_itself).then(|| MemberWrite {
+    if rebinds_itself {
+        return None;
+    }
+    let always_runs = assignment.kind() == "assignment_expression"
+        && parent_of(assignment)
+            .filter(|statement| statement.kind() == "expression_statement")
+            .and_then(parent_of)
+            .is_some_and(|holder| holder.kind() == "program");
+    Some(MemberWrite {
         path,
         span: span_of(assignment),
+        value: right
+            .filter(|_| always_runs)
+            .map(|value| value_shape(value, source, 0)),
     })
+}
+
+/// The pattern or name an assignment, an update (`n++`) or a loop without a
+/// declaration (`for (n of xs)`) gives a new value.
+pub(crate) fn assigned_target(node: Node<'_>) -> Option<Node<'_>> {
+    let field = match node.kind() {
+        "assignment_expression" | "augmented_assignment_expression" => "left",
+        "update_expression" => "argument",
+        "for_in_statement" if node.child_by_field_name("kind").is_none() => "left",
+        _ => return None,
+    };
+    node.child_by_field_name(field).map(unwrap_typescript_value)
 }
 
 /// [`property_chain`] rooted at a name rather than at `this`.
@@ -263,10 +293,12 @@ fn named_chain(node: Node<'_>, source: &str) -> Option<Vec<String>> {
     property_chain(node, source).filter(|chain| chain[0] != "this")
 }
 
-/// `a.b.c` as its names; `None` for anything but a plain chain.
+/// `a.b.c` as its names, with parentheses, type assertions and `!` looked
+/// through; `None` for anything but a plain chain.
 fn property_chain(mut node: Node<'_>, source: &str) -> Option<Vec<String>> {
     let mut chain = Vec::new();
     loop {
+        node = unwrap_typescript_value(node);
         match node.kind() {
             "identifier" | "this" => {
                 chain.push(text_of(node, source));

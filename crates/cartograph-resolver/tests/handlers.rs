@@ -891,6 +891,12 @@ fn a_view_module_the_package_rebinds_is_refused() {
         ("from . import views\n", true),
         ("views = build_views()\n", false),
         ("from .registry import views\n", false),
+        ("views, other = build_views()\n", false),
+        ("views: object\n", true),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .registry import views\n",
+            true,
+        ),
     ] {
         let files = [
             ("shop/__init__.py", init),

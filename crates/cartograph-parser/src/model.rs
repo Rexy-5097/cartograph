@@ -172,8 +172,27 @@ pub struct FileAnalysis {
     /// like [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub receivers: ReceiverFacts,
+    /// Python only: what the module binds for whoever imports from it — see
+    /// [`ModuleFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub module_facts: ModuleFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What a Python module binds, asked by a module that imports from it (#252).
+///
+/// [`FileAnalysis::name_bindings`] keeps only names a call in the same file
+/// goes through, and in a package's `__init__.py` usually none does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleFacts {
+    /// Every module-scope binding no [`Symbol`] records: a tuple, `for`,
+    /// `with`, `except`, `case` or `:=` target, and a `global` in a function.
+    pub bindings: Vec<NameBinding>,
+    /// The names `__all__` lists, when one module-level assignment gives it a
+    /// list or tuple of plain string literals.
+    pub all: Option<Vec<String>>,
 }
 
 /// What a file says about the values its module-scope names hold, so that a
@@ -183,12 +202,13 @@ pub struct FileAnalysis {
 /// is no call to a function of the module that happens to be called `get`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiverFacts {
-    /// Each top-level class, and each top-level `const` whose value is one of
-    /// the forms [`ValueShape`] reads. A name that is not here holds
+    /// Each top-level class, and each top-level variable the file never
+    /// reassigns whose value is one of the forms [`ValueShape`] reads. A name that is not here holds
     /// something whose members are not known, or a function.
     pub held: Vec<HeldValue>,
-    /// Assignments to a member anywhere in the file: after `api.get = other`,
-    /// what `api` was created with no longer says what `api.get` is.
+    /// Assignments to a member of a module-scope name, or of `this`,
+    /// anywhere in the file: after `api.get = other`, what `api` was created
+    /// with no longer says what `api.get` is.
     pub writes: Vec<MemberWrite>,
 }
 
@@ -209,6 +229,9 @@ pub struct MemberWrite {
     pub path: Vec<String>,
     /// Where the assignment is.
     pub span: Span,
+    /// What a plain assignment that is a statement of the module's top level,
+    /// and so always runs, assigns. `None` for any other.
+    pub value: Option<ValueShape>,
 }
 
 /// What a value is, read from its syntax with parentheses, type assertions

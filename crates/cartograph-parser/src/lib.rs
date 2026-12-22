@@ -193,6 +193,7 @@ fn failed_analysis(
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
         receivers: crate::model::ReceiverFacts::default(),
+        module_facts: crate::model::ModuleFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

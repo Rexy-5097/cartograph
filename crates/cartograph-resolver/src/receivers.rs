@@ -12,17 +12,20 @@
 //! - a **module**: `import * as api from "./api"`, or `export * as api`
 //!   re-exported; the member is what the module exports under that name;
 //! - a **class**, for its static methods;
-//! - a `const` holding `new Service()`, for the class's instance methods;
-//! - a `const` holding an **object literal**, for the functions written in it
-//!   and for the names it holds (`{ get, list: fetchList, users: usersApi }`);
-//! - a `const` holding another of these by name.
+//! - a variable holding `new Service()`, for the class's instance methods;
+//! - a variable holding an **object literal**, for the functions written in
+//!   it and for the names it holds (`{ get, list: fetchList, users: usersApi }`);
+//! - a variable holding another of these by name.
 //!
-//! A class's members include those of the class it extends.
+//! The variable is a `const`, or a `let` or `var` nothing reassigns. A class's
+//! members include those of the class it extends. A member an object literal
+//! or a function lacks is known too when one statement of the module's top
+//! level gives it (`const api = {}; api.get = get`) and nothing else does.
 //!
 //! # What refuses
 //!
 //! Every other receiver: what a call returned (`axios.create()`, a factory),
-//! a function, a `let`, `this`, a package. A member that is not there, that a
+//! a reassigned variable, `this`, a package. A member that is not there, that a
 //! later spread or a computed key may replace, that the file assigns to
 //! (`api.get = other`), or that is a class field or a getter.
 
@@ -32,8 +35,8 @@ use crate::imports::{ModuleIndex, Resolution};
 use crate::urlconf::contains;
 
 /// How many names are followed for one call. Aliases may form a cycle, and
-/// spreads of spreads may branch; no real receiver comes near this.
-const MAX_STEPS: usize = 32;
+/// spreads of spreads may branch; a call that needs more is refused.
+const MAX_STEPS: usize = 100;
 
 /// The declaration a call to `path` (`["api", "users", "list"]`) in `file`
 /// reaches, as its file and name, if the receiver's value decides it.
@@ -97,11 +100,13 @@ impl<'a> Lookup<'_, 'a> {
     fn follow(&mut self, file: &FileAnalysis, path: &[String]) -> Option<Held<'a>> {
         self.steps = self.steps.checked_sub(1)?;
         let (first, members) = path.split_first()?;
-        // `file` may assign to a member of what it imports.
-        if (2..=path.len()).any(|len| writes(file, &path[..len])) {
+        let resolution = self.modules.resolve_typescript(file, first);
+        // `file` may assign to a member of what it imports. What it assigns
+        // to a member of its own name, [`Self::member`] weighs.
+        let own = matches!(resolution, Resolution::Local { .. });
+        if (if own { 3 } else { 2 }..=path.len()).any(|len| writes(file, &path[..len])) {
             return None;
         }
-        let resolution = self.modules.resolve_typescript(file, first);
         let mut held = self.named(resolution, file, first)?;
         for member in members {
             held = self.member(held, member)?;
@@ -162,12 +167,12 @@ impl<'a> Lookup<'_, 'a> {
     fn member(&mut self, held: Held<'a>, member: &str) -> Option<Held<'a>> {
         // An alias is a name of its own to write through.
         if writes(held.file, &joined(&held.path, member)) {
-            return None;
+            return self.given_member(&held, member);
         }
         let held = self.settle(held)?;
         let path = joined(&held.path, member);
         if writes(held.file, &path) {
-            return None;
+            return self.given_member(&held, member);
         }
         let file = held.file;
         match held.what {
@@ -188,6 +193,42 @@ impl<'a> Lookup<'_, 'a> {
             What::Value(ValueShape::Class(_)) => self.class_member(held, member, true),
             What::Function(_) | What::Value(_) => None,
         }
+    }
+
+    /// The member one statement gives an object that lacks it:
+    /// `const api = {}; api.list = list`.
+    fn given_member(&mut self, held: &Held<'a>, member: &str) -> Option<Held<'a>> {
+        let lacks_it = match &held.what {
+            What::Value(ValueShape::Object(members)) => matches!(
+                self.object_member(held.file, &held.path, members, member),
+                Member::Absent
+            ),
+            What::Function(name) => held
+                .file
+                .symbols
+                .iter()
+                .any(|s| &s.name == name && s.kind == SymbolKind::Function),
+            _ => false,
+        };
+        let path = joined(&held.path, member);
+        let mut given = held
+            .file
+            .receivers
+            .writes
+            .iter()
+            .filter(|write| same_member(&write.path, &path));
+        let (Some(only), None) = (given.next(), given.next()) else {
+            return None;
+        };
+        let value = only
+            .value
+            .as_ref()
+            .filter(|_| lacks_it && only.path == path)?;
+        Some(Held {
+            file: held.file,
+            path,
+            what: What::Value(value),
+        })
     }
 
     /// The last entry of an object literal that defines `name`, as evaluating

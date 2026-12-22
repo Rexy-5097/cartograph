@@ -1196,7 +1196,7 @@ fn python_import_binding<'f>(
 
 /// Whether one import statement binds `name`: by a named import, as a module
 /// alias, or as the top-level package of a plain `import a.b`.
-fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
+pub(crate) fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
     import
         .named
         .iter()
@@ -1210,7 +1210,7 @@ fn import_binds(import: &cartograph_parser::model::Import, name: &str) -> bool {
 /// How a module declares `__all__`, which decides what a star import of it
 /// binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DunderAll {
+pub(crate) enum DunderAll {
     /// No `__all__`: every module-level name not starting with `_`.
     Absent,
     /// One unconditional module-level assignment. The parser marks the
@@ -1220,7 +1220,7 @@ enum DunderAll {
     Unreadable,
 }
 
-fn dunder_all(module: &FileAnalysis) -> DunderAll {
+pub(crate) fn dunder_all(module: &FileAnalysis) -> DunderAll {
     let mut assigned = module
         .symbols
         .iter()

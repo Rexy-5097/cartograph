@@ -47,11 +47,13 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    FileAnalysis, RouteDeclarationStyle, SourceLanguage, Symbol, SymbolKind,
+    Callee, FileAnalysis, RouteDeclarationStyle, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{DunderAll, ModuleIndex, Resolution, dunder_all, import_binds};
+use crate::orm::checker_only;
+use crate::urlconf::contains;
 
 /// The declaration a URL-conf entry's handler reference names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,24 +374,120 @@ fn package_binds(
     else {
         return false; // a directory without `__init__.py` binds nothing
     };
-    deps.record_file(&package.path);
     let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
-    let is_submodule = |specifier: &str| {
-        submodule.is_some() && modules.resolve_python_module(specifier, &package.path) == submodule
-    };
-    let rebound_by_import = package.imports.iter().any(|import| {
-        import.named.iter().any(|n| {
-            n.local.as_deref().unwrap_or(n.imported.as_str()) == name
-                && !is_submodule(&join_specifier(&import.specifier, &n.imported))
-        }) || (import.namespace_name.as_deref() == Some(name) && !is_submodule(&import.specifier))
+    binds_at_run_time(
+        modules,
+        package,
+        name,
+        submodule.as_deref(),
+        &mut HashSet::new(),
+        deps,
+    )
+}
+
+/// Whether running `module` may bind `name` at its top level to something
+/// other than the module `submodule`.
+///
+/// What only a type checker sees binds nothing: an annotation without a value
+/// (`client: Client`), and the body of `if TYPE_CHECKING:`. Nor does what a
+/// function or a class binds for itself. A star import binds what the star
+/// module exports: the names its literal `__all__` lists, or else whatever
+/// that module binds. One from outside the project may bind any name.
+fn binds_at_run_time(
+    modules: &ModuleIndex<'_>,
+    module: &FileAnalysis,
+    name: &str,
+    submodule: Option<&str>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    deps.record_file(&module.path);
+    if !visited.insert(module.path.clone()) {
+        return false; // a cycle adds nothing new
+    }
+    let runs = |span: Span| !checker_only(module, span);
+    let declared = module.symbols.iter().any(|s| {
+        s.name == name
+            && s.enclosing.is_none()
+            && (s.kind != SymbolKind::Variable || s.value_span.is_some())
+            && runs(s.span)
     });
-    declares(package, name)
-        || rebound_by_import
-        || package
-            .name_bindings
-            .iter()
-            .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
-        || modules.resolve_python_star_tracked(package, name, deps) != Resolution::NotBound
+    let bound = module
+        .module_facts
+        .bindings
+        .iter()
+        .any(|b| b.name == name && runs(b.span));
+    if declared || bound {
+        return true;
+    }
+    let is_submodule = |specifier: &str| {
+        submodule.is_some()
+            && modules
+                .resolve_python_module(specifier, &module.path)
+                .as_deref()
+                == submodule
+    };
+    let own_imports = module.imports.iter().filter(|import| {
+        runs(import.span)
+            && !module.symbols.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                ) && contains(s.span, import.span)
+            })
+    });
+    for import in own_imports {
+        if import.namespace_name.as_deref() == Some("*") {
+            let star = modules
+                .resolve_python_module(&import.specifier, &module.path)
+                .and_then(|path| modules.file(&path));
+            let Some(star) = star else {
+                return true; // outside the project: unknown
+            };
+            if star_exports(modules, star, name, submodule, visited, deps) {
+                return true;
+            }
+        } else if import_binds(import, name) {
+            let named = import
+                .named
+                .iter()
+                .find(|n| n.local.as_deref().unwrap_or(n.imported.as_str()) == name);
+            let to_submodule = match (named, &import.namespace_name) {
+                (Some(named), _) => {
+                    is_submodule(&join_specifier(&import.specifier, &named.imported))
+                }
+                (None, Some(_)) => is_submodule(&import.specifier),
+                // `import client` is the top-level module of that name.
+                (None, None) => false,
+            };
+            if !to_submodule {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `from <star> import *` may bind `name`; see [`binds_at_run_time`].
+fn star_exports(
+    modules: &ModuleIndex<'_>,
+    star: &FileAnalysis,
+    name: &str,
+    submodule: Option<&str>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    deps.record_file(&star.path);
+    // `__all__.extend(…)` adds names the literal does not list.
+    let extended = star.calls.iter().any(|call| {
+        matches!(&call.callee, Callee::Member { object, .. }
+            if object.first().is_some_and(|root| root == "__all__"))
+    });
+    match (dunder_all(star), &star.module_facts.all) {
+        (DunderAll::Single, Some(listed)) if !extended => listed.iter().any(|n| n == name),
+        (DunderAll::Absent, _) if name.starts_with('_') => false,
+        _ => binds_at_run_time(modules, star, name, submodule, visited, deps),
+    }
 }
 
 /// Whether an import in `file` binds `name`.

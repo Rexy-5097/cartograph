@@ -146,6 +146,7 @@ impl TypeScriptExtractor {
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
+            module_facts: crate::model::ModuleFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -173,6 +174,8 @@ impl TypeScriptExtractor {
             deferred_exports: Vec::new(),
             declared_names: declared_names(root, source),
             hidden_names: hidden_names(root, source),
+            reassigned: std::collections::HashSet::new(),
+            given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
             local_fetch: module_binds(root, "fetch", source),
             library_fetch: binds_fetch_library(root, source),
@@ -185,8 +188,9 @@ impl TypeScriptExtractor {
         };
         walker.index_clients(root);
         walker.index_unsettled(root);
-        walker.analysis.receivers = crate::receivers::held_values(root, source);
         walker.walk(root);
+        let reassigned = |name: &str| walker.reassigned.contains(name);
+        walker.analysis.receivers.held = crate::receivers::held_values(root, source, reassigned);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -249,6 +253,11 @@ struct Walker<'a> {
     /// The names the module's top level binds and something below it binds
     /// too; see [`hidden_names`].
     hidden_names: std::collections::HashSet<String>,
+    /// The module-scope names something in the file assigns a new value to.
+    reassigned: std::collections::HashSet<String>,
+    /// The module's own `var`s given a value so far: a second `var` of the
+    /// name, in a block say, is the same variable given another.
+    given_vars: std::collections::HashSet<String>,
     /// What each ancestor binds, for [`Self::is_shadowed`].
     scopes: ScopeIndex<'a>,
     /// Names a request's URL reads that a local binding shadows, with the
@@ -1246,11 +1255,15 @@ impl Walker<'_> {
                     return;
                 }
             }
-            // Descends as before: this only notes the member written to.
-            "assignment_expression" | "augmented_assignment_expression" => {
-                let write = crate::receivers::member_write(node, self.source);
-                self.analysis.receivers.writes.extend(write);
+            // Descends as before: this only notes what is written to.
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "update_expression"
+            | "for_in_statement" => {
+                self.record_writes(node);
+                self.record_var(node, "left");
             }
+            "variable_declarator" => self.record_var(node, "name"),
             "call_expression" => self.extract_call(node, false),
             "new_expression" => self.extract_call(node, true),
             "string" => {
@@ -2170,6 +2183,62 @@ impl Walker<'_> {
         }
     }
 
+    /// Notes the module-scope names, and the members of them or of `this`,
+    /// that `node` assigns to. A parameter or a local of the same name is
+    /// another value.
+    fn record_writes(&mut self, node: Node<'_>) {
+        let Some(target) = crate::receivers::assigned_target(node) else {
+            return;
+        };
+        if matches!(target.kind(), "member_expression" | "subscript_expression") {
+            let write = crate::receivers::member_write(node, self.source)
+                .filter(|write| self.hiding_binding(&write.path[0], node).is_none());
+            self.analysis.receivers.writes.extend(write);
+            return;
+        }
+        let mut names = Vec::new();
+        collect_identifiers(target, self.source, &mut names);
+        names.retain(|name| self.hiding_binding(name, node).is_none());
+        self.reassigned.extend(names);
+    }
+
+    /// Notes the names a `var` of the module's own gives a value, as the
+    /// declarator `node` or as the head of the loop `node`.
+    fn record_var(&mut self, node: Node<'_>, target: &str) {
+        let is_loop = node.kind() == "for_in_statement";
+        let is_var = if is_loop {
+            node.child_by_field_name("kind")
+                .is_some_and(|kind| kind.kind() == "var")
+        } else {
+            node.child_by_field_name("value").is_some()
+                && self
+                    .scopes
+                    .parent(node)
+                    .is_some_and(|holder| holder.kind() == "variable_declaration")
+        };
+        let Some(target) = node.child_by_field_name(target).filter(|_| is_var) else {
+            return;
+        };
+        let mut around = self.scopes.parent(node);
+        while let Some(ancestor) = around {
+            if is_function_like(ancestor.kind())
+                || matches!(ancestor.kind(), "generator_function" | "class_static_block")
+            {
+                return; // the function's own
+            }
+            around = self.scopes.parent(ancestor);
+        }
+        let mut names = Vec::new();
+        collect_identifiers(target, self.source, &mut names);
+        for name in names {
+            if is_loop || self.given_vars.contains(&name) {
+                self.reassigned.insert(name);
+            } else {
+                self.given_vars.insert(name);
+            }
+        }
+    }
+
     /// The binding between this call and the module that the callee's name,
     /// or the root of its chain, is, when the module binds the name too.
     fn local_binding(&self, callee: &Callee, call: Node<'_>) -> Option<crate::model::Span> {
@@ -2177,11 +2246,17 @@ impl Walker<'_> {
             Callee::Identifier { name } => name,
             Callee::Member { object, .. } => object.first()?,
         };
-        if !self.hidden_names.contains(root) {
+        self.hiding_binding(root, call)
+    }
+
+    /// Where a name the module's top level binds is bound again between the
+    /// module and `node`, if it is.
+    fn hiding_binding(&self, name: &str, node: Node<'_>) -> Option<crate::model::Span> {
+        if !self.hidden_names.contains(name) {
             return None;
         }
         self.scopes
-            .shadowing_binding(root, call, self.source)
+            .shadowing_binding(name, node, self.source)
             .map(span_of)
     }
 

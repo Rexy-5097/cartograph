@@ -232,7 +232,8 @@ of that name in the URL conf. Refused when:
 - a module alias reassigned in the URL conf (`views = api_views`);
 - `views.list_orders` after `from shop import views` where `shop/__init__.py`
   binds `views` to something else: that is the package's attribute, not the
-  module `shop/views.py` (#252);
+  module `shop/views.py` (#252). What counts as binding it is listed under
+  [Python helper calls](python-calls.md#what-refuses);
 - a name that is neither a function nor a class, such as a module-scope
   `orders = OrderView.as_view()`;
 - `function.as_view`, and a bare class without `as_view`;

@@ -78,12 +78,18 @@ not mean the helper:
 - **It is decorated.** The name is bound to what the decorator returns, which
   is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
 - **The package binds the name itself.** `from app import client` takes the
-  attribute `client` of the package if `app/__init__.py` gives it one
-  (`client = Client()`, `from .base import client`), and that object is not
-  the submodule `app/client.py`, so `client.load()` is refused (#252). A star
-  import there of a module outside the project may bind the name too. The
-  package importing the submodule itself, `from . import client`, changes
-  nothing.
+  attribute `client` of the package if `app/__init__.py` gives it one, and
+  that object is not the submodule `app/client.py`, so `client.load()` is
+  refused (#252). Any binding of the package's own scope counts: an
+  assignment, a tuple, `for`, `with`, `except`, `case` or `:=` target, a
+  `def`, a `global` in a function, or an import of something else
+  (`from .base import client`). A star import counts when the module it names
+  binds the name and its `__all__`, if it is one literal list, holds it; a
+  star import from outside the project, there or in a module the package
+  star-imports, may bind any name. What only a type checker sees binds
+  nothing (`client: Client` without a value, an import under
+  `if TYPE_CHECKING:`), nor does an import inside a function, nor the package
+  importing the submodule itself, `from . import client`.
 - **A star import** is in the calling or the declaring file: it may rebind
   any name. A star re-export between them, in the package the helper is
   imported from (`services/__init__.py: from .orders import *`), is followed

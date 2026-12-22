@@ -1941,3 +1941,27 @@ fn a_namespace_re_export_binds_its_name_and_forwards_nothing() {
         .collect();
     assert_eq!(bound, [Some("api"), Some("*"), None]);
 }
+
+/// What #252 records is for the resolver: the `parse --json` document's shape
+/// is versioned, and its `name_bindings` keep what they kept.
+#[test]
+fn a_python_modules_own_bindings_are_not_serialised() {
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source(
+            "app/__init__.py",
+            "client, other = make()\n__all__ = ['other']\n",
+        )
+        .expect("fixture parses");
+    let bound: Vec<&str> = analysis
+        .module_facts
+        .bindings
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(bound.len(), 2, "{bound:?}");
+    assert_eq!(analysis.module_facts.all, Some(vec!["other".to_owned()]));
+    assert!(analysis.name_bindings.is_empty());
+    let json = serde_json::to_string(&analysis).expect("serialises");
+    assert!(!json.contains("client"), "{json}");
+}

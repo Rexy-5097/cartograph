@@ -1066,7 +1066,10 @@ fn receivers_that_are_not_followed_get_no_edge() {
             "function make() { return { list() { return fetch('/api/x'); } }; }\nexport const orders = make();",
             "return orders.list();",
         ),
-        ("export let orders = new Orders();", "return orders.list();"),
+        (
+            "export let orders = new Orders();\nexport function swap() { orders = other; }",
+            "return orders.list();",
+        ),
         (
             "export class Api { orders; constructor() { this.orders = new Orders(); } }\nexport const api = new Api();",
             "return api.orders.list();",
@@ -1124,4 +1127,228 @@ fn a_member_replaced_out_of_sight_is_still_the_declared_one() {
     ] {
         assert_eq!(reached_from_go(&files, usage), ["list"]);
     }
+    for replaced in [
+        "delete orders.list;",
+        "Object.defineProperty(orders, 'list', { value: other });",
+        "const alias = orders;\nalias.list = other;",
+        "[orders.list] = [other];",
+        "({ list: orders.list } = other);",
+    ] {
+        let source = format!("{declared}{replaced}\n");
+        assert_eq!(
+            reached_from_go(&[("web/api.ts", source.as_str())], usage),
+            ["list"],
+            "{replaced}"
+        );
+    }
+    let literal = "export const orders = { list() { return fetch('/api/x'); }, swap() { this.list = other; } };\n";
+    assert_eq!(reached_from_go(&[("web/api.ts", literal)], usage), ["list"]);
+}
+
+#[test]
+fn a_let_never_reassigned_holds_what_a_const_would() {
+    let usage = "import { orders } from './api';\nexport function go() { return orders.list(); }\n";
+    for (declaration, expected) in [
+        ("export let orders = new Orders();", true),
+        ("export var orders = new Orders();", true),
+        (
+            "export let orders = { list() { return fetch('/api/x'); } };",
+            true,
+        ),
+        // Another function's own `orders`.
+        (
+            "export let orders = new Orders();\nfunction other(orders) { orders = 1; }",
+            true,
+        ),
+        (
+            "export let orders = new Orders();\nfunction other() { let orders = 1; orders = 2; }",
+            true,
+        ),
+        ("export let orders = new Orders();\norders = other;", false),
+        (
+            "export let orders = new Orders();\nfunction swap() { orders ??= other; }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\nfunction swap() { [orders] = other; }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\nfunction swap() { ({ orders } = other); }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\nfunction swap() { ({ a: orders } = other); }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\nfunction swap() { for (orders of other) {} }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\n(orders as any) = other;",
+            false,
+        ),
+        (
+            "export var orders = new Orders();\nif (x) { var orders = other; }",
+            false,
+        ),
+        (
+            "export var orders = new Orders();\nfor (var orders of other) {}",
+            false,
+        ),
+        (
+            "export var orders = new Orders();\nfor (var orders = other; ; ) {}",
+            false,
+        ),
+        (
+            "export var orders = new Orders();\nif (x) { var { orders } = other; }",
+            false,
+        ),
+        (
+            "export var orders = new Orders();\nvar orders = other;",
+            false,
+        ),
+        // A function's `var` is its own, and one without a value assigns none.
+        (
+            "export var orders = new Orders();\nfunction other() { if (x) { var orders = 1; } }",
+            true,
+        ),
+        ("export var orders = new Orders();\nvar orders;", true),
+        ("export let orders;\norders = new Orders();", false),
+    ] {
+        // One `list` in the file, or the graph could not tell them apart.
+        let service = if declaration.contains("list()") {
+            ""
+        } else {
+            SERVICE
+        };
+        let source = format!("{service}{declaration}\n");
+        let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+        let expected: &[&str] = if expected { &["list"] } else { &[] };
+        assert_eq!(reached, expected, "{declaration}");
+    }
+}
+
+#[test]
+fn a_member_an_object_is_given_once_is_that_member() {
+    let module = "export function list() { return fetch('/api/orders'); }\n";
+    for (declaration, expected) in [
+        ("export const api = {};\napi.list = list;", true),
+        (
+            "export const api: any = { get: 1 };\napi.list = list;",
+            true,
+        ),
+        ("export const api = {};\n(api as any).list = list;", true),
+        ("export function api() {}\napi.list = list;", true),
+        (
+            "const inner = {};\ninner.list = list;\nexport const api = inner;",
+            true,
+        ),
+        (
+            "const inner = {};\ninner.list = list;\nexport const api = inner;\napi.list = other;",
+            false,
+        ),
+        // Given twice, conditionally, later, or not known to be missing.
+        (
+            "export const api = {};\napi.list = list;\napi.list = other;",
+            false,
+        ),
+        (
+            "export const api = {};\napi.list = list;\napi[key] = other;",
+            false,
+        ),
+        ("export const api = {};\nif (x) { api.list = list; }", false),
+        (
+            "export const api = {};\nfunction init() { api.list = list; }",
+            false,
+        ),
+        ("export const api = {};\napi.list ||= list;", false),
+        ("export const api = { ...rest };\napi.list = list;", false),
+        (
+            "export const api = { list: other };\napi.list = list;",
+            false,
+        ),
+        ("export const api = make();\napi.list = list;", false),
+        ("export const api = {};\napi.list = other;", false),
+    ] {
+        let source = format!("{module}{declaration}\n");
+        let usage = "import { api } from './api';\nexport function go() { return api.list(); }\n";
+        let expected: &[&str] = if expected { &["list"] } else { &[] };
+        let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+        assert_eq!(reached, expected, "{declaration}");
+        // Called in the file that declares it.
+        let same = format!("{source}export function go() {{ return api.list(); }}\n");
+        assert_eq!(
+            call_edges(&[("web/api.ts", same.as_str())]).len(),
+            expected.len(),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn a_write_counts_for_the_object_it_writes_to() {
+    let module = "function fetchOrders() { return fetch('/api/orders'); }\nexport const api = { list: fetchOrders };\n";
+    let service = "class Orders { constructor() { BODY } list() { return fetch('/api/orders'); } }\nexport const api = new Orders();\n";
+    for (source, expected) in [
+        // A parameter or a local called `api` is another object.
+        (
+            format!("{module}function patch(api) {{ api.list = other; }}\n"),
+            Some("fetchOrders"),
+        ),
+        (
+            format!("{module}function patch() {{ const api = make(); api.list = other; }}\n"),
+            Some("fetchOrders"),
+        ),
+        (
+            format!("{module}function patch() {{ api.list = other; }}\n"),
+            None,
+        ),
+        // Assertions and `!` change nothing about what is written.
+        (format!("{module}(api as any).list = other;\n"), None),
+        (format!("{module}(<any>api).list = other;\n"), None),
+        (format!("{module}api!.list = other;\n"), None),
+        (format!("{module}(api.list as any) = other;\n"), None),
+        (format!("{module}(api as any)['list'] = other;\n"), None),
+        (
+            service.replace("BODY", "this.list = this.list.bind(this) as any;"),
+            Some("list"),
+        ),
+        (
+            service.replace("BODY", "(this as any).list = this.list.bind(this);"),
+            Some("list"),
+        ),
+        (service.replace("BODY", "(this as any).list = other;"), None),
+    ] {
+        let reached = reached_from_go(
+            &[("web/api.ts", source.as_str())],
+            "import { api } from './api';\nexport function go() { return api.list(); }\n",
+        );
+        assert_eq!(reached, Vec::from_iter(expected), "{source}");
+    }
+}
+
+/// A receiver is followed through 100 names at most; past that it is refused.
+#[test]
+fn a_receiver_spread_over_too_many_names_is_refused() {
+    let source = |spreads: usize| {
+        let parts: String = (0..spreads).fold(String::new(), |mut all, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(all, "const m{i} = {{ f{i}: 1 }};");
+            all
+        });
+        let names: Vec<String> = (0..spreads).map(|i| format!("...m{i}")).collect();
+        format!(
+            "function list() {{ return fetch('/api/x'); }}\nconst first = {{ list }};\n{parts}export const api = {{ ...first, {} }};\n",
+            names.join(", ")
+        )
+    };
+    let usage = "import { api } from './api';\nexport function go() { return api.list(); }\n";
+    let (near, far) = (source(90), source(110));
+    assert_eq!(
+        reached_from_go(&[("web/api.ts", near.as_str())], usage),
+        ["list"]
+    );
+    assert!(reached_from_go(&[("web/api.ts", far.as_str())], usage).is_empty());
 }

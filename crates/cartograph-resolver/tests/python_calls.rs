@@ -594,11 +594,79 @@ fn a_name_the_package_binds_is_not_its_submodule() {
         ("from .models import Order as helpers\n", false),
         ("import json as helpers\n", false),
         ("from .base import *\n", false),
+        // Bound by something other than a plain assignment, and called by
+        // nothing in the package.
+        ("helpers, other = make()\n", false),
+        ("[other, *helpers] = make()\n", false),
+        ("for helpers in ():\n    pass\n", false),
+        ("with open('x') as helpers:\n    pass\n", false),
+        ("if (helpers := make()):\n    pass\n", false),
+        (
+            "try:\n    pass\nexcept OSError as helpers:\n    pass\n",
+            false,
+        ),
+        ("match make():\n    case helpers:\n        pass\n", false),
+        (
+            "def setup():\n    global helpers\n    helpers = object()\n",
+            false,
+        ),
+        ("from .unpacked import *\n", false),
+        ("import helpers\n", false),
+        // Nothing here binds the package's attribute when it runs.
+        ("helpers: object\n", true),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .base import helpers\n",
+            true,
+        ),
+        (
+            "import typing\nif typing.TYPE_CHECKING:\n    helpers = 1\n",
+            true,
+        ),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    helpers = 1\n",
+            false,
+        ),
+        (
+            "def setup():\n    from .base import helpers\n    helpers = 1\n",
+            true,
+        ),
+        (
+            "class Config:\n    helpers = 1\n    a, helpers = 1, 2\n",
+            true,
+        ),
+        ("x = [helpers for helpers in ()]\n", true),
+        // `__all__` decides what a star import takes.
+        ("from .listed import *\n", true),
+        ("from .listing import *\n", false),
+        ("from .extended import *\n", false),
+        ("from .private import *\n", true),
         // Outside the project: it may bind the name.
         ("from toolkit import *\n", false),
+        ("from .outside import *\n", false),
+        ("from .outside_listed import *\n", true),
     ] {
         for views in [absolute, relative] {
-            let edges = calls(&[("app/__init__.py", init), ("app/views.py", views), base]);
+            let edges = calls(&[
+                ("app/__init__.py", init),
+                ("app/views.py", views),
+                base,
+                ("app/unpacked.py", "helpers, other = make()\n"),
+                (
+                    "app/listed.py",
+                    "__all__ = ['other']\nhelpers = other = 1\n",
+                ),
+                ("app/listing.py", "__all__ = ['helpers']\nhelpers = 1\n"),
+                (
+                    "app/extended.py",
+                    "__all__ = ['other']\n__all__.extend(names)\nhelpers = other = 1\n",
+                ),
+                ("app/private.py", "helpers: object\n_helpers = 1\n"),
+                ("app/outside.py", "from toolkit import *\n"),
+                (
+                    "app/outside_listed.py",
+                    "from toolkit import *\n__all__ = ['other']\n",
+                ),
+            ]);
             let expected: &[&str] = if followed {
                 &["app/views.py:v -> app/helpers.py:load_orders"]
             } else {

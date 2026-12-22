@@ -14,9 +14,10 @@ function called `get` in the file that declares `client` (#252): the trace
 resolved the receiver's name to a file and then looked the member up there by
 name. It now follows what the receiver holds. A namespace import's member is
 what the module exports, a class's is its static method, and an instance's or
-an object literal's, held by a top-level `const`, is the one the class or the
-literal states, through inheritance, nesting, spreads and other names. Any
-other receiver, and a member the file reassigns, gets no edge. A plain or a
+an object literal's, held by a top-level variable nothing reassigns, is the one
+the class or the literal states, through inheritance, nesting, spreads and other
+names, or the one a single top-level `api.list = list` gives it. Any other
+receiver, and a member the file reassigns, gets no edge. A plain or a
 member call whose name a parameter or a local hides no longer reaches the
 module's binding of that name either.
 
@@ -24,18 +25,20 @@ Calls through `import * as api`, through `export * as api from`, which was
 read as `export *`, to an instance whose class is in another file, and to a
 function an object holds under another key (`{ list: fetchOrders }`) are now
 followed. Edges that rested on the name alone are gone even where they
-happened to be right: an object a factory function returns, a `let`, and a
-class field assigned in the constructor.
+happened to be right: an object a factory function returns, a `let` assigned
+after its declaration, and a class field assigned in the constructor.
 
 ### Fixed — a name a Python package binds is not read as its submodule
 
 `from app import client` was read as the module `app/client.py` even where
-`app/__init__.py` binds `client` itself (`client = Client()`), so
+`app/__init__.py` binds `client` itself (`client = Client()`,
+`client, other = make()`, a star import that exports it), so
 `client.load()` got a `Call` edge to a function `load` of that module: the
 Python form of #252. The attribute is what the import takes, so the reference
 is now refused, for the Python call trace, for URL conf handlers
 (`views.list_orders`) and for ORM models named through a module. A package
-that imports the submodule itself, `from . import client`, is unaffected.
+that imports the submodule itself, `from . import client`, is unaffected, as is
+one that names it only for a type checker.
 
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 

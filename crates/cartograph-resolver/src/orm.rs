@@ -1786,7 +1786,7 @@ fn runtime_declarations<'f>(
 
 /// Whether `span` lies inside an `if TYPE_CHECKING:` block whose guard is
 /// `typing`'s (or `typing_extensions`'), by the file's imports.
-fn checker_only(file: &FileAnalysis, span: Span) -> bool {
+pub(crate) fn checker_only(file: &FileAnalysis, span: Span) -> bool {
     file.type_checking_blocks.iter().any(|block| {
         within(span, block.body) && {
             let root = block.guard.split('.').next().unwrap_or(&block.guard);
