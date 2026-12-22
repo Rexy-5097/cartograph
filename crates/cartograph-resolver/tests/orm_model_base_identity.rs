@@ -159,7 +159,6 @@ fn issue_255_a_model_bound_to_anything_but_an_orm_base_is_not_evidence() {
         "Model = Model",
         // One binding that is an ORM's and one that is not.
         "try:\n    from django.db.models import Model\nexcept ImportError:\n    from keras import Model",
-        "try:\n    from django.db.models import Model\nexcept ImportError:\n    Model = object",
         // Django's for the type checker only.
         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from django.db.models import Model\nelse:\n    from keras import Model",
     ] {
@@ -463,7 +462,6 @@ fn issue_255_a_tablename_with_no_base_outside_the_tree_is_no_candidate() {
     for source in [
         "class Row:\n    __tablename__ = \"rows\"\n".to_owned(),
         row_with_tablename("class Model:\n    pass"),
-        row_with_tablename("Model = make_base()"),
     ] {
         let a = row_in(&source, &[]);
         assert!(a.models.is_empty(), "{source}");
@@ -506,4 +504,424 @@ fn issue_255_a_dotted_db_model_base_is_read_as_before() {
         OrmFlavor::SqlAlchemy,
         Some("rows"),
     );
+}
+
+// ── Review of the first fix: true models kept, and the same bug respelled ──
+
+fn candidate(a: &OrmAnalysis, name: &str) -> (OrmFlavor, String) {
+    let found: Vec<_> = a
+        .unresolved_candidates
+        .iter()
+        .filter(|c| c.name == name)
+        .collect();
+    let [only] = found.as_slice() else {
+        panic!(
+            "one candidate `{name}` expected: {:?}",
+            a.unresolved_candidates
+        );
+    };
+    let TableName::Unresolved { reason } = &only.table else {
+        panic!("{only:?}");
+    };
+    (only.flavor, reason.clone())
+}
+
+/// Refused, and said so.
+fn assert_candidate(source: &str, others: &[(&str, &str)]) {
+    assert_no_row(source, others);
+    let (_, reason) = candidate(&row_in(source, others), "Row");
+    assert!(reason.contains("base"), "{reason}");
+}
+
+#[test]
+fn issue_255_a_database_object_is_followed_whatever_it_is_called() {
+    let ext = "from flask_sqlalchemy import SQLAlchemy\ndatabase = SQLAlchemy()\ndb = database\n";
+    let base = "from flask_appbuilder import Model\n";
+    for (binding, extra) in [
+        ("from .extensions import Model", "Model = database.Model\n"),
+        (
+            "from .extensions import database\nModel = database.Model",
+            "",
+        ),
+        (
+            "from .extensions import database\n\nclass Model(database.Model):\n    __abstract__ = True",
+            "",
+        ),
+        ("from . import extensions\nModel = extensions.db.Model", ""),
+        ("import app.extensions\nModel = app.extensions.db.Model", ""),
+        ("import app.extensions as e\nModel = e.db.Model", ""),
+        (
+            "from app import extensions as e\nModel = e.database.Model",
+            "",
+        ),
+        ("from . import base\nModel = base.Model", ""),
+        (
+            "from . import base\n\nclass Model(base.Model):\n    __abstract__ = True",
+            "",
+        ),
+        (
+            "from flask_sqlalchemy import SQLAlchemy as SA\nstore = SA()\nModel = store.Model",
+            "",
+        ),
+        (
+            "import flask_sqlalchemy\nstore = flask_sqlalchemy.SQLAlchemy()\nModel = store.Model",
+            "",
+        ),
+        (
+            "from flask_sqlalchemy import SQLAlchemy\n\nclass SA(SQLAlchemy):\n    pass\n\nstore = SA()\nModel = store.Model",
+            "",
+        ),
+        (
+            "from flask_appbuilder import SQLA\nstore = SQLA()\nModel = store.Model",
+            "",
+        ),
+        (
+            "from .extensions import database\nModel = database.make_declarative_base()",
+            "",
+        ),
+        (
+            "from sqlalchemy.orm import declarative_base\n\nclass Model(declarative_base()):\n    __abstract__ = True",
+            "",
+        ),
+    ] {
+        let ext = format!("{ext}{extra}");
+        assert_row(
+            &row_with_tablename(binding),
+            &[("app/extensions.py", &ext), ("app/base.py", base)],
+            OrmFlavor::SqlAlchemy,
+            Some("rows"),
+        );
+    }
+}
+
+#[test]
+fn issue_255_a_package_without_an_init_file_is_followed() {
+    let a = orm(&[
+        (
+            "app/ext/data.py",
+            "from flask_sqlalchemy import SQLAlchemy\nstore = SQLAlchemy()\n",
+        ),
+        (
+            "app/models.py",
+            "import app.ext.data\nModel = app.ext.data.store.Model\n\nclass Row(Model):\n    __tablename__ = \"rows\"\n",
+        ),
+    ]);
+    assert_eq!(a.models["Row"].table.name(), Some("rows"));
+}
+
+#[test]
+fn issue_255_a_star_import_binds_an_imported_name_dunder_all_lists() {
+    for (all, bound) in [
+        ("[\"Model\"]", true),
+        ("(\"Model\",)", true),
+        ("[\"x\"]", false),
+    ] {
+        let db = format!("from flask_appbuilder import Model\n__all__ = {all}\n");
+        let source = row_with_tablename("from .db import *");
+        let others = [("app/db.py", db.as_str())];
+        if bound {
+            assert_row(&source, &others, OrmFlavor::SqlAlchemy, Some("rows"));
+        } else {
+            assert_candidate(&source, &others);
+        }
+    }
+}
+
+#[test]
+fn issue_255_keras_models_model_does_not_remove_a_django_namesake() {
+    for network in [
+        "from tensorflow.keras import models\n\nclass Forecast(models.Model):\n    pass\n",
+        "from keras import models\n\nModel = models.Model\n\nclass Forecast(Model):\n    pass\n",
+        "from keras import *\n\nclass Forecast(models.Model):\n    pass\n",
+        "import keras.models as models\n\nclass Forecast(models.Model):\n    pass\n",
+        "from .layers import models\n\nclass Forecast(models.Model):\n    pass\n",
+        "from . import plain as models\n\nclass Forecast(models.Model):\n    pass\n",
+        "import peewee as db\n\nclass Forecast(db.Model):\n    pass\n",
+        "from google.appengine.ext import db\n\nclass Forecast(db.Model):\n    pass\n",
+    ] {
+        let a = orm(&[
+            ("ml/__init__.py", ""),
+            ("ml/layers.py", "from tensorflow.keras import models\n"),
+            ("ml/plain.py", "class Model:\n    pass\n"),
+            ("ml/network.py", network),
+            ("shop/__init__.py", ""),
+            ("shop/models.py", SHOP_MODELS),
+            ("shop/views.py", SHOP_VIEWS),
+        ]);
+        assert!(a.ambiguous.is_empty(), "{network}");
+        assert_eq!(a.models["Forecast"].file, "shop/models.py", "{network}");
+        assert_eq!(accessed(&a), vec!["save_forecast -> Forecast"]);
+        assert!(a.unresolved_candidates.is_empty(), "{network}");
+    }
+}
+
+#[test]
+fn issue_255_a_dotted_base_from_an_unread_library_is_judged_by_what_it_names() {
+    // `models` names a module, and this one is not Django's: refused, said so.
+    assert_candidate(
+        "from corp.library import models\n\nclass Row(models.Model):\n    pass\n",
+        &[],
+    );
+    // `db` names an object whose type the import does not say: as before.
+    assert_row(
+        "from corp.library import db\n\nclass Row(db.Model):\n    __tablename__ = \"rows\"\n",
+        &[],
+        OrmFlavor::SqlAlchemy,
+        Some("rows"),
+    );
+}
+
+#[test]
+fn issue_255_a_dotted_base_that_cannot_be_followed_is_read_as_before() {
+    for binding in [
+        "",
+        "from django.db import models",
+        "from django.contrib.gis.db import models",
+        "from djongo import models",
+        "import django.db.models as models",
+        "from .missing import models",
+        "from .helpers import *",
+        "from corp.library import *",
+        "models = load()",
+        "from .compat import models",
+        "try:\n    from django.db import models\nexcept ImportError:\n    models = None",
+        "try:\n    from django.contrib.gis.db import models\nexcept ImportError:\n    from django.db import models",
+    ] {
+        assert_row(
+            &format!(
+                "{binding}\n\nclass Row(models.Model):\n    class Meta:\n        db_table = \"rows\"\n"
+            ),
+            &[
+                ("app/compat.py", "from django.db import models\n"),
+                ("app/helpers.py", "from corp.library import *\n"),
+            ],
+            OrmFlavor::Django,
+            Some("rows"),
+        );
+    }
+    for binding in [
+        "",
+        "db = make_db()",
+        "from .ext import db",
+        "from .ext import make\ndb = make()",
+        "from .missing import db",
+    ] {
+        assert_row(
+            &format!("{binding}\n\nclass Row(db.Model):\n    __tablename__ = \"rows\"\n"),
+            &[(
+                "app/ext.py",
+                "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\ndef make():\n    return db\n",
+            )],
+            OrmFlavor::SqlAlchemy,
+            Some("rows"),
+        );
+    }
+}
+
+#[test]
+fn issue_255_a_dotted_base_through_the_project_takes_the_orm_found_there() {
+    // A project module called `models` that holds a SQLAlchemy base.
+    assert_row(
+        "from . import models\n\nclass Row(models.Model):\n    __tablename__ = \"rows\"\n",
+        &[("app/base.py", "")],
+        OrmFlavor::Django,
+        None,
+    );
+    assert_row(
+        "from .core import models\n\nclass Row(models.Model):\n    __tablename__ = \"rows\"\n",
+        &[
+            ("app/core/__init__.py", ""),
+            ("app/core/models.py", "from flask_appbuilder import Model\n"),
+        ],
+        OrmFlavor::SqlAlchemy,
+        Some("rows"),
+    );
+}
+
+#[test]
+fn issue_255_a_placeholder_beside_an_orm_base_is_no_rival() {
+    let sql = "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\n";
+    for binding in [
+        "try:\n    from flask_appbuilder import Model\nexcept ImportError:\n    Model = object"
+            .to_owned(),
+        "Model = None\ntry:\n    from flask_appbuilder import Model\nexcept ImportError:\n    pass"
+            .to_owned(),
+        format!("{sql}Model = db.Model if db else object"),
+        format!("from typing import Any, cast\n{sql}Model: Any = cast(Any, db.Model)"),
+        format!("import typing as t\n{sql}Model = t.cast(\"t.Any\", db.Model)"),
+    ] {
+        assert_row(
+            &row_with_tablename(&binding),
+            &[],
+            OrmFlavor::SqlAlchemy,
+            Some("rows"),
+        );
+    }
+    // Rebound for certain: the placeholder is what runs.
+    assert_no_row(
+        &row_with_tablename("from flask_appbuilder import Model\nModel = object"),
+        &[],
+    );
+}
+
+#[test]
+fn issue_255_a_model_that_cannot_be_proved_is_never_dropped_silently() {
+    for binding in [
+        "",
+        "Model = make_base()",
+        "from corp.library import Model",
+        "from corp.library import *",
+        "from .missing import Model",
+        "def cast(a, b):\n    return b\n\nModel = cast(None, db.Model)",
+        "Model = db.Model or object",
+        "db, Model = pair()",
+        "from corp.library import Stamped\n\nclass Model(Stamped):\n    __abstract__ = True",
+        "class Model(make_base()):\n    pass",
+        "@registered\nclass Model:\n    pass",
+        "from flask_appbuilder import Model\nModel = wrap(Model)",
+        "try:\n    from django.db.models import Model\nexcept ImportError:\n    from corp.compat import Model",
+        "try:\n    from django.db.models import Model\nexcept ImportError:\n    from keras import Model",
+        "from django.db.models import *\nfrom keras.models import *",
+    ] {
+        assert_candidate(&format!("{binding}\n\nclass Row(Model):\n    pass\n"), &[]);
+        assert_candidate(&row_with_tablename(binding), &[]);
+    }
+}
+
+#[test]
+fn issue_255_subclasses_of_an_unproven_model_are_candidates_too() {
+    let a = row_in(
+        "from corp.library import models\n\nclass Stamped(models.Model):\n    class Meta:\n        abstract = True\n\nclass Row(Stamped):\n    pass\n",
+        &[],
+    );
+    assert!(a.models.is_empty());
+    let (flavor, reason) = candidate(&a, "Row");
+    assert_eq!(flavor, OrmFlavor::Django);
+    assert!(reason.contains("inherited through `Stamped`"), "{reason}");
+    // An abstract class has no table, so it is not listed itself.
+    assert_eq!(a.unresolved_candidates.len(), 1);
+
+    let a = row_in(
+        "Model = make_base()\n\nclass Stamped(Model):\n    pass\n\nclass Row(Stamped):\n    pass\n",
+        &[],
+    );
+    let (flavor, reason) = candidate(&a, "Row");
+    assert_eq!(flavor, OrmFlavor::Unspecified);
+    assert!(
+        reason.contains("base `Model` (inherited through `Stamped`) is not shown"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn issue_255_a_subclass_of_a_candidate_takes_its_orm() {
+    let a = row_in(
+        "from sqlmodel import SQLModel\n\nclass User(SQLModel):\n    __tablename__ = \"u\"\n\nclass Row(User):\n    pass\n",
+        &[],
+    );
+    assert_eq!(candidate(&a, "User").0, OrmFlavor::SqlAlchemy);
+    assert_eq!(candidate(&a, "Row").0, OrmFlavor::SqlAlchemy);
+}
+
+#[test]
+fn issue_255_an_unread_base_is_not_called_an_inherited_meta_option() {
+    for binding in [
+        "from django.db.models import *",
+        "from django.db import models\nModel = models.Model",
+    ] {
+        let a = row_in(
+            &format!("{binding}\n\nclass Row(Model):\n    pass\n"),
+            &[(
+                "app/apps.py",
+                "from django.apps import AppConfig\nclass C(AppConfig):\n    name = \"app\"\n",
+            )],
+        );
+        let TableName::Unresolved { reason } = &a.models["Row"].table else {
+            panic!("{:?}", a.models["Row"]);
+        };
+        assert!(
+            reason.starts_with("base `Model` does not resolve to one class"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn issue_255_a_project_package_named_like_a_library_is_the_projects() {
+    let files = |package: &str| {
+        orm(&[
+            (
+                &format!("{package}/__init__.py"),
+                "from django.db import models\n",
+            ),
+            (
+                "shop/models.py",
+                "from mesa import models\n\nclass Row(models.Model):\n    class Meta:\n        db_table = \"rows\"\n",
+            ),
+        ])
+    };
+    for package in ["mesa", "src/mesa"] {
+        assert_eq!(
+            files(package).models["Row"].table.name(),
+            Some("rows"),
+            "{package}"
+        );
+    }
+    // A package deeper down is not what `from mesa import models` names.
+    assert!(files("shop/ext/mesa").models.is_empty());
+}
+
+#[test]
+fn issue_255_a_library_known_to_have_its_own_model_leaves_nothing_to_report() {
+    for library in [
+        "keras",
+        "tf_keras",
+        "tensorflow.keras",
+        "torch",
+        "torchvision",
+        "pydantic",
+        "mesa",
+        "lmfit",
+        "gurobipy",
+        "peewee",
+        "tortoise",
+        "odoo",
+        "openerp",
+        "mongoengine",
+        "pynamodb",
+        "cassandra.cqlengine",
+        "google.appengine.ext",
+    ] {
+        for source in [
+            format!("from {library} import Model\n\nclass Row(Model):\n    pass\n"),
+            format!("from {library}.models import Model\n\nclass Row(Model):\n    pass\n"),
+            format!("from {library} import models\n\nclass Row(models.Model):\n    pass\n"),
+            format!("from {library} import db\n\nclass Row(db.Model):\n    pass\n"),
+        ] {
+            assert_no_row(&source, &[]);
+            assert!(
+                row_in(&source, &[]).unresolved_candidates.is_empty(),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_255_packages_that_hand_on_djangos_model_are_django() {
+    for binding in [
+        "from djongo.models import Model",
+        "from django_mysql.models import Model",
+        "from djongo import models\nModel = models.Model",
+        "from django_mysql import models\nModel = models.Model",
+    ] {
+        assert_row(
+            &format!(
+                "{binding}\n\nclass Row(Model):\n    class Meta:\n        db_table = \"rows\"\n"
+            ),
+            &[],
+            OrmFlavor::Django,
+            Some("rows"),
+        );
+    }
 }

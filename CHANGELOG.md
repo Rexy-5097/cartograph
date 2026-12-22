@@ -14,16 +14,19 @@ network (`from tensorflow.keras import Model`) got an `ORM-ACCESS` edge from
 each function constructing it, and one sharing a Django model's name removed
 that model as ambiguous, with its table and edges (#255). `Model` now counts
 only when every module-level binding of it that runs is an ORM's base: an
-import from `django.db.models`, GeoDjango's models, `flask_appbuilder` or
-`flask_sqlalchemy`, `Model = db.Model`, a declarative base, or a class with
-one of these as its base, in the same file or traced through project modules
-and star imports. The binding also names the ORM, so a Django model inheriting
-an imported `Model` gets its default table, and its subclasses are found; it
-was reported before with the ORM and table unknown. `Model` renamed on import
-is followed too. Classes under any other library's `Model`, Peewee's included,
-are no longer models. One that assigns `__tablename__` under a base from
-outside the analysed tree is reported as an unresolved candidate instead of
-being left out silently, whatever that base is called.
+import from Django, GeoDjango, Flask-AppBuilder or Flask-SQLAlchemy, the
+`Model` of a `SQLAlchemy()` object under any name, a declarative base, or a
+class with one of these as its base, in the same file or traced through
+project modules, assignments and star imports. `models.Model` and `db.Model`
+are traced too: Keras' `models.Model` is no model, and one whose binding
+cannot be followed is read as before. The binding also names the ORM, so a
+Django model inheriting an imported `Model` gets its default table, and its
+subclasses are found; it was reported before with the ORM and table unknown.
+`Model` renamed on import is followed too. Classes under another library's
+`Model`, Peewee's included, are no longer models. A class whose base is
+neither shown to be an ORM's nor shown to be something else is reported as an
+unresolved candidate, not left out silently, and so is one that assigns
+`__tablename__` under any base from outside the analysed tree.
 
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 

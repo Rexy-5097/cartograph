@@ -36,11 +36,11 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis, HttpCallObservation,
-    HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport, ParseStatus,
-    RouteDeclarationStyle, RouteObservation, RouterDeclaration, RouterInclusion, SourceLanguage,
-    StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
-    UrlObservation,
+    AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterDeclaration, RouterInclusion,
+    SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock,
+    UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{parent_of, request_span, span_of, text_of};
 
@@ -95,6 +95,7 @@ impl PythonExtractor {
             url_facts: Vec::new(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
+            dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
             module_aliases: Vec::new(),
@@ -126,6 +127,7 @@ impl PythonExtractor {
         let exported = std::mem::take(&mut walker.exported_names);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
+        analysis.dunder_all = exported;
         collect_error_diagnostics(root, &mut analysis);
 
         if analysis
@@ -754,6 +756,10 @@ impl<'a> Walker<'a> {
         let name = self.text(name_node);
         let bases = self.class_bases(node);
         self.push_symbol_with_bases(SymbolKind::Class, &name, false, decorators, bases, node);
+        let other_bases = self.other_bases(node);
+        if let Some(symbol) = self.analysis.symbols.last_mut() {
+            symbol.other_bases = other_bases;
+        }
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -1079,7 +1085,7 @@ impl<'a> Walker<'a> {
                 "false" => Some(false),
                 _ => None,
             };
-            symbol.value_name = dotted_name(value, self.source);
+            symbol.assigned = assigned_value(value, self.source);
         }
     }
 
@@ -1172,6 +1178,28 @@ impl<'a> Walker<'a> {
             .collect()
     }
 
+    /// The superclasses [`Self::class_bases`] leaves out: calls, subscripts
+    /// and other expressions. A keyword argument is no base.
+    fn other_bases(&self, node: Node<'_>) -> Vec<Option<Callee>> {
+        let Some(args) = node.child_by_field_name("superclasses") else {
+            return Vec::new();
+        };
+        let mut cursor = args.walk();
+        args.named_children(&mut cursor)
+            .filter(|c| {
+                !matches!(
+                    c.kind(),
+                    "identifier" | "attribute" | "keyword_argument" | "comment"
+                )
+            })
+            .map(|c| {
+                c.child_by_field_name("function")
+                    .filter(|_| c.kind() == "call")
+                    .and_then(|function| self.callee_shape(function))
+            })
+            .collect()
+    }
+
     fn push_symbol(
         &mut self,
         kind: SymbolKind,
@@ -1205,7 +1233,8 @@ impl<'a> Walker<'a> {
             span: span_of(node),
             value_span: None,
             value_bool: None,
-            value_name: None,
+            assigned: None,
+            other_bases: Vec::new(),
         });
     }
 
@@ -2434,6 +2463,56 @@ fn dotted_name(node: Node<'_>, source: &str) -> Option<String> {
     parts.push(&source[current.byte_range()]);
     parts.reverse();
     Some(parts.join("."))
+}
+
+/// The names a value is made of, when that is all it is: see
+/// [`AssignedValue`].
+fn assigned_value(node: Node<'_>, source: &str) -> Option<AssignedValue> {
+    let node = unwrap_python_value(node);
+    match node.kind() {
+        "none" => Some(AssignedValue::Name {
+            name: "None".to_owned(),
+        }),
+        // `a if condition else b`: the condition is the middle child.
+        "conditional_expression" => {
+            let mut cursor = node.walk();
+            let parts: Vec<Node<'_>> = node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect();
+            let [one, _, other] = parts.as_slice() else {
+                return None;
+            };
+            Some(AssignedValue::Choice {
+                values: vec![
+                    assigned_value(*one, source)?,
+                    assigned_value(*other, source)?,
+                ],
+            })
+        }
+        "call" => {
+            let function = dotted_name(node.child_by_field_name("function")?, source)?;
+            if function.rsplit('.').next() != Some("cast") {
+                return None;
+            }
+            let arguments = node.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let given: Vec<Node<'_>> = arguments
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect();
+            match given.as_slice() {
+                [kind, value] if !matches!(kind.kind(), "keyword_argument" | "list_splat") => {
+                    Some(AssignedValue::Cast {
+                        function,
+                        value: Box::new(assigned_value(*value, source)?),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => dotted_name(node, source).map(|name| AssignedValue::Name { name }),
+    }
 }
 
 /// The value inside any parentheses, and at the end of a chained assignment:

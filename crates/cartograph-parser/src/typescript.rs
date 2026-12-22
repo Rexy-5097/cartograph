@@ -143,6 +143,7 @@ impl TypeScriptExtractor {
             url_facts: Vec::new(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
+            dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
@@ -1990,7 +1991,8 @@ impl Walker<'_> {
             value_span: None,
             // Read only from Python `Meta` options so far (issue #161).
             value_bool: None,
-            value_name: None,
+            assigned: None,
+            other_bases: Vec::new(),
         });
     }
 

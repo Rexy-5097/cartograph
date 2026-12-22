@@ -17,8 +17,8 @@ ORM base is the evidence; a name that looks like a model is not.
 
 | Framework | Recognised bases |
 |---|---|
-| SQLAlchemy | `DeclarativeBase`, `db.Model`, and `Base` or `Model` when it is shown to be a declarative base (below) |
-| Django | `models.Model`, and `Model` when it is shown to be Django's (below) |
+| SQLAlchemy | `DeclarativeBase`; `db.Model`, unless it is shown to be something else; `Base` or `Model`, when it is shown to be a declarative base (below) |
+| Django | `models.Model`, unless it is shown to be something else; `Model`, when it is shown to be Django's (below) |
 
 Only module-scope classes are considered; a model defined inside a function is
 not a module's schema. `class OrderBase` is not `Base`, and `class Plain` with
@@ -66,35 +66,49 @@ ambiguous. A base written `Model`, or imported under that name and renamed
 every module-level binding of it that runs is an ORM's base, and there is at
 least one. The ORM is the one the binding names. What is traced:
 
-| Binding of `Model` | Read as |
+| Binding | Read as |
 |---|---|
-| `Model` imported from `django.db.models`, `django.contrib.gis.db.models` or a submodule of either | Django |
+| `Model` imported from `django.db.models`, `django.contrib.gis.db.models`, `djongo.models` or `django_mysql.models`, or a submodule of one | Django |
 | `Model` imported from `flask_appbuilder`, `flask_sqlalchemy` or a submodule of either; `from sqlalchemy.orm import DeclarativeBase as Model` | SQLAlchemy |
-| `Model = declarative_base()`, `Model = registry(...).generate_base()`, a class `Model` decorated `@as_declarative()`: whatever the table above accepts for `Base` | SQLAlchemy |
-| `Model = db.Model`, `Model = models.Model`, `Model = django.db.models.Model`: an assignment of a name that is itself one of these | that name's ORM |
-| `class Model(db.Model)`, `class Model(models.Model)`, `class Model(SqlBase)` with `SqlBase = declarative_base()`: a class with such a base | that base's ORM |
-| `from app.db import Model` (or `Base as Model`), followed to what binds the name in that project module, and on through the modules that one imports it from | whatever that binding is |
-| no other binding, and `from django.db.models import *` or `from flask_appbuilder import *`, or a star import of a project module that binds it | as above. The last star import decides, so one after it that leaves the project refuses, and one before it does not matter |
+| `declarative_base()`, `registry(...).generate_base()`, a class decorated `@as_declarative()`: whatever the table above accepts for `Base` | SQLAlchemy |
+| `database.Model` or `database.make_declarative_base()` where `database` is, under any name, an instance of `flask_sqlalchemy`'s `SQLAlchemy`, of `flask_appbuilder`'s `SQLA`, or of a project class inheriting one | SQLAlchemy |
+| an assignment: `Model = database.Model`, `Model = extensions.db.Model`, either branch of `db.Model if db else object`, the second argument of `typing.cast(Any, db.Model)` | whatever the value is |
+| a class: `class Model(database.Model)`, `class Model(models.Model)`, `class Model(declarative_base())`, `class Model(SqlBase)` with `SqlBase = declarative_base()` | the ORM of its base |
+| `from app.db import Model`, `from .db import Base as Model`, `import app.db` with `app.db.Model`: a name in a project module or package, with or without an `__init__.py` | whatever binds it there, and on through the modules that one imports from |
+| no other binding, and a star import: `from django.db.models import *`, `from flask_appbuilder import *`, or of a project module that binds the name and has no `__all__` or one listing it | as above. The last one decides, so one after it that is not read refuses, and one before it does not matter |
+| `object` or `None` under an `except`, an `if`, or before the import: a stand-in for a missing library | not counted, when there is another binding |
 | bound more than once, every binding an ORM's | that ORM. When they are not the same ORM's, the class's own `__tablename__` or `Meta.db_table` decides, and a class with neither is a model whose ORM is not named |
+
+An import inside a function binds nothing at module level and is not counted;
+nor is one inside `if TYPE_CHECKING:`.
+
+**`models.Model` and `db.Model`** are traced the same way, so Keras' `from
+tensorflow.keras import models` with `class Forecast(models.Model)` makes no
+model either. They are the conventional spellings of Django's and
+Flask-SQLAlchemy's base, so where the binding cannot be followed (nothing
+binds `models`, `db = make_db()`, a missing project module, a star import of a
+library) they are still read as those. Two things speak against that: a
+binding shown to be something else, and, for `models.Model`, an import of
+`models` from a library that is not Django (`from corp.library import
+models`). That import says which module it is, while `from corp.library import
+db` does not say what the object is, and `db.Model` stays SQLAlchemy's.
+
+**What is refused is reported.** A class whose base is written `Model`,
+`models.Model` or `db.Model` and is not taken for a model is an unresolved
+candidate ([below](#a-base-outside-the-analysed-tree-162)): one under a
+`Model` from a library this analysis does not know, a call it does not follow,
+an ORM's `Model` in one branch and something else in the other, or bound by
+nothing. It is left out only when the base is shown to be something else: a
+plain class or function of the project, or a name from a library known to have
+a `Model` of its own (Keras, TensorFlow, PyTorch, Pydantic, Mesa, lmfit,
+Gurobi, Peewee, Tortoise, Odoo, MongoEngine, PynamoDB, Cassandra, App Engine).
+A project that is itself such a package, or has one of that name at its root
+or in `src`, is read instead.
 
 A Django default table is derived when `Model` is imported by name or is a
 class in the project; for a `Model` that is star-imported from Django or
 assigned (`Model = models.Model`) it stays unresolved, and only a declared
 `Meta.db_table` names the table.
-
-An import inside a function binds nothing at module level and is not counted;
-nor is one inside `if TYPE_CHECKING:`. Anything else makes nothing a model: a
-`Model` imported from any other library (`tensorflow.keras`, `keras.models`,
-`mesa`, `lmfit`, `peewee`), or bound by nothing, by a function, by a plain
-class, by a call this page does not list, or by an ORM in one branch and not
-in the other (`except ImportError: Model = object`); or by a star import of a
-project module whose `__all__` does not list a `Model` it declares. A class
-under a `Model` from outside the tree that assigns `__tablename__`, or says
-anything else only a model says, is reported as an unresolved candidate
-([below](#a-base-outside-the-analysed-tree-162)); one whose `Model` is bound
-inside the project to something not shown to be an ORM's is not. `keras.Model`
-is not evidence and never was; `models.Model` and `db.Model` are still read by
-their spelling, whatever `models` or `db` is bound to.
 
 **A `.pyi` stub declares no model** (#199). A stub restates a module's types
 for a checker; nothing in it runs. Counting its classes made
@@ -209,7 +223,10 @@ factories, enums, exceptions and test cases all do, so that alone makes
 nothing a candidate. A class qualifies only when it is not a recognised model,
 some class it inherits from (directly, or through classes in the project) is
 imported from a module outside the project, and it says something only a
-model says:
+model says. A class whose base is spelled `Model`, `models.Model` or
+`db.Model` but not shown to be an ORM's (above, #255) qualifies without either,
+with the reason ``base `Model` is not shown to be an ORM's model base`` when no
+base outside the tree explains it:
 
 | Evidence | Counts | Does not count |
 |---|---|---|
@@ -217,7 +234,7 @@ model says:
 | an option in its own `Meta` | `db_table`, `db_tablespace`, `managed`, `proxy`, `app_label`, `indexes`, `constraints`, `unique_together`, `index_together`, `default_related_name`, `get_latest_by`, `order_with_respect_to`, `base_manager_name`, `default_manager_name` | `model`, `fields`, `ordering`, `abstract` (factory_boy's factories take it too), a bare `Meta` |
 | `__tablename__` assigned in its body (#255) | reported as SQLAlchemy's | a class with a `__tablename__` and no base outside the tree |
 | — | | `abstract = True` on the class itself: an abstract class never has a table, so it is not reported whatever else it declares. Read by value, as above: `abstract = False` or a non-literal leaves it reported |
-| inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)` | |
+| inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)`, reported as the same ORM's unless it says otherwise itself | |
 
 A subclass of an abstract class is judged on its own: `class Both(TimestampMixin): pass`
 says nothing a model says and is not reported, while a subclass declaring a
@@ -361,9 +378,8 @@ Raw SQL mapping is a possible future milestone.
   cover the common cases; extending this needs an argument-level parser fact.
 - Only SQLAlchemy and Django. SQLModel, Peewee, Tortoise and others are not
   recognised — the FastAPI template in the corpus uses SQLModel, and correctly
-  yields zero models. The exception is a base spelled `models.Model` or
-  `db.Model`, which is taken for Django's or Flask-SQLAlchemy's whatever
-  library it comes from.
+  yields zero models. A `db.Model` from a library that is neither known nor
+  read is taken for Flask-SQLAlchemy's (above).
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
   parent package is not used.
