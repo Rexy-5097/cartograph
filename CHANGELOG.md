@@ -20,6 +20,8 @@ names, or the one a single top-level `api.list = list` gives it. A receiver
 with several possible values (`a ?? new Api()`, `on ? new Api() : null`, a
 `let` or a class field assigned later, what the `return`s of a factory or of
 `Api.getInstance()` give) is followed when all of them lead to one function.
+Where a function's declared return type stands in for a value that cannot be
+read, the edge's evidence states that assumption.
 Any other receiver, and a member the file reassigns, gets no edge. A plain or a
 member call whose name a parameter or a local hides no longer reaches the
 module's binding of that name either.

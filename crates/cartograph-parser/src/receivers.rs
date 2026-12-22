@@ -329,6 +329,7 @@ impl<'t> Module<'_, 't> {
         let body = function.child_by_field_name("body")?;
         let declared = declared_class(function, self.source);
         let mut returns = Vec::new();
+        let mut unread = Vec::new();
         let mut uses_this = false;
         let mut add = |value: Option<Node<'t>>, locals: Option<&Locals<'_, 't>>| {
             let Some(value) = value else {
@@ -342,10 +343,11 @@ impl<'t> Module<'_, 't> {
                 shape => vec![shape],
             };
             uses_this |= reading.this_used.get();
+            if shapes.contains(&ValueShape::Unknown) {
+                declared.as_ref()?;
+                add_unread(value, &reading, &mut unread);
+            }
             for shape in shapes {
-                if shape == ValueShape::Unknown && declared.is_none() {
-                    return None;
-                }
                 if !returns.contains(&shape) {
                     returns.push(shape);
                 }
@@ -388,6 +390,7 @@ impl<'t> Module<'_, 't> {
                 span,
                 returns,
                 declared,
+                unread,
                 uses_this,
             })
     }
@@ -522,6 +525,69 @@ fn value_shape<'t>(node: Node<'t>, reading: &Reading<'_, 't>, depth: usize) -> V
         }
         _ => ValueShape::Unknown,
     }
+}
+
+/// Adds to `unread` each expression `node` may give that is not read, where
+/// at least one is not.
+fn add_unread<'t>(node: Node<'t>, reading: &Reading<'_, 't>, unread: &mut Vec<String>) {
+    let mut found = false;
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        let node = unwrap_typescript_value(node);
+        let either: &[&str] = match node.kind() {
+            "ternary_expression" => &["alternative", "consequence"],
+            "binary_expression" | "augmented_assignment_expression" => {
+                match node.child_by_field_name("operator").map(|o| o.kind()) {
+                    Some("||" | "??" | "||=" | "??=") => &["right", "left"],
+                    Some("&&") => &["right"],
+                    _ => &[],
+                }
+            }
+            "assignment_expression" => &["right"],
+            _ => &[],
+        };
+        if !either.is_empty() {
+            pending.extend(either.iter().filter_map(|f| node.child_by_field_name(f)));
+            continue;
+        }
+        let open = match value_shape(node, reading, 0) {
+            ValueShape::OneOf(shapes) => shapes.contains(&ValueShape::Unknown),
+            shape => shape == ValueShape::Unknown,
+        };
+        if open {
+            found = true;
+            let text = in_short(node, reading.source);
+            if !unread.contains(&text) {
+                unread.push(text);
+            }
+        }
+    }
+    if !found {
+        unread.push(in_short(node, reading.source));
+    }
+}
+
+/// An expression as evidence quotes it: on one line, cut where it is long, and
+/// a call without its arguments, which may hold anything.
+fn in_short(node: Node<'_>, source: &str) -> String {
+    const LONGEST: usize = 60;
+    let callee = node
+        .child_by_field_name("function")
+        .filter(|_| node.kind() == "call_expression");
+    let text = text_of(callee.unwrap_or(node), source);
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((cut, _)) = text.char_indices().nth(LONGEST) {
+        text.truncate(cut);
+        text.push('…');
+    }
+    if callee.is_some() {
+        let given = node.child_by_field_name("arguments");
+        text.push_str(match given.map(|given| given.named_child_count()) {
+            Some(0) | None => "()",
+            Some(_) => "(…)",
+        });
+    }
+    text
 }
 
 /// `a ??= b` or `a ||= b`: `a` keeps its value or is given `b`.

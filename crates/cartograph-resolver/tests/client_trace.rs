@@ -1407,6 +1407,78 @@ fn a_declared_return_type_settles_what_the_body_leaves_open() {
     ]);
 }
 
+/// The evidence of the edge from `go` to `list`, called as `api.list()`.
+fn evidence_of(declaration: &str, usage: &str) -> String {
+    let source = format!("{SERVICE}{declaration}\n");
+    let files = analyze(&[("web/api.ts", source.as_str()), ("web/use.ts", usage)]);
+    let mut graph = ArchitectureGraph::new();
+    add_client_call_edges(&mut graph, &files, &ModuleIndex::build(&files), None)
+        .expect("endpoints exist");
+    let edges: Vec<String> = graph
+        .edges()
+        .filter(|e| e.kind() == EdgeKind::Call)
+        .map(|e| e.evidence().as_str().to_owned())
+        .collect();
+    assert_eq!(edges.len(), 1, "{declaration}: {edges:?}");
+    edges[0].clone()
+}
+
+/// The declared type stands in for a value nothing here reads, so the edge
+/// names both.
+#[test]
+fn an_edge_resting_on_a_declared_return_type_says_so() {
+    let usage = "import { api } from './api';\nexport function go() { return api.list(); }\n";
+    let get = "\nexport const api = get();";
+    for (declaration, assumes) in [
+        (
+            "function get(): Orders { return cached() ?? new Orders(); }",
+            Some(
+                "the unread value `cached()` that `get` in web/api.ts returns is the declared `Orders`",
+            ),
+        ),
+        (
+            "function get(): Orders { if (x) { return cache['a']; } return find('secret') || (kept as any) || new Orders(); }",
+            Some(
+                "the unread values `find(…)`, `kept` and `cache['a']` that `get` in web/api.ts returns are the declared `Orders`",
+            ),
+        ),
+        (
+            "function get(): Orders { const made = cached() ?? new Orders(); return made; }",
+            Some(
+                "the unread value `made` that `get` in web/api.ts returns is the declared `Orders`",
+            ),
+        ),
+        (
+            "class S { static get(): Orders { return cached() ?? new Orders(); } }\nconst get = S.get;",
+            Some(
+                "the unread value `cached()` that `get` in web/api.ts returns is the declared `Orders`",
+            ),
+        ),
+        // What stands left of `&&`, or is added up, is no alternative.
+        (
+            "function get(): Orders { return (x && new Orders()) || a + b; }",
+            Some(
+                "the unread value `a + b` that `get` in web/api.ts returns is the declared `Orders`",
+            ),
+        ),
+        // Every value is read, whatever is declared.
+        ("function get(): Orders { return new Orders(); }", None),
+    ] {
+        let found = evidence_of(&format!("{declaration}{get}"), usage);
+        assert_eq!(
+            found.split_once("; assumes ").map(|(_, assumes)| assumes),
+            assumes,
+            "{declaration}: {found}"
+        );
+    }
+    // A call that needs no assumption is the better evidence for the edge.
+    let found = evidence_of(
+        "function get(): Orders { return cached() ?? new Orders(); }\nexport const api = get();\nexport const own = new Orders();",
+        "import { api, own } from './api';\nexport function go() { api.list(); own.list(); }\n",
+    );
+    assert!(!found.contains("assumes"), "{found}");
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // two tables
 fn an_object_a_visible_factory_returns_is_followed() {

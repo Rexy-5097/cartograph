@@ -120,7 +120,9 @@ them is one of the above and all lead to the same function; `null`,
 One case rests on a declared type. Where some of what a function returns
 cannot be read, as in `return cached() ?? new Api()`, the rest is an instance
 of one class, and the function's return type names that class, the call is
-followed to it.
+followed to it. The edge's evidence says so: ``assumes the unread value
+`cached()` that `getApi` in web/api.ts returns is the declared `Api` ``. A
+call's arguments are left out of it.
 
 A member that an object literal or a declared function lacks is also known
 when one statement at the module's top level gives it, `const api = {};

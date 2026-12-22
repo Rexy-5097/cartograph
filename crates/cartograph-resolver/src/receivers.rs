@@ -223,6 +223,16 @@ fn count_read(items: usize) {
     let _ = items;
 }
 
+/// The function a member call reaches.
+#[derive(Clone)]
+pub(crate) struct Function {
+    /// Its file and name.
+    pub(crate) id: (String, String),
+    /// What following the receiver took for granted, as a clause of the
+    /// evidence.
+    pub(crate) assumes: Option<String>,
+}
+
 /// Finds what member calls reach.
 pub(crate) struct Receivers<'i, 'a> {
     modules: &'i ModuleIndex<'a>,
@@ -241,6 +251,8 @@ pub(crate) struct Receivers<'i, 'a> {
     /// Whether a value followed may also be nothing. No call is made then, but
     /// a spread is, and adds nothing.
     or_nothing: bool,
+    /// What the call being followed rests on besides the source read.
+    assumed: Vec<String>,
 }
 
 impl<'i, 'a> Receivers<'i, 'a> {
@@ -253,22 +265,24 @@ impl<'i, 'a> Receivers<'i, 'a> {
             classes: HashMap::new(),
             open: Vec::new(),
             or_nothing: false,
+            assumed: Vec::new(),
         }
     }
 
     /// The declaration a call to `path` (`["api", "users", "list"]`) in `file`
-    /// reaches, as its file and name, if the receiver's value decides it.
+    /// reaches, if the receiver's value decides it.
     pub(crate) fn member_function(
         &mut self,
         file: &FileAnalysis,
         path: &[String],
-    ) -> Option<(String, String)> {
+    ) -> Option<Function> {
         self.steps = MAX_STEPS;
         self.open.clear();
+        self.assumed.clear();
         let found = self
             .follow(self.modules.file(&file.path)?, path, &[])
             .found()?;
-        match found.what {
+        let id = match found.what {
             What::Function(name) => Some((found.file.path.clone(), name)),
             // The symbol is the member itself, by its span: a property the
             // parser did not name must not borrow a namesake's node.
@@ -278,7 +292,10 @@ impl<'i, 'a> Receivers<'i, 'a> {
                 .get(span)
                 .map(|name| (found.file.path.clone(), (*name).to_owned())),
             What::Value(_) | What::Module | What::Field(_) => None,
-        }
+        }?;
+        let assumes = (!self.assumed.is_empty())
+            .then(|| format!("assumes {}", self.assumed.join(" and that ")));
+        Some(Function { id, assumes })
     }
 
     fn facts(&mut self, file: &'a FileAnalysis) -> &Facts<'a> {
@@ -585,9 +602,28 @@ impl<'i, 'a> Receivers<'i, 'a> {
             return Reached::Unknown;
         };
         match self.follow(instance.file, of, &[]) {
-            Reached::Found(of) if of.is(&class) => self.reach(instance, members),
-            _ => Reached::Unknown,
+            Reached::Found(of) if of.is(&class) => {}
+            _ => return Reached::Unknown,
         }
+        let name = result
+            .name
+            .as_deref()
+            .or_else(|| self.facts(made.file).declared.get(&result.span).copied())
+            .unwrap_or("a function");
+        let quoted: Vec<String> = result.unread.iter().map(|u| format!("`{u}`")).collect();
+        let (values, are) = match quoted.split_last() {
+            Some((last, [])) => (format!("value {last}"), "is"),
+            Some((last, rest)) => (format!("values {} and {last}", rest.join(", ")), "are"),
+            None => return Reached::Unknown,
+        };
+        let assumed = format!(
+            "the unread {values} that `{name}` in {} returns {are} the declared `{declared}`",
+            made.file.path
+        );
+        if !self.assumed.contains(&assumed) {
+            self.assumed.push(assumed);
+        }
+        self.reach(instance, members)
     }
 
     /// The member one statement gives an object that lacks it:

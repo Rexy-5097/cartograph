@@ -279,6 +279,9 @@ pub struct FunctionResult {
     /// `null` and `undefined`). Without it, no value is
     /// [`ValueShape::Unknown`].
     pub declared: Option<String>,
+    /// Each expression returned that is read as [`ValueShape::Unknown`], as
+    /// written but on one line and without a call's arguments.
+    pub unread: Vec<String>,
     /// Whether a value depends on `this` being the class that declares the
     /// method, which a subclass it is called through is not.
     pub uses_this: bool,
