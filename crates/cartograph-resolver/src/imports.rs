@@ -1107,8 +1107,10 @@ impl<'a> ModuleIndex<'a> {
     ///
     /// 1. An import of the importing file's own topmost package is of the
     ///    package already loaded, so the module is in it or does not exist.
-    /// 2. The directory that package is in, or the file's own directory when
-    ///    it is in no package, is on the path.
+    /// 2. The directory that package is in is on the path. For a file in no
+    ///    package, its own directory is when it is run as a script and one
+    ///    further up when it is not, so its own decides only when none
+    ///    further up holds the module.
     /// 3. Exactly one directory further up holds the module. Where two do,
     ///    nothing says which is the source root.
     ///
@@ -1149,19 +1151,22 @@ impl<'a> ModuleIndex<'a> {
         }
         // A file that imports relatively is in a package, with or without an
         // `__init__.py`, so its own directory is not on the path.
+        let mut here = Vec::new();
         if topmost.is_some() || !self.imports_relatively(from) {
-            let here = held(root);
-            if !here.is_empty() {
+            here = held(root);
+            if topmost.is_some() && !here.is_empty() {
                 return Some(PythonModule::one_of(here));
             }
         }
-        let mut above = Vec::new();
+        let beside = !here.is_empty();
+        let mut above = here;
         let mut dir = root;
         while !dir.is_empty() {
             dir = directory_above(dir);
             // A package's directory is not a source root: `pkg/models.py` is
-            // `pkg.models`.
-            if !self.is_package(dir) {
+            // `pkg.models`. It is no answer, but leaves one beside the file
+            // unproven.
+            if beside || !self.is_package(dir) {
                 above.extend(held(dir));
             }
         }

@@ -46,16 +46,19 @@ first of these that applies:
    A package whose `__init__.py` assigns `__path__` or calls
    `declare_namespace` may have modules in other trees, and is not held to
    this.
-2. The directory that package is in holds the module, or, for a file in no
-   package, its own directory does, as when it is run as a script. A file that
-   itself imports relatively (`from .x import y`) is in a package even without
-   an `__init__.py`, so its own directory does not count.
+2. The directory that package is in holds the module. For a file in no
+   package, its own directory does and no directory further up does. When both
+   do, `app/config.py` and `config.py` for `app/main.py`, the first is meant if
+   the file is run as a script and the second if it is run from the root, so
+   the import is refused. A file that itself imports relatively (`from .x
+   import y`) is in a package even without an `__init__.py`, so its own
+   directory does not count.
 3. Exactly one directory further up holds it, not counting one that is itself
    a package. In `services/api/scripts/seed.py`, `app.db` is
    `services/api/app/db.py`, not `services/worker`'s.
 
 Otherwise the import is refused: every match is in a tree that does not hold
-the importing file, or two directories above it each hold one. A module inside
+the importing file, or two directories that do each hold one. A module inside
 the only package that matches does not count: `plugin/plugin.py` inside
 `plugin/__init__.py` is `plugin.plugin`.
 

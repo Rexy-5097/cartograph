@@ -19,12 +19,13 @@ and a package in another, `svc_a/app/services.py` and
 `svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
 edge at 0.90 between services that share no code (#254). Where several files
 match, the importing file's own place now decides: its own topmost package,
-then the directory that package is in (or a script's own directory), then the
-one directory further up that holds the module. Each service reaches its own
+then the directory that package is in, then the one directory further up that
+holds the module. For a file in no package, its own directory counts as one of
+those. Each service reaches its own
 `app.services`, and a copy under `tests/`, `docs/` or `vendor/` unsettles
 nothing. An import of the file's own package is never followed into another
 tree, even when only that tree has the module. When every match is in a tree
-that does not hold the importing file, or two directories above it hold one,
+that does not hold the importing file, or two directories that do hold one,
 the import is refused. A module inside the package that matches is not a rival:
 `from plugin import registry` reaches `plugin/__init__.py`, where it used to
 take `plugin/plugin.py`. An import refused

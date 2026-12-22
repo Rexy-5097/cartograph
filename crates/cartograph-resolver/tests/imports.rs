@@ -990,17 +990,17 @@ fn an_import_from_the_importers_own_root_wins() {
         ),
         (
             "the module beside a script",
-            &["plugin/__init__.py", "plugin/worker/plugin.py"],
-            "plugin/worker/run.py",
-            "plugin",
-            Some("plugin/worker/plugin.py"),
+            &["deploy/config.py", "examples/config/__init__.py"],
+            "deploy/run.py",
+            "config",
+            Some("deploy/config.py"),
         ),
         (
             "a dotted name below a script",
-            &["a/b/__init__.py", "a/b/x/a/b.py"],
-            "a/b/x/run.py",
+            &["x/a/b.py", "y/a/b/__init__.py"],
+            "x/run.py",
             "a.b",
-            Some("a/b/x/a/b.py"),
+            Some("x/a/b.py"),
         ),
         (
             "a package's directory is not a root",
@@ -1012,6 +1012,53 @@ fn an_import_from_the_importers_own_root_wins() {
             "plugin/worker/run.py",
             "plugin",
             Some("plugin/__init__.py"),
+        ),
+    ]);
+}
+
+/// Run as a script it gets the module beside it, run from the directory above
+/// (`python -m app.main`) the other one, and nothing says which it is.
+#[test]
+fn a_module_beside_a_file_in_no_package_and_another_above_are_both_possible() {
+    check_placed(&[
+        (
+            "a flat application directory",
+            &["app/config.py", "config.py"],
+            "app/main.py",
+            "config",
+            None,
+        ),
+        (
+            "two directories further up",
+            &["services/api/config.py", "config/__init__.py"],
+            "services/api/main.py",
+            "config",
+            None,
+        ),
+        (
+            "the directory above is a package, and may be run from too",
+            &[
+                "backend/__init__.py",
+                "backend/config.py",
+                "backend/app/config.py",
+            ],
+            "backend/app/main.py",
+            "config",
+            None,
+        ),
+        (
+            "a package around the module beside it",
+            &["plugin/__init__.py", "plugin/worker/plugin.py"],
+            "plugin/worker/run.py",
+            "plugin",
+            None,
+        ),
+        (
+            "a dotted name",
+            &["a/b/__init__.py", "a/b/x/a/b.py"],
+            "a/b/x/run.py",
+            "a.b",
+            None,
         ),
     ]);
 }
@@ -1074,7 +1121,7 @@ fn the_one_directory_above_the_importer_that_holds_the_module_wins() {
 #[test]
 fn a_file_that_imports_relatively_is_not_a_script() {
     // `from .x import` only works in a package, so `app/` is not on the path
-    // and `config` is not certainly the file beside it.
+    // and `config` is not the file beside it. Without one, either may be.
     let files = |body: &'static str| {
         analyze(&[
             ("app/main.py", body),
@@ -1084,7 +1131,7 @@ fn a_file_that_imports_relatively_is_not_a_script() {
         ])
     };
     let of = |body| ModuleIndex::build(&files(body)).resolve_python_module("config", "app/main.py");
-    assert_eq!(of("import config\n").as_deref(), Some("app/config.py"));
+    assert_eq!(of("import config\n"), None);
     assert_eq!(
         of("from .x import y\nimport config\n").as_deref(),
         Some("config.py")
