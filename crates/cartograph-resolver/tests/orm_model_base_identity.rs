@@ -137,28 +137,21 @@ fn issue_255_a_model_bound_to_anything_but_an_orm_base_is_not_evidence() {
         "from keras import models\n\nModel = models.Sequential",
         "import keras\n\nModel = keras.Model",
         "from keras.models import *",
-        "from django.db.models import *\nfrom keras.models import *",
         "from pydantic import BaseModel as Model",
         "from torch.nn import Module as Model",
         "from mesa import Model",
         "from lmfit import Model",
         "from peewee import Model",
-        "from corp.library import Model",
         // Django's, but not its model base.
         "from django.db.models import Manager as Model",
         // SQLAlchemy's, but not a declarative base.
         "from sqlalchemy.orm import Session as Model",
-        // Bound to nothing.
-        "",
         "class Model:\n    pass",
         "class Model(object):\n    pass",
         "import torch\n\nclass Model(torch.nn.Module):\n    pass",
         "def Model():\n    pass",
         "Model = object",
-        "Model = make_base()",
-        "Model = Model",
-        // One binding that is an ORM's and one that is not.
-        "try:\n    from django.db.models import Model\nexcept ImportError:\n    from keras import Model",
+        "import keras\n\nclass Net(keras.Model):\n    pass\n\nclass Model(Net):\n    pass",
         // Django's for the type checker only.
         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from django.db.models import Model\nelse:\n    from keras import Model",
     ] {
@@ -182,13 +175,7 @@ fn issue_255_a_keras_model_under_another_spelling_is_still_not_evidence() {
 #[test]
 fn issue_255_a_project_module_is_followed_to_what_binds_model_there() {
     let source = row_with_tablename("from app.db import Model");
-    for db in [
-        "from keras import Model\n",
-        "from corp.library import Model\n",
-        "class Model:\n    pass\n",
-        "from app.db import Model\n",
-        "",
-    ] {
+    for db in ["from keras import Model\n", "class Model:\n    pass\n"] {
         assert_no_row(&source, &[("app/db.py", db)]);
         let star = row_with_tablename("from app.db import *");
         assert_no_row(&star, &[("app/db.py", db)]);
@@ -304,14 +291,18 @@ fn issue_255_a_star_import_respects_the_modules_dunder_all() {
         OrmFlavor::SqlAlchemy,
         Some("rows"),
     );
-    assert_no_row(&source, &[("app/db.py", &unlisted)]);
+    // Nothing binds it then, and a class that does not say it has a table is
+    // no model.
+    assert_candidate(
+        "from .db import *\n\nclass Row(Model):\n    pass\n",
+        &[("app/db.py", &unlisted)],
+    );
 }
 
 #[test]
 fn issue_255_star_imports_that_import_each_other_terminate() {
-    let source = row_with_tablename("from .a import *");
-    assert_no_row(
-        &source,
+    assert_candidate(
+        "from .a import *\n\nclass Row(Model):\n    pass\n",
         &[
             ("app/a.py", "from .b import *\nfrom .models import *\n"),
             ("app/b.py", "from .a import *\n"),
@@ -422,39 +413,27 @@ fn issue_255_a_base_bound_to_either_orm_is_decided_by_what_the_class_declares() 
 // ── The refusal is visible ──────────────────────────────────────────────
 
 #[test]
-fn issue_255_a_tablename_under_a_model_from_outside_the_tree_is_a_candidate() {
-    // It says something only a SQLAlchemy model says, but its base cannot be
-    // read: neither a model nor left out silently.
-    for (source, others) in [
-        (row_with_tablename("from corp.library import Model"), vec![]),
+fn issue_255_a_django_field_under_a_model_from_outside_the_tree_is_a_candidate() {
+    // It says something only a Django model says, but names no table, and its
+    // base cannot be read: neither a model nor left out silently.
+    for (binding, others) in [
+        ("from corp.library import Model", vec![]),
         (
-            row_with_tablename("from .db import Model"),
+            "from .db import Model",
             vec![("app/db.py", "from corp.library import Model\n")],
         ),
     ] {
-        let a = row_in(&source, &others);
-        assert!(a.models.is_empty(), "{:?}", a.models);
-        assert!(a.accesses.is_empty());
-        let [candidate] = a.unresolved_candidates.as_slice() else {
-            panic!("one candidate expected: {:?}", a.unresolved_candidates);
-        };
-        assert_eq!(candidate.name, "Row");
-        assert_eq!(candidate.flavor, OrmFlavor::SqlAlchemy);
-        let TableName::Unresolved { reason } = &candidate.table else {
-            panic!("{:?}", candidate.table);
-        };
+        let source = format!(
+            "{binding}\nfrom django.db import models\n\nclass Row(Model):\n    n = models.IntegerField()\n"
+        );
+        assert_no_row(&source, &others);
+        let (flavor, reason) = candidate(&row_in(&source, &others), "Row");
+        assert_eq!(flavor, OrmFlavor::Django);
         assert!(
             reason.contains("base `Model` (imported from `corp.library`)"),
             "{reason}"
         );
     }
-    // A Django field says the same for Django, as before.
-    let a = row_in(
-        "from corp.library import Model\nfrom django.db import models\n\nclass Row(Model):\n    n = models.IntegerField()\n",
-        &[],
-    );
-    assert!(a.models.is_empty());
-    assert_eq!(a.unresolved_candidates[0].flavor, OrmFlavor::Django);
 }
 
 #[test]
@@ -617,12 +596,12 @@ fn issue_255_a_star_import_binds_an_imported_name_dunder_all_lists() {
         ("[\"x\"]", false),
     ] {
         let db = format!("from flask_appbuilder import Model\n__all__ = {all}\n");
-        let source = row_with_tablename("from .db import *");
+        let source = "from .db import *\n\nclass Row(Model):\n    pass\n";
         let others = [("app/db.py", db.as_str())];
         if bound {
-            assert_row(&source, &others, OrmFlavor::SqlAlchemy, Some("rows"));
+            assert_row(source, &others, OrmFlavor::SqlAlchemy, None);
         } else {
-            assert_candidate(&source, &others);
+            assert_candidate(source, &others);
         }
     }
 }
@@ -764,27 +743,138 @@ fn issue_255_a_placeholder_beside_an_orm_base_is_no_rival() {
     );
 }
 
+/// Bindings of `Model` that neither show an ORM's base nor rule one out.
+const UNREAD: [&str; 20] = [
+    "",
+    "Model = Model",
+    "Model = make_base()",
+    "from corp.library import Model",
+    "from corp.library import Base as Model",
+    "from corp.library import *",
+    "from .missing import Model",
+    "def cast(a, b):\n    return b\n\nModel = cast(None, db.Model)",
+    "Model = db.Model or object",
+    "db, Model = pair()",
+    "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\ndb, Model = db, db.Model",
+    "from corp.library import Stamped\n\nclass Model(Stamped):\n    __abstract__ = True",
+    "class Model(make_base()):\n    pass",
+    "class Model(metaclass=make_meta()):\n    pass",
+    "@registered\nclass Model:\n    pass",
+    "from flask_appbuilder import Model\nModel = wrap(Model)",
+    "try:\n    from corp.compat import Model\nexcept ImportError:\n    from keras import Model",
+    "try:\n    from django.db.models import Model\nexcept ImportError:\n    from keras import Model",
+    "from django.db.models import *\nfrom keras.models import *",
+    "from django.db.models import Model\nModel = wrap(Model)\ntry:\n    from corp.compat import Model\nexcept ImportError:\n    pass",
+];
+
 #[test]
 fn issue_255_a_model_that_cannot_be_proved_is_never_dropped_silently() {
-    for binding in [
-        "",
-        "Model = make_base()",
-        "from corp.library import Model",
-        "from corp.library import *",
-        "from .missing import Model",
-        "def cast(a, b):\n    return b\n\nModel = cast(None, db.Model)",
-        "Model = db.Model or object",
-        "db, Model = pair()",
-        "from corp.library import Stamped\n\nclass Model(Stamped):\n    __abstract__ = True",
-        "class Model(make_base()):\n    pass",
-        "@registered\nclass Model:\n    pass",
-        "from flask_appbuilder import Model\nModel = wrap(Model)",
-        "try:\n    from django.db.models import Model\nexcept ImportError:\n    from corp.compat import Model",
-        "try:\n    from django.db.models import Model\nexcept ImportError:\n    from keras import Model",
-        "from django.db.models import *\nfrom keras.models import *",
-    ] {
+    for binding in UNREAD {
         assert_candidate(&format!("{binding}\n\nclass Row(Model):\n    pass\n"), &[]);
-        assert_candidate(&row_with_tablename(binding), &[]);
+    }
+}
+
+#[test]
+fn issue_255_a_class_that_names_its_table_is_a_model_under_an_unread_model() {
+    for binding in UNREAD {
+        assert_row(
+            &row_with_tablename(binding),
+            &[],
+            OrmFlavor::SqlAlchemy,
+            Some("rows"),
+        );
+        assert_row(
+            &format!(
+                "{binding}\n\nclass Row(Model):\n    class Meta:\n        db_table = \"rows\"\n"
+            ),
+            &[],
+            OrmFlavor::Django,
+            Some("rows"),
+        );
+        // It says it has a table, which this analysis does not read.
+        for (declared, attribute) in [
+            ("    __table__ = Table(\"rows\", metadata)\n", "__table__"),
+            (
+                "    @declared_attr\n    def __tablename__(cls):\n        return \"rows\"\n",
+                "__tablename__",
+            ),
+        ] {
+            let source = format!("{binding}\n\nclass Row(Model):\n{declared}");
+            assert_row(&source, &[], OrmFlavor::SqlAlchemy, None);
+            let TableName::Unresolved { reason } = &row_in(&source, &[]).models["Row"].table else {
+                panic!("{source}");
+            };
+            assert_eq!(reason, &format!("{attribute} is not a string literal"));
+        }
+    }
+    // Reached through the project, renamed on import, or written dotted.
+    for (source, db) in [
+        (row_with_tablename("from .db import Model"), "from corp.library import Model\n"),
+        (row_with_tablename("from .db import Model"), "from corp.library import Stamped\n\nclass Model(Stamped):\n    __abstract__ = True\n"),
+        (row_with_tablename("from .db import *"), "from corp.library import Model\n"),
+        ("from corp.library import Model as M\n\nclass Row(M):\n    __tablename__ = \"rows\"\n".to_owned(), ""),
+        ("from corp.library import models\n\nclass Row(models.Model):\n    __tablename__ = \"rows\"\n".to_owned(), ""),
+    ] {
+        assert_row(&source, &[("app/db.py", db)], OrmFlavor::SqlAlchemy, Some("rows"));
+    }
+}
+
+#[test]
+fn issue_255_only_the_class_naming_its_own_table_is_evidence() {
+    let head = "from corp.library import Model\n\nclass Row(Model):\n";
+    for body in [
+        "    def f(self):\n        __tablename__ = \"rows\"\n",
+        "    class Inner:\n        __tablename__ = \"rows\"\n",
+        "    class Options:\n        db_table = \"rows\"\n",
+        "    db_table = \"rows\"\n",
+        "    pass\n\nclass Other:\n    __tablename__ = \"rows\"\n",
+    ] {
+        assert_candidate(&format!("{head}{body}"), &[]);
+    }
+}
+
+#[test]
+fn issue_255_a_subclass_of_a_class_that_names_its_table_is_a_model() {
+    let parent =
+        "from corp.library import Model\n\nclass User(Model):\n    __tablename__ = \"users\"\n";
+    for (source, others) in [
+        (format!("{parent}\nclass Row(User):\n    pass\n"), vec![]),
+        (
+            "from .users import User\n\nclass Row(User):\n    pass\n".to_owned(),
+            vec![("app/users.py", parent)],
+        ),
+    ] {
+        assert_row(&source, &others, OrmFlavor::SqlAlchemy, None);
+        let a = row_in(&source, &others);
+        assert_eq!(a.models["User"].table.name(), Some("users"));
+        assert!(
+            a.unresolved_candidates.is_empty(),
+            "{:?}",
+            a.unresolved_candidates
+        );
+    }
+    // Under a Keras `Model` neither is.
+    let keras = "from keras import Model\n\nclass User(Model):\n    __tablename__ = \"users\"\n\nclass Row(User):\n    pass\n";
+    assert_no_row(keras, &[]);
+    assert!(row_in(keras, &[]).models.is_empty());
+}
+
+#[test]
+fn issue_255_one_branch_that_is_an_orms_base_is_enough() {
+    let django = "from django.db.models import Model";
+    for binding in [
+        format!("try:\n    {django}\nexcept ImportError:\n    from corp.compat import Model"),
+        format!("try:\n    {django}\nexcept ImportError:\n    class Model:\n        pass"),
+        format!("try:\n    from corp.compat import Model\nexcept ImportError:\n    {django}"),
+        format!("{django}\ntry:\n    from corp.compat import Model\nexcept ImportError:\n    pass"),
+        "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\nfrom corp.library import Lite\nModel = db.Model if FULL else Lite".to_owned(),
+    ] {
+        let class = format!("{binding}\n\nclass Row(Model):\n");
+        assert_row(&format!("{class}    __tablename__ = \"rows\"\n"), &[], OrmFlavor::SqlAlchemy, Some("rows"));
+        assert_row(&format!("{class}    class Meta:\n        db_table = \"rows\"\n"), &[], OrmFlavor::Django, Some("rows"));
+        // Which ORM's it is stays open, and so does the table.
+        let apps = ("app/apps.py", "from django.apps import AppConfig\nclass C(AppConfig):\n    name = \"app\"\n");
+        assert_row(&format!("{class}    pass\n"), &[apps], OrmFlavor::Unspecified, None);
     }
 }
 
@@ -1112,6 +1202,52 @@ fn an_ambiguous_model_or_declarative_base_is_reported_as_ambiguous() {
     }
 }
 
+/// A second `core/base.py` leaves a class a model when the importing file's
+/// place says which one is meant, and a candidate when it does not.
+#[test]
+fn the_importing_files_place_decides_a_base_that_several_files_match() {
+    let models = "from core.base import Stamped\n\nclass Order(Stamped):\n    pass\n";
+    let with = |paths: &[&str], from: &str| {
+        let bases = paths.iter().map(|path| (*path, ABSTRACT));
+        orm(&bases.chain([(from, models)]).collect::<Vec<_>>())
+    };
+    for (paths, from) in [
+        // A copy beside the real tree.
+        (["core/base.py", "docs/core/base.py"], "shop/models.py"),
+        // Each service has its own.
+        (
+            ["svc_a/core/base.py", "svc_b/core/base.py"],
+            "svc_b/shop/models.py",
+        ),
+        // Beside the importing file only.
+        (["shop/core/base.py", "docs/core/base.py"], "shop/models.py"),
+    ] {
+        let a = with(&paths, from);
+        assert_eq!(a.models["Order"].flavor, OrmFlavor::Django, "{paths:?}");
+        assert!(candidates(&a).is_empty(), "{paths:?}");
+    }
+    let reason = ambiguous_reason("Stamped", "core.base");
+    for (paths, from) in [
+        // In trees that do not hold the importing file.
+        (
+            ["svc_a/core/base.py", "svc_b/core/base.py"],
+            "shop/models.py",
+        ),
+        // Two directories above it.
+        (["core/base.py", "svc/core/base.py"], "svc/shop/models.py"),
+        // Beside it and above it.
+        (["core/base.py", "shop/core/base.py"], "shop/models.py"),
+    ] {
+        let a = with(&paths, from);
+        assert!(!a.models.contains_key("Order"), "{paths:?}");
+        assert_eq!(
+            candidates(&a),
+            vec![("Order", OrmFlavor::Django, reason.as_str())],
+            "{paths:?}"
+        );
+    }
+}
+
 #[test]
 fn a_base_star_imported_from_a_module_that_lists_it_in_dunder_all_is_followed() {
     let files = |all: &str| {
@@ -1200,4 +1336,56 @@ fn an_ambiguous_base_that_is_a_candidate_in_one_file_makes_a_candidate() {
     );
     let names: Vec<&str> = candidates(&a).iter().map(|c| c.0).collect();
     assert_eq!(names, vec!["Order", "Stamped"]);
+}
+
+#[test]
+fn models_of_other_python_orms_are_not_recognised() {
+    for import in [
+        "from tortoise.models import Model",
+        "from peewee import Model",
+        "import peewee\nModel = peewee.Model",
+        "from playhouse.signals import Model",
+        "from ormar import Model",
+        "from pynamodb.models import Model",
+        "from cassandra.cqlengine.models import Model",
+        "from umongo import Model",
+        "from redis_om import HashModel as Model",
+    ] {
+        assert_no_row(&format!("{import}\n\nclass Row(Model):\n    pass\n"), &[]);
+        assert_no_row(
+            &format!("{import}\n\nclass Base(Model):\n    pass\n\nclass Row(Base):\n    pass\n"),
+            &[],
+        );
+    }
+    // Peewee took `Meta.db_table` as Django does.
+    for import in [
+        "from peewee import Model",
+        "from playhouse.signals import Model",
+    ] {
+        assert_no_row(
+            &format!(
+                "{import}\n\nclass Row(Model):\n    class Meta:\n        db_table = \"rows\"\n"
+            ),
+            &[],
+        );
+    }
+    // Written `models.Model`, with an `apps.py` that would name a Django table.
+    let apps = (
+        "app/apps.py",
+        "from django.apps import AppConfig\nclass C(AppConfig):\n    name = \"app\"\n",
+    );
+    for source in [
+        "from tortoise import fields, models\n\nclass Row(models.Model):\n    id = fields.IntField(primary_key=True)\n    class Meta:\n        table = \"rows\"\n",
+        "from odoo import fields, models\n\nclass Row(models.Model):\n    _name = \"res.row\"\n    name = fields.Char()\n",
+    ] {
+        assert_no_row(source, &[]);
+        assert_no_row(source, &[apps]);
+    }
+}
+
+#[test]
+fn issue_255_a_tablename_under_a_keras_model_is_a_candidate_and_no_model() {
+    assert_candidate(&row_with_tablename("from keras import Model"), &[]);
+    let plain = row_in(&row_with_tablename("class Model:\n    pass"), &[]);
+    assert!(plain.models.is_empty() && plain.unresolved_candidates.is_empty());
 }

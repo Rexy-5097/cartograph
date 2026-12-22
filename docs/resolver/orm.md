@@ -62,9 +62,10 @@ network, Mesa for a simulation and lmfit for a curve. Reading it by spelling
 made each of those an ORM model, with an access edge from every function that
 constructed it, and one sharing a Django model's name removed that model as
 ambiguous. A base written `Model`, or imported under that name and renamed
-(`from django.db.models import Model as M`), makes a class a model only when
-every module-level binding of it that runs is an ORM's base, and there is at
-least one. The ORM is the one the binding names. What is traced:
+(`from django.db.models import Model as M`), makes a class a model when every
+module-level binding of it that runs is an ORM's base, and there is at least
+one. The ORM is the one the binding names. A class that names its own table may
+be a model without that (below). What is traced:
 
 | Binding | Read as |
 |---|---|
@@ -78,6 +79,7 @@ least one. The ORM is the one the binding names. What is traced:
 | no other binding, and a star import: `from django.db.models import *`, `from flask_appbuilder import *`, or of a project module that binds the name and has no `__all__` or one listing it | as above. The last one decides, so one after it that is not read refuses, and one before it does not matter |
 | `object` or `None` under an `except`, an `if`, or before the import: a stand-in for a missing library | not counted, when there is another binding |
 | bound more than once, every binding an ORM's | that ORM. When they are not the same ORM's, the class's own `__tablename__` or `Meta.db_table` decides, and a class with neither is a model whose ORM is not named |
+| only one of several bindings runs, an ORM's base in one branch and in the others a name this analysis cannot read or a class with no base: `try: from django.db.models import Model` with `except ImportError: from compat import Model`, or `db.Model if full else Lite` | a model whose ORM is not named, unless its own `__tablename__` or `Meta.db_table` says. Not when another branch is a known library's, or when a binding at the left margin follows another |
 
 An import inside a function binds nothing at module level and is not counted;
 nor is one inside `if TYPE_CHECKING:`.
@@ -93,17 +95,38 @@ binding shown to be something else, and, for `models.Model`, an import of
 models`). That import says which module it is, while `from corp.library import
 db` does not say what the object is, and `db.Model` stays SQLAlchemy's.
 
-**What is refused is reported.** A class whose base is written `Model`,
-`models.Model` or `db.Model` and is not taken for a model is an unresolved
-candidate ([below](#a-base-outside-the-analysed-tree-162)): one under a
-`Model` from a library this analysis does not know, a call it does not follow,
-an ORM's `Model` in one branch and something else in the other, or bound by
-nothing. It is left out only when the base is shown to be something else: a
-plain class or function of the project, or a name from a library known to have
-a `Model` of its own (Keras, TensorFlow, PyTorch, Pydantic, Mesa, lmfit,
-Gurobi, Peewee, Tortoise, Odoo, MongoEngine, PynamoDB, Cassandra, App Engine).
-A project that is itself such a package, or has one of that name at its root
-or in `src`, is read instead.
+**A class that names its own table is a model** under any base written this way
+that is not shown to be something else: `from mycompany.db import Model`,
+`Model = wrap(Model)`, `db, Model = db, db.Model`, or a project `class Model`
+over a mixin from outside the project. The declaration is the evidence:
+`__tablename__` or `__table__` in the class body makes it SQLAlchemy's, and
+`db_table` in its `Meta` Django's. A `__table__`, or a `__tablename__` that is
+a method, leaves the table unresolved. A class deriving from such a model is
+one too.
+
+**Shown to be something else** means that every binding is one of:
+
+- a class of the project whose bases, followed to the end, are all read and
+  none an ORM's, with no decorator and no metaclass but `ABCMeta`; or a function;
+- a name from a library known to have a `Model` of its own: Keras, TensorFlow,
+  PyTorch, Pydantic, Mesa, lmfit, Gurobi, Peewee (with playhouse), Tortoise,
+  Odoo, MongoEngine, PynamoDB, Cassandra, App Engine. A project that is itself
+  such a package, or has one of that name at its root or in `src`, is read
+  instead;
+- a name from Django's or SQLAlchemy's own modules that is not a model base,
+  such as `Manager`.
+
+A class under such a base is no model, whatever it declares, and is left out.
+Only one that says something a model says, such as a `__tablename__` under
+Keras' `Model`, is still an unresolved candidate, when the base comes from
+outside the project ([below](#a-base-outside-the-analysed-tree-162)).
+
+**What else is refused is reported.** A class whose base is written `Model`,
+`models.Model` or `db.Model`, that names no table and is not taken for a model,
+is an unresolved candidate ([below](#a-base-outside-the-analysed-tree-162)):
+one under a `Model` from a library this analysis does not know, a call it does
+not follow, an ORM's `Model` in one branch and Keras' in the other, or bound by
+nothing.
 
 A Django default table is derived when `Model` is imported by name or is a
 class in the project; for a `Model` that is star-imported from Django or
@@ -232,7 +255,8 @@ nothing a candidate. A class qualifies only when it is not a recognised model,
 some class it inherits from (directly, or through classes in the project) is
 imported from a module outside the project, or from one that matches several
 project files, and it says something only a model says. A class whose base is spelled `Model`, `models.Model` or
-`db.Model` but not shown to be an ORM's (above, #255) qualifies without either,
+`db.Model` but not shown to be an ORM's (above, #255) qualifies without either, and is a
+model when it names its own table,
 with the reason ``base `Model` is not shown to be an ORM's model base`` when no
 base outside the tree explains it:
 
@@ -245,9 +269,11 @@ base outside the tree explains it:
 | inheriting, through the project's imports, from a candidate | `class Child(AuditLogEntry)`, reported as the same ORM's unless it says otherwise itself | |
 | a base whose import matches several project files, in one of which it is a model, a candidate or a declarative base | `class Order(Stamped): pass`, where two directories hold a `core/base.py` and `Stamped` is a model in either | the same class when `Stamped` is an ordinary class in both |
 
-A base whose module matches several project files is said to do so, not to be
-outside the tree, and the module named is the one that is ambiguous, however
-many re-exports lie before it:
+A module matches several project files here only when the importing file's own
+place does not say which is meant ([import resolution](imports.md)): a copy of
+`core/` under `docs/` leaves `shop/models.py` its own `core.base`. A base whose
+module does is said to do so, not to be outside the tree, and the module named
+is the one that is ambiguous, however many re-exports lie before it:
 
 > base `Stamped` is imported from `core.base`, which matches more than one file
 > in this project, so whether the class is a model, and its table, are unknown
@@ -393,10 +419,13 @@ Raw SQL mapping is a possible future milestone.
   the model appears as a call *argument*, and M02 records argument counts
   rather than argument identities. Model construction and Django managers
   cover the common cases; extending this needs an argument-level parser fact.
-- Only SQLAlchemy and Django. SQLModel, Peewee, Tortoise and others are not
-  recognised — the FastAPI template in the corpus uses SQLModel, and correctly
-  yields zero models. A `db.Model` from a library that is neither known nor
-  read is taken for Flask-SQLAlchemy's (above).
+- Only SQLAlchemy and Django. The models of SQLModel, Peewee, Tortoise, ormar,
+  PynamoDB, cqlengine, umongo, Redis OM and other Python ORMs are not
+  recognised, although several call their base `Model` or `models.Model`: no
+  node, no access edge, and no table under Django's rules. The FastAPI template
+  in the corpus uses SQLModel, and correctly yields zero models. A `db.Model`
+  from a library that is neither known nor read is taken for Flask-SQLAlchemy's
+  (above).
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
   parent package is not used.
