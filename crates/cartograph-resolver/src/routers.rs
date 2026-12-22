@@ -40,11 +40,12 @@
 //! function's code, or its caller, mounts it, so with no mount in sight it is
 //! unresolved rather than taken for a root router.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    Callee, FileAnalysis, RouteObservation, RouterBindingSource, RouterValue, Span, Symbol,
-    SymbolKind, UrlObservation,
+    FileAnalysis, RouteObservation, RouterBinding, RouterBindingSource, RouterReturn, RouterValue,
+    Span, Symbol, SymbolKind, UrlObservation,
 };
 
 use crate::imports::{ModuleIndex, Resolution};
@@ -215,7 +216,7 @@ impl RouterIndex {
         // that file's imports, so `authenticated_router.include_router(
         // assets_router)` finds the assets_router declared in another module.
         let mut parents: HashMap<RouterId, Vec<Mount>> = HashMap::new();
-        let mut unknown_parents: HashMap<RouterId, usize> = HashMap::new();
+        let mut unknown_parents = names.wrapped();
         // Included, but not built by a constructor recognised as a router.
         let mut unrecognised: HashSet<RouterId> = HashSet::new();
         let mut unidentified_child = false;
@@ -448,6 +449,10 @@ struct Names<'a> {
     files: &'a [FileAnalysis],
     modules: &'a ModuleIndex<'a>,
     declared: HashMap<RouterId, Declared>,
+    /// Each file's facts by scope, sorted out when first asked for.
+    scopes: HashMap<&'a str, OnceCell<FileScopes<'a>>>,
+    /// The name of every function and method outside test files.
+    functions: OnceCell<HashSet<&'a str>>,
 }
 
 /// What binds a name where it is used.
@@ -456,10 +461,7 @@ enum Bound<'a> {
     Router(RouterId),
     /// Something else in the function around the use, or on the instance.
     /// `Some` when one statement binds it.
-    Local(
-        RouterId,
-        Option<&'a cartograph_parser::model::RouterBinding>,
-    ),
+    Local(RouterId, Option<&'a RouterBinding>),
     /// A module-level binding that is not a router's declaration.
     Module(&'a FileAnalysis, String),
     /// A name imported from a module this project does not contain.
@@ -486,8 +488,7 @@ enum Located {
         id: RouterId,
         /// Whether that value may be a router declared elsewhere.
         suspect: bool,
-        /// Whether that value is certainly a router.
-        router: bool,
+        kind: Kind,
     },
     /// Nothing this project declares.
     External,
@@ -507,33 +508,220 @@ impl Located {
     }
 }
 
+/// Whether an object no declaration names is a router, as far as is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Its class or its annotation says so.
+    Router,
+    /// It is an instance of a library class not named as a router: Flask's
+    /// `Blueprint`, aiohttp's `RouteTableDef`.
+    Other,
+    /// Nothing says.
+    Unsaid,
+}
+
+/// The routers found so far, and the assignments and `return`s looked into.
+#[derive(Default)]
+struct Mentions<'a> {
+    found: Vec<RouterId>,
+    seen: HashSet<(&'a str, Span)>,
+}
+
+impl<'a> Mentions<'a> {
+    /// Whether this is the first look at the statement at `span`.
+    fn visit(&mut self, file: &'a FileAnalysis, span: Span) -> bool {
+        self.seen.insert((&file.path, span))
+    }
+}
+
 /// What a call produces.
 enum Called {
     /// A declared router.
     Router(RouterId),
-    /// An object no declaration names; whether it is certainly a router.
-    Fresh { router: bool },
+    /// An object no declaration names.
+    Fresh(Kind),
     /// Something this analysis cannot follow.
     Unknown,
 }
 
 /// Whether `outer` contains `inner`, and is not it.
 fn contains(outer: Span, inner: Span) -> bool {
+    count_span_compared();
     outer != inner
         && (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
-/// The definitions around `at` whose kind `wanted` accepts, innermost first.
-fn around(file: &FileAnalysis, at: Span, wanted: fn(SymbolKind) -> bool) -> Vec<Span> {
-    let mut spans: Vec<Span> = file
-        .symbols
-        .iter()
-        .filter(|s| wanted(s.kind) && contains(s.span, at))
-        .map(|s| s.span)
-        .collect();
-    spans.sort_by_key(|s| std::cmp::Reverse((s.start_line, s.start_column)));
-    spans
+// Counts the spans compared, so a test can check that finding what a name
+// means does not grow with the square of a file's functions. Nothing outside
+// tests.
+#[cfg(test)]
+thread_local! {
+    static SPANS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_span_compared() {
+    #[cfg(test)]
+    SPANS_COMPARED.with(|v| v.set(v.get() + 1));
+}
+
+fn start(span: Span) -> (u32, u32) {
+    (span.start_line, span.start_column)
+}
+
+/// Definitions of one kind in a file, which nest and never overlap.
+struct Nesting {
+    /// In source order, each with the one directly around it.
+    spans: Vec<(Span, Option<usize>)>,
+}
+
+impl Nesting {
+    fn new(file: &FileAnalysis, wanted: fn(SymbolKind) -> bool) -> Self {
+        let mut sorted: Vec<Span> = file
+            .symbols
+            .iter()
+            .filter(|s| wanted(s.kind))
+            .map(|s| s.span)
+            .collect();
+        sorted.sort_by_key(|s| (start(*s), std::cmp::Reverse((s.end_line, s.end_column))));
+        let mut spans: Vec<(Span, Option<usize>)> = Vec::with_capacity(sorted.len());
+        for span in sorted {
+            let mut around = spans.len().checked_sub(1);
+            while let Some(index) = around {
+                if contains(spans[index].0, span) {
+                    break;
+                }
+                around = spans[index].1;
+            }
+            spans.push((span, around));
+        }
+        Self { spans }
+    }
+
+    /// The definitions around `at`, innermost first.
+    fn around(&self, at: Span) -> impl Iterator<Item = Span> + '_ {
+        let mut next = self
+            .spans
+            .partition_point(|(span, _)| start(*span) <= start(at))
+            .checked_sub(1);
+        std::iter::from_fn(move || {
+            while let Some(index) = next {
+                let (span, around) = self.spans[index];
+                next = around;
+                if contains(span, at) {
+                    return Some(span);
+                }
+            }
+            None
+        })
+    }
+}
+
+/// One file's facts by the function they are directly in, `None` for the
+/// module. Looking through all of them for each name made a file of many
+/// small functions cubic.
+struct FileScopes<'a> {
+    functions: Nesting,
+    classes: Nesting,
+    bindings: HashMap<&'a str, HashMap<Option<Span>, Vec<&'a RouterBinding>>>,
+    globals: HashSet<(Span, &'a str)>,
+    /// Functions and classes defined in a function.
+    defined: HashSet<(Span, &'a str)>,
+    /// Names imported in a function.
+    imported: HashSet<(Span, &'a str)>,
+    returns: HashMap<Span, Vec<&'a RouterReturn>>,
+    /// Module-level symbols; `None` for a name declared more than once.
+    module: HashMap<&'a str, Option<&'a Symbol>>,
+}
+
+impl<'a> FileScopes<'a> {
+    fn new(file: &'a FileAnalysis) -> Self {
+        let functions = Nesting::new(file, is_function);
+        let function_of = |at| functions.around(at).next();
+        let mut bindings: HashMap<_, HashMap<_, Vec<&RouterBinding>>> = HashMap::new();
+        let mut globals = HashSet::new();
+        for binding in &file.router_facts.bindings {
+            let function = function_of(binding.span);
+            match (&binding.source, function) {
+                (RouterBindingSource::Global, Some(function)) => {
+                    globals.insert((function, binding.name.as_str()));
+                }
+                _ => bindings
+                    .entry(binding.name.as_str())
+                    .or_default()
+                    .entry(function)
+                    .or_default()
+                    .push(binding),
+            }
+        }
+        let mut defined = HashSet::new();
+        let mut module: HashMap<&str, Option<&Symbol>> = HashMap::new();
+        for symbol in &file.symbols {
+            if symbol.enclosing.is_none() {
+                module
+                    .entry(&symbol.name)
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(symbol));
+            } else if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Class) {
+                if let Some(function) = function_of(symbol.span) {
+                    defined.insert((function, symbol.name.as_str()));
+                }
+            }
+        }
+        let mut imported = HashSet::new();
+        for import in &file.imports {
+            if let Some(function) = function_of(import.span) {
+                imported.extend(
+                    import
+                        .named
+                        .iter()
+                        .map(|n| (function, n.local.as_deref().unwrap_or(&n.imported))),
+                );
+            }
+        }
+        let mut returns: HashMap<Span, Vec<&RouterReturn>> = HashMap::new();
+        for returned in &file.router_facts.returns {
+            if let Some(function) = function_of(returned.span) {
+                returns.entry(function).or_default().push(returned);
+            }
+        }
+        Self {
+            classes: Nesting::new(file, is_class),
+            functions,
+            bindings,
+            globals,
+            defined,
+            imported,
+            returns,
+            module,
+        }
+    }
+
+    fn bindings(&self, function: Option<Span>, name: &str) -> &[&'a RouterBinding] {
+        self.bindings
+            .get(name)
+            .and_then(|by_function| by_function.get(&function))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The value a module-level variable is given, and where.
+    fn module_value(&self, name: &str) -> Option<(&'a RouterValue, Span)> {
+        let symbol = self.module.get(name).copied().flatten()?;
+        self.bindings(None, name)
+            .iter()
+            .find(|b| start(b.span) == start(symbol.span))
+            .and_then(|b| assigned(b))
+    }
+}
+
+/// The value an assignment gives, and where.
+fn assigned(binding: &RouterBinding) -> Option<(&RouterValue, Span)> {
+    match &binding.source {
+        RouterBindingSource::Assigned(value) => Some((value, binding.span)),
+        _ => None,
+    }
 }
 
 fn is_function(kind: SymbolKind) -> bool {
@@ -544,60 +732,64 @@ fn is_class(kind: SymbolKind) -> bool {
     kind == SymbolKind::Class
 }
 
-/// The function `at` is directly in.
-fn function_of(file: &FileAnalysis, at: Span) -> Option<Span> {
-    around(file, at, is_function).first().copied()
-}
-
-/// Whether `function` declares `name` global.
-fn is_global(file: &FileAnalysis, name: &str, function: Span) -> bool {
-    file.router_facts.bindings.iter().any(|b| {
-        b.name == name
-            && b.source == RouterBindingSource::Global
-            && function_of(file, b.span) == Some(function)
-    })
-}
-
 /// Whether a name is one routers are given: `router`, `items_router`.
 fn is_router_name(name: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
     last == "router" || last.ends_with("_router")
 }
 
-/// The one module-level symbol called `name`.
-fn module_symbol<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> {
-    let mut named = file
-        .symbols
-        .iter()
-        .filter(|s| s.name == name && s.enclosing.is_none());
-    named.next().filter(|_| named.next().is_none())
+/// Whether a name is the `router` of something named as an application, which
+/// `FastAPI`, Starlette and aiohttp applications have: `app.router`. A package
+/// imported as `app` is not one.
+fn is_applications_router(file: &FileAnalysis, name: &str) -> bool {
+    let Some(of) = name.strip_suffix(".router") else {
+        return false;
+    };
+    let last = of.rsplit('.').next().unwrap_or(of);
+    (matches!(last, "app" | "application") || last.ends_with("_app"))
+        && !file.imports.iter().any(|i| {
+            i.named.is_empty()
+                && i.namespace_name
+                    .as_deref()
+                    .or_else(|| i.specifier.split('.').next())
+                    == Some(last)
+        })
 }
 
 impl<'a> Names<'a> {
     /// Collects every router the project declares, each in its own scope.
     fn new(files: &'a [FileAnalysis], modules: &'a ModuleIndex<'a>) -> Self {
+        let mut names = Self {
+            files,
+            modules,
+            declared: HashMap::new(),
+            scopes: files
+                .iter()
+                .map(|f| (f.path.as_str(), OnceCell::new()))
+                .collect(),
+            functions: OnceCell::new(),
+        };
         let mut declared: HashMap<RouterId, Declared> = HashMap::new();
-        for file in files {
+        for file in files.iter().filter(|f| !f.routers.is_empty()) {
+            let scopes = names.scopes(file);
+            let built: HashSet<(u32, u32)> = file.routers.iter().map(|r| start(r.span)).collect();
             for router in &file.routers {
                 let scope = if router.name.starts_with("self.") {
-                    around(file, router.span, is_class).first().copied()
+                    names.class_of(file, router.span)
                 } else {
-                    function_of(file, router.span).filter(|f| !is_global(file, &router.name, *f))
+                    names
+                        .function_of(file, router.span)
+                        .filter(|f| !scopes.globals.contains(&(*f, router.name.as_str())))
                 };
                 let application = router.constructor == "FastAPI";
                 // `if router is None: router = APIRouter()`: which of the two
                 // the function goes on to use is decided when it runs.
                 let rebound = !application
                     && scope.is_some()
-                    && file.router_facts.bindings.iter().any(|b| {
-                        b.name == router.name
-                            && !file.routers.iter().any(|r| {
-                                r.name == b.name
-                                    && (r.span.start_line, r.span.start_column)
-                                        == (b.span.start_line, b.span.start_column)
-                            })
-                            && function_of(file, b.span) == scope
-                    });
+                    && scopes
+                        .bindings(scope, &router.name)
+                        .iter()
+                        .any(|b| !built.contains(&start(b.span)));
                 let mut this = Declared {
                     prefix: router.prefix.clone(),
                     unreadable: if rebound {
@@ -620,11 +812,34 @@ impl<'a> Names<'a> {
                 declared.insert(id, this);
             }
         }
-        Self {
-            files,
-            modules,
-            declared,
-        }
+        names.declared = declared;
+        names
+    }
+
+    /// The file's facts by scope.
+    fn scopes(&self, file: &FileAnalysis) -> &FileScopes<'a> {
+        let (path, cell) = self
+            .scopes
+            .get_key_value(file.path.as_str())
+            .expect("every analysed file has an entry");
+        cell.get_or_init(|| {
+            let file = self.modules.file(path).expect("the index holds every file");
+            FileScopes::new(file)
+        })
+    }
+
+    /// The function `at` is directly in.
+    fn function_of(&self, file: &FileAnalysis, at: Span) -> Option<Span> {
+        self.scopes(file).functions.around(at).next()
+    }
+
+    /// The class `at` is in, a method's body included.
+    fn class_of(&self, file: &FileAnalysis, at: Span) -> Option<Span> {
+        self.scopes(file).classes.around(at).next()
+    }
+
+    fn is_application(&self, id: &RouterId) -> bool {
+        self.declared.get(id).is_some_and(|d| d.application)
     }
 
     /// The router an included expression at `at` refers to. `variable` is the
@@ -637,58 +852,47 @@ impl<'a> Names<'a> {
         variable: Option<RouterId>,
         hops: usize,
     ) -> Located {
-        let called = match value {
+        let result = match value {
             RouterValue::Name(name) => {
                 return match (self.locate(file, name, at, hops), variable) {
                     // The alias is all there is to name it by.
                     (Located::External, Some(id)) => Located::Opaque {
                         id,
                         suspect: false,
-                        router: false,
+                        kind: Kind::Unsaid,
                     },
                     (Located::Unknown | Located::Unbound, Some(id)) => Located::Opaque {
                         id,
                         suspect: true,
-                        router: false,
+                        kind: Kind::Unsaid,
                     },
                     (located, _) => located,
                 };
             }
-            RouterValue::Call { callee, arguments } => {
-                // Through one alias at most: following every argument of every
-                // call an argument came from is exponential in the hops.
-                let near = MAX_VALUE_HOPS.max(hops + 2) - 1;
-                let given_router = arguments.iter().any(|argument| {
-                    matches!(
-                        self.locate(file, argument, at, near),
-                        Located::At(_) | Located::Returned { .. }
-                    )
-                });
-                self.call(file, callee, at, given_router, hops)
-            }
-            RouterValue::Other => Called::Unknown,
+            RouterValue::Call { callee, .. } => self.call(file, callee, at, hops),
+            RouterValue::CallAttribute {
+                callee, attribute, ..
+            } => self
+                .instance_of(file, callee, at)
+                .and_then(|(module, class)| self.held_by(module, class, attribute))
+                .map_or(Called::Unknown, Called::Router),
+            RouterValue::Expression(_) => Called::Unknown,
         };
-        self.called(called, variable)
-    }
-
-    fn called(&self, called: Called, variable: Option<RouterId>) -> Located {
-        match (called, variable) {
-            (Called::Router(id), _)
-                if id.scope.is_none() || self.declared.get(&id).is_some_and(|d| d.application) =>
-            {
+        match (result, variable) {
+            (Called::Router(id), _) if id.scope.is_none() || self.is_application(&id) => {
                 Located::At(id)
             }
             (Called::Router(router), variable) => Located::Returned { router, variable },
-            (Called::Fresh { router }, Some(id)) => Located::Opaque {
+            (Called::Fresh(kind), Some(id)) => Located::Opaque {
                 id,
                 suspect: false,
-                router,
+                kind,
             },
-            (Called::Fresh { .. }, None) => Located::External,
+            (Called::Fresh(_), None) => Located::External,
             (Called::Unknown, Some(id)) => Located::Opaque {
                 id,
                 suspect: true,
-                router: false,
+                kind: Kind::Unsaid,
             },
             (Called::Unknown, None) => Located::Unknown,
         }
@@ -699,106 +903,193 @@ impl<'a> Names<'a> {
         if hops > MAX_VALUE_HOPS {
             return Located::Unknown;
         }
+        if let Some(held) = self.attribute_of(file, name, at, hops) {
+            return held;
+        }
         match self.bind(file, name, at) {
             Bound::Router(id) => Located::At(id),
             Bound::External => Located::External,
             Bound::Unknown => Located::Unknown,
             Bound::Unbound => Located::Unbound,
-            Bound::Local(id, binding) => match binding.map(|b| (&b.source, b.span)) {
-                Some((RouterBindingSource::Assigned(value), span)) => {
-                    self.value(file, value, span, Some(id), hops + 1)
+            Bound::Local(id, binding) => {
+                if let Some((value, span)) = binding.and_then(assigned) {
+                    return self.value(file, value, span, Some(id), hops + 1);
                 }
-                source => Located::Opaque {
+                let annotated =
+                    binding.is_some_and(|b| b.source == RouterBindingSource::RouterParameter);
+                Located::Opaque {
                     id,
                     suspect: true,
-                    router: matches!(source, Some((RouterBindingSource::RouterParameter, _))),
-                },
-            },
-            Bound::Module(module, name) => self.module_value(module, &name, hops),
+                    kind: if annotated {
+                        Kind::Router
+                    } else {
+                        Kind::Unsaid
+                    },
+                }
+            }
+            // `router = views.router`, `router = get_router()`.
+            Bound::Module(module, name) => {
+                let id = RouterId::module(&module.path, &name);
+                let scopes = self.scopes(module);
+                if let Some((value, span)) = scopes.module_value(&name) {
+                    return self.value(module, value, span, Some(id), hops + 1);
+                }
+                let symbol = scopes.module.get(name.as_str()).copied().flatten();
+                Located::Opaque {
+                    id,
+                    // Bound more than once, or to something not followed.
+                    suspect: symbol.is_none_or(|s| s.kind == SymbolKind::Variable),
+                    kind: Kind::Unsaid,
+                }
+            }
         }
     }
 
-    /// The router a module-level binding that declares none refers to:
-    /// `router = views.router`, `router = get_router()`.
-    fn module_value(&self, file: &'a FileAnalysis, name: &str, hops: usize) -> Located {
-        let id = RouterId::module(&file.path, name);
-        let opaque = |suspect| Located::Opaque {
-            id: id.clone(),
-            suspect,
-            router: false,
-        };
-        let Some(symbol) = module_symbol(file, name) else {
-            return opaque(true); // bound more than once
-        };
-        if symbol.kind != SymbolKind::Variable {
-            return opaque(false);
+    /// The router an object holds: `app.router`, an application's own, which
+    /// has no prefix, or `users.router` after `users = UserController()`.
+    fn attribute_of(
+        &self,
+        file: &'a FileAnalysis,
+        name: &str,
+        at: Span,
+        hops: usize,
+    ) -> Option<Located> {
+        let (of, attribute) = name.rsplit_once('.').filter(|(of, _)| *of != "self")?;
+        if attribute == "router" {
+            if let Located::At(id) = self.locate(file, of, at, hops + 1) {
+                return self.is_application(&id).then_some(Located::At(id));
+            }
         }
-        let alias = file.router_facts.bindings.iter().find(|b| {
-            (b.span.start_line, b.span.start_column)
-                == (symbol.span.start_line, symbol.span.start_column)
-        });
-        if let Some(RouterBindingSource::Assigned(value)) = alias.map(|b| &b.source) {
-            return self.value(file, value, symbol.span, Some(id), hops + 1);
-        }
-        let call = symbol
-            .value_span
-            .and_then(|span| file.calls.iter().find(|c| c.span == span));
-        let Some(call) = call else {
-            return opaque(true);
+        let (module, value, span) = self.assigned_to(file, of, at)?;
+        let RouterValue::Call { callee, .. } = value else {
+            return None;
         };
-        let callee = match &call.callee {
-            Callee::Identifier { name } => name.clone(),
-            Callee::Member { object, property } => format!("{}.{property}", object.join(".")),
-        };
-        // Which arguments a module-level call is given is not recorded, so
-        // any argument may be the router.
-        let result = self.call(file, &callee, call.span, call.argument_count > 0, hops + 1);
-        self.called(result, Some(id))
+        let (class_file, class) = self.instance_of(module, callee, span)?;
+        let router = self.held_by(class_file, class, attribute)?;
+        Some(if router.scope.is_none() {
+            Located::At(router)
+        } else {
+            Located::Returned {
+                router,
+                // What is added to one instance's router is not on every
+                // instance's.
+                variable: Some(RouterId::module(&file.path, name)),
+            }
+        })
     }
 
-    /// What calling `callee` at `at` produces. `given_router` says whether an
-    /// argument may be a declared router, which the result may then be.
-    fn call(
+    /// The one assignment that gives `name` its value, and the file it is in.
+    fn assigned_to(
+        &self,
+        file: &'a FileAnalysis,
+        name: &str,
+        at: Span,
+    ) -> Option<(&'a FileAnalysis, &'a RouterValue, Span)> {
+        match self.bind(file, name, at) {
+            Bound::Local(_, binding) => {
+                let (value, span) = binding.and_then(assigned)?;
+                Some((file, value, span))
+            }
+            Bound::Module(module, name) => {
+                let (value, span) = self.scopes(module).module_value(&name)?;
+                Some((module, value, span))
+            }
+            _ => None,
+        }
+    }
+
+    /// The project class `callee` names, when calling it makes an instance of
+    /// that class and nothing decorates it.
+    fn instance_of(
         &self,
         file: &'a FileAnalysis,
         callee: &str,
         at: Span,
-        given_router: bool,
-        hops: usize,
-    ) -> Called {
-        let last = callee.rsplit('.').next().unwrap_or(callee);
-        if last.ends_with("Router") {
-            return Called::Fresh { router: true };
-        }
-        let foreign = || {
-            if given_router {
-                Called::Unknown
-            } else {
-                Called::Fresh { router: false }
-            }
+    ) -> Option<(&'a FileAnalysis, Span)> {
+        let Bound::Module(module, name) = self.bind(file, callee, at) else {
+            return None;
         };
+        let symbol = self.scopes(module).module.get(name.as_str()).copied()??;
+        (symbol.kind == SymbolKind::Class && symbol.decorators.is_empty())
+            .then_some((module, symbol.span))
+    }
+
+    /// What calling `callee` at `at` produces. A router handed to the call is
+    /// a separate question; see [`handed`](Self::handed).
+    fn call(&self, file: &'a FileAnalysis, callee: &str, at: Span, hops: usize) -> Called {
+        // `from fastapi import APIRouter as AR`: the class's own name says
+        // what it is.
+        let class = file
+            .imports
+            .iter()
+            .flat_map(|i| &i.named)
+            .find(|n| n.local.as_deref() == Some(callee))
+            .map_or(callee, |n| n.imported.as_str());
+        let last = class.rsplit('.').next().unwrap_or(class);
+        if last.ends_with("Router") {
+            return Called::Fresh(Kind::Router);
+        }
         match self.bind(file, callee, at) {
-            Bound::External => foreign(),
-            Bound::Module(module, name) => match module_symbol(module, &name) {
-                Some(symbol) if symbol.kind == SymbolKind::Function => {
-                    self.returned(module, symbol, hops)
+            Bound::External if last.starts_with(char::is_uppercase) => Called::Fresh(Kind::Other),
+            Bound::External => Called::Fresh(Kind::Unsaid),
+            Bound::Module(module, name) => {
+                match self.scopes(module).module.get(name.as_str()).copied() {
+                    Some(Some(symbol)) if symbol.kind == SymbolKind::Function => {
+                        self.returned(module, symbol, hops)
+                    }
+                    Some(Some(symbol)) if symbol.kind == SymbolKind::Class => {
+                        let router = symbol.bases.iter().any(|b| b.ends_with("Router"));
+                        Called::Fresh(if router { Kind::Router } else { Kind::Unsaid })
+                    }
+                    _ => Called::Unknown,
                 }
-                Some(symbol) if symbol.kind == SymbolKind::Class => foreign(),
+            }
+            // `fastapi_users.get_auth_router(backend)`: a method of a
+            // library's object, or one no code in this project defines,
+            // returns nothing this project declares.
+            _ => match callee.rsplit_once('.') {
+                Some((object, method))
+                    if self.is_library_object(file, object, at, hops)
+                        || !self.project_functions().contains(method) =>
+                {
+                    Called::Fresh(Kind::Unsaid)
+                }
                 _ => Called::Unknown,
             },
-            // `fastapi_users.get_auth_router(backend)`: a method no code in
-            // this project defines returns nothing this project declares.
-            _ if callee.contains('.')
-                && !self.files.iter().any(|f| {
-                    f.symbols
-                        .iter()
-                        .any(|s| is_function(s.kind) && s.name == last)
-                }) =>
-            {
-                foreign()
-            }
-            _ => Called::Unknown,
         }
+    }
+
+    /// Whether `name` is an instance of a class this project does not define,
+    /// or comes from outside it.
+    fn is_library_object(&self, file: &'a FileAnalysis, name: &str, at: Span, hops: usize) -> bool {
+        if hops > MAX_VALUE_HOPS {
+            return false;
+        }
+        let Some((module, value, span)) = self.assigned_to(file, name, at) else {
+            return matches!(self.bind(file, name, at), Bound::External);
+        };
+        match value {
+            RouterValue::Name(other) => self.is_library_object(module, other, span, hops + 1),
+            RouterValue::Call { callee, .. } => {
+                matches!(self.bind(module, callee, span), Bound::External)
+                    || callee.rsplit_once('.').is_some_and(|(object, _)| {
+                        self.is_library_object(module, object, span, hops + 1)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn project_functions(&self) -> &HashSet<&'a str> {
+        self.functions.get_or_init(|| {
+            self.files
+                .iter()
+                .filter(|f| !is_test_path(&f.path))
+                .flat_map(|f| &f.symbols)
+                .filter(|s| is_function(s.kind))
+                .map(|s| s.name.as_str())
+                .collect()
+        })
     }
 
     /// What a helper function returns, when every `return` says the same and
@@ -807,29 +1098,165 @@ impl<'a> Names<'a> {
         if hops > MAX_VALUE_HOPS || function.is_async || !function.decorators.is_empty() {
             return Called::Unknown;
         }
-        let mut returns = file
-            .router_facts
-            .returns
-            .iter()
-            .filter(|r| function_of(file, r.span) == Some(function.span));
-        let Some(first) = returns.next() else {
+        let returns = self.scopes(file).returns.get(&function.span);
+        let Some((first, others)) = returns.and_then(|r| r.split_first()) else {
             return Called::Unknown;
         };
-        if returns.any(|r| r.value != first.value) {
+        if others.iter().any(|r| r.value != first.value) {
             return Called::Unknown;
+        }
+        if let RouterValue::Call { callee, .. } = &first.value {
+            return self.call(file, callee, first.span, hops + 1);
         }
         match self.value(file, &first.value, first.span, None, hops + 1) {
             Located::At(id) | Located::Returned { router: id, .. } => Called::Router(id),
             Located::Opaque {
                 suspect: false,
-                router,
+                kind,
                 ..
-            } => Called::Fresh { router },
-            Located::External => Called::Fresh {
-                router: matches!(&first.value, RouterValue::Call { callee, .. } if callee.ends_with("Router")),
-            },
+            } => Called::Fresh(kind),
+            Located::External => Called::Fresh(Kind::Unsaid),
             _ => Called::Unknown,
         }
+    }
+
+    /// How often each router is handed to code that mounts it under a path only
+    /// that code knows: a router built from it, `VersionedRouter(items.router)`,
+    /// or a call whose result is included.
+    fn wrapped(&self) -> HashMap<RouterId, usize> {
+        let mut wrapped = HashMap::new();
+        for file in self.files {
+            let in_test = is_test_path(&file.path);
+            let built = file
+                .routers
+                .iter()
+                .filter(|r| r.constructor != "FastAPI")
+                .flat_map(|r| self.mentioned(file, &r.arguments, r.span));
+            let included = file
+                .router_inclusions
+                .iter()
+                .flat_map(|i| self.handed(file, &i.child_value, i.span));
+            for router in built.chain(included) {
+                if !in_test || is_test_path(&router.file) {
+                    *wrapped.entry(router).or_default() += 1;
+                }
+            }
+        }
+        wrapped
+    }
+
+    /// The routers handed to the calls an included value comes from:
+    /// `versioned(items.router)`. What the call makes of them, and under what
+    /// path, is not read, so each is mounted by an unknown parent.
+    fn handed(&self, file: &'a FileAnalysis, value: &RouterValue, at: Span) -> Vec<RouterId> {
+        let mut search = Mentions::default();
+        self.handed_in(file, value, at, &mut search);
+        search.found
+    }
+
+    fn handed_in(
+        &self,
+        file: &'a FileAnalysis,
+        value: &RouterValue,
+        at: Span,
+        search: &mut Mentions<'a>,
+    ) {
+        match value {
+            RouterValue::Name(name) => {
+                if let Some((module, value, span)) = self.assigned_to(file, name, at) {
+                    if search.visit(module, span) {
+                        self.handed_in(module, value, span, search);
+                    }
+                }
+            }
+            RouterValue::Call { callee, arguments }
+            | RouterValue::CallAttribute {
+                callee, arguments, ..
+            } => {
+                self.mentioned_in(file, arguments, at, search);
+                // `versions = Versions(items.router)`, then `versions.build()`.
+                if let Some((object, _)) = callee.rsplit_once('.') {
+                    self.handed_in(file, &RouterValue::Name(object.to_owned()), at, search);
+                }
+                for (module, returned) in self.returns_of(file, callee, at) {
+                    if search.visit(module, returned.span) {
+                        self.handed_in(module, &returned.value, returned.span, search);
+                    }
+                }
+            }
+            // Not followed at all: the child is unidentified.
+            RouterValue::Expression(_) => {}
+        }
+    }
+
+    /// The routers `names` name, directly or through the assignments of the
+    /// variables among them.
+    fn mentioned(&self, file: &'a FileAnalysis, names: &[String], at: Span) -> Vec<RouterId> {
+        let mut search = Mentions::default();
+        self.mentioned_in(file, names, at, &mut search);
+        search.found
+    }
+
+    fn mentioned_in(
+        &self,
+        file: &'a FileAnalysis,
+        names: &[String],
+        at: Span,
+        search: &mut Mentions<'a>,
+    ) {
+        for name in names {
+            // `items.router.routes` hands on what `items.router` serves;
+            // `items.router.prefix` only reads it.
+            let whole = name.as_str();
+            let prefixes = std::iter::successors(Some(name.as_str()), |n| {
+                n.rsplit_once('.').map(|(of, _)| of)
+            });
+            for name in prefixes {
+                match self.locate(file, name, at, 0) {
+                    Located::At(id) | Located::Returned { router: id, .. } => {
+                        let served = matches!(&whole[name.len()..], "" | ".routes");
+                        // An application is no child of anything.
+                        if served && !self.is_application(&id) && !search.found.contains(&id) {
+                            search.found.push(id);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                if let Some((module, value, span)) = self.assigned_to(file, name, at) {
+                    if search.visit(module, span) {
+                        let inner = match value {
+                            RouterValue::Name(name) => std::slice::from_ref(name),
+                            RouterValue::Call { arguments, .. }
+                            | RouterValue::CallAttribute { arguments, .. } => arguments,
+                            RouterValue::Expression(names) => names,
+                        };
+                        self.mentioned_in(module, inner, span, search);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The `return`s of the project function `callee` names.
+    fn returns_of(
+        &self,
+        file: &'a FileAnalysis,
+        callee: &str,
+        at: Span,
+    ) -> Vec<(&'a FileAnalysis, &'a RouterReturn)> {
+        let Bound::Module(module, name) = self.bind(file, callee, at) else {
+            return Vec::new();
+        };
+        let scopes = self.scopes(module);
+        let symbol = scopes.module.get(name.as_str()).copied().flatten();
+        symbol
+            .and_then(|s| scopes.returns.get(&s.span))
+            .into_iter()
+            .flatten()
+            .map(|r| (module, *r))
+            .collect()
     }
 
     /// The router a name an `include_router` is called on refers to.
@@ -865,8 +1292,9 @@ impl<'a> Names<'a> {
             return self.bind_instance(file, attribute, at);
         }
         let root = name.split('.').next().unwrap_or(name);
-        for function in around(file, at, is_function) {
-            if is_global(file, root, function) {
+        let scopes = self.scopes(file);
+        for function in scopes.functions.around(at) {
+            if scopes.globals.contains(&(function, root)) {
                 break;
             }
             let id = RouterId {
@@ -875,39 +1303,20 @@ impl<'a> Names<'a> {
                 scope: Some(function),
             };
             let declared = self.declared.contains_key(&id);
-            let mut bindings = file
-                .router_facts
-                .bindings
-                .iter()
-                .filter(|b| b.name == root && function_of(file, b.span) == Some(function));
-            let binding = bindings.next();
-            let defined = file.symbols.iter().any(|s| {
-                s.name == root
-                    && matches!(s.kind, SymbolKind::Function | SymbolKind::Class)
-                    && function_of(file, s.span) == Some(function)
-            });
-            if declared || binding.is_some() || defined {
-                return if root != name {
-                    Bound::Unknown // an attribute of an object
-                } else if declared {
-                    Bound::Router(id)
-                } else {
-                    let only = bindings.next().is_none() && !defined;
-                    Bound::Local(id, binding.filter(|_| only))
+            let bindings = scopes.bindings(Some(function), root);
+            let defined = scopes.defined.contains(&(function, root));
+            if declared || !bindings.is_empty() || defined {
+                return match bindings {
+                    _ if root != name => Bound::Unknown, // an attribute of an object
+                    _ if declared => Bound::Router(id),
+                    [only] if !defined => Bound::Local(id, Some(*only)),
+                    _ => Bound::Local(id, None),
                 };
             }
-            let imported_here = file
-                .imports
-                .iter()
-                .any(|i| contains(function, i.span) && imports_name(i, root));
-            if imported_here {
+            if scopes.imported.contains(&(function, root)) {
                 // The import wins over a module-level binding of the name,
                 // which is what the module's lookup would answer with.
-                if file
-                    .symbols
-                    .iter()
-                    .any(|s| s.name == root && s.enclosing.is_none())
-                {
+                if scopes.module.contains_key(root) {
                     return Bound::Unknown;
                 }
                 break;
@@ -922,29 +1331,44 @@ impl<'a> Names<'a> {
     /// `self.router`: assigned by a method of the class around `at`, or in
     /// its body.
     fn bind_instance(&self, file: &FileAnalysis, attribute: &str, at: Span) -> Bound<'a> {
-        let Some(class) = around(file, at, is_class).first().copied() else {
+        let Some(class) = self.class_of(file, at) else {
             return Bound::Unknown;
         };
         if attribute.contains('.') {
             return Bound::Unknown;
         }
+        self.held_by(file, class, attribute).map_or_else(
+            || {
+                let id = RouterId {
+                    file: file.path.clone(),
+                    name: format!("self.{attribute}"),
+                    scope: Some(class),
+                };
+                Bound::Local(id, None)
+            },
+            Bound::Router,
+        )
+    }
+
+    /// The router instances of `class` hold as `attribute`: one a method
+    /// assigns to `self`, or one the class body declares.
+    fn held_by(&self, file: &FileAnalysis, class: Span, attribute: &str) -> Option<RouterId> {
         let id = RouterId {
             file: file.path.clone(),
             name: format!("self.{attribute}"),
             scope: Some(class),
         };
         if self.declared.contains_key(&id) {
-            return Bound::Router(id);
+            return Some(id);
         }
-        let in_body = file.routers.iter().any(|r| {
-            r.name == attribute
-                && around(file, r.span, is_class).first() == Some(&class)
-                && function_of(file, r.span).is_none()
-        });
-        if in_body {
-            return Bound::Router(RouterId::module(&file.path, attribute));
-        }
-        Bound::Local(id, None)
+        file.routers
+            .iter()
+            .any(|r| {
+                r.name == attribute
+                    && self.class_of(file, r.span) == Some(class)
+                    && self.function_of(file, r.span).is_none()
+            })
+            .then(|| RouterId::module(&file.path, attribute))
     }
 
     /// Finds the module-level binding a name used in `file` refers to.
@@ -1109,17 +1533,36 @@ fn receivers(
     let mut routes: HashMap<String, HashMap<Span, RouterId>> = HashMap::new();
     for file in names.files.iter().filter(|f| crate::imports::is_python(f)) {
         let mut found = HashMap::new();
+        let mut placed: HashMap<_, Option<RouterId>> = HashMap::new();
         for route in &file.routes {
             let Some(receiver) = &route.receiver else {
                 continue;
             };
-            let router_name = is_router_name(receiver);
+            let router_name = is_router_name(receiver) && !is_applications_router(file, receiver);
+            let place = (
+                names.function_of(file, route.span),
+                names.class_of(file, route.span),
+                receiver.as_str(),
+            );
+            // One name means one thing throughout a function.
+            if let Some(same) = placed.get(&place) {
+                if let Some(id) = same {
+                    found.insert(route.span, RouterId::clone(id));
+                }
+                continue;
+            }
+            placed.insert(place, None);
             let (id, refused) = match names.locate(file, receiver, route.span, 0) {
                 Located::At(id) => (id, false),
                 Located::Returned { router, variable } => (variable.unwrap_or(router), true),
-                Located::Opaque { id, router, .. } => {
+                Located::Opaque { id, kind, .. } => {
                     let local = id.scope.is_some();
-                    (id, router || (local && router_name))
+                    let refused = match kind {
+                        Kind::Router => true,
+                        Kind::Other => false,
+                        Kind::Unsaid => local && router_name,
+                    };
+                    (id, refused)
                 }
                 Located::Unknown => (RouterId::module(&file.path, receiver), router_name),
                 Located::External | Located::Unbound => continue,
@@ -1132,6 +1575,7 @@ fn receivers(
                 prefixes.insert(id.clone(), PrefixResolution::Unresolved { reason });
             }
             if prefixes.contains_key(&id) {
+                placed.insert(place, Some(id.clone()));
                 found.insert(route.span, id);
             }
         }
@@ -1291,5 +1735,52 @@ fn join_paths(prefix: &str, path: &str) -> String {
         format!("{left}{path}")
     } else {
         format!("{left}/{path}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spans compared indexing one file of `n` factories, each with an
+    /// application and a router of the same names, a route on each and an
+    /// inclusion.
+    fn work(n: usize) -> usize {
+        let mut source = String::from("from fastapi import APIRouter, FastAPI\n");
+        for i in 0..n {
+            source.push_str("def create_");
+            source.push_str(&i.to_string());
+            source.push_str(
+                "():\n    app = FastAPI()\n    r = APIRouter(prefix='/r')\n    @app.get('/a')\n    def a(): ...\n    @r.get('/b')\n    def b(): ...\n    app.include_router(r)\n    return app\n",
+            );
+        }
+        let file = cartograph_parser::Analyzer::new()
+            .expect("grammars load")
+            .analyze_source("app/main.py", &source)
+            .expect("the source parses");
+        let files = [file];
+        let modules = ModuleIndex::build(&files);
+        SPANS_COMPARED.with(|v| v.set(0));
+        let index = RouterIndex::build(&files, &modules);
+        assert_eq!(index.len(), 2 * n);
+        for route in &files[0].routes {
+            let prefix = index
+                .prefix_for_route("app/main.py", route)
+                .and_then(PrefixResolution::known);
+            assert!(matches!(prefix, Some("" | "/r")), "{prefix:?}");
+        }
+        SPANS_COMPARED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn scope_lookups_grow_with_the_functions_not_with_their_square() {
+        let (small, large) = (work(100), work(400));
+        assert!(small > 0);
+        // Four times the functions, four times the work; looking through
+        // every function for each name takes sixteen times it at least.
+        assert!(
+            large <= small * 5,
+            "{small} spans compared for 100 functions, {large} for 400"
+        );
     }
 }

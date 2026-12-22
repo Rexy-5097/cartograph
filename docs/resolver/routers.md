@@ -49,7 +49,11 @@ name is read where it is used, so two functions may each build a router called
 `app.include_router(get_router())`, or `users = get_router()` first, mounts the
 router `get_router` builds. The helper must be an undecorated module-level
 function that is not `async`, and every `return` in it must return the same
-thing.
+thing. The router an instance holds is followed when the class that assigns it
+is the one called: `app.include_router(ItemController().router)`, or
+`items = ItemController()` first. Mounting two instances is `Ambiguous`.
+
+`app.router`, an application's own router, is the application.
 
 A parent that is a parameter or a variable this analysis cannot follow is
 still taken as the application when the same file builds a `FastAPI()` under
@@ -64,7 +68,7 @@ prefix, so which one it is changes no path.
 | `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
-| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router` |
+| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. An instance of another library's class, such as a Flask `Blueprint` or aiohttp's `RouteTableDef`, is not one |
 | `Unresolved` | the inclusion chain cycles, or is deeper than twelve |
 | `Ambiguous` | a router is mounted more than once, or the helper that builds it is called for more than one mount |
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
@@ -78,7 +82,16 @@ so its routes were matched, with a strong edge, at a path the application does
 not serve (#189). A child imported from a package the project does not contain
 serves no route Cartograph observes and refuses nothing, and neither does one
 returned by a library's method, such as `fastapi_users.get_auth_router(...)`,
-unless it is passed one of the project's routers.
+inline or through a variable.
+
+A project router handed to a call whose result is included, or to the
+constructor of another router, is mounted by code this analysis does not read:
+`versioned(items.router)`, `VersionedRouter(items.router)`. It is `Unresolved`,
+or `Ambiguous` when it is also mounted directly; other routers are unaffected.
+The router is seen where the arguments name it, or where the assignment of a
+variable they name does (`ROUTERS = [items.router]`, then `merge(ROUTERS)`). A
+list filled later, by `ROUTERS.append(items.router)`, is not followed, so that
+router is still taken for one mounted nowhere.
 
 This closes the wrong-path class for `include_router` only. A sub-application
 mounted with `app.mount("/api/v1", sub)` is not followed: a router included in

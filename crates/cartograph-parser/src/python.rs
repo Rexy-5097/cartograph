@@ -837,11 +837,12 @@ impl<'a> Walker<'a> {
         if left.kind() == "identifier" {
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
-                    if let Some(other) = self.dotted(unwrap_python_value(right)) {
+                    let value = self.router_value(right);
+                    if value != RouterValue::default() {
                         self.analysis.router_facts.bindings.push(RouterBinding {
                             name: self.text(left),
                             span: span_of(left),
-                            source: RouterBindingSource::Assigned(RouterValue::Name(other)),
+                            source: RouterBindingSource::Assigned(value),
                         });
                     }
                 } else {
@@ -862,9 +863,8 @@ impl<'a> Walker<'a> {
     /// bindings no call goes through.
     ///
     /// A file that neither declares, includes, returns nor decorates with a
-    /// router keeps only its module-level `name = other` assignments: a
-    /// package's `router = views.router` hands a router on, and says so
-    /// nowhere else.
+    /// router keeps only its module-level assignments: a package's
+    /// `router = views.router` hands a router on, and says so nowhere else.
     fn keep_router_facts(&mut self) {
         let returned: Vec<_> = std::mem::take(&mut self.returns)
             .into_iter()
@@ -895,7 +895,7 @@ impl<'a> Walker<'a> {
         let returns = returned
             .into_iter()
             .map(|(statement, value)| RouterReturn {
-                value: value.map_or(RouterValue::Other, |v| self.router_value(v)),
+                value: value.map_or_else(RouterValue::default, |v| self.router_value(v)),
                 span: span_of(statement),
             })
             .collect();
@@ -927,30 +927,62 @@ impl<'a> Walker<'a> {
     /// How far an expression that may produce a router can be followed.
     fn router_value(&self, node: Node<'_>) -> RouterValue {
         let node = unwrap_python_value(node);
-        if node.kind() == "call" {
-            let Some(callee) = node
-                .child_by_field_name("function")
-                .and_then(|f| self.dotted(f))
-            else {
-                return RouterValue::Other;
-            };
-            let mut arguments = Vec::new();
-            let mut stack: Vec<Node<'_>> =
-                node.child_by_field_name("arguments").into_iter().collect();
-            while let Some(argument) = stack.pop() {
-                if let Some(name) = self.dotted(argument) {
-                    arguments.push(name);
-                } else if argument.kind() == "keyword_argument" {
-                    stack.extend(argument.child_by_field_name("value"));
-                } else {
-                    let mut cursor = argument.walk();
-                    stack.extend(argument.named_children(&mut cursor));
-                }
-            }
+        if let Some(name) = self.dotted(node) {
+            return RouterValue::Name(name);
+        }
+        if let Some((callee, arguments)) = self.call_parts(node) {
             return RouterValue::Call { callee, arguments };
         }
-        self.dotted(node)
-            .map_or(RouterValue::Other, RouterValue::Name)
+        if node.kind() == "attribute" {
+            if let (Some((callee, arguments)), Some(attribute)) = (
+                node.child_by_field_name("object")
+                    .and_then(|object| self.call_parts(object)),
+                node.child_by_field_name("attribute"),
+            ) {
+                return RouterValue::CallAttribute {
+                    callee,
+                    arguments,
+                    attribute: self.text(attribute),
+                };
+            }
+        }
+        RouterValue::Expression(self.names_in(node))
+    }
+
+    /// The dotted callee of a call and the names in its arguments. A generic
+    /// class is called through a subscript, `FastAPIUsers[User, int](...)`,
+    /// and is named without it.
+    fn call_parts(&self, node: Node<'_>) -> Option<(String, Vec<String>)> {
+        if node.kind() != "call" {
+            return None;
+        }
+        let mut callee = node.child_by_field_name("function")?;
+        if callee.kind() == "subscript" {
+            callee = callee.child_by_field_name("value")?;
+        }
+        let arguments = node.child_by_field_name("arguments");
+        Some((
+            self.dotted(callee)?,
+            arguments.map_or_else(Vec::new, |a| self.names_in(a)),
+        ))
+    }
+
+    /// Every name and unbroken attribute chain under `node`, in no order. A
+    /// keyword argument's keyword is not one.
+    fn names_in(&self, node: Node<'_>) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if let Some(name) = self.dotted(node) {
+                names.push(name);
+            } else if node.kind() == "keyword_argument" {
+                stack.extend(node.child_by_field_name("value"));
+            } else {
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+        }
+        names
     }
 
     /// A name or an unbroken attribute chain, dotted.
@@ -1543,6 +1575,7 @@ impl<'a> Walker<'a> {
             prefix,
             prefix_unresolved,
             constructor,
+            arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a)),
             span: span_of(assignment),
         });
     }
@@ -1597,7 +1630,10 @@ impl<'a> Walker<'a> {
         let child = match &child_value {
             RouterValue::Name(name) => name.clone(),
             RouterValue::Call { callee, .. } => format!("{callee}()"),
-            RouterValue::Other => "(expression)".to_owned(),
+            RouterValue::CallAttribute {
+                callee, attribute, ..
+            } => format!("{callee}().{attribute}"),
+            RouterValue::Expression(_) => "(expression)".to_owned(),
         };
         let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
         let prefix_attribute = args.named_children(&mut cursor).find_map(|arg| {

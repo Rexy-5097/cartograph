@@ -932,6 +932,406 @@ fn issue_251_a_router_mounted_on_a_helpers_result_is_refused() {
     );
 }
 
+// ── Review of #250/#251 ─────────────────────────────────────────────
+
+/// A library's router included under a name says nothing about the project's
+/// own routers, wherever the name is assigned, and whatever a project
+/// function is called.
+#[test]
+fn a_library_router_refuses_nothing_however_it_is_reached() {
+    const LIB: &str = "from fastapi import FastAPI\nfrom fastapi_users import FastAPIUsers\nfrom lib import make\n";
+    const USERS: &str = "users = FastAPIUsers(get_manager, [backend])\n";
+    const FAKE: &str = "class Fake:\n    def get_auth_router(self, backend): ...\n";
+    for (tag, main, other) in [
+        (
+            "assigned",
+            format!(
+                "{LIB}{USERS}app = FastAPI()\nauth = users.get_auth_router(backend)\napp.include_router(auth, prefix='/auth')\n"
+            ),
+            "",
+        ),
+        (
+            "assigned from a function",
+            format!(
+                "{LIB}app = FastAPI()\nextra = make('x', option)\napp.include_router(extra, prefix='/auth')\n"
+            ),
+            "",
+        ),
+        (
+            "subscripted class",
+            format!(
+                "{LIB}users = FastAPIUsers[User, int](get_manager, [backend])\napp = FastAPI()\napp.include_router(users.get_auth_router(backend))\n"
+            ),
+            FAKE,
+        ),
+        (
+            "same name in the project",
+            format!(
+                "{LIB}{USERS}app = FastAPI()\napp.include_router(users.get_auth_router(backend), prefix='/auth')\n"
+            ),
+            FAKE,
+        ),
+        (
+            "same name, in a function",
+            format!(
+                "{LIB}def create_app():\n    users = FastAPIUsers(get_manager, [backend])\n    app = FastAPI()\n    auth = users.get_auth_router(backend)\n    app.include_router(auth, prefix='/auth')\n    return app\n"
+            ),
+            FAKE,
+        ),
+    ] {
+        check(
+            tag,
+            &[
+                ("app/items.py", VIEWS),
+                ("app/main.py", &main),
+                ("app/fakes.py", other),
+            ],
+            &[("/items/count", Edge("count"))],
+        );
+    }
+    // The object comes from another module, and only a test defines the name.
+    check(
+        "imported object",
+        &[
+            ("app/__init__.py", ""),
+            ("app/items.py", VIEWS),
+            (
+                "app/auth.py",
+                "from fastapi_users import FastAPIUsers\nusers = FastAPIUsers(get_manager, [backend])\n",
+            ),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\nfrom app.auth import users\napp = FastAPI()\napp.include_router(users.get_auth_router(backend))\n",
+            ),
+            ("app/fakes.py", FAKE),
+        ],
+        &[("/items/count", Edge("count"))],
+    );
+    check(
+        "a test's fake",
+        &[
+            ("app/items.py", VIEWS),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\ndef mount(users):\n    app = FastAPI()\n    app.include_router(users.get_auth_router(backend))\n",
+            ),
+            ("tests/fakes.py", FAKE),
+        ],
+        &[("/items/count", Edge("count"))],
+    );
+}
+
+/// The project's own method of that name may return any of its routers.
+#[test]
+fn a_project_objects_method_is_still_an_unidentified_child() {
+    check(
+        "project method",
+        &[
+            ("app/__init__.py", ""),
+            ("app/items.py", VIEWS),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\nfrom app import items\n\nclass Registry:\n    def get_router(self):\n        return items.router\n\nregistry = Registry()\napp = FastAPI()\napp.include_router(registry.get_router(), prefix='/api')\n",
+            ),
+        ],
+        &[("/items/count", Nothing), ("/count", Refused)],
+    );
+}
+
+/// `app.router` is the application's own router: it has no prefix.
+#[test]
+fn the_applications_own_router_is_the_application() {
+    for (tag, source) in [
+        (
+            "module",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.router.get('/me')\ndef read_me(): ...\n".to_owned(),
+        ),
+        (
+            "any name",
+            "from fastapi import FastAPI\nserver = FastAPI()\n\n@server.router.get('/me')\ndef read_me(): ...\n".to_owned(),
+        ),
+        (
+            "factory",
+            factory(
+                "def create_app():",
+                "app = FastAPI()\n@app.router.get('/me')\ndef read_me(): ...\nreturn app",
+            ),
+        ),
+        (
+            "parameter",
+            "def register(app):\n    @app.router.get('/me')\n    def read_me(): ...\n".to_owned(),
+        ),
+        (
+            "self",
+            "from fastapi import FastAPI\nclass S:\n    def __init__(self):\n        self.app = FastAPI()\n        @self.app.router.get('/me')\n        def read_me(): ...\n".to_owned(),
+        ),
+    ] {
+        check(tag, &[("app/main.py", &source)], &[("/me", Edge("read_me"))]);
+    }
+    check(
+        "parent",
+        &[
+            ("app/__init__.py", ""),
+            ("app/items.py", VIEWS),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\nfrom app import items\n\nserver = FastAPI()\nserver.router.include_router(items.router, prefix='/api')\n",
+            ),
+        ],
+        &[
+            ("/api/items/count", Edge("count")),
+            ("/items/count", Nothing),
+        ],
+    );
+}
+
+/// Flask's and aiohttp's own classes are not `FastAPI` routers, whatever the
+/// variable is called.
+#[test]
+fn a_local_object_of_another_framework_keeps_its_path() {
+    for (tag, source, expect) in [
+        (
+            "blueprint",
+            "from flask import Blueprint\ndef build():\n    api_router = Blueprint('a', __name__)\n    @api_router.route('/me')\n    def read_me(): ...\n    return api_router\n",
+            Edge("read_me"),
+        ),
+        (
+            "aiohttp",
+            "from aiohttp import web\ndef build():\n    router = web.RouteTableDef()\n    @router.get('/me')\n    def read_me(): ...\n    return router\n",
+            Edge("read_me"),
+        ),
+        (
+            "renamed APIRouter",
+            "from fastapi import APIRouter as AR\ndef build():\n    users = AR(prefix='/users')\n    @users.get('/me')\n    def read_me(): ...\n    return users\n",
+            Refused,
+        ),
+        (
+            "library factory",
+            "from lib import make_router\ndef build():\n    router = make_router('/users')\n    @router.get('/me')\n    def read_me(): ...\n    return router\n",
+            Refused,
+        ),
+        (
+            "project subclass",
+            "from fastapi import APIRouter\nclass Api(APIRouter): ...\ndef build():\n    users = Api(prefix='/users')\n    @users.get('/me')\n    def read_me(): ...\n    return users\n",
+            Refused,
+        ),
+    ] {
+        check(tag, &[("app/main.py", source)], &[("/me", expect)]);
+    }
+}
+
+const CONTROLLER: &str = "from fastapi import APIRouter
+
+class Users:
+    def __init__(self):
+        self.router = APIRouter(prefix='/users')
+        @self.router.get('/me')
+        def read_me(): ...
+";
+
+/// The router an instance holds, mounted through the instance.
+#[test]
+fn a_class_controllers_router_composes_when_one_instance_is_mounted() {
+    for (tag, mount) in [
+        (
+            "inline",
+            "server.include_router(Users().router, prefix='/api')",
+        ),
+        (
+            "named",
+            "users = Users()\nserver.include_router(users.router, prefix='/api')",
+        ),
+        (
+            "in a factory",
+            "def setup():\n    users = Users()\n    server.include_router(users.router, prefix='/api')",
+        ),
+    ] {
+        let main = format!(
+            "from fastapi import FastAPI\nfrom app.users import Users\n\nserver = FastAPI()\n{mount}\n"
+        );
+        check(
+            tag,
+            &[
+                ("app/__init__.py", ""),
+                ("app/users.py", CONTROLLER),
+                ("app/main.py", &main),
+            ],
+            ME,
+        );
+    }
+    check(
+        "no prefix anywhere",
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/users.py",
+                "from fastapi import APIRouter\n\nclass Users:\n    def __init__(self):\n        self.router = APIRouter()\n        @self.router.get('/me')\n        def read_me(): ...\n",
+            ),
+            (
+                "app/main.py",
+                &main_including("from app.users import Users", "Users().router"),
+            ),
+        ],
+        &[("/api/me", Edge("read_me")), ("/me", Nothing)],
+    );
+}
+
+/// Two instances are two routers, and a subclass may replace the attribute.
+#[test]
+fn a_class_controllers_router_is_refused_when_which_one_is_not_known() {
+    for (tag, mount) in [
+        (
+            "two instances",
+            "server.include_router(Users().router, prefix='/a')\nserver.include_router(Users().router, prefix='/b')",
+        ),
+        (
+            "subclass",
+            "class Admin(Users): ...\nserver.include_router(Admin().router, prefix='/a')",
+        ),
+        (
+            "another attribute",
+            "server.include_router(Users().public, prefix='/a')",
+        ),
+    ] {
+        let main = format!(
+            "from fastapi import FastAPI\nfrom app.users import Users\n\nserver = FastAPI()\n{mount}\n"
+        );
+        check(
+            tag,
+            &[
+                ("app/__init__.py", ""),
+                ("app/users.py", CONTROLLER),
+                ("app/main.py", &main),
+            ],
+            &[
+                ("/me", Refused),
+                ("/a/users/me", Nothing),
+                ("/users/me", Nothing),
+            ],
+        );
+    }
+}
+
+/// A project router handed to a call whose result is mounted is mounted by
+/// code this analysis does not read. Only that router is refused.
+#[test]
+fn a_router_handed_to_a_call_that_is_mounted_is_refused() {
+    for (tag, mount) in [
+        (
+            "wrapper",
+            "server.include_router(VersionedRouter(items.router), prefix='/api')",
+        ),
+        (
+            "wrapper assigned",
+            "wrapped = VersionedRouter(items.router)\nserver.include_router(wrapped, prefix='/api')",
+        ),
+        (
+            "wrapper assigned in a function",
+            "def setup():\n    wrapped = VersionedRouter(items.router)\n    server.include_router(wrapped, prefix='/api')",
+        ),
+        (
+            "a list",
+            "ROUTERS = [items.router]\nserver.include_router(merge(ROUTERS), prefix='/api')",
+        ),
+        (
+            "an inline dict",
+            "server.include_router(merge({'items': items.router}), prefix='/api')",
+        ),
+        (
+            "its routes",
+            "server.include_router(VersionedRouter(routes=items.router.routes), prefix='/api')",
+        ),
+        (
+            "a nested call",
+            "server.include_router(merge(wrap(items.router)), prefix='/api')",
+        ),
+        (
+            "an earlier call",
+            "first = wrap(items.router)\nserver.include_router(merge(first), prefix='/api')",
+        ),
+        (
+            "in a helper",
+            "def build():\n    return merge(items.router)\nserver.include_router(build(), prefix='/api')",
+        ),
+        (
+            "the object's constructor",
+            "versions = Versions(items.router)\nserver.include_router(versions.build(), prefix='/api')",
+        ),
+    ] {
+        let main = format!(
+            "from fastapi import FastAPI\nfrom lib import VersionedRouter, Versions, merge, wrap\nfrom app import items\n\nserver = FastAPI()\n{mount}\n"
+        );
+        check(
+            tag,
+            &[
+                ("app/__init__.py", ""),
+                ("app/items.py", VIEWS),
+                (
+                    "app/health.py",
+                    "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/health')\ndef health(): ...\n",
+                ),
+                ("app/main.py", &main),
+            ],
+            &[
+                ("/items/count", Nothing),
+                ("/count", Refused),
+                ("/health", Edge("health")),
+            ],
+        );
+    }
+}
+
+/// The application handed to a library is not a router that may be mounted.
+#[test]
+fn an_application_handed_to_a_call_keeps_its_routes() {
+    check(
+        "application argument",
+        &[(
+            "app/main.py",
+            "from fastapi import FastAPI\nfrom lib import admin\n\napp = FastAPI()\napp.include_router(admin(app), prefix='/admin')\n\n@app.get('/me')\ndef read_me(): ...\n",
+        )],
+        &[("/me", Edge("read_me"))],
+    );
+}
+
+/// Reading a mounted router's prefix does not mount it again.
+#[test]
+fn a_router_whose_prefix_is_read_keeps_its_mount() {
+    check(
+        "prefix read",
+        &[
+            ("app/__init__.py", ""),
+            ("app/items.py", VIEWS),
+            (
+                "app/main.py",
+                "from fastapi import APIRouter, FastAPI\nfrom app import items\n\nserver = FastAPI()\nextra = APIRouter(prefix=items.router.prefix + '/extra')\nserver.include_router(extra)\nserver.include_router(items.router, prefix='/api')\n",
+            ),
+        ],
+        &[
+            ("/api/items/count", Edge("count")),
+            ("/items/count", Nothing),
+        ],
+    );
+}
+
+/// The documented limit: a list filled by a call shows nothing of what it
+/// holds.
+#[test]
+fn a_router_reaching_a_call_through_a_list_filled_later_is_not_seen() {
+    check(
+        "list filled later",
+        &[
+            ("app/__init__.py", ""),
+            ("app/items.py", VIEWS),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\nfrom lib import merge\nfrom app import items\n\nserver = FastAPI()\nROUTERS = []\nROUTERS.append(items.router)\nserver.include_router(merge(ROUTERS), prefix='/api')\n",
+            ),
+        ],
+        &[("/items/count", Edge("count"))],
+    );
+}
+
 // ── Documented limits (docs/resolver/routers.md) ────────────────────
 
 /// A route added by a call is not read, so nothing is claimed for it.

@@ -876,6 +876,10 @@ pub struct RouterDeclaration {
     pub prefix_unresolved: bool,
     /// The constructor as written — `APIRouter`, `AirflowRouter`.
     pub constructor: String,
+    /// Every name and attribute chain in the constructor's arguments. One may
+    /// be a router this one wraps: `VersionedRouter(items.router)`.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
     /// Where the declaration is.
     pub span: Span,
 }
@@ -968,7 +972,7 @@ pub struct RouterInclusion {
 }
 
 /// An expression that may produce a router, as far as its syntax says.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterValue {
     /// A name or an unbroken attribute chain: `router`, `items.router`.
     Name(String),
@@ -977,22 +981,39 @@ pub enum RouterValue {
         /// The callee, dotted.
         callee: String,
         /// Every name and attribute chain in the arguments, which the result
-        /// may be (`versioned(items.router)`).
+        /// may be or hold (`versioned(items.router)`).
         arguments: Vec<String>,
     },
-    /// Anything else: a subscript, a conditional, a literal.
-    #[default]
-    Other,
+    /// An attribute of a call's result: `ItemController().router`.
+    CallAttribute {
+        /// The callee, dotted.
+        callee: String,
+        /// The names in the call's arguments, as for [`Call`](Self::Call).
+        arguments: Vec<String>,
+        /// The attribute.
+        attribute: String,
+    },
+    /// Anything else, with every name and attribute chain in it: a list, a
+    /// subscript, a conditional, a literal.
+    Expression(Vec<String>),
+}
+
+impl Default for RouterValue {
+    fn default() -> Self {
+        Self::Expression(Vec::new())
+    }
 }
 
 /// What decides which router a name refers to, beyond the declarations and
 /// inclusions themselves (#250, #251).
 ///
-/// Kept for files that declare, include, return or decorate with a router.
+/// Module-level assignments are kept for every file, because another may
+/// import what they bind; the rest for files that declare, include, return or
+/// decorate with a router.
 /// The function each fact belongs to is the innermost one around its span.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouterFacts {
-    /// Names bound in functions, and module-level names bound to another name.
+    /// Names bound in functions, and names assigned at module scope.
     pub bindings: Vec<RouterBinding>,
     /// What functions return, one entry per `return` with a value.
     pub returns: Vec<RouterReturn>,
