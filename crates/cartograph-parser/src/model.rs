@@ -547,8 +547,9 @@ pub struct Symbol {
     /// Python only: one entry for each base class that is not a name or a
     /// dotted name, which [`bases`](Self::bases) leaves out. For a call,
     /// `declarative_base()`, what it calls; `None` for anything else,
-    /// `Generic[T]`. Without them a class deriving from a call reads as one
-    /// with no base (#255). Not serialised either.
+    /// `Generic[T]`, and for a metaclass that is not `ABCMeta`. Without them
+    /// a class deriving from a call reads as one with no base (#255). Not
+    /// serialised either.
     #[serde(skip)]
     pub other_bases: Vec<Option<Callee>>,
 }

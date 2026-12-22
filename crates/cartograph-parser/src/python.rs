@@ -1365,18 +1365,22 @@ impl<'a> Walker<'a> {
     }
 
     /// The superclasses [`Self::class_bases`] leaves out: calls, subscripts
-    /// and other expressions. A keyword argument is no base.
+    /// and other expressions. A keyword argument is no base, but a metaclass
+    /// other than `ABCMeta` makes the class as a base would.
     fn other_bases(&self, node: Node<'_>) -> Vec<Option<Callee>> {
         let Some(args) = node.child_by_field_name("superclasses") else {
             return Vec::new();
         };
         let mut cursor = args.walk();
         args.named_children(&mut cursor)
-            .filter(|c| {
-                !matches!(
-                    c.kind(),
-                    "identifier" | "attribute" | "keyword_argument" | "comment"
-                )
+            .filter(|c| match c.kind() {
+                "identifier" | "attribute" | "comment" => false,
+                "keyword_argument" => {
+                    let part = |field| c.child_by_field_name(field).map(|n| self.text(n));
+                    part("name").as_deref() == Some("metaclass")
+                        && !matches!(part("value").as_deref(), Some("ABCMeta" | "abc.ABCMeta"))
+                }
+                _ => true,
             })
             .map(|c| {
                 c.child_by_field_name("function")

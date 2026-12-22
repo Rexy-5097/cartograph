@@ -1844,8 +1844,9 @@ fn model_with_base(
 /// `Base` counts only when this file shows it is a declarative base
 /// ([`is_declarative_base`]), one imported from elsewhere in the project being
 /// traced by [`discover_project_models`]; one written `Model`, `models.Model`
-/// or `db.Model` only as [`ModelTrace::base`] reads it. A base that says which
-/// ORM by its own spelling goes before a bare `Model`.
+/// or `db.Model` only as [`ModelTrace::base`] reads it, or, where that neither
+/// shows an ORM's base nor rules one out, when the class names its own table.
+/// A base that says which ORM by its own spelling goes before a bare `Model`.
 fn model_base(
     file: &FileAnalysis,
     class: &Symbol,
@@ -1855,6 +1856,7 @@ fn model_base(
     for base in &class.bases {
         let evidence = match trace.base(file, base) {
             Some(BaseVerdict::Orm(evidence)) => evidence,
+            Some(BaseVerdict::Unproven) if names_its_table(file, class) => BaseEvidence::Either,
             None if base == TRACED_BASE && is_declarative_base(file, base) => {
                 BaseEvidence::SqlAlchemy
             }
@@ -1871,6 +1873,24 @@ fn model_base(
         }
     }
     found.map(|(_, evidence, base)| (evidence, base.clone()))
+}
+
+/// Whether a class itself says it has a table: `__tablename__` or `__table__`
+/// in its body, or `db_table` in its `Meta`.
+fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
+    table_member(file, class).is_some()
+        || (metas_of(file, class).next().is_some()
+            && declared_table(file, class, OrmFlavor::Django).is_some())
+}
+
+/// The `__tablename__` or `__table__` a class body binds, by assignment or by
+/// a method (`@declared_attr`).
+fn table_member<'f>(file: &'f FileAnalysis, class: &Symbol) -> Option<&'f Symbol> {
+    file.symbols.iter().find(|s| {
+        matches!(s.name.as_str(), "__tablename__" | "__table__")
+            && s.enclosing.as_deref() == Some(class.name.as_str())
+            && within(s.span, class.span)
+    })
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -2117,11 +2137,15 @@ fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, Table
     if let Some(table) = declared_table(file, class, OrmFlavor::Django) {
         return (OrmFlavor::Django, table);
     }
+    if let Some(member) = table_member(file, class) {
+        let reason = format!("{} is not a string literal", member.name);
+        return (OrmFlavor::SqlAlchemy, TableName::Unresolved { reason });
+    }
     (
         OrmFlavor::Unspecified,
         TableName::Unresolved {
-            reason: "the base is bound to a Django model base and a SQLAlchemy one, and the \
-                     class declares neither __tablename__ nor Meta.db_table"
+            reason: "the base is not shown to be Django's or SQLAlchemy's alone, and the class \
+                     declares neither __tablename__ nor Meta.db_table"
                 .into(),
         },
     )
