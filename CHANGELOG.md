@@ -15,7 +15,8 @@ put their base in front of every request, and Cartograph read none of them:
 `client.get("/user")` on a client for another host got an exact edge at 0.98 to
 a local `/user` (#247, #248). The receiver is now followed to what built it,
 through `with`, `self` and `this`, factories, pytest fixtures, `Depends(…)`
-(also in an `Annotated[…]` that has a name), arguments and imports. A literal local base is composed with the path, so
+(also in an `Annotated[…]` that has a name), arguments and imports. A factory takes its base from each call.
+A literal local base is composed with the path, so
 such a call also reaches the route it really addresses; an absolute one makes
 the call refused as `ClientTargetsAbsoluteHost`; one that is not a literal, is
 set later, or belongs to a client whose joining rule is not known makes it

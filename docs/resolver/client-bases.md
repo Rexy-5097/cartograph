@@ -21,19 +21,23 @@ through `defaults`, so every module that touches the instance is read.
 
 A base counts as literal when it is a string, a module-level constant that
 [constant propagation](dynamic-urls.md) resolves, imported ones included, a
-local variable that holds one string, or what a pytest fixture or a function
-of the project returns when that is one string and no other. An environment
-value, a settings attribute, a parameter that is not a fixture, a class
-attribute, or a fallback (`process.env.API ?? '/api/v1'`) is not known. Neither is the base of a client
-that is given another later (`client.base_url = …`, in any module), or that may
-have been built in two ways with different bases.
+local variable that holds one string, or what a pytest fixture or a function of
+the project returns when that is one string and no other. So is the parameter of
+a factory (`def make_client(base_url="")`), or of a client subclass's
+constructor: each call gives it its argument, or the default. An environment
+value, a settings attribute, a class attribute, pytest's `request.param` even
+over literal hosts, any other parameter, or a fallback (`process.env.API ??
+'/api/v1'`) is not known. Neither is the base of a client that is given another
+later (`client.base_url = …`, in any module), or that may have been built in two
+ways with different bases.
 
 A URL that names its own host (`client.get("https://…")`) ignores the base.
 
 `window.location.origin`, `location.origin` and `self.origin` are the page's own
 origin, with no path: as the base of one of the TypeScript clients below they
-are no base, and `` `${location.origin}/api/v1` `` is `/api/v1`. (An axios
-instance with such a base stays refused.)
+are no base, and `` `${location.origin}/api/v1` `` is `/api/v1`. A base that is
+the origin on one branch and `""`, `"/"` or `undefined` on another is no base on
+either. (An axios instance with such a base stays refused.)
 
 ## Which clients are known
 
@@ -112,8 +116,11 @@ function returns as a string is known, and keeps the match.
   variable, is not.
 - **`normalize` does not read these bases.** It prints each path as the call
   wrote it; `match` and the graph use the base.
-- **A project class's own request method is not read.** `self.get("/user")` on
-  a class that joins a hard-coded base inside `get` is matched at `/user`.
+- **A project class's own request method is not read.** `self.get("/user")` on a
+  class that joins a hard-coded base inside `get` is matched at `/user`.
+- **A base a constructor is given is not known.** `self.client =
+  httpx.Client(base_url=base_url)` in `__init__` is refused, whatever the calls
+  that build the object pass.
 - **Clients of `@hey-api` packages are read at the path of the specification**
   they are generated from, whatever `baseUrl` their configuration holds.
 - **Which calls are requests is unchanged.** `client.request("GET", url)` and

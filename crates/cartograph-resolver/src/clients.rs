@@ -77,9 +77,16 @@ enum Base {
     None,
     /// This, joined this way.
     Literal(String, Join),
+    /// What the caller of a function gives for a parameter: the function's scope
+    /// (see [`address`]), the parameter's index, and how its text is read.
+    Parameter(usize, usize, Reading),
     /// Something that is not known.
     Unknown,
 }
+
+/// How a base's text is read: for which library, and whether by a client that
+/// calls an application object; see [`ClientBases::in_process`].
+type Reading = (Library, Option<bool>);
 
 /// A library client's constructors, as far as reading a base needs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +396,9 @@ impl<'a> ClientBases<'a> {
         #[cfg(test)]
         self.followed.set(self.followed.get() + 1);
         match expr {
+            ClientExpr::Ref(chain) if is_page_origin(chain, place) => {
+                vec![Value::Text(String::new())]
+            }
             ClientExpr::Ref(chain) => self.chain(chain, place, at),
             ClientExpr::Attr(object, name) => self.attribute(&self.follow(object, place, at), name),
             ClientExpr::Call(call) => {
@@ -827,6 +837,14 @@ impl<'a> ClientBases<'a> {
                 Value::Class(base) => self.subclass_client(base, handed),
                 _ => None,
             });
+            // The base its constructor takes, from the call that builds it.
+            let client = match (created, constructor) {
+                (Some((call, place)), Some(constructor)) => {
+                    let offset = usize::from(crate::imports::is_python(class.file));
+                    client.map(|client| self.supplied(client, (constructor, offset), call, place))
+                }
+                _ => client,
+            };
             client.into_iter().collect()
         });
         client
@@ -1126,6 +1144,11 @@ impl<'a> ClientBases<'a> {
                         // A subclass may return another.
                         forget_text(&mut made);
                     }
+                    let offset = usize::from(bound && crate::imports::is_python(function.file));
+                    for value in &mut made {
+                        let client = std::mem::replace(value, Value::Unknown);
+                        *value = self.supplied(client, (function, offset), call, place);
+                    }
                     if says_nothing(&made) {
                         vec![self.foreign(call, place, None)]
                     } else {
@@ -1228,10 +1251,7 @@ impl<'a> ClientBases<'a> {
     }
 
     fn not_empty(&self, base: &'a ClientExpr, place: Place<'a>) -> bool {
-        self.given(Some(base), place, |text| match text {
-            "" => Base::None,
-            _ => Base::Unknown,
-        }) != Base::None
+        *base != ClientExpr::Nothing && self.text(base, place).as_deref() != Some("")
     }
 
     /// Whether a call builds a project class with a base its constructor names:
@@ -1292,25 +1312,13 @@ impl<'a> ClientBases<'a> {
                 if base.is_none() && call.open && in_process != Some(true) {
                     return Base::Unknown;
                 }
-                self.given(base, place, |text| match in_process {
-                    None => Base::Unknown,
-                    Some(false) => literal(text, Join::Slash),
-                    Some(true) => match path_of(text) {
-                        "" => Base::None,
-                        // Starlette before 0.37 joined as a link, and since
-                        // then as httpx does.
-                        _ if library == Library::TestClient => Base::Unknown,
-                        path => literal(path, Join::Slash),
-                    },
-                })
+                self.given(base, place, (library, in_process))
             }
             Library::Link => match keyword(call, "base_url").or_else(|| positional(call, 0)) {
                 None if call.open => Base::Unknown,
-                base => self.given(base, place, |text| literal(text, Join::Link)),
+                base => self.given(base, place, (library, None)),
             },
-            Library::Wretch => {
-                self.given(positional(call, 0), place, |text| literal(text, Join::Text))
-            }
+            Library::Wretch => self.given(positional(call, 0), place, (library, None)),
             Library::OpenApiFetch | Library::Ky | Library::Got => {
                 let mut base = Base::None;
                 for (_, config) in &call.args {
@@ -1328,19 +1336,70 @@ impl<'a> ClientBases<'a> {
         }
     }
 
-    /// The base an argument gives, its text read by `read`.
-    fn given(
-        &self,
-        base: Option<&'a ClientExpr>,
-        place: Place<'a>,
-        read: impl Fn(&str) -> Base,
-    ) -> Base {
-        match base {
-            None | Some(ClientExpr::Nothing) => Base::None,
-            Some(base) => self
-                .text(base, place)
-                .map_or(Base::Unknown, |text| read(&text)),
+    /// The base an argument gives: the one that every value it may have is.
+    fn given(&self, base: Option<&'a ClientExpr>, place: Place<'a>, reading: Reading) -> Base {
+        let Some(base) = base.filter(|base| **base != ClientExpr::Nothing) else {
+            return Base::None;
+        };
+        if let Some(text) = self.constant(base, place) {
+            return read_base(&text, reading);
         }
+        let values = self.follow(base, place, None);
+        if !values.iter().any(|value| matches!(value, Value::Text(_))) {
+            return parameter(base, place).map_or(Base::Unknown, |(function, index)| {
+                Base::Parameter(address(function.get()), index, reading)
+            });
+        }
+        let mut found = values.iter().map(|value| match value {
+            Value::Text(text) => read_base(text, reading),
+            Value::Nothing => Base::None,
+            _ => Base::Unknown,
+        });
+        let first = found.next().unwrap_or(Base::Unknown);
+        if found.all(|other| other == first) {
+            first
+        } else {
+            Base::Unknown
+        }
+    }
+
+    /// `client` as `call` makes it, by calling `function` with the base it
+    /// takes: the argument, or the parameter's default.
+    fn supplied(
+        &self,
+        client: Value<'a>,
+        (function, offset): (Place<'a>, usize),
+        call: &'a ClientCall,
+        place: Place<'a>,
+    ) -> Value<'a> {
+        let (at, library, index, reading) = match client {
+            Value::Client {
+                at,
+                library,
+                base: Base::Parameter(of, index, reading),
+            } if of == address(function.get()) => (at, library, index, reading),
+            other => return other,
+        };
+        let param = &function.get().params[index];
+        let outside = function.at(function.get().parent.unwrap_or_default());
+        let mut argument = keyword(call, &param.name)
+            .or_else(|| positional(call, index.checked_sub(offset)?))
+            .map(|argument| (argument, place));
+        if !crate::imports::is_python(function.file) {
+            // `undefined` is as good as no argument.
+            let values = argument.map(|(argument, place)| self.follow(argument, place, None));
+            let values = values.unwrap_or_default();
+            if values.iter().all(|value| *value == Value::Nothing) {
+                argument = None;
+            } else if values.contains(&Value::Nothing) {
+                return self.client(at, library, Base::Unknown);
+            }
+        }
+        let base = match argument.or(param.default.as_ref().map(|default| (default, outside))) {
+            Some((base, place)) if !call.open => self.given(Some(base), place, reading),
+            _ => Base::Unknown,
+        };
+        self.client(at, library, base)
     }
 
     /// The base a configuration object gives a client of `library`.
@@ -1366,10 +1425,7 @@ impl<'a> ClientBases<'a> {
         if config.open {
             return Base::Unknown;
         }
-        let base = self.given(found, place, |text| match library {
-            Library::OpenApiFetch => literal(text.strip_suffix('/').unwrap_or(text), Join::Text),
-            _ => literal(text, Join::Slash),
-        });
+        let base = self.given(found, place, (library, None));
         // A hook may replace the request, as an axios interceptor may.
         if base != Base::None && config.entries.iter().any(|(key, _)| key == "hooks") {
             return Base::Unknown;
@@ -1477,6 +1533,50 @@ fn called_name<'a>(file: &'a FileAnalysis, pass: &'a ClientPass) -> Option<&'a s
 /// Where a fact is, to tell it from the others.
 fn address<T>(fact: &T) -> usize {
     std::ptr::from_ref(fact).addr()
+}
+
+/// The function whose parameter `base` is, and which one, when the name is
+/// bound to nothing else.
+fn parameter<'a>(base: &ClientExpr, place: Place<'a>) -> Option<(Place<'a>, usize)> {
+    let ClientExpr::Ref(name) = base else {
+        return None;
+    };
+    let mut current = Some(place.scope);
+    while let Some(index) = current {
+        let scope = place.at(index);
+        if let Some(bindings) = scope.get().bindings.get(name) {
+            return match bindings.as_slice() {
+                [only] => match only.value {
+                    ClientExpr::Param(index) => Some((scope, index)),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+        current = scope.get().parent;
+    }
+    None
+}
+
+/// The base a text is to a client.
+fn read_base(text: &str, (library, in_process): Reading) -> Base {
+    match library {
+        Library::Httpx | Library::TestClient => match in_process {
+            None => Base::Unknown,
+            Some(false) => literal(text, Join::Slash),
+            Some(true) => match path_of(text) {
+                "" => Base::None,
+                // Starlette before 0.37 joined as a link, and since then as
+                // httpx does.
+                _ if library == Library::TestClient => Base::Unknown,
+                path => literal(path, Join::Slash),
+            },
+        },
+        Library::Link => literal(text, Join::Link),
+        Library::Wretch => literal(text, Join::Text),
+        Library::OpenApiFetch => literal(text.strip_suffix('/').unwrap_or(text), Join::Text),
+        Library::Ky | Library::Got => literal(text, Join::Slash),
+    }
 }
 
 /// Whether an expression is the origin of the page a script runs in. A request

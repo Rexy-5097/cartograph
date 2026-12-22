@@ -673,7 +673,39 @@ fn a_python_client_is_followed_to_where_it_is_built() {
                     "c.py",
                     "import httpx\ndef make(url):\n    return httpx.Client(base_url=url)\nclient = make('https://api.example.com')\nclient.get('/users')\n",
                 )],
-                &[UNKNOWN],
+                &[HOST],
+            ),
+            (
+                "factory whose base each call gives",
+                &[(
+                    "c.py",
+                    "import httpx\ndef make(base_url: str = ''):\n    return httpx.Client(base_url=base_url)\na = make()\na.get('/users')\nb = make('')\nb.get('/users')\nc = make('/api/v1')\nc.get('/users')\nd = make(base_url='https://api.example.com')\nd.get('/users')\ne = make(settings.API)\ne.get('/users')\nf = make(*args)\nf.get('/users')\n",
+                )],
+                &[BARE, BARE, COMPOSED, HOST, UNKNOWN, UNKNOWN],
+            ),
+            (
+                "factory that calls a factory, and a base with no default",
+                &[(
+                    "c.py",
+                    "import httpx\ndef inner(base, timeout=1):\n    return httpx.Client(base_url=base, timeout=timeout)\ndef outer(path='/api/v1'):\n    return inner(path)\ndef changed(base='/api/v1'):\n    base = base + '/x'\n    return httpx.Client(base_url=base)\na = outer()\na.get('/users')\nb = outer('')\nb.get('/users')\nc = changed()\nc.get('/users')\nd = inner()\nd.get('/users')\n",
+                )],
+                &[COMPOSED, BARE, UNKNOWN, UNKNOWN],
+            ),
+            (
+                "in-process factory",
+                &[(
+                    "c.py",
+                    "from httpx import ASGITransport, AsyncClient\nfrom service.main import app\ndef make(base_url='http://test'):\n    return AsyncClient(transport=ASGITransport(app=app), base_url=base_url)\nasync def test_a():\n    async with make() as c:\n        await c.get('/users')\nasync def test_b():\n    async with make(settings.URL) as c:\n        await c.get('/users')\n",
+                )],
+                &[BARE, UNKNOWN],
+            ),
+            (
+                "a client subclass whose base each call gives",
+                &[(
+                    "c.py",
+                    "import httpx\nclass Api(httpx.Client):\n    def __init__(self, base_url='/api/v1', **kw):\n        super().__init__(base_url=base_url)\nclass Sub(Api):\n    def __init__(self, where='https://api.example.com'):\n        super().__init__(where)\na = Api()\na.get('/users')\nb = Api('')\nb.get('/users')\nc = Sub()\nc.get('/users')\nd = Sub('/api/v1')\nd.get('/users')\ndef f(api: Api):\n    api.get('/users')\n",
+                )],
+                &[COMPOSED, BARE, HOST, COMPOSED, UNKNOWN],
             ),
             (
                 "fixture in the file",
@@ -923,6 +955,32 @@ fn a_typescript_base_is_composed_when_it_is_known_and_refused_when_it_is_not() {
                     "import axios from 'axios';\nconst a = axios.create({ baseURL: window.location.origin });\na.get('/users');\n",
                 )],
                 &[UNKNOWN],
+            ),
+            (
+                "the page's own origin, or nothing",
+                &[
+                    (
+                        "a.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst a = createClient({ baseUrl: typeof window !== 'undefined' ? window.location.origin : '' });\na.GET('/users');\n",
+                    ),
+                    (
+                        "b.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst host = typeof window !== 'undefined' ? window.location.origin : '';\nconst b = createClient({ baseUrl: host });\nb.GET('/users');\n",
+                    ),
+                    (
+                        "c.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nlet h = '';\nif (typeof window !== 'undefined') h = window.location.origin;\nconst c = createClient({ baseUrl: h });\nc.GET('/users');\n",
+                    ),
+                    (
+                        "d.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst d = createClient({ baseUrl: typeof window !== 'undefined' ? window.location.origin : undefined });\nd.GET('/users');\n",
+                    ),
+                    (
+                        "e.ts",
+                        "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nconst api = ky.create({ prefixUrl: typeof window !== 'undefined' ? location.origin : '/' });\napi.get('users');\nconst e = createClient({ baseUrl: typeof window !== 'undefined' ? window.location.origin : 'http://web:3000' });\ne.GET('/users');\n",
+                    ),
+                ],
+                &[BARE, BARE, BARE, BARE, BARE, UNKNOWN],
             ),
             (
                 "something else called location",
@@ -1189,6 +1247,14 @@ fn a_typescript_client_is_followed_to_where_it_is_built() {
                 &[COMPOSED, HOST],
             ),
             (
+                "a factory whose base each call gives",
+                &[(
+                    "c.ts",
+                    "import createClient from 'openapi-fetch';\nimport ky from 'ky';\nfunction make(baseUrl = '/api/v1') { return createClient({ baseUrl }); }\nconst a = make();\na.GET('/users');\nconst b = make('');\nb.GET('/users');\nconst c = make(undefined);\nc.GET('/users');\nlet h;\nconst d = make(h);\nd.GET('/users');\nlet k;\nif (d) k = '';\nconst e = make(k);\ne.GET('/users');\n",
+                )],
+                &[COMPOSED, BARE, COMPOSED, COMPOSED, UNKNOWN],
+            ),
+            (
                 "held in an object",
                 &[(
                     "c.ts",
@@ -1335,6 +1401,14 @@ fn the_documented_limits_are_the_ones_there_are() {
                     ),
                 ],
                 &[BARE],
+            ),
+            (
+                "a base kept by a constructor, or from request.param",
+                &[(
+                    "tests/test_c.py",
+                    "import httpx\nimport pytest\nclass Api:\n    def __init__(self, base_url=''):\n        self.client = httpx.Client(base_url=base_url)\napi = Api()\napi.client.get('/users')\n@pytest.fixture(params=['http://a.example', 'http://b.example'])\ndef client(request):\n    return httpx.Client(base_url=request.param)\ndef test_a(client):\n    client.get('/users')\n",
+                )],
+                &[UNKNOWN, UNKNOWN],
             ),
             (
                 "taken out of a list",
