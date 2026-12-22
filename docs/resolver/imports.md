@@ -37,7 +37,9 @@ a package (`app/services/__init__.py`) are both counted, so one of each in two
 services is refused like two of either (#254). One module does not count: with
 `plugin/__init__.py` the only package that matches `plugin`, a
 `plugin/plugin.py` inside it is `plugin.plugin`, and the import resolves to the
-package.
+package. The exception is an import written beside that module in a directory
+without an `__init__.py`: run as a script, the importing file would get the
+module, so the import is refused.
 
 A relative Python import names one path, counted from the importing file's own
 directory, and only that path is looked up (#253). `from . import views` in
@@ -80,6 +82,13 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 | `Unresolved` | a `.js`, `.jsx`, `.mjs` or `.cjs` specifier whose JavaScript file exists beside its TypeScript source, or that has two TypeScript sources (`.ts` and `.tsx`), or none |
 | `Ambiguous` | two barrel files export the same name |
 | `NotBound` | nothing in the file binds the name |
+
+A name whose import matches several project files is refused with a different
+reason from one whose module the project does not contain, and the resolvers
+treat the two differently. A router or URL conf from outside the project serves
+no route Cartograph observes; an ambiguous one may be any of the matching files,
+so none of those is left looking unmounted ([routers.md](routers.md),
+[urlconf.md](urlconf.md)).
 
 `NotBound` is deliberately **not** a refusal. A star import, a conditional
 import, or a name bound by machinery this analysis does not model all land

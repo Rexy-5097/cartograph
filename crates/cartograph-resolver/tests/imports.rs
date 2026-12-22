@@ -6,7 +6,7 @@
 
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
-use cartograph_resolver::{ModuleIndex, Resolution};
+use cartograph_resolver::{ModuleIndex, PythonModule, Resolution};
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
     let mut a = Analyzer::new().expect("grammars load");
@@ -895,4 +895,104 @@ fn a_name_a_relative_import_takes_from_the_package_init_is_found() {
         "h",
     );
     assert_eq!(r.declared_in(), Some("shop/__init__.py"), "{r:?}");
+}
+
+#[test]
+fn a_script_directory_holding_the_rival_leaves_the_package_unproven() {
+    // `python plugin/worker/run.py` puts `plugin/worker` first on the path, so
+    // `plugin` may be the `plugin.py` beside the script.
+    let script = [
+        "plugin/__init__.py",
+        "plugin/worker/plugin.py",
+        "plugin/worker/run.py",
+        "main.py",
+    ];
+    assert_eq!(module_of(&script, "plugin", "plugin/worker/run.py"), None);
+    // From anywhere else that file is `plugin.worker.plugin`.
+    assert_eq!(
+        module_of(&script, "plugin", "main.py").as_deref(),
+        Some("plugin/__init__.py")
+    );
+    // A directory with an `__init__.py` is a package, not a script directory.
+    let package: Vec<&str> = script
+        .into_iter()
+        .chain(["plugin/worker/__init__.py"])
+        .collect();
+    assert_eq!(
+        module_of(&package, "plugin", "plugin/worker/run.py").as_deref(),
+        Some("plugin/__init__.py")
+    );
+    // The same for a dotted name, whose root is above the module's directory.
+    let dotted = ["a/b/__init__.py", "a/b/x/a/b.py", "a/b/x/run.py"];
+    assert_eq!(module_of(&dotted, "a.b", "a/b/x/run.py"), None);
+}
+
+#[test]
+fn a_module_name_written_with_spaces_is_the_same_name() {
+    let models = ("shop/models.py", "class Order:\n    pass\n");
+    for import in [
+        "from . models import Order\n",
+        "from .  models import Order\n",
+        "from .. shop . models import Order\n",
+        "from . . shop.models import Order\n",
+        "from shop . models import Order\n",
+        "from . \\\n    models import Order\n",
+    ] {
+        let r = resolve(
+            &[models, ("shop/views.py", import)],
+            "shop/views.py",
+            "Order",
+        );
+        assert_eq!(r.declared_in(), Some("shop/models.py"), "{import:?}: {r:?}");
+    }
+    let analyses = analyze(&[(
+        "shop/views.py",
+        "import shop . models\nimport shop . models as m\nfrom . . import x\n",
+    )]);
+    let specifiers: Vec<&str> = analyses[0]
+        .imports
+        .iter()
+        .map(|i| i.specifier.as_str())
+        .collect();
+    assert_eq!(specifiers, ["shop.models", "shop.models", ".."]);
+}
+
+#[test]
+fn an_ambiguous_module_is_told_apart_from_one_outside_the_project() {
+    let analyses = analyze(&[
+        ("a/app/x.py", ""),
+        ("b/app/x/__init__.py", ""),
+        ("a/cfg.py", ""),
+        ("a/cfg/__init__.py", ""),
+        (
+            "a/use.py",
+            "from app.x import f\nfrom requests import get\n",
+        ),
+    ]);
+    let index = ModuleIndex::build(&analyses);
+    let ambiguous = |paths: [&str; 2]| PythonModule::Ambiguous(paths.map(str::to_owned).to_vec());
+    assert_eq!(
+        index.python_module("app.x", "a/use.py"),
+        ambiguous(["a/app/x.py", "b/app/x/__init__.py"])
+    );
+    assert_eq!(
+        index.python_module(".cfg", "a/use.py"),
+        ambiguous(["a/cfg.py", "a/cfg/__init__.py"])
+    );
+    for outside in ["requests", ".missing", "....x"] {
+        assert_eq!(
+            index.python_module(outside, "a/use.py"),
+            PythonModule::Outside,
+            "{outside}"
+        );
+    }
+    // And the reason a name is refused says which it was.
+    let file = index.file("a/use.py").expect("analysed");
+    for (name, reason) in [
+        ("f", "matches more than one file in this project"),
+        ("get", "is not a module this project contains"),
+    ] {
+        let explained = index.resolve_python(file, name).explain();
+        assert!(explained.contains(reason), "{name}: {explained}");
+    }
 }

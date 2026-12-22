@@ -585,6 +585,15 @@ impl<'a> Walker<'a> {
 
     // ── Imports ──────────────────────────────────────────────────────
 
+    /// A module name as Python reads it: `from . models import X` and
+    /// `import a . b` name `.models` and `a.b`. Spaces, and a backslash that
+    /// continues the line, may stand around each dot.
+    fn module_name(&self, node: Node<'_>) -> String {
+        let mut name = self.text(node);
+        name.retain(|c| !c.is_whitespace() && c != '\\');
+        name
+    }
+
     fn extract_import(&mut self, node: Node<'_>) {
         let span = span_of(node);
 
@@ -593,11 +602,11 @@ impl<'a> Walker<'a> {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 let (module, alias) = match child.kind() {
-                    "dotted_name" | "identifier" => (self.text(child), None),
+                    "dotted_name" | "identifier" => (self.module_name(child), None),
                     "aliased_import" => {
                         let name = child
                             .child_by_field_name("name")
-                            .map(|n| self.text(n))
+                            .map(|n| self.module_name(n))
                             .unwrap_or_default();
                         let alias = child.child_by_field_name("alias").map(|n| self.text(n));
                         (name, alias)
@@ -623,7 +632,7 @@ impl<'a> Walker<'a> {
 
         // `from <module> import <names>` — including relative forms.
         let module_node = node.child_by_field_name("module_name");
-        let specifier = module_node.map(|n| self.text(n)).unwrap_or_default();
+        let specifier = module_node.map(|n| self.module_name(n)).unwrap_or_default();
         // A bare `from . import x` has relative dots but no module name.
         let specifier = if specifier.is_empty() {
             relative_prefix(node, self.source)

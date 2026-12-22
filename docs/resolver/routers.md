@@ -48,6 +48,8 @@ refuses.
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
 | `Unresolved` | the included name is not built by a router constructor |
 | `Unresolved` | some `include_router` names a child this analysis cannot identify (a loop variable, a function-local name, a submodule attribute such as `routers.items.router` after `from app import routers`), and this router is mounted nowhere it can see; the application itself is exempt. The refusal is project-wide: one such inclusion refuses every unmounted router |
+| `Unresolved` | the included name's import matches more than one project file, and this router, mounted nowhere else that can be seen, is one it may mean. Where the inclusion adds nothing to the path (no `prefix`, on a parent served at the root) the router keeps its own prefix |
+| `Unresolved` | a decorator's receiver is imported from a module name that matches more than one project file, and a router it may mean is served under a prefix or an unknown one |
 | — | the receiver names no router this project declares |
 
 An `include_router` call is never dropped because one of its names cannot be

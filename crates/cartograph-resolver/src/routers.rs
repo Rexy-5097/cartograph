@@ -33,9 +33,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cartograph_parser::model::{FileAnalysis, RouteObservation, UrlObservation};
+use cartograph_parser::model::{FileAnalysis, RouteObservation, RouterInclusion, UrlObservation};
 
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{AmbiguousName, ModuleIndex, PythonModule, Resolution};
 
 /// A naming convention only. Keep every edge and never infer that an
 /// unmarked file is production code.
@@ -138,6 +138,19 @@ type OwnPrefix = (Option<String>, bool);
 /// site, and whether that prefix was present but not a literal.
 type Mount = (RouterId, Option<String>, bool);
 
+/// The mounts each router may have, through an import that matches several
+/// files.
+type PossibleMounts = HashMap<RouterId, Vec<PossibleMount>>;
+
+/// Whether an inclusion adds a prefix of its own, or one it does not state as
+/// a literal, and the parent, when that is identified.
+type PossibleMount = (Option<RouterId>, bool);
+
+fn possible_mount(parent: Option<RouterId>, inclusion: &RouterInclusion) -> PossibleMount {
+    let bare = inclusion.prefix.as_deref().unwrap_or("").is_empty();
+    (parent, inclusion.prefix_unresolved || !bare)
+}
+
 /// How deep an inclusion chain may go before it is treated as a cycle.
 const MAX_INCLUSION_DEPTH: usize = 12;
 
@@ -151,6 +164,9 @@ struct Mounts {
     /// The `FastAPI` applications. An application is never the child of an
     /// `include_router`, so it is not suspected of being an unidentified one.
     applications: HashSet<RouterId>,
+    /// Inclusions whose child's import matches more than one project file, by
+    /// each router it may be, with the parent when that is known.
+    possible: PossibleMounts,
     /// Whether some `include_router` names a child this analysis cannot
     /// identify, which may be any router not visibly mounted.
     unidentified_child: bool,
@@ -170,17 +186,7 @@ impl RouterIndex {
     /// Builds the index from an analysed project.
     #[must_use]
     pub fn build(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Self {
-        // Declared routers, and their own prefix.
-        let mut declared: HashMap<RouterId, OwnPrefix> = HashMap::new();
-        for file in files {
-            for router in &file.routers {
-                declared.insert(
-                    (file.path.clone(), router.name.clone()),
-                    (router.prefix.clone(), router.prefix_unresolved),
-                );
-            }
-        }
-
+        let declared = declared_routers(files);
         let mut defaults = HashMap::new();
         // Who includes whom. A name at an inclusion site is resolved through
         // that file's imports, so `authenticated_router.include_router(
@@ -189,6 +195,7 @@ impl RouterIndex {
         let mut unknown_parents: HashMap<RouterId, usize> = HashMap::new();
         // Included, but not built by a constructor recognised as a router.
         let mut unrecognised: HashSet<RouterId> = HashSet::new();
+        let mut possible = PossibleMounts::new();
         let mut unidentified_child = false;
         for file in files {
             for inclusion in &file.router_inclusions {
@@ -208,6 +215,20 @@ impl RouterIndex {
                     // A router from a package this project does not contain
                     // serves no route this analysis observes.
                     Located::External => continue,
+                    // One of these is mounted here, and which is not known.
+                    Located::Ambiguous(child) => {
+                        unidentified_child |= !child.complete;
+                        let parent = resolve_router(modules, file, &inclusion.parent, &declared);
+                        for id in child.declarations {
+                            if declared.contains_key(&id) {
+                                let mount = possible_mount(parent.clone(), inclusion);
+                                possible.entry(id).or_default().push(mount);
+                            } else {
+                                unrecognised.insert(id);
+                            }
+                        }
+                        continue;
+                    }
                     Located::Unknown => {
                         unidentified_child = true;
                         continue;
@@ -238,6 +259,7 @@ impl RouterIndex {
             parents,
             unknown_parents,
             applications: applications(files),
+            possible,
             unidentified_child,
         };
         let mut prefixes = HashMap::new();
@@ -275,7 +297,7 @@ impl RouterIndex {
         }
 
         Self {
-            receivers: imported_receivers(files, modules, &prefixes),
+            receivers: imported_receivers(files, modules, &mut prefixes),
             prefixes,
             defaults: conditional,
         }
@@ -377,6 +399,21 @@ fn setting_default(
     })
 }
 
+/// The routers the project declares, and their own prefix.
+fn declared_routers(files: &[FileAnalysis]) -> HashMap<RouterId, OwnPrefix> {
+    files
+        .iter()
+        .flat_map(|file| {
+            file.routers.iter().map(|router| {
+                (
+                    (file.path.clone(), router.name.clone()),
+                    (router.prefix.clone(), router.prefix_unresolved),
+                )
+            })
+        })
+        .collect()
+}
+
 /// The `FastAPI` applications the project declares.
 fn applications(files: &[FileAnalysis]) -> HashSet<RouterId> {
     files
@@ -396,11 +433,12 @@ fn applications(files: &[FileAnalysis]) -> HashSet<RouterId> {
 /// the imported router's, and gets its mounts. Only a name that resolves to a
 /// router with a recorded prefix is mapped; any other receiver keeps the
 /// behaviour it had, which for a Flask application imported into a views
-/// module is its own path.
+/// module is its own path. A receiver whose import matches several files is
+/// refused when one of them declares a router served under a prefix.
 fn imported_receivers(
     files: &[FileAnalysis],
     modules: &ModuleIndex<'_>,
-    prefixes: &HashMap<RouterId, PrefixResolution>,
+    prefixes: &mut HashMap<RouterId, PrefixResolution>,
 ) -> HashMap<RouterId, RouterId> {
     let mut receivers = HashMap::new();
     for file in files.iter().filter(|f| crate::imports::is_python(f)) {
@@ -409,10 +447,23 @@ fn imported_receivers(
             if prefixes.contains_key(&here) || receivers.contains_key(&here) {
                 continue;
             }
-            if let Located::At(id) = locate(modules, file, receiver) {
-                if id != here && prefixes.contains_key(&id) {
+            match locate(modules, file, receiver) {
+                Located::At(id) if id != here && prefixes.contains_key(&id) => {
                     receivers.insert(here, id);
                 }
+                Located::Ambiguous(router)
+                    if router.declarations.iter().any(|id| {
+                        prefixes
+                            .get(id)
+                            .is_some_and(|prefix| prefix.known() != Some(""))
+                    }) =>
+                {
+                    let reason = format!(
+                        "the import of `{receiver}` matches more than one file in this project"
+                    );
+                    prefixes.insert(here, PrefixResolution::Unresolved { reason });
+                }
+                _ => {}
             }
         }
     }
@@ -439,8 +490,11 @@ enum Located {
     At(RouterId),
     /// A name imported from a module this project does not contain.
     External,
+    /// One of several project declarations, because an import on the way
+    /// matches more than one file.
+    Ambiguous(AmbiguousName),
     /// Nothing this analysis can follow: a loop variable, a function-local
-    /// name, an attribute of an object, an ambiguous import.
+    /// name, an attribute of an object, two imports of one name.
     Unknown,
 }
 
@@ -452,6 +506,11 @@ enum Located {
 /// declares `router`; asking it for `customer_router` found nothing, and the
 /// inclusion — and every prefix composed through it — was silently dropped.
 fn locate(modules: &ModuleIndex<'_>, file: &FileAnalysis, name: &str) -> Located {
+    if !file.routers.iter().any(|r| r.name == name)
+        && let Some(found) = modules.ambiguous_python(file, name)
+    {
+        return Located::Ambiguous(found);
+    }
     if let Some((qualifier, attribute)) = name.rsplit_once('.') {
         return locate_attribute(modules, file, qualifier, attribute);
     }
@@ -542,21 +601,30 @@ fn locate_attribute(
     }
     // `from package import name` where `name` is not a module: an object
     // inside a project module, whose attribute this analysis does not follow.
+    let in_project =
+        |module: &str| modules.python_module(module, &file.path) != PythonModule::Outside;
     let in_project = package.map_or_else(
-        || {
-            module
-                .split('.')
-                .next()
-                .and_then(|top| modules.resolve_python_module(top, &file.path))
-                .is_some()
-        },
-        |package| modules.resolve_python_module(package, &file.path).is_some(),
+        || module.split('.').next().is_some_and(in_project),
+        in_project,
     );
     if in_project {
         Located::Unknown
     } else {
         Located::External
     }
+}
+
+/// Whether an inclusion that only may mean `id` would serve it anywhere but at
+/// its own prefix.
+fn possibly_moved(id: &RouterId, graph: &Mounts, seen: &HashSet<RouterId>, depth: usize) -> bool {
+    graph.possible.get(id).is_some_and(|mounts| {
+        mounts.iter().any(|(parent, prefixed)| {
+            let at_root = |parent: &RouterId| {
+                compose(parent, graph, &mut seen.clone(), depth + 1).known() == Some("")
+            };
+            *prefixed || !parent.as_ref().is_some_and(at_root)
+        })
+    })
 }
 
 /// Walks a router's inclusion chain outward, accumulating prefixes.
@@ -598,6 +666,16 @@ fn compose(
                 ),
             }
         }
+        // Mounted by an import that matches this file among others. Where
+        // that adds nothing to the path, being mounted and not being mounted
+        // are the same; anywhere else the path is unknown.
+        0 if possibly_moved(id, graph, seen, depth) => PrefixResolution::Unresolved {
+            reason: format!(
+                "`{}` may be mounted by an import that matches more than one file \
+                 in this project",
+                id.1
+            ),
+        },
         // A root router: its own prefix is the whole prefix.
         0 => PrefixResolution::Known {
             prefix: own,
