@@ -655,3 +655,130 @@ fn a_view_module_bound_twice_once_ambiguously_names_no_handler() {
     );
     assert!(!tree.reaches_table("own"));
 }
+
+// ── A module only another service's package has (#252, #254) ──────────
+
+/// `files` in two services, each with a package `app`, and a web client.
+fn services(files: &[(&str, &str)], client: &str) -> Tree {
+    let mut all = vec![
+        ("svc_a/app/__init__.py", ""),
+        ("svc_b/app/__init__.py", ""),
+        ("svc_b/pkg/__init__.py", ""),
+        ("web/api.ts", client),
+    ];
+    all.extend_from_slice(files);
+    Tree::new("services", &all)
+}
+
+/// Where in `svc_b` the import is: in its `app`, and beside it.
+const IMPORTERS: [&str; 2] = ["svc_b/app/main.py", "svc_b/pkg/main.py"];
+
+const MODELS: &str = "from django.db import models\n\nclass Order(models.Model):\n    name = models.CharField(max_length=3)\n    class Meta:\n        db_table = \"orders\"\n";
+const HELPERS: &str =
+    "from .models import Order\n\ndef load_orders():\n    return Order.objects.all()\n";
+
+#[test]
+fn a_call_does_not_reach_a_helper_only_another_service_has() {
+    for view in [
+        "from app.helpers import load_orders\n\ndef view(r):\n    return load_orders()\n",
+        "import app.helpers\n\ndef view(r):\n    return app.helpers.load_orders()\n",
+        "import app.helpers as h\n\ndef view(r):\n    return h.load_orders()\n",
+        "from app import helpers\n\ndef view(r):\n    return helpers.load_orders()\n",
+    ] {
+        for from in IMPORTERS {
+            let tree = services(
+                &[
+                    ("svc_a/app/helpers.py", HELPERS),
+                    ("svc_a/app/models.py", MODELS),
+                    (from, view),
+                ],
+                "",
+            );
+            assert!(tree.reaches_table("load_orders"), "{from}: {view}");
+            assert!(!tree.reaches_table("view"), "{from}: {view}");
+        }
+        // The application's own, from a test package of the same name.
+        let tests = Tree::new(
+            "tests-app",
+            &[
+                ("app/__init__.py", ""),
+                ("app/helpers.py", HELPERS),
+                ("app/models.py", MODELS),
+                ("tests/app/__init__.py", ""),
+                ("tests/app/test_h.py", view),
+            ],
+        );
+        assert!(tests.reaches_table("view"), "{view}");
+    }
+}
+
+#[test]
+fn a_router_only_another_service_has_is_not_served_at_its_own_path() {
+    for main in FASTAPI_MOUNTS {
+        for from in IMPORTERS {
+            for client in [OWN, MOUNTED] {
+                let tree = services(&[("svc_a/app/routes.py", ROUTES), (from, main)], client);
+                assert_eq!(totals(&tree), (0, 1), "{from}: {main}{client}");
+            }
+        }
+        // The application's own, from a directory with an `app` of its own. (What
+        // a file under `tests/` mounts is not read as the application's.)
+        let above = |client| {
+            totals(&Tree::new(
+                "above-routes",
+                &[
+                    ("app/__init__.py", ""),
+                    ("app/routes.py", ROUTES),
+                    ("jobs/app/__init__.py", ""),
+                    ("jobs/app/main.py", main),
+                    ("web/api.ts", client),
+                ],
+            ))
+        };
+        assert_eq!(above(MOUNTED), (1, 0), "{main}");
+        assert_eq!(above(OWN), (0, 0), "{main}");
+    }
+}
+
+#[test]
+fn a_url_conf_only_another_service_has_is_not_served_at_its_own_path() {
+    let shop = "from django.urls import path\nfrom . import views\nurlpatterns = [path(\"items\", views.items)]\n";
+    let views = "def items(request):\n    return None\n";
+    for root in [
+        "from django.urls import include, path\nurlpatterns = [path(\"api/\", include(\"app.shop\"))]\n",
+        "from django.urls import include, path\nimport app.shop\nurlpatterns = [path(\"api/\", include(app.shop))]\n",
+        "from django.urls import include, path\nfrom app import shop\nurlpatterns = [path(\"api/\", include(shop))]\n",
+        "from django.urls import include, path\nfrom app.shop import urlpatterns as items\nurlpatterns = [path(\"api/\", include(items))]\n",
+    ] {
+        for from in ["svc_b/app/urls.py", "svc_b/pkg/urls.py"] {
+            for client in [OWN, MOUNTED] {
+                let tree = services(
+                    &[
+                        ("svc_a/app/shop.py", shop),
+                        ("svc_a/app/views.py", views),
+                        (from, root),
+                    ],
+                    client,
+                );
+                assert_eq!(totals(&tree).0, 0, "{from}: {root}{client}");
+            }
+        }
+        // The application's own, from a directory with an `app` of its own. (What
+        // a file under `tests/` mounts is not read as the application's.)
+        let above = |client| {
+            totals(&Tree::new(
+                "above-urls",
+                &[
+                    ("app/__init__.py", ""),
+                    ("app/shop.py", shop),
+                    ("app/views.py", views),
+                    ("jobs/app/__init__.py", ""),
+                    ("jobs/app/urls.py", root),
+                    ("web/api.ts", client),
+                ],
+            ))
+            .0
+        };
+        assert_eq!((above(MOUNTED), above(OWN)), (1, 0), "{root}");
+    }
+}

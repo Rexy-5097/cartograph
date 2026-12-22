@@ -154,13 +154,16 @@ nothing. Separately, an absolute import that matched a module in one service
 and a package in another, `svc_a/app/services.py` and
 `svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
 edge at 0.90 between services that share no code (#254). Where several files
-match, the importing file's own place now decides: its own topmost package,
-then the directory that package is in, then the one directory further up that
-holds the module. For a file in no package, its own directory counts as one of
-those. Each service reaches its own `app.services`, and a copy under `tests/`,
-`docs/` or `vendor/` unsettles nothing. An import of the file's own package is
-never followed into another tree, even when only that tree has the module. When
-every match is in a tree that does not hold the importing file, or two
+match, the importing file's own place now decides: the directory its own
+topmost package is in, then the one directory further up that holds the module.
+For a file in no package, its own directory counts as one of those. Each
+service reaches its own `app.services`, and a copy under `tests/`, `docs/` or
+`vendor/` unsettles nothing. When the package `app` beside the importing file's
+own, or that package itself, lacks `app.helpers`, the one of a service the file
+is not in is not taken, even when it is the only one, and a router or URL conf
+there is refused, not matched at its own path. One further up still is:
+`tests/app/test_h.py` reaches the application's `app/helpers.py`. When every
+match is in a tree that does not hold the importing file, or two
 directories that do hold one, the import is refused. A module inside the
 package that matches is not a rival: `from plugin import registry` reaches
 `plugin/__init__.py`, where it used to take `plugin/plugin.py`. An import
