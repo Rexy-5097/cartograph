@@ -45,8 +45,10 @@ got none, with no diagnostic. A re-export is now followed to the declaration:
 named, renamed, star, assigned, or through several packages. A router built in a
 function, on `self`, or by a helper that returns it composes, and a name is read
 in the function that uses it, so two factories may each have a router `r`. A
-function-local router with no visible mount, and a route on a router parameter,
-are counted in `unresolved_mounts` and get no edge. An `include_router` whose
+route on a parameter, `def register(router)`, is served where the router each
+call passes is, on one path for each distinct prefix. A function-local router
+with no visible mount, and a route on a router parameter whose calls are not
+all read, are counted in `unresolved_mounts` and get no edge. An `include_router` whose
 child is an expression or `router=` was dropped, and is now recorded: a router
 named in the arguments of an included call, or of another router's constructor,
 is refused, though one that reaches the call through a list filled later is

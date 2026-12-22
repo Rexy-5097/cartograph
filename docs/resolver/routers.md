@@ -53,6 +53,19 @@ thing. The router an instance holds is followed when the class that assigns it
 is the one called: `app.include_router(ItemController().router)`, or
 `items = ItemController()` first. Mounting two instances is `Ambiguous`.
 
+A route on a function's parameter is served where the argument is. After `def
+register(router): @router.get("/health")`, `register(app.router)` serves
+`/health` and `register(api)` serves it under `api`'s prefix and mounts; with
+both calls the one decorator serves two paths, one for each distinct prefix.
+Calls from other modules, keyword arguments, a parameter handed on to another
+function, a function nested in a factory and a method (`Users().add(api)`,
+`self.add(api)`) are followed. Every call must be read, and pass a router or
+application whose prefix is known. Otherwise the route is `Unresolved`: also
+when no call is seen, when the function is decorated or `async`, when it binds
+the parameter again, and when it is used as a value (`HOOKS = [register]`),
+since something else may then call it. A call in a test does not count for a
+function outside the tests.
+
 `app.router`, an application's own router, is the application.
 
 A parent that is a parameter or a variable this analysis cannot follow is
@@ -68,7 +81,7 @@ prefix, so which one it is changes no path.
 | `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
-| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. An instance of another library's class, such as a Flask `Blueprint` or aiohttp's `RouteTableDef`, is not one |
+| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. An instance of another library's class, such as a Flask `Blueprint` or aiohttp's `RouteTableDef`, is not one |
 | `Unresolved` | the inclusion chain cycles, or is deeper than twelve |
 | `Ambiguous` | a router is mounted more than once, or the helper that builds it is called for more than one mount |
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
@@ -125,8 +138,10 @@ Flask blueprints are not composed. The `url_prefix` of a `Blueprint` or of
 in its decorator.
 
 A route on a parameter that is neither annotated as a router nor named like
-one is taken for a route on the application: `def register(app)` with
-`@app.get("/me")` serves `/me`.
+one is taken for a route on the application when the function's calls are not
+all read: `def register(app)` with `@app.get("/me")` serves `/me`. It is
+refused if one that is read passes a router served under a prefix or an unknown
+one.
 
 Prefixes contributed by a framework at startup through anything other than
 `include_router`, including a sub-application mounted with `app.mount()`.

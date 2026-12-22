@@ -1011,12 +1011,58 @@ impl Default for RouterValue {
 /// import what they bind; the rest for files that declare, include, return or
 /// decorate with a router.
 /// The function each fact belongs to is the innermost one around its span.
+///
+/// The last three say what a function's parameter is given: a function may add
+/// routes to a router it is handed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouterFacts {
     /// Names bound in functions, and names assigned at module scope.
     pub bindings: Vec<RouterBinding>,
     /// What functions return, one entry per `return` with a value.
     pub returns: Vec<RouterReturn>,
+    /// Parameters that take one argument, in the files the rest is kept for.
+    pub parameters: Vec<RouterParameter>,
+    /// What calls pass. All of them in the files the rest is kept for; in
+    /// others, those passing something named as a router or an application, or
+    /// passing one imported name to another. A file with one of these has the
+    /// rest kept too.
+    pub passed: Vec<RouterArguments>,
+    /// Functions named other than to call them, `HOOKS = [register]`: names
+    /// this file imports, and in the files the rest is kept for any name or
+    /// attribute chain. A name that starts with a capital is left out.
+    pub referenced: Vec<RouterReference>,
+}
+
+/// A parameter; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterParameter {
+    /// The identifier that names it.
+    pub span: Span,
+    /// Its place among the parameters a positional argument reaches, `self`
+    /// included. `None` when only a keyword does.
+    pub position: Option<usize>,
+}
+
+/// The arguments of one call; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterArguments {
+    /// The call.
+    pub call: Span,
+    /// Positional arguments, in order.
+    pub positional: Vec<RouterValue>,
+    /// Keyword arguments by name.
+    pub keywords: Vec<(String, RouterValue)>,
+    /// Whether `*args` or `**options` may pass more.
+    pub unpacked: bool,
+}
+
+/// A name used as a value; see [`RouterFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterReference {
+    /// The name or attribute chain, dotted.
+    pub name: String,
+    /// Where it is used.
+    pub span: Span,
 }
 
 /// One binding of a name; see [`RouterFacts`].

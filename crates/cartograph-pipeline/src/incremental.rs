@@ -3047,7 +3047,8 @@ mod profile {
             let scope = scope_for_file(analysis, &exported);
             for route in &analysis.routes {
                 let composed = routers
-                    .prefix_for_route(&analysis.path, route)
+                    .prefixes_for_route(&analysis.path, route)
+                    .next()
                     .and_then(|resolution| with_composed_prefix(route, resolution))
                     .or_else(|| urlconfs.served(&analysis.path, route));
                 if composed.is_some() {
