@@ -538,8 +538,8 @@ the fingerprint; nothing looks anything up.
 ### Python path set — narrower than "all Python files"
 
 `resolve_python_module` builds candidates `<base>.py` and `<base>/__init__.py`,
-then accepts a repository path when it **equals** a candidate or ends with
-`/<candidate>`. So only paths ending in `.py` can ever match. `.pyi` stubs are
+then accepts a repository path when it **equals** a candidate or, for an
+absolute import, ends with `/<candidate>`. So only paths ending in `.py` can ever match. `.pyi` stubs are
 in the index and are Python, but `"x.pyi".ends_with("/x.py")` is false, so a
 stub can never be a module target; `.ts` and `.tsx` likewise.
 

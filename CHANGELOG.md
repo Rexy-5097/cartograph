@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a Python import is no longer bound to a same-named file in another directory
+
+A relative import was looked up by path ending, so with a second copy of a
+package under `examples/`, `from . import views` in `shop/urls.py` could bind
+to `examples/shop/views.py`, and `from ..models import Invoice` was refused as
+ambiguous: a trace reached the wrong table and lost the right one (#253). It
+now names the one path counted from the importing file's own directory, or
+nothing. Separately, an absolute import that matched a module in one service
+and a package in another, `svc_a/app/services.py` and
+`svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
+edge at 0.90 between services that share no code (#254). The two are now
+counted together and the import is refused, in both services. A module inside
+the package that matches is not a rival: `from plugin import registry` reaches
+`plugin/__init__.py`, where it used to take `plugin/plugin.py`. No node
+or edge of InvenTree `d96174c`'s graph changes.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

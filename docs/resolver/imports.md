@@ -29,10 +29,22 @@ cannot tell them apart.
 | TypeScript | emitted extension | `import { X } from "./m.js"` reaches `m.ts` or `m.tsx` (`.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`), as `node16`/`nodenext` resolution writes it (#221) |
 | TypeScript | build alias | `resolve: { alias: { openapi: "/openapi-gen" } }` in a Vite configuration |
 
-A dotted Python path is matched as a path **suffix anchored at a separator**,
-because a project may be rooted under any number of source directories —
-`backend/`, `src/`, `airflow-core/src/`. `ics.models` therefore cannot be
-satisfied by `analytics/models.py`.
+An absolute dotted Python path is matched as a path **suffix anchored at a
+separator**, because a project may be rooted under any number of source
+directories — `backend/`, `src/`, `airflow-core/src/`. `ics.models` therefore
+cannot be satisfied by `analytics/models.py`. A module (`app/services.py`) and
+a package (`app/services/__init__.py`) are both counted, so one of each in two
+services is refused like two of either (#254). One module does not count: with
+`plugin/__init__.py` the only package that matches `plugin`, a
+`plugin/plugin.py` inside it is `plugin.plugin`, and the import resolves to the
+package.
+
+A relative Python import names one path, counted from the importing file's own
+directory, and only that path is looked up (#253). `from . import views` in
+`shop/urls.py` is never `examples/shop/views.py`; when `shop/` holds no such
+module, the import is unresolved. One dot is the directory the file is in, for
+an `__init__.py` too, and `from . import x` reads that directory's
+`__init__.py`, never a `shop.py` beside `shop/`.
 
 A TypeScript build alias governs only files beneath the configuration that
 declares it. Airflow has five Vite configurations, several declaring an alias
@@ -61,7 +73,8 @@ beside `config.ts`, the import may run either, and with `config.ts` and
 | Outcome | When |
 |---|---|
 | `Unresolved` | the module is not one the project contains — a third-party package, an unaliased bare specifier |
-| `Unresolved` | a dotted path matches two files in a monorepo |
+| `Unresolved` | an absolute dotted path matches two files in a monorepo, whether modules or packages. The importing file's own service is not used to choose: with `svc_a/app/services.py` and `svc_b/app/services/__init__.py`, `from app.services import f` is refused in both services |
+| `Unresolved` | a relative import whose path is not an analysed `.py` file: a missing module, a `.pyi` stub alone, a directory without an `__init__.py`, or more dots than directories |
 | `Unresolved` | a Python module `cfg.py` has a package `cfg/__init__.py` beside it: Python imports the package, and the two are not told apart here (#221 review) |
 | `Unresolved` | a re-export chain exceeds four hops, or cycles |
 | `Unresolved` | a `.js`, `.jsx`, `.mjs` or `.cjs` specifier whose JavaScript file exists beside its TypeScript source, or that has two TypeScript sources (`.ts` and `.tsx`), or none |

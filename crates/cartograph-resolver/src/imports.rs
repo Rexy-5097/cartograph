@@ -218,7 +218,8 @@ impl<'a> ModuleIndex<'a> {
     /// The repository paths Python module resolution can match, sorted.
     ///
     /// Only paths ending in `.py`: candidates are `<base>.py` and
-    /// `<base>/__init__.py`, matched by equality or a `/`-anchored suffix, so
+    /// `<base>/__init__.py`, matched by equality for a relative import and by
+    /// a `/`-anchored suffix for an absolute one, so
     /// a `.pyi`, `.ts` or `.tsx` path can never satisfy one. Narrowing to
     /// what can actually match keeps a TypeScript file from invalidating
     /// Python results.
@@ -1016,76 +1017,102 @@ impl<'a> ModuleIndex<'a> {
     /// Handles the three forms the corpus uses: an absolute dotted path, a
     /// relative path with leading dots, and a package resolved through its
     /// `__init__.py`. Anything else is unresolved rather than approximated,
-    /// and so is a module that has a package of the same name beside it.
+    /// and so is a specifier that more than one file satisfies, whether each
+    /// is a module or a package.
     #[must_use]
     pub fn resolve_python_module(&self, specifier: &str, from: &str) -> Option<String> {
-        let dots = specifier.len() - specifier.trim_start_matches('.').len();
         let rest = specifier.trim_start_matches('.');
-
-        let candidates: Vec<String> = if dots > 0 {
-            // Relative: climb `dots - 1` package levels from this file's own.
-            let mut segments: Vec<&str> = from.split('/').collect();
-            segments.pop(); // the file itself
-            for _ in 0..dots.saturating_sub(1) {
-                segments.pop()?;
-            }
-            let mut base = segments.join("/");
-            if !rest.is_empty() {
-                if !base.is_empty() {
-                    base.push('/');
-                }
-                base.push_str(&rest.replace('.', "/"));
-            }
-            vec![format!("{base}.py"), format!("{base}/__init__.py")]
-        } else {
-            // Absolute: the project may be rooted under any number of source
-            // directories (`backend/`, `src/`, `airflow-core/src/`), so the
-            // dotted path is matched as a path *suffix* anchored at a
-            // separator — never as a substring, which would let `ics.models`
-            // be satisfied by `analytics/models.py`.
-            let base = rest.replace('.', "/");
-            vec![format!("{base}.py"), format!("{base}/__init__.py")]
-        };
-
-        // `cfg.py` beside a `cfg/` package: the two are one module name, and
-        // which one an import gets is decided by the import system (CPython
-        // takes the package), not by the order candidates are tried here.
-        // Taking `cfg.py` read the wrong file's values, so it is refused.
-        let package_dirs: HashSet<&str> = self
-            .by_suffix
-            .get(candidates[1].as_str())
-            .into_iter()
-            .flatten()
-            .filter_map(|path| path.strip_suffix("/__init__.py"))
-            .collect();
-        let shadowed = self
-            .by_suffix
-            .get(candidates[0].as_str())
-            .into_iter()
-            .flatten()
-            .filter_map(|path| path.strip_suffix(".py"))
-            .any(|module| package_dirs.contains(module));
-        if shadowed {
-            return None;
+        let dots = specifier.len() - rest.len();
+        if dots > 0 {
+            return self.resolve_relative_python_module(dots, rest, from);
         }
 
-        let mut found: Vec<&str> = Vec::new();
-        for candidate in &candidates {
-            // `path == candidate` or `path` ends with `/candidate`.
-            if let Some(paths) = self.by_suffix.get(candidate.as_str()) {
-                found.extend(paths.iter().copied());
+        // The project may be rooted under any number of source directories
+        // (`backend/`, `src/`, `airflow-core/src/`), so the dotted path is
+        // matched as a path *suffix* anchored at a separator — never as a
+        // substring, which would let `ics.models` be satisfied by
+        // `analytics/models.py`.
+        //
+        // Both forms are counted together: `svc_a/app/services.py` and
+        // `svc_b/app/services/__init__.py` are both `app.services`, and which
+        // one an import gets depends on the source root it runs under (#254).
+        // A dotted path that matches several files in a monorepo says nothing
+        // about which one was imported.
+        let [module, package] = python_module_files(&rest.replace('.', "/"));
+        let matching =
+            |candidate: &str| self.by_suffix.get(candidate).map_or(&[][..], Vec::as_slice);
+        let modules = matching(&module);
+        match matching(&package) {
+            [] => match modules {
+                [only] => Some((*only).to_owned()),
+                _ => None,
+            },
+            [init] => {
+                // `plugin/plugin.py` does not compete with the package
+                // `plugin/` it is inside: its own name is `plugin.plugin`, and
+                // only a source root inside that package would make it
+                // `plugin`.
+                let directory = init.strip_suffix("__init__.py")?;
+                modules
+                    .iter()
+                    .all(|path| path.starts_with(directory))
+                    .then(|| (*init).to_owned())
             }
-            if !found.is_empty() {
-                break;
-            }
-        }
-        match found.len() {
-            1 => Some(found[0].to_owned()),
-            // A dotted path that matches several files in a monorepo says
-            // nothing about which one was imported.
             _ => None,
         }
     }
+
+    /// [`resolve_python_module`](Self::resolve_python_module) for a specifier
+    /// with `dots` leading dots and `rest` after them.
+    ///
+    /// Counted from the importing file's own directory, which names one path
+    /// exactly. It is compared whole: a file elsewhere in the repository whose
+    /// path merely ends the same way is never what a relative import means
+    /// (#253).
+    fn resolve_relative_python_module(
+        &self,
+        dots: usize,
+        rest: &str,
+        from: &str,
+    ) -> Option<String> {
+        // One dot is the importing file's own package, each further dot the
+        // one above. A package's `__init__.py` sits in the directory it names,
+        // so it needs no case of its own.
+        let mut segments: Vec<&str> = from.split('/').collect();
+        for _ in 0..dots {
+            segments.pop()?;
+        }
+        if rest.is_empty() {
+            // `from . import x` names the directory itself, so only its
+            // `__init__.py`: never a module `shop.py` beside `shop/`.
+            segments.push("__init__.py");
+            let package = segments.join("/");
+            return self
+                .by_path
+                .contains_key(package.as_str())
+                .then_some(package);
+        }
+        segments.extend(rest.split('.'));
+        let [module, package] = python_module_files(&segments.join("/"));
+        match (
+            self.by_path.contains_key(module.as_str()),
+            self.by_path.contains_key(package.as_str()),
+        ) {
+            (true, false) => Some(module),
+            (false, true) => Some(package),
+            // `cfg.py` beside a `cfg/` package: the two are one module name,
+            // and which one an import gets is decided by the import system
+            // (CPython takes the package). Taking `cfg.py` read the wrong
+            // file's values, so it is refused (#221 review).
+            (true, true) | (false, false) => None,
+        }
+    }
+}
+
+/// The two files a Python module at the path `base` can be: a module, or a
+/// package's `__init__.py`.
+fn python_module_files(base: &str) -> [String; 2] {
+    [format!("{base}.py"), format!("{base}/__init__.py")]
 }
 
 /// The `TypeScript` source a specifier naming emitted JavaScript stands for.

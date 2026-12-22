@@ -693,3 +693,206 @@ fn a_named_import_deep_in_a_star_chain_is_bounded_by_the_re_export_limit() {
     );
     assert!(matches!(deep, Resolution::Unresolved { .. }), "{deep:?}");
 }
+
+// ── Which file a specifier names (#253, #254) ───────────────────────
+
+/// The file `specifier`, written in `from`, resolves to among empty `paths`.
+fn module_of(paths: &[&str], specifier: &str, from: &str) -> Option<String> {
+    let files: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "")).collect();
+    let analyses = analyze(&files);
+    ModuleIndex::build(&analyses).resolve_python_module(specifier, from)
+}
+
+#[test]
+fn a_relative_import_names_the_file_beside_it_whatever_else_exists() {
+    // `examples/shop` holds every form `shop` does and more, so a match by
+    // path ending would be ambiguous or land in the copy.
+    let paths = [
+        "shop/__init__.py",
+        "shop/urls.py",
+        "shop/models.py",
+        "shop/views/__init__.py",
+        "shop/views/billing.py",
+        "shop/a/__init__.py",
+        "shop/a/b.py",
+        "examples/shop/__init__.py",
+        "examples/shop/urls.py",
+        "examples/shop/models.py",
+        "examples/shop/views.py",
+        "examples/shop/a/b.py",
+        "examples/shop/only_here.py",
+    ];
+    for (specifier, from, expected) in [
+        (".", "shop/urls.py", Some("shop/__init__.py")),
+        (".views", "shop/urls.py", Some("shop/views/__init__.py")),
+        (".models", "shop/urls.py", Some("shop/models.py")),
+        ("..", "shop/views/billing.py", Some("shop/__init__.py")),
+        ("..models", "shop/views/billing.py", Some("shop/models.py")),
+        ("..a.b", "shop/views/billing.py", Some("shop/a/b.py")),
+        // In an `__init__.py` one dot is the package it initialises.
+        (
+            ".",
+            "shop/views/__init__.py",
+            Some("shop/views/__init__.py"),
+        ),
+        (
+            ".billing",
+            "shop/views/__init__.py",
+            Some("shop/views/billing.py"),
+        ),
+        ("..models", "shop/views/__init__.py", Some("shop/models.py")),
+        // The copy resolves within itself.
+        (
+            ".views",
+            "examples/shop/urls.py",
+            Some("examples/shop/views.py"),
+        ),
+        // Missing beside the importer: the copy's file is not it.
+        (".only_here", "shop/urls.py", None),
+        ("..urls", "shop/urls.py", None),
+        // More dots than directories.
+        ("...models", "shop/urls.py", None),
+        ("....models", "shop/views/billing.py", None),
+    ] {
+        assert_eq!(
+            module_of(&paths, specifier, from).as_deref(),
+            expected,
+            "`{specifier}` in {from}"
+        );
+    }
+}
+
+#[test]
+fn a_relative_import_at_the_repository_root_stays_at_the_root() {
+    let paths = ["urls.py", "views.py", "shop/views.py", "shop/__init__.py"];
+    assert_eq!(
+        module_of(&paths, ".views", "urls.py").as_deref(),
+        Some("views.py")
+    );
+    assert_eq!(
+        module_of(&paths, "..views", "shop/views.py").as_deref(),
+        Some("views.py")
+    );
+    assert_eq!(module_of(&paths, "..views", "urls.py"), None);
+    // The root is a package only when it holds an `__init__.py`.
+    assert_eq!(module_of(&paths, ".", "urls.py"), None);
+    assert_eq!(
+        module_of(&["__init__.py", "urls.py"], ".", "urls.py").as_deref(),
+        Some("__init__.py")
+    );
+}
+
+#[test]
+fn a_relative_import_does_not_stand_in_another_file_for_a_missing_one() {
+    // A stub only, and a directory without an `__init__.py`: no file to name.
+    let paths = [
+        "shop/urls.py",
+        "shop/stub.pyi",
+        "shop/space/inner.py",
+        "lib/shop/stub.py",
+        "lib/shop/space.py",
+    ];
+    assert_eq!(module_of(&paths, ".stub", "shop/urls.py"), None);
+    assert_eq!(module_of(&paths, ".space", "shop/urls.py"), None);
+    assert_eq!(
+        module_of(&paths, ".space.inner", "shop/urls.py").as_deref(),
+        Some("shop/space/inner.py")
+    );
+    // `from . import x` names the directory, never a module `shop.py`.
+    assert_eq!(
+        module_of(&["shop.py", "shop/urls.py"], ".", "shop/urls.py"),
+        None
+    );
+}
+
+#[test]
+fn a_module_and_a_package_in_different_directories_are_ambiguous() {
+    let a = "svc_a/app/services.py";
+    let b = "svc_b/app/services/__init__.py";
+    for from in ["svc_a/app/views.py", "svc_b/app/views.py", "main.py"] {
+        assert_eq!(
+            module_of(&[a, b, from], "app.services", from),
+            None,
+            "{from}"
+        );
+        // Alone, each resolves.
+        assert_eq!(
+            module_of(&[a, from], "app.services", from).as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            module_of(&[b, from], "app.services", from).as_deref(),
+            Some(b)
+        );
+    }
+    // The same form twice, as before.
+    for twice in [
+        ["svc_a/app/x.py", "svc_b/app/x.py"],
+        ["svc_a/app/x/__init__.py", "svc_b/app/x/__init__.py"],
+    ] {
+        assert_eq!(module_of(&twice, "app.x", "main.py"), None, "{twice:?}");
+    }
+}
+
+#[test]
+fn a_module_inside_the_package_that_matches_does_not_compete_with_it() {
+    // InvenTree: `from plugin import registry` is `plugin/__init__.py`;
+    // `plugin/plugin.py` is `plugin.plugin`, and was taken instead.
+    let paths = [
+        "src/plugin/__init__.py",
+        "src/plugin/plugin.py",
+        "src/plugin/base/plugin.py",
+        "src/part/models.py",
+    ];
+    for from in ["src/part/models.py", "src/plugin/plugin.py"] {
+        assert_eq!(
+            module_of(&paths, "plugin", from).as_deref(),
+            Some("src/plugin/__init__.py"),
+            "{from}"
+        );
+    }
+    assert_eq!(
+        module_of(&paths, "plugin.plugin", "src/part/models.py").as_deref(),
+        Some("src/plugin/plugin.py")
+    );
+    // A module outside the package still competes, and so does a second
+    // package, one inside the other included.
+    for rival in ["tools/plugin.py", "src/plugin/plugin/__init__.py"] {
+        let with: Vec<&str> = paths.iter().copied().chain([rival]).collect();
+        assert_eq!(
+            module_of(&with, "plugin", "src/part/models.py"),
+            None,
+            "{rival}"
+        );
+    }
+}
+
+#[test]
+fn a_name_re_exported_from_a_same_named_module_is_still_found() {
+    // `app/__init__.py` re-exporting from `app/app.py`: the declaration
+    // reached before is still reached, now through the package.
+    let r = resolve(
+        &[
+            ("app/__init__.py", "from .app import db\n"),
+            ("app/app.py", "def db():\n    pass\n"),
+            ("app/routes.py", "from app import db\n"),
+        ],
+        "app/routes.py",
+        "db",
+    );
+    assert_eq!(r.declared_in(), Some("app/app.py"), "{r:?}");
+}
+
+#[test]
+fn a_name_a_relative_import_takes_from_the_package_init_is_found() {
+    let r = resolve(
+        &[
+            ("shop/__init__.py", "def helper():\n    pass\n"),
+            ("shop/views.py", "from . import helper as h\n"),
+            ("examples/shop/__init__.py", "def helper():\n    pass\n"),
+        ],
+        "shop/views.py",
+        "h",
+    );
+    assert_eq!(r.declared_in(), Some("shop/__init__.py"), "{r:?}");
+}
