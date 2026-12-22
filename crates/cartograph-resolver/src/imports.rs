@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use cartograph_parser::model::{ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind};
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
+use crate::packages::ProjectConfig;
 
 /// Where a name's declaration is, or why that is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,10 @@ pub struct ModuleIndex<'a> {
     /// names one: `./config.js` is `config.ts` only when no `config.js` sits
     /// beside it (#221). Empty unless the caller supplies it.
     javascript: HashSet<String>,
+    /// What the project's configuration files say its import specifiers mean.
+    /// Only [`follow_import`](Self::follow_import) consults it. Empty unless
+    /// the caller supplies it.
+    config: ProjectConfig,
 }
 
 /// How far a re-export chain is followed.
@@ -195,7 +200,33 @@ impl<'a> ModuleIndex<'a> {
             by_suffix,
             aliases,
             javascript: HashSet::new(),
+            config: ProjectConfig::default(),
         }
+    }
+
+    /// The same index, told what the project's `tsconfig.json`,
+    /// `package.json` and `pnpm-workspace.yaml` files say (#249).
+    #[must_use]
+    pub fn with_project_config(mut self, config: ProjectConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub(crate) const fn config(&self) -> &ProjectConfig {
+        &self.config
+    }
+
+    /// Every analysed file, in no particular order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &'a FileAnalysis> + '_ {
+        self.by_path.values().copied()
+    }
+
+    pub(crate) fn javascript_files(&self) -> impl Iterator<Item = &str> {
+        self.javascript.iter().map(String::as_str)
+    }
+
+    pub(crate) fn has_javascript(&self, path: &str) -> bool {
+        self.javascript.contains(path)
     }
 
     /// The same index, told which JavaScript files exist beside the analysed

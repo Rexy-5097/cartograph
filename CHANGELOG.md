@@ -7,6 +7,33 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request keeps its axios instance's base however the instance is called or imported
+
+An axios instance called as a function, `request({ url: '/user/info' })`, was
+matched at the bare path, as an `exact` edge to a route it never reaches,
+while `request.get('/user/info')` had its base composed or refused (#246). And
+an instance imported through a `tsconfig.json` path (`@services/github`) or
+from a workspace package (`@acme/api-client`) was taken for a third-party
+package, which lost its base for both forms (#249).
+
+The call form now follows the same rules as the methods, for an instance of the
+same file or an imported one. The other ways a request reached an instance
+unseen are refused as `ClientPrefixUnresolved` when the instance has a base or
+it is not known: a wrapper function around the instance, what a factory
+returns, an instance held by a local or a class member, and one called through
+a type assertion. An instance created under one (`axios.create(…) as Client`)
+is now an instance.
+
+For an axios receiver, `tsconfig.json` and `jsconfig.json` (`paths`, `baseUrl`,
+`extends`, `references`), `package.json` and `pnpm-workspace.yaml` are now
+read. An import they lead to one source file is followed, and the base composed
+or refused as for a relative import. An import counts as third-party only when
+a `package.json` above the file declares it, or there is none above it; any
+other is refused rather than read as having no base. So a request through a package
+the project uses without declaring is now refused.
+[Import resolution](docs/resolver/imports.md) lists what is followed and what
+is not. No match on the InvenTree evaluation checkout changes.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

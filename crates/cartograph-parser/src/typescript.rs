@@ -17,6 +17,7 @@
 //!   itself (#177, #194, #215), except an import of a Fetch API library
 //!   ([`FETCH_MODULES`]); `<obj>.<verb>(url, …)` where `<verb>` is an HTTP
 //!   method name and either `<obj>` is one of `axios`/`client`/`http`/`api`, or
+//!   an axios instance the file creates (which may also be called itself), or
 //!   `<obj>` is bound by an import to the default or namespace export of
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
@@ -34,10 +35,10 @@ use tree_sitter::{Node, Parser};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
-    AxiosBinding, AxiosInstance, AxiosRequest, CallSite, Callee, ConcatPart, ExportStatus,
-    FileAnalysis, HttpCallObservation, HttpMethodHint, Import, ModuleAlias, NamedImport,
-    ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart, UrlFact,
-    UrlObservation,
+    AxiosBinding, AxiosInstance, AxiosRequest, AxiosValue, CallSite, Callee, ConcatPart,
+    ExportStatus, FileAnalysis, HttpCallObservation, HttpMethodHint, Import, ModuleAlias,
+    NamedImport, ParseStatus, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
+    UrlFact, UrlObservation,
 };
 use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
 
@@ -172,6 +173,8 @@ impl TypeScriptExtractor {
             deferred_exports: Vec::new(),
             declared_names: declared_names(root, source),
             axios_bases: std::collections::HashMap::new(),
+            axios_fields: std::collections::HashMap::new(),
+            unsettled_locals: std::collections::HashSet::new(),
             local_fetch: module_binds(root, "fetch", source),
             library_fetch: binds_fetch_library(root, source),
             bound_global_objects: GLOBAL_OBJECTS
@@ -183,6 +186,7 @@ impl TypeScriptExtractor {
         };
         walker.index_clients(root);
         walker.index_unsettled(root);
+        walker.index_axios_values(root);
         walker.walk(root);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
@@ -231,6 +235,13 @@ struct Walker<'a> {
     /// `<name>.fetch(…)` is not the global Fetch API.
     bound_global_objects: Vec<&'static str>,
     axios_bases: std::collections::HashMap<String, Option<String>>,
+    /// Class members that hold an instance (`this.http = axios.create(…)`),
+    /// by member name, each with its creation base (#246).
+    axios_fields: std::collections::HashMap<String, Option<String>>,
+    /// Names below module scope that no longer say what their instance's base
+    /// is: its `defaults` base or `interceptors` are used, or it is passed on.
+    /// A local's name, or `this.<member>`.
+    unsettled_locals: std::collections::HashSet<String>,
     source: &'a str,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
@@ -916,6 +927,13 @@ fn escapes(node: Node<'_>) -> bool {
     }
 }
 
+/// Whether `node` is the target of an assignment.
+fn is_assigned(node: Node<'_>) -> bool {
+    parent_of(node).is_some_and(|parent| {
+        parent.kind() == "assignment_expression" && parent.child_by_field_name("left") == Some(node)
+    })
+}
+
 /// Is this declarator written at the top level of the module?
 ///
 /// Its declaration's parent is the program itself, or an `export` statement
@@ -1222,6 +1240,7 @@ impl Walker<'_> {
                 if !has_keyword_child(node, "default") {
                     continue;
                 }
+                let value = unwrap_typescript_value(value);
                 if value.kind() == "identifier" {
                     exports.push(("default".to_owned(), self.text(value)));
                 } else if let Some(binding) = self.created(value) {
@@ -1262,7 +1281,8 @@ impl Walker<'_> {
     /// `export default <library>.create(…)`, with its base read as a `const`
     /// binding's would be; `None` when the expression is not one.
     fn created(&self, value: Node<'_>) -> Option<AxiosBinding> {
-        if value.kind() != "call_expression" || value.has_error() {
+        let value = unwrap_typescript_value(value);
+        if value.kind() != "call_expression" {
             return None;
         }
         let callee = self.callee_shape(value.child_by_field_name("function")?)?;
@@ -1279,6 +1299,7 @@ impl Walker<'_> {
             .filter(|n| n.kind() != "comment")
             .collect();
         let base = match args.as_slice() {
+            _ if value.has_error() => None,
             [] => Some(String::new()),
             [config] => self.config_base(*config),
             _ => None,
@@ -1294,12 +1315,16 @@ impl Walker<'_> {
     /// the object, and this reading follows names. An alias of an import is
     /// the resolver's to follow, to the instance a write through it changes.
     fn index_instance_aliases(&mut self, root: Node<'_>) {
+        let imports_library = self.imports_library();
         // In source order, so an alias of an alias meets what it copies first.
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             let mut cursor = node.walk();
             let children: Vec<_> = node.named_children(&mut cursor).collect();
             stack.extend(children.into_iter().rev());
+            if imports_library {
+                self.index_axios_field(node);
+            }
             if node.kind() != "variable_declarator" {
                 continue;
             }
@@ -1309,6 +1334,7 @@ impl Walker<'_> {
             ) else {
                 continue;
             };
+            let value = unwrap_typescript_value(value);
             if name.kind() != "identifier" || value.kind() != "identifier" {
                 continue;
             }
@@ -1325,6 +1351,244 @@ impl Walker<'_> {
                 binding: AxiosBinding::Alias { of },
             });
         }
+    }
+
+    /// Records a class member that holds an instance: a field initialised with
+    /// `<library>.create(…)`, or `this.http = <library>.create(…)` (#246).
+    ///
+    /// Read by member name for the whole file, so two members of one name are
+    /// one entry with no provable base.
+    fn index_axios_field(&mut self, node: Node<'_>) {
+        let (member, value) = match node.kind() {
+            "public_field_definition" => (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ),
+            "assignment_expression" => (
+                node.child_by_field_name("left")
+                    .filter(|left| {
+                        left.child_by_field_name("object")
+                            .is_some_and(|object| object.kind() == "this")
+                    })
+                    .and_then(|left| left.child_by_field_name("property")),
+                node.child_by_field_name("right"),
+            ),
+            _ => return,
+        };
+        let (Some(member), Some(value)) = (member, value) else {
+            return;
+        };
+        if let Some(AxiosBinding::Created { base }) = self.created(value) {
+            self.axios_fields
+                .entry(self.text(member))
+                .and_modify(|known| *known = None)
+                .or_insert(base);
+        }
+    }
+
+    /// Records, for each module-scope declaration and the default export, the
+    /// module-scope names its code uses, when one of them may lead to an
+    /// axios instance (#246).
+    ///
+    /// `const api = createApi('/v2')` holds whatever the factory builds, and
+    /// `const request = config => service(config)` sends on `service`'s base.
+    /// Neither is an instance this reading can name, so a request through one
+    /// is decided by whether the code behind it reaches an instance with a
+    /// base; the resolver follows the names, in this file and others.
+    fn index_axios_values(&mut self, root: Node<'_>) {
+        if self.analysis.imports.iter().all(|import| import.type_only) {
+            return;
+        }
+        let mut declared: Vec<(String, Node<'_>)> = Vec::new();
+        let mut exported: Vec<AxiosValue> = Vec::new();
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            if node.kind() == "export_statement" && node.child_by_field_name("source").is_none() {
+                self.exported_names(node, &mut exported);
+                if let Some(value) = node.child_by_field_name("value") {
+                    declared.push(("default".to_owned(), value));
+                    continue;
+                }
+            }
+            let declaration = node.child_by_field_name("declaration").unwrap_or(node);
+            match declaration.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration" => {
+                    if let Some(name) = declaration.child_by_field_name("name") {
+                        declared.push((self.text(name), declaration));
+                    }
+                }
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut inner = declaration.walk();
+                    for binding in declaration.named_children(&mut inner) {
+                        if let (Some(name), Some(value)) = (
+                            binding
+                                .child_by_field_name("name")
+                                .filter(|name| name.kind() == "identifier"),
+                            binding.child_by_field_name("value"),
+                        ) {
+                            declared.push((self.text(name), value));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let known: std::collections::HashSet<String> = declared
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(self.axios_bases.keys().cloned())
+            .chain(self.analysis.imports.iter().flat_map(|import| {
+                import
+                    .default_name
+                    .iter()
+                    .chain(import.namespace_name.iter())
+                    .cloned()
+                    .chain(
+                        import
+                            .named
+                            .iter()
+                            .map(|n| n.local.clone().unwrap_or_else(|| n.imported.clone())),
+                    )
+            }))
+            .collect();
+        let mut values: Vec<AxiosValue> = declared
+            .into_iter()
+            .map(|(name, node)| self.axios_value(name, node, &known))
+            .chain(exported)
+            .filter(|value| value.library || value.based || !value.uses.is_empty())
+            .collect();
+        values.sort_by(|a, b| a.name.cmp(&b.name));
+        self.analysis.axios.values = values;
+    }
+
+    /// `export { request as http }` and `export default function request`: the
+    /// exported name uses the declaration it stands for.
+    fn exported_names(&self, export: Node<'_>, out: &mut Vec<AxiosValue>) {
+        let mut push = |name: String, of: String| {
+            if name != of {
+                out.push(AxiosValue {
+                    name,
+                    uses: vec![of],
+                    library: false,
+                    based: false,
+                    made_by: None,
+                });
+            }
+        };
+        if has_keyword_child(export, "default") {
+            if let Some(name) = export
+                .child_by_field_name("declaration")
+                .and_then(|declaration| declaration.child_by_field_name("name"))
+            {
+                push("default".to_owned(), self.text(name));
+            }
+        }
+        let mut cursor = export.walk();
+        for clause in export
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "export_clause")
+        {
+            let mut specs = clause.walk();
+            for spec in clause.named_children(&mut specs) {
+                if let (Some(name), Some(alias)) = (
+                    spec.child_by_field_name("name"),
+                    spec.child_by_field_name("alias"),
+                ) {
+                    push(self.text(alias), self.text(name));
+                }
+            }
+        }
+    }
+
+    /// What the code of one declaration uses; see
+    /// [`index_axios_values`](Self::index_axios_values).
+    fn axios_value(
+        &self,
+        name: String,
+        declaration: Node<'_>,
+        known: &std::collections::HashSet<String>,
+    ) -> AxiosValue {
+        let imports_library = self.imports_library();
+        let text = |node: Node<'_>| node.utf8_text(self.source.as_bytes()).unwrap_or_default();
+        let mut based = false;
+        let mut names_base = false;
+        // Every use of a known name, and every name bound below the module.
+        // Only a name in both can be shadowed, and only then are the scopes
+        // of the file indexed, which costs a pass over its whole tree.
+        let mut references = Vec::new();
+        let mut names_below = Vec::new();
+        let mut stack = vec![declaration];
+        while let Some(node) = stack.pop() {
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+            let binds = match node.kind() {
+                "call_expression" if imports_library => {
+                    // `axios.create({ timeout })` adds no base of its own.
+                    if let Some(AxiosBinding::Created { base }) = self.created(node) {
+                        based |= base.as_deref() != Some("");
+                    }
+                    None
+                }
+                "property_identifier" | "shorthand_property_identifier"
+                    if text(node) == "baseURL" =>
+                {
+                    names_base = true;
+                    None
+                }
+                "identifier" | "shorthand_property_identifier" => {
+                    let reference = text(node);
+                    if reference != name && known.contains(reference) {
+                        references.push((reference, node));
+                    }
+                    None
+                }
+                "formal_parameters" => Some(node),
+                "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
+                "for_in_statement" => node.child_by_field_name("left"),
+                "variable_declarator"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "class_declaration" => node.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(pattern) = binds {
+                collect_identifiers(pattern, self.source, &mut names_below);
+            }
+        }
+        let bound_below: std::collections::HashSet<String> = names_below.into_iter().collect();
+        let mut uses = std::collections::BTreeSet::new();
+        let mut library = false;
+        for (reference, node) in references {
+            if uses.contains(reference)
+                || (bound_below.contains(reference) && self.is_shadowed(reference, node))
+            {
+                continue;
+            }
+            if self.bound_to_http_client(reference) {
+                library = true;
+            } else {
+                uses.insert(reference.to_owned());
+            }
+        }
+        AxiosValue {
+            name,
+            uses: uses.into_iter().collect(),
+            library,
+            based: based || (library && names_base),
+            made_by: self.called_function(declaration),
+        }
+    }
+
+    /// Whether this file imports the library for its value.
+    fn imports_library(&self) -> bool {
+        self.analysis
+            .imports
+            .iter()
+            .any(|i| !i.type_only && HTTP_CLIENT_MODULES.contains(&i.specifier.as_str()))
     }
 
     /// Whether a value import binds `name`.
@@ -1372,6 +1636,9 @@ impl Walker<'_> {
                 }),
         );
         tracked.extend(self.analysis.axios.instances.iter().map(|i| i.name.clone()));
+        // Only a file that imports the library can hold an instance below
+        // module scope that this reading knows.
+        let imports_library = self.imports_library();
         let mut unsettled: Vec<String> = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -1385,22 +1652,38 @@ impl Walker<'_> {
                     ) else {
                         continue;
                     };
-                    let changes = match self.text(property).as_str() {
+                    let property = self.text(property);
+                    // A class member's instance passed on, `setup(this.http)`.
+                    if object.kind() == "this"
+                        && self.axios_fields.contains_key(&property)
+                        && escapes(node)
+                        && !is_assigned(node)
+                    {
+                        self.unsettled_locals.insert(self.text(node));
+                        continue;
+                    }
+                    let changes = match property.as_str() {
                         "defaults" => self.may_write_base(node),
                         "interceptors" => true,
                         _ => false,
                     };
-                    if object.kind() != "identifier" || !changes {
+                    if !changes {
+                        continue;
+                    }
+                    if object.kind() != "identifier" {
+                        self.unsettled_locals.insert(self.text(object));
                         continue;
                     }
                     self.text(object)
                 }
                 "identifier" | "shorthand_property_identifier" => {
                     let name = self.text(node);
-                    if !tracked.contains(&name) && !self.bound_to_http_client(&name) {
+                    let module_scope = tracked.contains(&name) || self.bound_to_http_client(&name);
+                    if !(module_scope || imports_library) || !escapes(node) {
                         continue;
                     }
-                    if !escapes(node) {
+                    if !module_scope {
+                        self.unsettled_locals.insert(name);
                         continue;
                     }
                     name
@@ -1413,7 +1696,11 @@ impl Walker<'_> {
             } else {
                 unsettled.contains(&name)
             };
-            if known || self.is_shadowed(&name, node) {
+            if self.is_shadowed(&name, node) {
+                self.unsettled_locals.insert(name);
+                continue;
+            }
+            if known {
                 continue;
             }
             if library {
@@ -1516,30 +1803,14 @@ impl Walker<'_> {
     fn axios_binding(&self, binding: Node<'_>) -> Option<(String, Option<String>)> {
         let name = binding.child_by_field_name("name")?;
         let value = binding.child_by_field_name("value")?;
-        if name.kind() != "identifier" || value.kind() != "call_expression" {
+        if name.kind() != "identifier" {
             return None;
         }
-        let Callee::Member { object, property } =
-            self.callee_shape(value.child_by_field_name("function")?)?
-        else {
+        let AxiosBinding::Created { base } = self.created(value)? else {
             return None;
         };
-        if property != "create" || object.len() != 1 || !self.bound_to_http_client(&object[0]) {
-            return None;
-        }
         let name = self.text(name);
-        let args = value.child_by_field_name("arguments")?;
-        let mut cursor = args.walk();
-        let args: Vec<_> = args
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() != "comment")
-            .collect();
-        let base = match args.as_slice() {
-            _ if !is_top_level_declarator(binding) || value.has_error() => None,
-            [] => Some(String::new()),
-            [config] => self.config_base(*config),
-            _ => None,
-        };
+        let base = base.filter(|_| is_top_level_declarator(binding));
         Some((name, base))
     }
 
@@ -1603,11 +1874,26 @@ impl Walker<'_> {
         call: Node<'_>,
     ) -> Option<crate::model::RequestContext> {
         use crate::model::RequestContext::{AxiosBase, AxiosBaseUnresolved};
+        args.first()?;
+        if let Some((base, property)) = self.local_instance(callee, call) {
+            // Below module scope no write is followed, so only an instance
+            // created without a base, and not visibly changed, is read as one.
+            let baseless = base.as_deref() == Some("")
+                && !self.analysis.axios.library_unsettled
+                && !call.has_error()
+                && !self.config_sets_base(property, args);
+            return (!baseless).then_some(AxiosBaseUnresolved);
+        }
         let (name, property) = match callee {
             Callee::Member { object, property } if object.len() == 1 => {
                 (&object[0], property.as_str())
             }
-            Callee::Identifier { name } if self.is_axios_function(callee, call) => (name, ""),
+            // An instance is called as the library is: `service({ url })`.
+            Callee::Identifier { name }
+                if self.is_axios_function(callee, call) || self.axios_bases.contains_key(name) =>
+            {
+                (name, "")
+            }
             _ => return None,
         };
         // The library's own requests take its defaults' base, which a write
@@ -1622,7 +1908,6 @@ impl Walker<'_> {
             }
             None => return None,
         };
-        args.first()?;
         if self.is_shadowed(name, call) || call.has_error() || self.config_sets_base(property, args)
         {
             return Some(AxiosBaseUnresolved);
@@ -1637,6 +1922,55 @@ impl Walker<'_> {
             Some(path) => Some(AxiosBase(path.clone())),
             None => Some(AxiosBaseUnresolved),
         }
+    }
+
+    /// The creation base of an instance held below module scope that `callee`
+    /// sends a request on, and the method called on it (`""` when the instance
+    /// itself is called): a local `const api = axios.create(…)`, or a class
+    /// member `this.http` (#246).
+    fn local_instance<'c>(
+        &self,
+        callee: &'c Callee,
+        call: Node<'_>,
+    ) -> Option<(Option<String>, &'c str)> {
+        // Asked of every call in the file, and only the library makes one.
+        if !self.imports_library() {
+            return None;
+        }
+        let this = |object: &[String]| object.first().is_some_and(|first| first == "this");
+        let field = |member: &str| {
+            let base = self.axios_fields.get(member)?.clone();
+            Some((format!("this.{member}"), base))
+        };
+        let local = |name: &str| match self.local_creation(name, call)? {
+            AxiosBinding::Created { base } => Some((name.to_owned(), base)),
+            _ => None,
+        };
+        let ((key, base), property) = match callee {
+            Callee::Member { object, property } if object.len() == 2 && this(object) => {
+                (field(&object[1])?, property.as_str())
+            }
+            Callee::Member { object, property } if object.len() == 1 && this(object) => {
+                (field(property)?, "")
+            }
+            Callee::Member { object, property } if object.len() == 1 => {
+                (local(&object[0])?, property.as_str())
+            }
+            Callee::Identifier { name } => (local(name)?, ""),
+            Callee::Member { .. } => return None,
+        };
+        let settled = !self.unsettled_locals.contains(&key);
+        Some((base.filter(|_| settled), property))
+    }
+
+    /// The creation `name` holds, when the binding in scope at `node` is a
+    /// declaration below module scope that creates an instance.
+    fn local_creation(&self, name: &str, node: Node<'_>) -> Option<AxiosBinding> {
+        let binding = self.scopes.shadowing_binding(name, node, self.source)?;
+        let declarator = parent_of(binding).filter(|p| {
+            p.kind() == "variable_declarator" && p.child_by_field_name("name") == Some(binding)
+        })?;
+        self.created(declarator.child_by_field_name("value")?)
     }
 
     fn extract_import(&mut self, node: Node<'_>) {
@@ -2248,23 +2582,76 @@ impl Walker<'_> {
         arguments: Option<Node<'_>>,
         call: Node<'_>,
     ) {
-        let (receiver, member, property) = match callee {
+        // An instance held below module scope and created without a base
+        // takes the library's, whatever its name is elsewhere in the file.
+        if self
+            .local_instance(callee, call)
+            .is_some_and(|(base, _)| base.as_deref() == Some(""))
+        {
+            self.record_baseless_request(call);
+            return;
+        }
+        let args: Vec<_> = arguments.map_or_else(Vec::new, |a| {
+            let mut cursor = a.walk();
+            a.named_children(&mut cursor)
+                .filter(|n| n.kind() != "comment")
+                .collect()
+        });
+        let is_namespace = |name: &str| {
+            !self.bound_to_http_client(name)
+                && self
+                    .analysis
+                    .imports
+                    .iter()
+                    .any(|i| !i.type_only && i.namespace_name.as_deref() == Some(name))
+        };
+        let (receiver, member, property, itself) = match callee {
+            // `ns.request({ url })`, on a namespace import: the member itself
+            // is called.
+            Callee::Member { object, property }
+                if object.len() == 1 && is_namespace(&object[0]) =>
+            {
+                (&object[0], Some(property.clone()), "", true)
+            }
             Callee::Member { object, property } if object.len() == 1 => {
-                (&object[0], None, property.as_str())
+                (&object[0], None, property.as_str(), false)
             }
             // `ns.api.get(…)`, on a namespace import.
             Callee::Member { object, property }
-                if object.len() == 2
-                    && self.analysis.imports.iter().any(|i| {
-                        !i.type_only && i.namespace_name.as_deref() == Some(&object[0])
-                    }) =>
+                if object.len() == 2 && is_namespace(&object[0]) =>
             {
-                (&object[0], Some(object[1].clone()), property.as_str())
+                (
+                    &object[0],
+                    Some(object[1].clone()),
+                    property.as_str(),
+                    false,
+                )
             }
-            Callee::Identifier { name } if self.is_axios_function(callee, call) => (name, None, ""),
+            // An instance takes its config, or a URL, first: a call that
+            // passes something else first (`__request(OpenAPI, { url })`) is
+            // not one on an instance, so its callee is not followed (#246).
+            Callee::Identifier { name }
+                if self.is_axios_function(callee, call)
+                    || args.first().is_some_and(|first| first.kind() == "object") =>
+            {
+                (name, None, "", true)
+            }
             _ => return,
         };
         if self.is_shadowed(receiver, call) {
+            // `const api = useApi()` in a function holds what the function
+            // called returns, so that is what is followed.
+            if let Some(maker) = self.made_by(receiver, call) {
+                self.analysis.axios.requests.push(AxiosRequest {
+                    span: request_location(call),
+                    receiver: maker,
+                    member: None,
+                    library_base: false,
+                    // Were the maker an instance, this is not a request on it.
+                    config_base: true,
+                    called: true,
+                });
+            }
             return;
         }
         let library_base = member.is_none()
@@ -2273,12 +2660,6 @@ impl Walker<'_> {
                     .axios_bases
                     .get(receiver)
                     .is_some_and(|base| base.as_deref() == Some("")));
-        let args: Vec<_> = arguments.map_or_else(Vec::new, |a| {
-            let mut cursor = a.walk();
-            a.named_children(&mut cursor)
-                .filter(|n| n.kind() != "comment")
-                .collect()
-        });
         let config_base = self.config_sets_base(property, &args);
         self.analysis.axios.requests.push(AxiosRequest {
             span: request_location(call),
@@ -2286,6 +2667,44 @@ impl Walker<'_> {
             member,
             library_base,
             config_base,
+            called: itself,
+        });
+    }
+
+    /// The module-scope function whose result `name` holds, when the binding
+    /// in scope at `node` is a declaration below module scope initialised
+    /// with a call of one: `useApi` for `const api = useApi()`.
+    fn made_by(&self, name: &str, node: Node<'_>) -> Option<String> {
+        let binding = self.scopes.shadowing_binding(name, node, self.source)?;
+        let declarator = parent_of(binding).filter(|p| {
+            p.kind() == "variable_declarator" && p.child_by_field_name("name") == Some(binding)
+        })?;
+        self.called_function(declarator.child_by_field_name("value")?)
+    }
+
+    /// The module-scope function `value` is a call of, by name.
+    fn called_function(&self, value: Node<'_>) -> Option<String> {
+        let made = unwrap_typescript_value(value);
+        if made.kind() != "call_expression" {
+            return None;
+        }
+        match self.callee_shape(made.child_by_field_name("function")?)? {
+            Callee::Identifier { name } if !self.is_shadowed(&name, made) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Records a request on an instance no module-scope name holds, created
+    /// without a base: it takes the library's, which any module may set.
+    fn record_baseless_request(&mut self, call: Node<'_>) {
+        self.analysis.axios.requests.push(AxiosRequest {
+            span: request_location(call),
+            // Never a module-scope binding, so nothing else is followed.
+            receiver: "this".to_owned(),
+            member: None,
+            library_base: true,
+            config_base: false,
+            called: false,
         });
     }
 
@@ -2392,14 +2811,73 @@ impl Walker<'_> {
         self.note_url_shadows(url_node);
         let method = config_method(stated, property.as_deref());
         let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
+        // `(service as any)({ url })` is still a request on `service`, and
+        // `axios.create(…)({ url })` one on the instance just made (#246).
+        let through = self.asserted_callee(callee_node);
+        let mut request_context = None;
+        if let Some(through) = &through {
+            request_context = self.axios_context(through, &arg_nodes, call_node);
+            self.record_axios_request(through, Some(arguments), call_node);
+        } else if let Some(created_without) = self.creates_baseless_instance(callee_node) {
+            let baseless = created_without
+                && !self.analysis.axios.library_unsettled
+                && !self.config_sets_base("", &arg_nodes);
+            if baseless {
+                self.record_baseless_request(call_node);
+            } else {
+                request_context = Some(crate::model::RequestContext::AxiosBaseUnresolved);
+            }
+        }
         self.analysis.http_calls.push(HttpCallObservation {
-            request_context: None,
+            request_context,
             callee,
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
             span: request_location(call_node),
         });
+    }
+
+    /// The callee under parentheses and type assertions: `(service as any)`,
+    /// `(service as any).request`. `None` when there is still no name to read.
+    fn asserted_callee(&self, node: Node<'_>) -> Option<Callee> {
+        let node = unwrap_typescript_value(node);
+        if node.kind() != "member_expression" {
+            return self.callee_shape(node);
+        }
+        let property = self.text(node.child_by_field_name("property")?);
+        let object = unwrap_typescript_value(node.child_by_field_name("object")?);
+        let object = if object.kind() == "this" {
+            vec!["this".to_owned()]
+        } else {
+            match self.callee_shape(object)? {
+                Callee::Identifier { name } => vec![name],
+                Callee::Member {
+                    mut object,
+                    property,
+                } => {
+                    object.push(property);
+                    object
+                }
+            }
+        };
+        Some(Callee::Member { object, property })
+    }
+
+    /// Whether the instance created in the callee itself,
+    /// `axios.create({ baseURL })({ url })`, provably has no base; `None` when
+    /// the callee creates none.
+    fn creates_baseless_instance(&self, callee: Node<'_>) -> Option<bool> {
+        let callee = unwrap_typescript_value(callee);
+        let made = if callee.kind() == "member_expression" {
+            callee.child_by_field_name("object")?
+        } else {
+            callee
+        };
+        match self.created(made)? {
+            AxiosBinding::Created { base } => Some(base.as_deref() == Some("")),
+            _ => None,
+        }
     }
 
     /// A request configuration object among a call's arguments.
@@ -2445,10 +2923,13 @@ impl Walker<'_> {
     }
 
     /// Is this axios called as a function, `axios(url, config)`, by binding
-    /// and not shadowed? Like `fetch(url, init)`, its URL is positional.
+    /// and not shadowed? Like `fetch(url, init)`, its URL is positional. An
+    /// instance this file binds is the same function with a base of its own
+    /// (#246).
     fn is_axios_function(&self, callee: &Callee, call_node: Node<'_>) -> bool {
         matches!(callee, Callee::Identifier { name }
-            if self.bound_to_http_client(name) && !self.is_shadowed(name, call_node))
+            if (self.bound_to_http_client(name) || self.axios_bases.contains_key(name))
+                && !self.is_shadowed(name, call_node))
     }
 
     /// The arguments that may be a request configuration object (#173).

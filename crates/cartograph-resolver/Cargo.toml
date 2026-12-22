@@ -20,12 +20,14 @@ cartograph-graph.workspace = true
 # Canonical routes serialise for `cartograph normalize --json` and, from M08,
 # for golden fixtures compared byte-for-byte in CI.
 serde.workspace = true
+# `tsconfig.json` and `package.json` say whether an import such as
+# `@services/github` names a project file or a package (#249).
+serde_json.workspace = true
 
 [dev-dependencies]
 # `required_env`, so an ignored real-repository test without its corpus fails
 # rather than passing having run nothing.
 cartograph-testkit.workspace = true
-serde_json.workspace = true
 criterion.workspace = true
 
 [[bench]]

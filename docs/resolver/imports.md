@@ -104,9 +104,50 @@ then `class Order(TimeStamped)`, #203), through
 `ModuleIndex::resolve_python_star`. A use-site star import is otherwise still
 `NotBound`.
 
+## What an axios instance's import names
+
+An axios `baseURL` is lost, and the request matched at the wrong path, if the
+module that creates the instance is taken for a third-party package. So for
+that question only, an import that is not relative is also read through the
+project's own configuration (#249), in this order:
+
+1. a Vite alias, as above;
+2. `paths` and `baseUrl` in the nearest `tsconfig.json` or `jsconfig.json`
+   above the file that cover the specifier. `extends` (one or several,
+   `${configDir}` included) is applied, and so are the projects it
+   `references`; comments and trailing commas are allowed;
+3. a package whose `package.json` is in the repository, when a workspace of
+   npm, Yarn or pnpm links it, or the dependency is a `file:`, `link:` or
+   `portal:` path. It is followed when `exports`, `main`, `types` and the other
+   entry fields name exactly one analysed source file between them, whichever
+   condition applies; the build they usually also name is not in the
+   repository;
+4. a third-party package: one a `package.json` above the file declares, or,
+   where no `package.json` is above it, any specifier spelled like a package.
+
+Anything else may be the project's own, and a request through it is refused as
+`ClientPrefixUnresolved`:
+
+- a pattern that covers the specifier but leads to no analysed source: a
+  missing file, JavaScript, or only a `.d.ts`;
+- two projects of one directory that send it to different files;
+- a configuration that does not parse, or extends a missing file of the project
+  (a generated `.nuxt/tsconfig.json`), when nothing declares the package;
+- a repository package that names only its build, two sources, or no such
+  subpath; one that no workspace links, whose version the declared range does
+  not accept, or whose name two packages share. One that cannot be followed is
+  still read as third-party when none of its files imports axios or another
+  repository package, and it holds no JavaScript: it exports no instance;
+- a specifier no `package.json` above the file declares. That includes an alias
+  stated only where Cartograph does not look: a webpack or Babel configuration
+  in JavaScript, or a `package.json` `imports` entry (`#services/api`).
+
+Every other use of imports, such as `Call` edges and constants, still reads a
+Vite alias only.
+
 ## What is out of scope
 
 `sys.path` manipulation, namespace packages, editable installs, `node_modules`
-resolution, `tsconfig` path mapping, conditional exports, and any resolution
-that depends on runtime state. Each is a different mechanism; none is guessed
-at.
+resolution, `tsconfig` path mapping and workspace packages (outside the case
+above), conditional exports, and any resolution that depends on runtime state.
+Each is a different mechanism; none is guessed at.

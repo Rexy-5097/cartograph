@@ -52,7 +52,11 @@ observations. On the client side, in TypeScript and TSX:
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
-- axios called as a function, `axios(url, config)`, under any import name;
+- axios called as a function, `axios(url, config)`, under any import name, and
+  an instance the same file creates, `service(url, config)`. An imported
+  instance called with a URL first is not observed, because where the call is
+  read nothing says the name is an instance; called with a config object,
+  `request({ url })`, it is;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
   read, because frontend router tables use it. Only a config-first call is
@@ -167,7 +171,9 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   composed only when it is provable for the call: a literal (or no
   `baseURL`) on an instance created once with `axios.create(…)` and bound by
   `const`, which no module unsettles. The instance may be imported, under any
-  name, through re-exports or a namespace import. A module unsettles it by
+  name, through re-exports, a namespace import, a `tsconfig.json` path or a
+  workspace package ([imports.md](imports.md)), and may be called itself,
+  `request({ url })`, as well as through its methods (#246). A module unsettles it by
   writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
   any condition), replacing, destructuring or passing on `defaults`, using
   its `interceptors`, or passing, storing, returning or destructuring the
@@ -175,13 +181,22 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   (`import.meta.env.VITE_API_URL`), a `baseURL` or a spread in the call's own
   config, a request through an alias (`const client = api`), a receiver
   imported from a project module that cannot be followed (a specifier that
-  resolves to no analysed file, an unconfigured `@/` alias), and, once any
+  resolves to no analysed file, an unconfigured `@/` alias, a package of the
+  repository that names no source, a package name no `package.json` above the
+  file declares; #249), and, once any
   module unsettles the library (`axios.defaults.baseURL = …`,
   `axios.interceptors`, `axios` passed on), every request on the library and
   on instances created without a `baseURL` (#175). Such a request keeps the
   path it wrote behind an unknown prefix (`GET /{*}/api/orders`) and is
-  refused as `ClientPrefixUnresolved` (#218). An instance built by a factory
-  in a module that does not itself import axios is not recognised.
+  refused as `ClientPrefixUnresolved` (#218). So is a request through a
+  function, object or class whose code reaches an instance with a base
+  (`const request = config => service(config)`), or through what such a
+  function returns (`const api = createApi('/v2')`): the base may apply, and
+  is not composed. An instance held below module scope, by a local or a class
+  member (`this.http`), is never composed either; it is refused unless it is
+  created without a `baseURL` and the file does not change or pass it on. What
+  a wrapper does with the URL itself, such as putting a prefix before it, is
+  not read.
 - **Bounded traversal.** Call following stops after four hops (`MAX_CALL_HOPS`),
   and re-export following after four (`MAX_REEXPORT_HOPS`).
 - **A client URL with an absolute host never matches**, even when it addresses

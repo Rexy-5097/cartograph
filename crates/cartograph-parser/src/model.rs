@@ -233,6 +233,33 @@ pub struct AxiosFacts {
     /// The HTTP calls made through a module-scope binding, with that binding:
     /// what the resolver needs to decide the base the call is sent on.
     pub requests: Vec<AxiosRequest>,
+    /// The module-scope declarations whose code uses a name that may lead to
+    /// an instance, sorted by name; see [`AxiosValue`].
+    pub values: Vec<AxiosValue>,
+}
+
+/// What the code of one module-scope declaration uses, for deciding whether a
+/// request through it may be sent on an instance's base (#246).
+///
+/// `const api = createApi('/v2')` and `const request = config =>
+/// service(config)` are not instances this reading can name, but the code
+/// behind them reaches one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiosValue {
+    /// The declaration's name, or `default` for a default export.
+    pub name: String,
+    /// The module-scope names its code uses: declarations, instances and
+    /// imports of this file, the library's own binding left out.
+    pub uses: Vec<String>,
+    /// Whether it uses the library itself, whose requests take the base of
+    /// `axios.defaults`.
+    pub library: bool,
+    /// Whether it gives the library a base: it creates an instance with one
+    /// that is not provably empty, or uses the library and names `baseURL`.
+    pub based: bool,
+    /// The function whose result it holds, `createApi` for
+    /// `const api = createApi('/v2')`.
+    pub made_by: Option<String>,
 }
 
 /// A binding to an axios instance; see [`AxiosFacts`].
@@ -274,7 +301,9 @@ pub struct AxiosRequest {
     /// The call, as [`HttpCallObservation::span`].
     pub span: Span,
     /// The binding the request goes through: `api` in `api.get(…)`, `ns` in
-    /// `ns.api.get(…)`.
+    /// `ns.api.get(…)`. For a local made by a function (`const api =
+    /// useApi()`), that function; for an instance no module-scope name holds,
+    /// `this`, which names no binding.
     pub receiver: String,
     /// For a namespace import, the member called on: `api` in
     /// `ns.api.get(…)`.
@@ -286,6 +315,9 @@ pub struct AxiosRequest {
     /// Whether the call's own config may set its base (`{ baseURL }`, or a
     /// spread that could carry one).
     pub config_base: bool,
+    /// Whether the binding itself is called, `api({ url })` (#246), rather
+    /// than a method of it.
+    pub called: bool,
 }
 
 /// Restricted URL expressions. No JS is executed to collect these.
