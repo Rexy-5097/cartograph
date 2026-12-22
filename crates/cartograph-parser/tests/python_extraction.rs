@@ -15,8 +15,8 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, SourceLanguage, StringFact, Symbol,
-    SymbolKind, TemplatePart, UrlObservation,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
+    Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -813,7 +813,9 @@ fn python_analysis_round_trips_through_json() {
         "django_urls.py",
         "strings.py",
     ] {
-        let analysis = analyze(fixture);
+        let mut analysis = analyze(fixture);
+        // For the resolver only, and not in the document.
+        analysis.router_facts = RouterFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         assert_eq!(analysis, back, "round trip lost information for {fixture}");

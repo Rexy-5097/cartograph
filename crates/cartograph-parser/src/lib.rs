@@ -192,6 +192,7 @@ fn failed_analysis(
         dunder_all: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
+        router_facts: crate::model::RouterFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

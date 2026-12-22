@@ -51,7 +51,7 @@ use cartograph_parser::model::{
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{ModuleIndex, PythonModule, Resolution};
 
 /// The declaration a URL-conf entry's handler reference names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,10 +334,16 @@ fn module_file(
         }
 
         for (specifier, how) in candidates {
-            if let Some(path) = modules.resolve_python_module(&specifier, &from.path) {
-                if !found.iter().any(|(known, _)| *known == path) {
-                    found.push((path, how));
+            match modules.python_module(&specifier, &from.path) {
+                PythonModule::File(path) => {
+                    if !found.iter().any(|(known, _)| *known == path) {
+                        found.push((path, how));
+                    }
                 }
+                // One of several files: another import that binds the name to
+                // exactly one does not answer for this one.
+                PythonModule::Ambiguous(_) => return None,
+                PythonModule::Outside => {}
             }
         }
     }

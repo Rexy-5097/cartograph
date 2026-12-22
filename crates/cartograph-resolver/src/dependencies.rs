@@ -8,8 +8,9 @@
 //! file along that chain can change the answer.
 //!
 //! Worse, one of the inputs is not a file's *contents* at all.
-//! `resolve_python_module` matches a dotted specifier against the repository's
-//! file paths as a suffix and answers only when exactly one candidate matches.
+//! `resolve_python_module` matches an absolute dotted specifier against the
+//! repository's file paths as a suffix and answers only when exactly one
+//! candidate matches.
 //! Adding a file whose path collides — even one containing nothing but
 //! `VERSION = 1` — turns a resolved import into an unresolved one and
 //! withdraws an edge. That is a dependency on repository *membership*, and no
@@ -51,7 +52,8 @@ fn fingerprint_of(entries: &[String]) -> u64 {
 ///
 /// `resolve_python_module` builds candidates of the form `<base>.py` and
 /// `<base>/__init__.py`, then accepts a repository path when it equals a
-/// candidate or ends with `/<candidate>`. So only paths ending in `.py` can
+/// candidate or, for an absolute import, ends with `/<candidate>`. So only
+/// paths ending in `.py` can
 /// ever match: `.pyi`, `.ts` and `.tsx` are in the index but are unreachable
 /// as module targets, and including them would invalidate Python results for
 /// changes that cannot affect them.
