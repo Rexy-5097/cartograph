@@ -1878,7 +1878,7 @@ impl<'a> Names<'a> {
         let uses = self.uses().get(function.name.as_str());
         for used in uses.into_iter().flatten() {
             // A test's own application says nothing about the deployed one.
-            if given.unread || (is_test_path(&used.file.path) && !is_test_path(&file.path)) {
+            if is_test_path(&used.file.path) && !is_test_path(&file.path) {
                 continue;
             }
             match self.is_use_of(used, file, function) {

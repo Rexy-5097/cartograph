@@ -1645,6 +1645,7 @@ fn a_parameter_that_says_nothing_is_refused_once_it_is_given_a_mounted_router() 
         ("no call", "", Edge("read_me")),
         ("a call that is not read", "add(pick())\n", Edge("read_me")),
         ("one read, one not", "add(api)\nadd(pick())\n", Refused),
+        ("one not read, one read", "add(pick())\nadd(api)\n", Refused),
     ] {
         let source = format!("{HEAD}{add}{API}{calls}");
         check(
