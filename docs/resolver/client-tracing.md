@@ -94,12 +94,33 @@ called `get` (#252). What `api.x()` calls is known when `api` is:
 | a variable holding `new Service()` | the class's method `x`, or that of a class it extends |
 | a variable holding an object literal | the function written as `x` in it, or the one it names: `{ x }`, `{ x: load }`, `{ x: orders.list }`, `{ ...orders }` |
 | a variable holding another of these by name | the same |
+| a variable holding what a function of the project returns: `Api.getInstance()`, `createApi()` | that member of what every `return` gives |
 
 Each step of a longer chain is read the same way, so `api.orders.list()`
 follows `const api = { orders }` to `orders`. The variable is one at the top
-level of its module: a `const`, or a `let` or `var` that nothing in the file
-reassigns. Type assertions and `Object.freeze(…)` are looked through, and
-`client?.get()` is read as `client.get()`.
+level of its module. Type assertions and `Object.freeze(…)` are looked through,
+and `client?.get()` is read as `client.get()`.
+
+A receiver may have more than one value. The call is followed when each of
+them is one of the above and all lead to the same function; `null`,
+`undefined` and `false` are left out, since nothing is called on them:
+
+- `a ?? new Api()`, `a || new Api()`, `on ? new Api() : null` and
+  `on && new Api()`;
+- a `let` or `var`, by its first value and every one the file assigns to it
+  with `=`, `??=` or `||=`: `let api; api = new Api()`;
+- a class field, by the value it is declared with and every one the class
+  assigns to it: `constructor() { this.orders = new Orders() }`;
+- a function, by each `return` in its body. It is a function at the top level
+  of its module, a static method, or a getter, and neither `async` nor a
+  generator. A function or a `const` declared directly in its body is read
+  where it is returned (`function make() { function load() {…} return { load }
+  }`).
+
+One case rests on a declared type. Where some of what a function returns
+cannot be read, as in `return cached() ?? new Api()`, the rest is an instance
+of one class, and the function's return type names that class, the call is
+followed to it.
 
 A member that an object literal or a declared function lacks is also known
 when one statement at the module's top level gives it, `const api = {};
@@ -107,13 +128,19 @@ api.list = list`, and nothing else in the file assigns to it.
 
 ## What refuses
 
-- A member call on any other receiver: what a call returned
-  (`axios.create()`, a factory function), a function, a variable the file
-  reassigns, `this`, or a parameter. So is a member the receiver does not
-  have, a class field or a getter, and one that may be replaced: by a later
-  spread or a computed key, or by an assignment written as `api.get = other`,
-  in the file that declares the receiver or the file that calls it, or as
-  `this.get = other` in the class. `api[key] = other`, `(api as any).get =
+- A member call on any other receiver: what a library's function returned
+  (`axios.create()`, `reactive({…})`, `Object.assign({}, api)`,
+  `container.resolve(Api)`) or a wrapper that returns its argument
+  (`withAuth({…})`), a function, `this`, or a parameter.
+- A receiver with a value that cannot be read, or with two that lead to
+  different functions: `globalThis.api ?? new Api()`,
+  `on ? new Api() : mock`, a `let` the file also gives another value, a field
+  the constructor sets from a parameter or that a class it extends declares or
+  assigns too.
+- A member the receiver does not have, a class field holding a function, and
+  a member that may be replaced: by a later spread or a computed key, or by an
+  assignment written as `api.get = other`, in the file that declares the
+  receiver or the file that calls it, or as `this.get = other` in the class. `api[key] = other`, `(api as any).get =
   other` and `api!.get = other` count as such. Rebinding a method to itself,
   `this.get = this.get.bind(this)`, replaces nothing, and an assignment to a
   parameter or a local that shares the receiver's name is to another object.
@@ -148,10 +175,17 @@ calls are resolved by the same discipline: see
 A receiver is followed only when its value is written at the top level of a
 module. These are true calls that get no edge:
 
-- an object a factory function returns: `const api = createApi()`;
-- a class field assigned in the constructor: `this.orders = new Orders()`;
-- an instance held by a local inside a function, or by a `let` that is given
-  it after its declaration;
+- one kept on a global across reloads:
+  `const api = globalThis.api ?? new Api()`;
+- an object a wrapper or a library returns: `reactive({ load })`,
+  `Object.assign({}, { load })`, `withAuth({ load })`, `container.resolve(Api)`;
+- one with a spread of something unread after the member:
+  `{ load, ...createCrud() }`;
+- a method the constructor wraps: `this.load = debounce(this.load.bind(this))`;
+- a function a factory holds as a value, `const load = () => …`, which the
+  graph has no node for: its requests are the factory's;
+- an instance held by a local inside a function;
+- a call on a call, `Api.getInstance().load()`;
 - a module loaded with `require`, and a computed member, `api['get']()`.
 
 Some replacements of a member are not seen, and the edge still names the
@@ -159,7 +193,9 @@ member as declared: an assignment in a third file, neither the receiver's nor
 the caller's; one through another name for the object (`const alias = api;
 alias.get = other`), through `this` in an object literal's own method, or by
 destructuring (`[api.get] = [other]`); and `delete api.get`,
-`Object.defineProperty(api, …)` and `Object.assign(api, …)`.
+`Object.defineProperty(api, …)` and `Object.assign(api, …)`, which in a
+constructor is `Object.assign(this, …)`; and one on what a call returns,
+`Api.getInstance().get = other`.
 
 A route registered with a named handler — `router.get('/items', handleItems)` —
 is still indistinguishable from a client call with a configuration argument.

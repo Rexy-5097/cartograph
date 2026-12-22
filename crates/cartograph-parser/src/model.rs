@@ -212,10 +212,13 @@ pub struct ModuleFacts {
 /// is no call to a function of the module that happens to be called `get`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiverFacts {
-    /// Each top-level class, and each top-level variable the file never
-    /// reassigns whose value is one of the forms [`ValueShape`] reads. A name that is not here holds
-    /// something whose members are not known, or a function.
+    /// Each top-level class whose name is given nothing else, and each
+    /// top-level variable every value of which is one of the forms
+    /// [`ValueShape`] reads. A name that is not here holds something whose
+    /// members are not known, or a function.
     pub held: Vec<HeldValue>,
+    /// What calling a function of the file gives, where its body says.
+    pub results: Vec<FunctionResult>,
     /// Assignments to a member of a module-scope name, or of `this`,
     /// anywhere in the file: after `api.get = other`, what `api` was created
     /// with no longer says what `api.get` is.
@@ -239,13 +242,50 @@ pub struct MemberWrite {
     pub path: Vec<String>,
     /// Where the assignment is.
     pub span: Span,
-    /// What a plain assignment that is a statement of the module's top level,
-    /// and so always runs, assigns. `None` for any other.
-    pub value: Option<ValueShape>,
+    /// What it assigns: [`ValueShape::Unknown`] for `+=` and the like, and
+    /// for a value that uses a name not the module's own.
+    pub value: ValueShape,
+    /// Whether it is a plain assignment that is a statement of the module's
+    /// top level, and so always runs.
+    pub always_runs: bool,
+    /// Whose member it is when the target starts with `this`, and is written
+    /// where `this` is known: in a method, a field or a static block of a
+    /// class, and the arrow functions in them.
+    pub this: Option<ThisClass>,
+}
+
+/// The class `this` belongs to; see [`MemberWrite::this`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThisClass {
+    /// The whole class, as in [`ClassShape::span`].
+    pub class: Span,
+    /// Whether `this` is the class itself rather than an instance.
+    pub is_static: bool,
+}
+
+/// What a call of a function gives: the value of each `return` in its body.
+///
+/// Recorded for a top-level function, a static method and a getter of a
+/// top-level class. An async function or a generator gives something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionResult {
+    /// The module-scope name, or `None` for a method.
+    pub name: Option<String>,
+    /// The method's [`Symbol`] span, as in [`ValueShape::Function`].
+    pub span: Span,
+    /// The value of each `return`, once.
+    pub returns: Vec<ValueShape>,
+    /// The class the return type names, when it names one type (besides
+    /// `null` and `undefined`). Without it, no value is
+    /// [`ValueShape::Unknown`].
+    pub declared: Option<String>,
+    /// Whether a value depends on `this` being the class that declares the
+    /// method, which a subclass it is called through is not.
+    pub uses_this: bool,
 }
 
 /// What a value is, read from its syntax with parentheses, type assertions
-/// and `Object.freeze(…)` looked through.
+/// and `Object.freeze(…)` looked through. An assignment is what it assigns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueShape {
     /// A method or a property function. The span is its [`Symbol`]'s, when
@@ -259,7 +299,17 @@ pub enum ValueShape {
     Object(Vec<ObjectMember>),
     /// A class.
     Class(ClassShape),
-    /// Anything else: a call's result, a literal, a getter's value.
+    /// What calling the function a property chain names gives:
+    /// `Api.getInstance()`.
+    Call(Vec<String>),
+    /// What reading a getter gives, by its [`FunctionResult`]'s span.
+    Getter(Span),
+    /// One of several: `a ?? b`, `a || b`, `c ? a : b`, or each value a
+    /// variable is given.
+    OneOf(Vec<ValueShape>),
+    /// `null`, `undefined` or `false`: no member can be called on it.
+    Nothing,
+    /// Anything else.
     Unknown,
 }
 
@@ -299,8 +349,9 @@ pub struct ClassMember {
     pub name: String,
     /// Whether it belongs to the class itself rather than to its instances.
     pub is_static: bool,
-    /// What it holds. A field holding a function is
-    /// [`ValueShape::Unknown`]: no symbol is recorded for it.
+    /// What it is declared with. A field holding a function is
+    /// [`ValueShape::Unknown`]: no symbol is recorded for it. So is what a
+    /// constructor's parameter property (`private api: Api`) is given.
     pub value: ValueShape,
 }
 

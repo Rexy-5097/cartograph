@@ -1,5 +1,7 @@
 //! Tracing a component through a client wrapper to the request it issues.
 
+use std::fmt::Write as _;
+
 use cartograph_core::EdgeKind;
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
@@ -948,6 +950,7 @@ fn a_method_is_reached_through_its_class_or_an_instance() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one table
 fn an_object_literals_own_members_are_reached() {
     // `fetchOrders` issues the request, whatever name the object gives it.
     let module = "function fetchOrders() { return fetch('/api/orders'); }\nconst orders = { list: fetchOrders };\n";
@@ -973,6 +976,53 @@ fn an_object_literals_own_members_are_reached() {
         ("const api = { list: orders.list };", "api.list()", true),
         ("const api = { ...orders };", "api.list()", true),
         ("const api = { ...rest, ...orders };", "api.list()", true),
+        // A spread that may add members, but not this one.
+        (
+            "const api = { ...orders, ...(x ? { other } : {}) };",
+            "api.list()",
+            true,
+        ),
+        (
+            "const api = { ...orders, ...(x && { other }) };",
+            "api.list()",
+            true,
+        ),
+        (
+            "const api = { ...orders, ...(x ? { list: other } : {}) };",
+            "api.list()",
+            false,
+        ),
+        (
+            "const api = { ...orders, ...(x ? rest : {}) };",
+            "api.list()",
+            false,
+        ),
+        // What it adds may be this one, or nothing.
+        (
+            "const none = { list: other };\nconst api = { ...none, ...(x && orders) };",
+            "api.list()",
+            false,
+        ),
+        (
+            "const none = { list: other };\nconst some = x ? orders : null;\nconst api = { ...none, ...some };",
+            "api.list()",
+            false,
+        ),
+        (
+            "const none = { list: other };\nlet some;\nif (x) { some = orders; }\nconst api = { ...none, ...some };",
+            "api.list()",
+            false,
+        ),
+        (
+            "const none = { list: other };\nfunction some() { if (x) { return orders; } }\nconst api = { ...none, ...some() };",
+            "api.list()",
+            false,
+        ),
+        (
+            "const none = {};\nconst some = x ? orders : null;\nconst api = { ...none, ...some };",
+            "api.list()",
+            false,
+        ),
         // Not a member of the object the call names.
         ("const api = { orders };", "api.list()", false),
         ("const api = { orders };", "api.fetchOrders()", false),
@@ -1063,26 +1113,47 @@ fn a_namespaces_member_is_what_its_module_exports() {
 fn receivers_that_are_not_followed_get_no_edge() {
     for (declaration, usage) in [
         (
-            "function make() { return { list() { return fetch('/api/x'); } }; }\nexport const orders = make();",
-            "return orders.list();",
-        ),
-        (
             "export let orders = new Orders();\nexport function swap() { orders = other; }",
             "return orders.list();",
-        ),
-        (
-            "export class Api { orders; constructor() { this.orders = new Orders(); } }\nexport const api = new Api();",
-            "return api.orders.list();",
         ),
         ("", "const orders = new Orders(); return orders.list();"),
         (
             "export const orders = new Orders();",
             "return orders['list']();",
         ),
-        // `api.orders` runs the getter; what it returns is not read.
+        // What another call does with an object, or hands out, is not read.
         (
-            "export class Api { get orders() { return new Orders(); } }\nexport const api = new Api();",
-            "return api.orders.list();",
+            "function withAuth(api) { return api; }\nexport const orders = withAuth(new Orders());",
+            "return orders.list();",
+        ),
+        (
+            "export const orders = { list: Orders.open, ...createCrud() };",
+            "return orders.list();",
+        ),
+        (
+            "export class Late extends Orders { constructor() { super(); this.list = debounce(this.list.bind(this)); } }\nexport const orders = new Late();",
+            "return orders.list();",
+        ),
+        // A call on a call has no name to follow.
+        (
+            "export class Api { static get() { return new Orders(); } }\nexport const api = Api;",
+            "return api.get().list();",
+        ),
+        (
+            "export const orders = withAuth(new Orders());",
+            "return orders.list();",
+        ),
+        (
+            "export const orders = reactive(new Orders());",
+            "return orders.list();",
+        ),
+        (
+            "export const orders = Object.assign({}, new Orders());",
+            "return orders.list();",
+        ),
+        (
+            "export const orders = container.resolve(Orders);",
+            "return orders.list();",
         ),
     ] {
         let source = format!("{SERVICE}{declaration}\n");
@@ -1106,6 +1177,514 @@ fn receivers_that_are_not_followed_get_no_edge() {
         let reached = reached_from_go(&[("web/api.ts", SERVICE)], &usage);
         assert!(reached.is_empty(), "{import}: {reached:?}");
     }
+}
+
+/// Each declaration is followed by `export { api }`, and `call` is made from
+/// another file.
+fn assert_reaches_list(cases: &[(&str, &str, bool)]) {
+    for &(declaration, call, expected) in cases {
+        let source = format!("{RIVAL}{SERVICE}{declaration}\nexport {{ api }};\n");
+        let usage =
+            format!("import {{ api }} from './api';\nexport function go() {{ return {call}; }}\n");
+        let files = [
+            ("web/rival.ts", RIVAL_FILE),
+            ("web/api.ts", source.as_str()),
+        ];
+        let reached = reached_from_go(&files, &usage);
+        let expected: &[&str] = if expected { &["list"] } else { &[] };
+        assert_eq!(reached, expected, "{declaration} {call}");
+    }
+}
+
+/// A class whose `list` is another function. Declared beside `Orders`, it
+/// would refuse the edge for the name's sake alone (ADR-0011).
+const RIVAL_FILE: &str = "export class Rival { list() { return fetch('/api/rival'); } }\n";
+const RIVAL: &str = "import { Rival } from './rival';\n";
+
+#[test]
+#[allow(clippy::too_many_lines)] // one table
+fn what_a_visible_function_always_returns_is_followed() {
+    assert_reaches_list(&[
+        // A singleton, in the forms it is written in.
+        (
+            "class S extends Orders { static i; static get() { return this.i || (this.i = new S()); } }\nconst api = S.get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static i: S; static get(): S { if (!S.i) { S.i = new S(); } return S.i; } }\nconst api = S.get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static i; static get() { return S.i ??= new S(); } }\nconst api = S.get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static i = null; static get() { if (!this.i) this.i = new this(); return this.i; } }\nconst api = S.get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static #i; static get() { return S.#i ??= new S(); } }\nconst api = S.get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static i = new S(); static get api() { return S.i; } }\nconst api = S.api;",
+            "api.list()",
+            true,
+        ),
+        (
+            "class S extends Orders { static i = new S(); static get api() { return S.i; } }\nconst api = S;",
+            "api.api.list()",
+            true,
+        ),
+        (
+            "let i;\nfunction get() { if (!i) { i = new Orders(); } return i; }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "const get = () => new Orders();\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "function get() { try { return new Orders(); } catch (e) { return null; } }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "function get() { switch (x) { case 1: return new Orders(); default: return new Orders(); } }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "function inner() { return new Orders(); }\nfunction get() { return inner(); }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        // Not every value is known, or not one class.
+        (
+            "function get() { if (x) { return other; } return new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get() { if (x) { return new Rival(); } return new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "async function get() { return new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function* get() { return new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get(Orders) { return new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get(orders) { return orders; }\nconst orders = new Orders();\nconst api = get(1);",
+            "api.list()",
+            false,
+        ),
+        (
+            "let get = () => new Orders();\nget = other;\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get() { return new Orders(); }\nconst api = get;",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get() { return get(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        // The value is a nested function's, not this one's.
+        (
+            "function get() { function inner() { return new Orders(); } }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        // The field is also given something else, or `this` is a subclass.
+        (
+            "class S extends Orders { static i; static get() { return S.i ??= new S(); } }\nS.i = other;\nconst api = S.get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "class S extends Orders { static i; static get() { return S.i ??= new S(); } static set(v) { this.i = v; } }\nconst api = S.get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "class S extends Orders { static i; static get() { return this.i ??= new S(); } }\nclass T extends S { static i = other; }\nconst api = T.get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "class S extends Orders { static get() { return new this(); } }\nclass T extends S { list = other; }\nconst api = T.get();",
+            "api.list()",
+            false,
+        ),
+        // The class's name, or the maker's, is given something else.
+        (
+            "Orders = other;\nconst api = new Orders();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get() { return new Orders(); }\nget = other;\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get() { return new Orders(); }\nfunction set() { [get] = other; }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        // What was made is then written to.
+        (
+            "function get() { return new Orders(); }\nconst api = get();\napi.list = other;",
+            "api.list()",
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn a_declared_return_type_settles_what_the_body_leaves_open() {
+    assert_reaches_list(&[
+        (
+            "function get(): Orders { return cached() ?? new Orders(); }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        (
+            "function get(): Orders | null { if (x) { return cached['a']; } return new Orders(); }\nconst api = get();",
+            "api.list()",
+            true,
+        ),
+        // No return type, one that is no class of the project, or a body that
+        // shows no instance of the class or shows another.
+        (
+            "function get() { return cached() ?? new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get(): Service { return cached() ?? new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get(): Orders { return container.resolve(Orders); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "class Late extends Orders {}\nfunction get(): Orders { return cached() ?? new Late(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+        (
+            "function get<Orders>(): Orders { return cached() ?? new Orders(); }\nconst api = get();",
+            "api.list()",
+            false,
+        ),
+    ]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // two tables
+fn an_object_a_visible_factory_returns_is_followed() {
+    for (declaration, expected) in [
+        (
+            "function make() { return { load }; }\nconst api = make();",
+            true,
+        ),
+        ("const make = () => ({ load });\nconst api = make();", true),
+        (
+            "function make() { const made = { load }; return made; }\nconst api = make();",
+            true,
+        ),
+        (
+            "function make() { const made = { load }; made.load = other; return made; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make(load) { return { load }; }\nconst api = make(other);",
+            false,
+        ),
+        (
+            "function make() { function load() { return 1; } var load = other; return { load }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { return { load }; }\nif (x) { var make = other; }\nconst api = make();",
+            false,
+        ),
+        (
+            "const make = async () => ({ load });\nconst api = make();",
+            false,
+        ),
+        (
+            "export default function () { return { load }; }\nconst api = {};",
+            false,
+        ),
+        (
+            "function make() { const load = other; return { load }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { if (x) { const load = other; return { load }; } return { load }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { return { load, ...other }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "const make = load => ({ load });\nconst api = make(other);",
+            false,
+        ),
+        (
+            "const make = ({ load }) => ({ load });\nconst api = make(other);",
+            false,
+        ),
+        (
+            "function make(deps) { const { load } = deps; return { load }; }\nconst api = make(other);",
+            false,
+        ),
+        (
+            "function make(...load) { return { load }; }\nconst api = make(other);",
+            false,
+        ),
+        (
+            "function make() { for (const load of other) { return { load }; } }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { try { other(); } catch (load) { return { load }; } }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { class load {} return { load }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { let load = other; return { load }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "function make() { return { load, load: other }; }\nconst api = make();",
+            false,
+        ),
+        (
+            "const make = () => { return { get load() { return load; } }; };\nconst api = make();",
+            false,
+        ),
+        (
+            "const made = { get: () => ({ load }) };\nconst api = made.get();",
+            false,
+        ),
+        (
+            "function make() { if (x) { return {}; } return { load }; }\nconst api = make();",
+            false,
+        ),
+        ("const api = withAuth({ load });", false),
+        ("const api = Object.assign({}, { load });", false),
+    ] {
+        let source = format!(
+            "function load() {{ return fetch('/api/orders'); }}\n{declaration}\nexport {{ api }};\n"
+        );
+        let usage = "import { api } from './api';\nexport function go() { return api.load(); }\n";
+        let expected: &[&str] = if expected { &["load"] } else { &[] };
+        let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+        assert_eq!(reached, expected, "{declaration}");
+    }
+    // The function is the factory's own.
+    for (body, expected) in [
+        (
+            "function load() { return fetch('/api/x'); } return { load };",
+            true,
+        ),
+        ("return { load() { return fetch('/api/x'); } };", true),
+        (
+            "function load() { return fetch('/api/x'); } if (x) { load = other; } return { load };",
+            false,
+        ),
+        // Written as a value, it has no node: its request is the factory's.
+        (
+            "const load = () => fetch('/api/x'); return { load };",
+            false,
+        ),
+    ] {
+        let source = format!("function make() {{ {body} }}\nexport const api = make();\n");
+        let usage = "import { api } from './api';\nexport function go() { return api.load(); }\n";
+        let expected: &[&str] = if expected { &["load"] } else { &[] };
+        let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+        assert_eq!(reached, expected, "{body}");
+    }
+    // The factory in one file, its call in another.
+    let reached = reached_from_go(
+        &[
+            (
+                "web/make.ts",
+                format!("{SERVICE}export function make() {{ return new Orders(); }}\n").as_str(),
+            ),
+            (
+                "web/api.ts",
+                "import { make } from './make';\nexport const api = make();\n",
+            ),
+        ],
+        "import { api } from './api';\nexport function go() { return api.list(); }\n",
+    );
+    assert_eq!(reached, ["list"]);
+}
+
+#[test]
+fn a_field_only_ever_given_one_class_is_followed() {
+    let api = "\nconst api = new Api();";
+    let cases: Vec<(String, bool)> = [
+        ("class Api { orders; constructor() { this.orders = new Orders(); } }", true),
+        ("class Api { constructor() { this.orders = new Orders(); } }", true),
+        ("class Api { orders: Orders | null = null; init() { this.orders = new Orders(); } }", true),
+        ("class Api { orders; init = () => { this.orders = new Orders(); }; }", true),
+        ("class Api { orders; init() { xs.map(() => { this.orders = new Orders(); }); } }", true),
+        ("class Api { orders; get() { return (this.orders ??= new Orders()); } }", true),
+        ("class Api { get orders() { return new Orders(); } }", true),
+        ("class Base { x = 1; }\nclass Api extends Base { constructor() { super(); this.orders = new Orders(); } }", true),
+        ("class Base { constructor() { this.orders = new Orders(); } }\nclass Api extends Base {}", true),
+        // Another object's field, with the same name.
+        ("class Rival { constructor() { this.orders = other; } }\nclass Api { constructor() { this.orders = new Orders(); } }", true),
+        ("class Api { static orders = other; constructor() { this.orders = new Orders(); } }", true),
+        // Given something else as well.
+        ("class Api { constructor(orders) { this.orders = orders; } }", false),
+        ("class Api { constructor(orders) { this.orders = orders ?? new Orders(); } }", false),
+        ("class Api { orders = other; constructor() { this.orders = new Orders(); } }", false),
+        ("class Api { constructor() { this.orders = new Orders(); } swap(o) { this.orders = o; } }", false),
+        ("class Api { constructor(private orders: Orders) { this.orders = new Orders(); } }", false),
+        ("class Api { constructor(Orders) { this.orders = new Orders(); } }", false),
+        ("class Api { constructor() { this.orders = new Orders(); this.orders.list = other; } }", false),
+        ("class Api { constructor() { this.orders = new Orders(); this[key] = other; } }", false),
+        ("class Api { constructor() { this.orders = new Orders(); } orders() { return 1; } }", false),
+        ("class Api { constructor() { const f = function () { this.orders = new Orders(); }; } }", false),
+        ("class Api { static init() { this.orders = new Orders(); } }", false),
+        ("class Base { orders = other; }\nclass Api extends Base { constructor() { super(); this.orders = new Orders(); } }", false),
+        ("class Base { swap(o) { this.orders = o; } }\nclass Api extends Base { constructor() { super(); this.orders = new Orders(); } }", false),
+        ("class Base { constructor() { this.orders = new Orders(); } }\nclass Api extends Base { swap(o) { this.orders = o; } }", false),
+        ("class Api { get orders() { return other; } }", false),
+        ("class Api { get orders() { return new Orders(); } set orders(v) {} }", false),
+    ]
+    .into_iter()
+    .map(|(class, expected)| (format!("{class}{api}"), expected))
+    .collect();
+    let cases: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(declaration, expected)| (declaration.as_str(), "api.orders.list()", *expected))
+        .collect();
+    assert_reaches_list(&cases);
+    // Written to through the instance, there or where it is called.
+    let class =
+        "class Api { constructor() { this.orders = new Orders(); } }\nconst api = new Api();\n";
+    for write in ["api.orders = other;", "api.orders.list = other;"] {
+        let written = format!("{class}{write}");
+        assert_reaches_list(&[(written.as_str(), "api.orders.list()", false)]);
+    }
+}
+
+#[test]
+fn alternatives_that_agree_are_followed() {
+    assert_reaches_list(&[
+        ("const api = x ? new Orders() : null;", "api.list()", true),
+        (
+            "const api = x ? undefined : new Orders();",
+            "api?.list()",
+            true,
+        ),
+        (
+            "const api = x ? new Orders() : new Orders();",
+            "api.list()",
+            true,
+        ),
+        ("const api = x && new Orders();", "api.list()", true),
+        (
+            "const kept = new Orders();\nconst api = kept ?? new Orders();",
+            "api.list()",
+            true,
+        ),
+        (
+            "let kept;\nconst api = kept || (kept = new Orders());",
+            "api.list()",
+            true,
+        ),
+        (
+            "const api = { orders: x ? new Orders() : null };",
+            "api.orders.list()",
+            true,
+        ),
+        // The same function, whichever class it is reached through.
+        (
+            "class Late extends Orders {}\nconst api = x ? new Orders() : new Late();",
+            "api.list()",
+            true,
+        ),
+        (
+            "const api = x ? new Orders() : new Rival();",
+            "api.list()",
+            false,
+        ),
+        ("const api = x ? new Orders() : other;", "api.list()", false),
+        (
+            "const api = globalThis.api ?? new Orders();",
+            "api.list()",
+            false,
+        ),
+        ("const api = make() || new Orders();", "api.list()", false),
+        (
+            "const kept = new Orders();\nkept.list = other;\nconst api = kept ?? new Orders();",
+            "api.list()",
+            false,
+        ),
+        (
+            "const api = x ? new Orders() : null;\napi.list = other;",
+            "api.list()",
+            false,
+        ),
+        ("const api = x ? null : undefined;", "api.list()", false),
+        ("const api = new Orders() + 1;", "api.list()", false),
+    ]);
+}
+
+/// Following stops at a fixed number of names whatever branches or repeats.
+#[test]
+fn alternatives_and_calls_are_followed_a_bounded_number_of_times() {
+    let mut source = String::from(SERVICE);
+    source.push_str("const a0 = new Orders();\nconst b0 = new Orders();\n");
+    for i in 1..40 {
+        let from = i - 1;
+        for name in ["a", "b"] {
+            writeln!(source, "const {name}{i} = x ? a{from} : b{from};").expect("a string");
+        }
+    }
+    source.push_str("function f() { return x ? g() : g(); }\nfunction g() { return x ? f() : f(); }\nexport const api = a39;\nexport const loop = f();\n");
+    let usage =
+        "import { api, loop } from './api';\nexport function go() { api.list(); loop.list(); }\n";
+    let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+    assert!(reached.is_empty(), "{reached:?}");
 }
 
 /// The other documented limit: a replacement this analysis does not look for
@@ -1133,6 +1712,7 @@ fn a_member_replaced_out_of_sight_is_still_the_declared_one() {
         "const alias = orders;\nalias.list = other;",
         "[orders.list] = [other];",
         "({ list: orders.list } = other);",
+        "function get() { return orders; }\nget().list = other;",
     ] {
         let source = format!("{declared}{replaced}\n");
         assert_eq!(
@@ -1141,11 +1721,17 @@ fn a_member_replaced_out_of_sight_is_still_the_declared_one() {
             "{replaced}"
         );
     }
+    let constructed = "export class Orders { constructor(o) { Object.assign(this, o); } list() { return fetch('/api/x'); } }\nexport const orders = new Orders({ list: other });\n";
+    assert_eq!(
+        reached_from_go(&[("web/api.ts", constructed)], usage),
+        ["list"]
+    );
     let literal = "export const orders = { list() { return fetch('/api/x'); }, swap() { this.list = other; } };\n";
     assert_eq!(reached_from_go(&[("web/api.ts", literal)], usage), ["list"]);
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one table
 fn a_let_never_reassigned_holds_what_a_const_would() {
     let usage = "import { orders } from './api';\nexport function go() { return orders.list(); }\n";
     for (declaration, expected) in [
@@ -1215,7 +1801,55 @@ fn a_let_never_reassigned_holds_what_a_const_would() {
             true,
         ),
         ("export var orders = new Orders();\nvar orders;", true),
-        ("export let orders;\norders = new Orders();", false),
+        // Every value it is given is an instance of the one class.
+        ("export let orders;\norders = new Orders();", true),
+        (
+            "export let orders: Orders | null = null;\nexport function init() { orders = new Orders(); }",
+            true,
+        ),
+        (
+            "export let orders;\nexport function init() { orders ??= new Orders(); }",
+            true,
+        ),
+        (
+            "export let orders;\nexport function init() { orders ||= new Orders(); }",
+            true,
+        ),
+        (
+            "export let orders;\nexport function init() { orders = orders ?? new Orders(); }",
+            true,
+        ),
+        (
+            "export let orders = new Orders();\nexport function reset() { orders = new Orders(); }",
+            true,
+        ),
+        (
+            "export let orders = new Orders();\nexport function reset() { orders = undefined; }",
+            true,
+        ),
+        (
+            "export let orders;\norders = new Orders();\norders.list = other;",
+            false,
+        ),
+        (
+            "export let orders;\norders = new Orders();\norders = other;",
+            false,
+        ),
+        ("export let orders;\norders = make();", false),
+        (
+            "export let orders;\nfunction init(Orders) { orders = new Orders(); }",
+            false,
+        ),
+        (
+            "export let orders;\nfunction init() { orders += new Orders(); }",
+            false,
+        ),
+        (
+            "export let orders = new Orders();\nexport function reset() { orders = new Rival(); }",
+            false,
+        ),
+        ("export let orders;", false),
+        ("export let orders = null;", false),
     ] {
         // One `list` in the file, or the graph could not tell them apart.
         let service = if declaration.contains("list()") {
@@ -1223,8 +1857,12 @@ fn a_let_never_reassigned_holds_what_a_const_would() {
         } else {
             SERVICE
         };
-        let source = format!("{service}{declaration}\n");
-        let reached = reached_from_go(&[("web/api.ts", source.as_str())], usage);
+        let source = format!("{RIVAL}{service}{declaration}\n");
+        let files = [
+            ("web/rival.ts", RIVAL_FILE),
+            ("web/api.ts", source.as_str()),
+        ];
+        let reached = reached_from_go(&files, usage);
         let expected: &[&str] = if expected { &["list"] } else { &[] };
         assert_eq!(reached, expected, "{declaration}");
     }

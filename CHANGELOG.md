@@ -16,8 +16,11 @@ name. It now follows what the receiver holds. A namespace import's member is
 what the module exports, a class's is its static method, and an instance's or
 an object literal's, held by a top-level variable nothing reassigns, is the one
 the class or the literal states, through inheritance, nesting, spreads and other
-names, or the one a single top-level `api.list = list` gives it. Any other
-receiver, and a member the file reassigns, gets no edge. A plain or a
+names, or the one a single top-level `api.list = list` gives it. A receiver
+with several possible values (`a ?? new Api()`, `on ? new Api() : null`, a
+`let` or a class field assigned later, what the `return`s of a factory or of
+`Api.getInstance()` give) is followed when all of them lead to one function.
+Any other receiver, and a member the file reassigns, gets no edge. A plain or a
 member call whose name a parameter or a local hides no longer reaches the
 module's binding of that name either.
 
@@ -25,8 +28,9 @@ Calls through `import * as api`, through `export * as api from`, which was
 read as `export *`, to an instance whose class is in another file, and to a
 function an object holds under another key (`{ list: fetchOrders }`) are now
 followed. Edges that rested on the name alone are gone even where they
-happened to be right: an object a factory function returns, a `let` assigned
-after its declaration, and a class field assigned in the constructor.
+happened to be right: an object that `Object.assign`, `reactive`, a wrapper or
+a container returns, one kept on a global (`globalThis.api ?? new Api()`), and
+one with an unread spread after the member.
 
 ### Fixed — a name a Python package binds is not read as its submodule
 
