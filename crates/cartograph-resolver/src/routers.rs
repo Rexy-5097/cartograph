@@ -59,8 +59,8 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, RouteObservation, RouterArguments, RouterBinding,
-    RouterBindingSource, RouterInclusion, RouterReturn, RouterValue, Span, Symbol, SymbolKind,
-    UrlObservation,
+    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterReturn, RouterValue, Span,
+    Symbol, SymbolKind, UrlObservation,
 };
 
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
@@ -237,6 +237,9 @@ struct Mounts {
     /// and the blueprints. One that adds no prefix, on an application, leaves
     /// whichever it registers at its own.
     unidentified_blueprint: bool,
+    /// What each blueprint composes to, by how deep in a chain it was asked:
+    /// blueprints that each register several others are met many times.
+    composed: RefCell<HashMap<(RouterId, usize), PrefixResolution>>,
 }
 
 /// Every router the project declares, and the prefix each composes to.
@@ -270,30 +273,20 @@ impl RouterIndex {
         let mut same_named: Vec<RouterId> = Vec::new();
         for file in files {
             for inclusion in &file.router_inclusions {
-                let child = names.value(file, &inclusion.child_value, inclusion.span, None, 0);
+                let child = names.child(file, inclusion);
                 let in_test = is_test_path(&file.path);
                 // A test app mounting a production router is not evidence
                 // about its deployed path. Do not mix these two contexts.
                 if in_test && !child.id().is_some_and(|id| is_test_path(&id.file)) {
                     continue;
                 }
-                let blueprint = inclusion.registers_blueprint;
-                let parent = if blueprint {
-                    names.registrar(file, inclusion)
-                } else {
-                    names.parent(file, &inclusion.parent, inclusion.span)
-                };
-                if let Some(parent) = parent.as_ref().filter(|_| blueprint) {
-                    if !names.declared.contains_key(parent) {
+                let (parent, moves) = names.mounted_on(file, inclusion);
+                if let Some(parent) = &parent {
+                    if inclusion.registers_blueprint && !names.declared.contains_key(parent) {
                         same_named.push(parent.clone());
                     }
                 }
-                let moves = !blueprint
-                    || possible_mount(None, inclusion).1
-                    || !parent.as_ref().is_some_and(|parent| {
-                        names.is_application(parent) || !names.declared.contains_key(parent)
-                    });
-                let unidentified = if blueprint {
+                let unidentified = if inclusion.registers_blueprint {
                     &mut unidentified_blueprint
                 } else {
                     &mut unidentified_child
@@ -369,19 +362,9 @@ impl RouterIndex {
             possible,
             unidentified_child,
             unidentified_blueprint,
+            composed: RefCell::default(),
         };
-        let mut prefixes = HashMap::new();
-        for id in mounts.declared.keys() {
-            let mut seen = HashSet::new();
-            let resolution = compose(id, &mounts, &mut seen, 0);
-            prefixes.insert(id.clone(), resolution);
-        }
-        // Mounted somewhere, so its routes are not served at their own paths,
-        // and its prefix is unknown because nothing declares one.
-        for id in unrecognised {
-            let reason = format!("`{}` is included but not built as a router", id.name);
-            prefixes.insert(id, PrefixResolution::Unresolved { reason });
-        }
+        let mut prefixes = compose_all(&mounts, unrecognised);
         let conditional = conditional_prefixes(&mut mounts, defaults, &prefixes);
 
         Self {
@@ -449,6 +432,26 @@ impl RouterIndex {
     }
 }
 
+/// The prefix of every router declared, and none for those that are
+/// `unrecognised`: included, but not built by a constructor of a router.
+fn compose_all(
+    mounts: &Mounts,
+    unrecognised: HashSet<RouterId>,
+) -> HashMap<RouterId, PrefixResolution> {
+    let mut prefixes = HashMap::new();
+    for id in mounts.declared.keys() {
+        let resolution = compose(id, mounts, &mut HashSet::new(), 0);
+        prefixes.insert(id.clone(), resolution);
+    }
+    // Mounted somewhere, so its routes are not served at their own paths, and
+    // its prefix is unknown because nothing declares one.
+    for id in unrecognised {
+        let reason = format!("`{}` is included but not built as a router", id.name);
+        prefixes.insert(id, PrefixResolution::Unresolved { reason });
+    }
+    prefixes
+}
+
 /// The prefixes that settings defaults would give the routers whose own is not
 /// known.
 ///
@@ -470,6 +473,7 @@ fn conditional_prefixes(
             *unresolved = false;
         }
     }
+    mounts.composed.get_mut().clear();
     for (id, known) in prefixes {
         if known.known().is_none() && mounts.declared.contains_key(id) {
             let candidate = compose(id, mounts, &mut HashSet::new(), 0);
@@ -1003,13 +1007,14 @@ fn is_class(kind: SymbolKind) -> bool {
     kind == SymbolKind::Class
 }
 
-/// Whether a name is one routers are given: `router`, `items_router`; or
-/// blueprints: `bp`, `auth_bp`, `auth_blueprint`.
+/// Whether a name is one routers are given: `router`, `items_router`.
 fn is_router_name(name: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
-    last == "router" || last.ends_with("_router") || is_blueprint_name(last)
+    last == "router" || last.ends_with("_router")
 }
 
+/// Whether a name is one blueprints are given: `bp`, `auth_bp`,
+/// `auth_blueprint`.
 fn is_blueprint_name(name: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
     last == "bp" || last.ends_with("_bp") || last.ends_with("blueprint")
@@ -1071,8 +1076,7 @@ impl<'a> Names<'a> {
                         .filter(|f| !scopes.globals.contains(&(*f, router.name.as_str())))
                 };
                 let application = router.is_application();
-                let sets_its_own = router.is_blueprint()
-                    && names.has_own_constructor(file, &router.constructor, router.span);
+                let sets_its_own = router.is_blueprint() && names.has_own_constructor(file, router);
                 // `if router is None: router = APIRouter()`: which of the two
                 // the function goes on to use is decided when it runs.
                 let rebound = !application
@@ -1112,24 +1116,65 @@ impl<'a> Names<'a> {
         names
     }
 
-    /// Whether `class`, called at `at`, is one of the project's with an
-    /// `__init__`: `super().__init__(name, __name__, url_prefix="/api")` gives
-    /// what it builds a prefix its caller does not state.
-    fn has_own_constructor(&self, file: &'a FileAnalysis, class: &str, at: Span) -> bool {
-        // As the file calls it.
-        let name = file
-            .imports
+    /// Whether `router` is built by a class of the project that has, or
+    /// inherits from another of the project's, an `__init__`:
+    /// `super().__init__(name, __name__, url_prefix="/api")` gives what it
+    /// builds a prefix its caller does not state.
+    fn has_own_constructor(&self, file: &'a FileAnalysis, router: &RouterDeclaration) -> bool {
+        // As the file calls it: `kinds.ApiBlueprint`.
+        let assigned = self
+            .scopes(file)
+            .bindings(self.function_of(file, router.span), &router.name)
             .iter()
-            .flat_map(|i| &i.named)
-            .find(|n| n.imported == class)
-            .and_then(|n| n.local.as_deref())
-            .unwrap_or(class);
-        self.class_named(file, name, at)
+            .find(|b| start(b.span) == start(router.span))
+            .and_then(|b| assigned(b));
+        let class = match assigned {
+            Some((RouterValue::Call { callee, .. }, _)) => callee,
+            _ => &router.constructor,
+        };
+        self.class_named(file, class, router.span)
             .is_some_and(|(module, class)| {
-                module.symbols.iter().any(|s| {
-                    s.name == "__init__" && s.enclosing.as_deref() == Some(class.name.as_str())
+                self.ancestry(module, class).iter().any(|(module, class)| {
+                    module.symbols.iter().any(|s| {
+                        s.name == "__init__" && s.enclosing.as_deref() == Some(class.name.as_str())
+                    })
                 })
             })
+    }
+
+    /// `class` and every class of the project it inherits from.
+    fn ancestry(
+        &self,
+        file: &'a FileAnalysis,
+        class: &'a Symbol,
+    ) -> Vec<(&'a FileAnalysis, &'a Symbol)> {
+        let mut seen = HashSet::from([(file.path.as_str(), class.span)]);
+        let mut found = vec![(file, class)];
+        let mut next = 0;
+        while let Some(&(file, class)) = found.get(next) {
+            next += 1;
+            for base in &class.bases {
+                if let Some((module, base)) = self.class_named(file, base, class.span) {
+                    if seen.insert((&module.path, base.span)) {
+                        found.push((module, base));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a class of the project inherits, through others of them or not,
+    /// from one `is` says so of.
+    fn inherits(
+        &self,
+        file: &'a FileAnalysis,
+        class: &'a Symbol,
+        is: fn(&FileAnalysis, &str) -> bool,
+    ) -> bool {
+        self.ancestry(file, class)
+            .iter()
+            .any(|(file, class)| class.bases.iter().any(|base| is(file, base)))
     }
 
     /// The file's facts by scope.
@@ -1385,7 +1430,7 @@ impl<'a> Names<'a> {
             .find(|n| n.local.as_deref() == Some(callee))
             .map_or(callee, |n| n.imported.as_str());
         let last = class.rsplit('.').next().unwrap_or(class);
-        if last.ends_with("Router") || (last.ends_with("Blueprint") && !is_sanics(file, callee)) {
+        if last.ends_with("Router") || is_blueprint_class(file, callee) {
             return Called::Fresh(Kind::Router);
         }
         match self.bind(file, callee, at) {
@@ -1423,7 +1468,8 @@ impl<'a> Names<'a> {
                 self.returned(module, symbol, hops)
             }
             Some(Some(symbol)) if symbol.kind == SymbolKind::Class => {
-                let router = is_router_class(module, symbol);
+                let router = symbol.bases.iter().any(|b| b.ends_with("Router"))
+                    || self.inherits(module, symbol, is_blueprint_class);
                 Called::Fresh(if router { Kind::Router } else { Kind::Unsaid })
             }
             _ => Called::Unknown,
@@ -1698,59 +1744,152 @@ impl<'a> Names<'a> {
             .then(|| RouterId::module(&path, &name))
     }
 
+    /// The router an inclusion mounts.
+    fn child(&self, file: &'a FileAnalysis, inclusion: &RouterInclusion) -> Located {
+        let at = inclusion.span;
+        let child = self.value(file, &inclusion.child_value, at, None, 0);
+        match child {
+            Located::At(id) if inclusion.registers_blueprint && self.rebound(file, &id, at) => {
+                Located::Unknown
+            }
+            child => child,
+        }
+    }
+
+    /// Whether a module-level blueprint's name may be bound to something else
+    /// when it is used in `file` at `at`: `for bp in blueprints:`, after `bp =
+    /// Blueprint(...)`.
+    fn rebound(&self, file: &FileAnalysis, id: &RouterId, at: Span) -> bool {
+        let Some(module) = self.modules.file(&id.file).filter(|_| id.scope.is_none()) else {
+            return false;
+        };
+        let built: Vec<_> = module
+            .routers
+            .iter()
+            .filter(|r| r.name == id.name)
+            .map(|r| start(r.span))
+            .collect();
+        let first = built.iter().min();
+        // Statements at module level run in order; a function runs later.
+        let in_order = module.path == file.path && self.function_of(file, at).is_none();
+        self.scopes(module)
+            .bindings(None, &id.name)
+            .iter()
+            .map(|b| start(b.span))
+            .any(|b| {
+                !built.contains(&b) && first.is_some_and(|f| *f < b) && (!in_order || b < start(at))
+            })
+    }
+
+    /// What an inclusion mounts its child on, and whether that may change the
+    /// path of a child that is not identified.
+    fn mounted_on(
+        &self,
+        file: &'a FileAnalysis,
+        inclusion: &RouterInclusion,
+    ) -> (Option<RouterId>, bool) {
+        if !inclusion.registers_blueprint {
+            let parent = self.parent(file, &inclusion.parent, inclusion.span);
+            return (parent, true);
+        }
+        let parent = self.registrar(file, inclusion);
+        let on_application = parent
+            .as_ref()
+            .is_some_and(|p| self.is_application(p) || !self.declared.contains_key(p));
+        let moves = !on_application || possible_mount(None, inclusion).1;
+        (parent, moves)
+    }
+
     /// What a `register_blueprint` is called on: a blueprint, when it is found
     /// to be one, or an application, which has no prefix whichever it is.
     ///
-    /// `None` when it may be a blueprint this analysis cannot identify. An
-    /// application is what a name for one says, or an object of a class that is
-    /// not a blueprint's: only the two have the method.
+    /// `None` when it may be a blueprint this analysis cannot identify.
     fn registrar(&self, file: &'a FileAnalysis, inclusion: &RouterInclusion) -> Option<RouterId> {
         let (name, at) = (inclusion.parent.as_str(), inclusion.span);
-        // Apart from any router of the project: its place is the call's.
-        let application = || {
-            Some(RouterId {
-                file: file.path.clone(),
-                name: name.to_owned(),
-                scope: Some(at),
-            })
+        let located = if name == "self" {
+            None
+        } else {
+            match self.locate(file, name, at, 0) {
+                Located::At(id) => return Some(id),
+                located => Some(located),
+            }
         };
-        let named_so = || is_application_name(name);
-        if name == "self" {
-            let class = self.class_of(file, at)?;
-            let class = file
-                .symbols
-                .iter()
-                .find(|s| is_class(s.kind) && s.span == class)?;
-            return application().filter(|_| !is_router_class(file, class));
-        }
-        let object = match self.locate(file, name, at, 0) {
-            Located::At(id) => return Some(id),
-            Located::Returned { .. }
-            | Located::Opaque {
-                kind: Kind::Router, ..
-            } => None,
-            Located::OneOf(all) => all
-                .iter()
-                .all(|l| matches!(l, Located::At(id) if self.is_application(id)))
-                .then_some(true),
-            Located::External => Some(!is_blueprint_name(name)),
-            Located::Opaque { suspect, .. } => Some(!suspect || named_so()),
-            Located::Unknown | Located::Unbound => Some(named_so()),
+        let application = match &located {
+            None => self.is_on_an_application(file, at),
+            Some(located) => self.may_register(file, name, at, located),
         };
         // A parameter is what the function's calls pass.
-        if let Some(given) = self.given(file, name, at) {
-            let mut routers = given.routers.into_iter();
-            if let Some(first) = routers.next() {
-                let mut others = routers.peekable();
-                if self.is_application(&first) {
-                    let all = others.all(|id| self.is_application(&id));
-                    return Some(first).filter(|_| all && (!given.unread || object == Some(true)));
-                }
-                let one = others.all(|id| id == first) && !given.unread;
-                return Some(first).filter(|_| one);
+        if let Some(given) = located.and_then(|_| self.given(file, name, at)) {
+            if let Some((first, others)) = given.routers.split_first() {
+                let known = if self.is_application(first) {
+                    others.iter().all(|id| self.is_application(id))
+                        && (!given.unread || application)
+                } else {
+                    others.iter().all(|id| id == first) && !given.unread
+                };
+                return known.then(|| first.clone());
             }
         }
-        application().filter(|_| object == Some(true))
+        // Apart from any router of the project: its place is the call's.
+        application.then(|| RouterId {
+            file: file.path.clone(),
+            name: name.to_owned(),
+            scope: Some(at),
+        })
+    }
+
+    /// Whether `located`, which `name` refers to and is no router declared
+    /// here, is an application or an extension's object that registers on one:
+    /// by its class, or because nothing says otherwise and it is named so.
+    fn may_register(
+        &self,
+        file: &'a FileAnalysis,
+        name: &str,
+        at: Span,
+        located: &Located,
+    ) -> bool {
+        match located {
+            Located::OneOf(all) => all
+                .iter()
+                .all(|l| matches!(l, Located::At(id) if self.is_application(id))),
+            Located::At(_)
+            | Located::Returned { .. }
+            | Located::Opaque {
+                kind: Kind::Router, ..
+            } => false,
+            // Flask-smorest's `Api`. Among a library's classes only blueprints
+            // have a prefix, and those are told by their name.
+            Located::Opaque {
+                kind: Kind::Other, ..
+            } => true,
+            Located::Opaque { .. } | Located::External | Located::Unknown | Located::Unbound => {
+                is_application_name(name)
+                    || self
+                        .assigned_to(file, name, at)
+                        .and_then(|(module, value, span)| match value {
+                            RouterValue::Call { callee, .. } => {
+                                self.class_named(module, callee, span)
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|(module, class)| {
+                            self.inherits(module, class, is_application_class)
+                        })
+            }
+        }
+    }
+
+    /// Whether `self` at `at` is an application.
+    fn is_on_an_application(&self, file: &'a FileAnalysis, at: Span) -> bool {
+        let class = self.class_of(file, at);
+        file.symbols
+            .iter()
+            .find(|s| is_class(s.kind) && Some(s.span) == class)
+            .is_some_and(|class| {
+                !self.inherits(file, class, is_blueprint_class)
+                    && (self.inherits(file, class, is_application_class)
+                        || is_application_name(&class.name.to_ascii_lowercase()))
+            })
     }
 
     /// What binds `name` at `at`: the functions around it, innermost first,
@@ -2318,13 +2457,29 @@ fn dotted(callee: &Callee) -> String {
     }
 }
 
-/// Whether a class of the project is a router's or a blueprint's, by what it
-/// inherits.
-fn is_router_class(file: &FileAnalysis, class: &Symbol) -> bool {
-    class
-        .bases
-        .iter()
-        .any(|b| b.ends_with("Router") || (b.ends_with("Blueprint") && !is_sanics(file, b)))
+/// Whether `class`, as `file` writes it, is a blueprint's by its own name:
+/// `BP` is after `from flask import Blueprint as BP`.
+fn is_blueprint_class(file: &FileAnalysis, class: &str) -> bool {
+    own_name(file, class).ends_with("Blueprint") && !is_sanics(file, class)
+}
+
+/// Whether `class` is an application's: `Flask`, or one a library derives from
+/// it, `APIFlask`.
+fn is_application_class(file: &FileAnalysis, class: &str) -> bool {
+    let name = own_name(file, class);
+    name.ends_with("Flask") || name == "Quart"
+}
+
+/// What the module that declares `class` calls it.
+fn own_name<'n>(file: &'n FileAnalysis, class: &'n str) -> &'n str {
+    let imported = file.imports.iter().flat_map(|i| &i.named);
+    imported
+        .into_iter()
+        .find(|n| n.local.as_deref() == Some(class))
+        .map_or(class, |n| &n.imported)
+        .rsplit('.')
+        .next()
+        .unwrap_or(class)
 }
 
 /// Whether `name` is imported from Sanic, whose blueprints do not follow
@@ -2359,6 +2514,8 @@ fn receivers(
     prefixes: &mut HashMap<RouterId, PrefixResolution>,
 ) -> HashMap<String, HashMap<Span, Vec<RouterId>>> {
     let mut routes: HashMap<String, HashMap<Span, Vec<RouterId>>> = HashMap::new();
+    // Elsewhere `bp` may be anything.
+    let blueprints = names.declared.values().any(|d| d.blueprint);
     for file in names.files.iter().filter(|f| crate::imports::is_python(f)) {
         let mut found = HashMap::new();
         let mut placed: HashMap<_, Vec<RouterId>> = HashMap::new();
@@ -2366,7 +2523,8 @@ fn receivers(
             let Some(receiver) = &route.receiver else {
                 continue;
             };
-            let router_name = is_router_name(receiver) && !is_applications_router(file, receiver);
+            let router_name = is_router_name(receiver) && !is_applications_router(file, receiver)
+                || blueprints && is_blueprint_name(receiver);
             let place = (
                 names.function_of(file, route.span),
                 names.class_of(file, route.span),
@@ -2485,6 +2643,12 @@ fn possibly_moved(id: &RouterId, graph: &Mounts, seen: &HashSet<RouterId>, depth
     })
 }
 
+fn too_deep() -> PrefixResolution {
+    PrefixResolution::Unresolved {
+        reason: "inclusion chain cycles or is deeper than this analysis follows".to_owned(),
+    }
+}
+
 /// Walks a router's inclusion chain outward, accumulating prefixes.
 fn compose(
     id: &RouterId,
@@ -2492,10 +2656,17 @@ fn compose(
     seen: &mut HashSet<RouterId>,
     depth: usize,
 ) -> PrefixResolution {
+    if let Some(blueprint) = graph.declared.get(id).filter(|d| d.blueprint) {
+        let asked = (id.clone(), depth);
+        if let Some(known) = graph.composed.borrow().get(&asked) {
+            return known.clone();
+        }
+        let prefix = compose_blueprint(id, blueprint, graph, depth);
+        graph.composed.borrow_mut().insert(asked, prefix.clone());
+        return prefix;
+    }
     if depth > MAX_INCLUSION_DEPTH || !seen.insert(id.clone()) {
-        return PrefixResolution::Unresolved {
-            reason: "inclusion chain cycles or is deeper than this analysis follows".to_owned(),
-        };
+        return too_deep();
     }
 
     let Some(declared) = graph.declared.get(id) else {
@@ -2503,9 +2674,6 @@ fn compose(
             reason: "not a router this project declares".to_owned(),
         };
     };
-    if declared.blueprint {
-        return compose_blueprint(id, declared, graph, seen, depth);
-    }
     if let Some(reason) = declared.unreadable {
         return PrefixResolution::Unresolved {
             reason: format!("`{}` {reason}", id.name),
@@ -2588,14 +2756,17 @@ fn compose(
 /// Flask's rules, which are not `FastAPI`'s: a registration's `url_prefix`
 /// replaces the blueprint's own, and one registered on another blueprint has
 /// that one's before it, joined with a single slash. Registered several times
-/// at the same prefix, by two factories say, it is served at that one.
+/// at the same prefix, by two factories say, it is served at that one. A cycle
+/// ends at the depth a chain is followed to.
 fn compose_blueprint(
     id: &RouterId,
     declared: &Declared,
     graph: &Mounts,
-    seen: &HashSet<RouterId>,
     depth: usize,
 ) -> PrefixResolution {
+    if depth > MAX_INCLUSION_DEPTH {
+        return too_deep();
+    }
     let refuse = |why: &str| PrefixResolution::Unresolved {
         reason: format!("`{}` {why}", id.name),
     };
@@ -2626,13 +2797,11 @@ fn compose_blueprint(
     let mounts = graph.parents.get(id).map(Vec::as_slice).unwrap_or_default();
     let unknown_parents = graph.unknown_parents.get(id).copied().unwrap_or(0);
     if mounts.is_empty() && unknown_parents == 0 {
-        return if possibly_moved(id, graph, seen, depth) {
+        return if possibly_moved(id, graph, &HashSet::new(), depth) {
             refuse(
                 "may be registered by an import that matches more than one file in this project, \
                  or only one in another directory tree",
             )
-        } else if id.scope.is_some() {
-            refuse("is built in a function and registered nowhere this analysis can see")
         } else if graph.unidentified_blueprint {
             refuse(
                 "is registered nowhere this analysis can see, and the project registers a \
@@ -2646,7 +2815,7 @@ fn compose_blueprint(
         if *unread {
             return refuse("is registered with a prefix that is not a string literal");
         }
-        match compose(parent, graph, &mut seen.clone(), depth + 1) {
+        match compose(parent, graph, &mut HashSet::new(), depth + 1) {
             PrefixResolution::Known { prefix, chain } => served(&prefix, chain, stated.as_deref()),
             other => other,
         }

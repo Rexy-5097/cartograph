@@ -574,3 +574,164 @@ fn sanic_blueprints_are_left_alone() {
     let source = "from sanic import Blueprint, Sanic\nbp = Blueprint('auth')\n@bp.get('/login')\nasync def login(request): ...\napp = Sanic('x')\napp.blueprint(bp)\n";
     check("sanic", &[("app.py", source)], &[("/login", Edge("login"))]);
 }
+
+// ── Found in review ─────────────────────────────────────────────────
+
+/// What comes from outside the project, or from a class derived from a
+/// blueprint's however far, may have a prefix, and is not the application.
+#[test]
+fn a_parent_that_may_be_a_blueprint_refuses() {
+    let register = "api.register_blueprint(bp)\napp.register_blueprint(api)";
+    let deep = "class Base(Blueprint):\n    pass\n\nclass Group(Base):\n    pass\n";
+    for (tag, rest) in [
+        ("imported", format!("from extlib import api\n{register}")),
+        (
+            "made by a library",
+            format!("from extlib import make_group\napi = make_group('/api')\n{register}"),
+        ),
+        (
+            "made by a library's module",
+            format!("import extlib\napi = extlib.make_group('/api')\n{register}"),
+        ),
+        (
+            "derived twice",
+            format!("{deep}api = Group('api', __name__, url_prefix='/api')\n{register}"),
+        ),
+        (
+            "self, derived twice",
+            format!(
+                "{deep}class Api(Group):\n    def setup(self):\n        self.register_blueprint(bp)"
+            ),
+        ),
+    ] {
+        check_module(tag, PREFIXED, &rest, REFUSED);
+    }
+}
+
+/// A loop's or a comprehension's `bp` is not the module's.
+#[test]
+fn a_loop_variable_is_not_the_blueprint_of_that_name() {
+    let other = "other = Blueprint('o', __name__)\n@other.route('/o')\ndef o(): ...\n";
+    for (tag, each) in [
+        (
+            "loop",
+            "for bp in (other,):\n    app.register_blueprint(bp, url_prefix='/x')",
+        ),
+        (
+            "comprehension",
+            "[app.register_blueprint(bp, url_prefix='/x') for bp in (other,)]",
+        ),
+        (
+            "assigned again",
+            "bp = pick(other)\napp.register_blueprint(bp, url_prefix='/x')",
+        ),
+    ] {
+        check_module(
+            tag,
+            PLAIN,
+            &format!("{other}{each}"),
+            &[("/x/login", Nothing), ("/login", Refused), ("/o", Refused)],
+        );
+        // Registered before the name was given to another.
+        check_module(
+            &format!("{tag}, registered first"),
+            PLAIN,
+            &format!("{other}app.register_blueprint(bp)\n{each}"),
+            &[
+                ("/login", Edge("login")),
+                ("/x/login", Nothing),
+                ("/o", Refused),
+            ],
+        );
+    }
+}
+
+/// A constructor of the project's may set the prefix, wherever it is found.
+#[test]
+fn a_constructor_that_may_set_the_prefix_refuses() {
+    check_module(
+        "mixin",
+        "class Mix:\n    def __init__(self, *a, **k):\n        k['url_prefix'] = '/api'\n        super().__init__(*a, **k)\n\nclass ApiBlueprint(Mix, Blueprint):\n    pass\n\nbp = ApiBlueprint('auth', __name__)",
+        "app.register_blueprint(bp)",
+        REFUSED,
+    );
+    let kinds = "from flask import Blueprint\nclass ApiBlueprint(Blueprint):\n    def __init__(self, name):\n        super().__init__(name, __name__, url_prefix='/api')\n";
+    let views = "from app import kinds\nbp = kinds.ApiBlueprint('auth')\n@bp.route('/login')\ndef login(): ...\n";
+    let files = |register: &'static str| {
+        [
+            ("app/__init__.py", register),
+            ("app/kinds.py", kinds),
+            ("app/views.py", views),
+        ]
+    };
+    check(
+        "through its module",
+        &files(
+            "from flask import Flask\ndef create_app():\n    app = Flask(__name__)\n    from app.views import bp\n    app.register_blueprint(bp)\n",
+        ),
+        &[("/login", Refused), ("/api/login", Nothing)],
+    );
+    check(
+        "replaced",
+        &files(
+            "from flask import Flask\ndef create_app():\n    app = Flask(__name__)\n    from app.views import bp\n    app.register_blueprint(bp, url_prefix='/auth')\n",
+        ),
+        UNDER_AUTH,
+    );
+}
+
+/// `bp` says nothing in a project without blueprints.
+#[test]
+fn the_name_bp_means_nothing_without_flask() {
+    let source = "def register(api_bp):\n    @api_bp.get('/me')\n    def read_me(): ...\n";
+    check(
+        "no flask",
+        &[("app.py", source)],
+        &[("/me", Edge("read_me"))],
+    );
+}
+
+/// Blueprints that each register several others are met many times, and
+/// composed once: asked anew each time, these take minutes.
+#[test]
+fn blueprints_registered_on_many_others_are_composed_once() {
+    use std::fmt::Write as _;
+    let mut source = String::from("from flask import Blueprint, Flask\napp = Flask(__name__)\n");
+    for level in 0..11 {
+        for n in 0..5 {
+            let _ = writeln!(
+                source,
+                "b{level}_{n} = Blueprint('b{level}_{n}', __name__, url_prefix='/l{level}')"
+            );
+            for parent in 0..5 {
+                let _ = match level {
+                    0 => writeln!(source, "app.register_blueprint(b0_{n})"),
+                    _ => writeln!(
+                        source,
+                        "b{}_{parent}.register_blueprint(b{level}_{n})",
+                        level - 1
+                    ),
+                };
+            }
+        }
+    }
+    source.push_str("@b1_0.route('/login')\ndef login(): ...\n");
+    let started = std::time::Instant::now();
+    check(
+        "many parents",
+        &[("app.py", &source)],
+        &[("/l0/l1/login", Edge("login")), ("/login", Nothing)],
+    );
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// Each registered on the other is served nowhere, and does not hang.
+#[test]
+fn blueprints_registered_on_each_other_refuse() {
+    check_module(
+        "cycle",
+        PREFIXED,
+        "api = Blueprint('api', __name__, url_prefix='/api')\napi.register_blueprint(bp)\nbp.register_blueprint(api)",
+        REFUSED,
+    );
+}

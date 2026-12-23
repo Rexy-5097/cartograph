@@ -93,9 +93,9 @@
 //!   a method on a service or repository object is not followed,
 //!   `session.query(Model)` and `select(Model)` are not recognised, and raw SQL
 //!   is not linked to models.
-//! - **Compose every prefix.** An `include_router` whose child is an attribute
-//!   rather than a name, or a prefix applied by a project-local helper, does not
-//!   compose.
+//! - **Compose every prefix.** An `include_router` or `register_blueprint`
+//!   whose child is not followed to its declaration, or a prefix applied by a
+//!   project-local helper, does not compose.
 //! - **Resolve symbols through a language server.** Resolution is syntactic and
 //!   import-based. Route matching joins observations rather than symbols, so no
 //!   milestone has yet needed LSP-backed resolution.

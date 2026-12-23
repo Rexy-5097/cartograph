@@ -153,13 +153,15 @@ differences:
   two prefixes have.
 - **Any class whose name ends in `Blueprint` counts**, by whatever name it is
   imported: Flask's, Quart's, flask-smorest's `Blueprint`, a project's own
-  `ApiBlueprint`. One of the project's with its own `__init__` may set a prefix
-  there, so it is `Unresolved` unless the registration states one. Sanic's
-  blueprints follow other rules and are not read.
+  `ApiBlueprint`. One of the project's that has or inherits an `__init__` of the
+  project's may set a prefix there, so it is `Unresolved` unless the
+  registration states one. Sanic's blueprints follow other rules and are not
+  read.
 - **What registers it is taken for the application** when it is one, when it is
-  an object of a class that is not a blueprint's (flask-smorest's `Api`), or
-  when nothing says what it is and it is named as one: `app`, `self.app`,
-  `current_app`, `create_app()`, `server`. Registering is nearly always done in
+  an object of a library's class that is not a blueprint's (flask-smorest's
+  `Api`) or of a project class derived from `Flask`, or when nothing says what
+  it is and it is named as one: `app`, `self.app`, `current_app`,
+  `create_app()`, `server`. Registering is nearly always done in
   a function that is handed the application. Where the function's calls are
   read and pass a blueprint, that is the parent. Any other parent is
   `Unresolved`.
@@ -168,10 +170,10 @@ differences:
 - **A registration of something unidentified** (a loop variable) refuses the
   blueprints not seen registered only when it states a `url_prefix`, or is on
   another blueprint. `for bp in blueprints: app.register_blueprint(bp)` leaves
-  each at its own prefix.
+  each at its own prefix. The loop's `bp` is not a `bp` the module declares.
 
 A blueprint no registration is seen for is taken to be served at its own
-prefix. Not read, so that the route stays at the blueprint's own prefix: one
+prefix, one built in a function too. Not read, so that the route stays at the blueprint's own prefix: one
 set later (`bp.url_prefix = "/x"`), and a registration made through a value
 (`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
 no route here.

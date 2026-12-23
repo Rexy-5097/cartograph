@@ -2080,7 +2080,14 @@ impl<'a> Walker<'a, '_> {
             return;
         };
         let child = unwrap_python_value(child);
-        let child_value = self.router_value(child);
+        let mut child_value = self.router_value(child);
+        // `[app.register_blueprint(bp) for bp in blueprints]` registers each,
+        // not what `bp` is outside.
+        if let RouterValue::Name(name) = &child_value {
+            if registers_blueprint && self.expression_binding(first_name(name)).is_some() {
+                child_value = RouterValue::Expression(vec![name.clone()]);
+            }
+        }
         let child = match &child_value {
             RouterValue::Name(name) => name.clone(),
             RouterValue::Call { callee, .. } => format!("{callee}()"),
