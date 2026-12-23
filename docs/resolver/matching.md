@@ -237,10 +237,11 @@ a location, so an unexplainable edge cannot be constructed.
 
 ## Known limitations
 
-- **Route mount prefixes are not composed.** `APIRouter(prefix=…)`, Flask
-  blueprint prefixes and Django `include()` need cross-file resolution; a route
-  is compared as declared at its own site. This is the largest source of missed
-  matches on real repositories.
+- **A mount prefix that cannot be read refuses the route.** `APIRouter(prefix=…)`,
+  Flask blueprint prefixes and Django `include()` are composed before matching,
+  by the rules in [router prefix composition](routers.md) and
+  [Django URL confs](urlconf.md). A route whose prefix is not a literal, or
+  whose mount cannot be followed, is a candidate only.
 - **No same-service scoping.** Two services in one monorepo declaring the same
   route are correctly reported as ambiguous, but Cartograph cannot yet tell
   that a client belongs to one of them.

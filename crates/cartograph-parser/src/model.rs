@@ -1238,7 +1238,9 @@ pub struct ModuleAlias {
     pub span: Span,
 }
 
-/// A router object created in source: `APIRouter(prefix="/pools")`.
+/// A router object created in source: `APIRouter(prefix="/pools")`, or a Flask
+/// blueprint, `Blueprint("pools", __name__, url_prefix="/pools")`. An
+/// application, `FastAPI()` or `Flask(__name__)`, is recorded as one too.
 ///
 /// An observation, not a mounted router. Whether it is ever included
 /// anywhere, and under what path, is a separate fact.
@@ -1248,7 +1250,8 @@ pub struct RouterDeclaration {
     /// stores on its instance. The function it is local to, if any, is the
     /// innermost one around [`span`](Self::span).
     pub name: String,
-    /// The `prefix=` argument, when it is a string literal.
+    /// The `prefix=` argument, a blueprint's `url_prefix`, when it is a string
+    /// literal.
     ///
     /// `None` covers both "no prefix" and "a prefix this analysis cannot
     /// read"; [`RouterDeclaration::prefix_is_literal`] separates them, because
@@ -1258,7 +1261,9 @@ pub struct RouterDeclaration {
     /// Whether a `prefix=` argument was present but not a literal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
-    /// The constructor as written — `APIRouter`, `AirflowRouter`.
+    /// The constructor as written — `APIRouter`, `AirflowRouter`. A blueprint's
+    /// or a Flask application's is named as its module declares it, whatever
+    /// it is imported as.
     pub constructor: String,
     /// Every name and attribute chain in the constructor's arguments. One may
     /// be a router this one wraps: `VersionedRouter(items.router)`.
@@ -1273,6 +1278,20 @@ impl RouterDeclaration {
     #[must_use]
     pub fn prefix_is_literal(&self) -> bool {
         !self.prefix_unresolved
+    }
+
+    /// Whether this is an application, which has no prefix and is mounted in
+    /// nothing.
+    #[must_use]
+    pub fn is_application(&self) -> bool {
+        matches!(self.constructor.as_str(), "FastAPI" | "Flask" | "Quart")
+    }
+
+    /// Whether this is a Flask blueprint (issue #285), or one of a library
+    /// that follows Flask's rules for them.
+    #[must_use]
+    pub fn is_blueprint(&self) -> bool {
+        self.constructor.ends_with("Blueprint")
     }
 }
 
@@ -1330,7 +1349,8 @@ pub enum IncludedUrlConf {
     },
 }
 
-/// One router being mounted inside another: `parent.include_router(child)`.
+/// One router being mounted inside another: `parent.include_router(child)`, or
+/// `parent.register_blueprint(child)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
     /// The binding and field in a simple prefix reference like settings.BASE.
@@ -1345,12 +1365,17 @@ pub struct RouterInclusion {
     /// The same argument, as far as it can be followed.
     #[serde(skip)]
     pub child_value: RouterValue,
-    /// A `prefix=` stated at the inclusion site, when it is a literal.
+    /// A `prefix=` stated at the inclusion site, when it is a literal; the
+    /// `url_prefix=` of a blueprint's registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Whether a `prefix=` was present at the inclusion site but not literal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
+    /// Whether this is `register_blueprint`. Its `url_prefix` replaces the
+    /// blueprint's own; an `include_router`'s goes before the router's (#285).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registers_blueprint: bool,
     /// Where the inclusion is.
     pub span: Span,
 }
