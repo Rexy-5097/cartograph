@@ -580,6 +580,121 @@ class Qg006(unittest.TestCase):
         )
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
 
+    # What the declared crates bring in, which only a lockfile says.
+
+    @staticmethod
+    def lock(**packages):
+        """A Cargo.lock; a package whose name ends in `_` is one of ours."""
+        out = ["version = 4\n"]
+        for name, needs in packages.items():
+            ours = name.endswith("_")
+            source = "" if ours else 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            wanted = ", ".join(f'"{need}"' for need in needs)
+            out.append(
+                f'[[package]]\nname = "{name.rstrip("_")}"\nversion = "0.1.0"\n{source}'
+                f"dependencies = [{wanted}]\n"
+            )
+        return "\n".join(out)
+
+    def test_a_prohibited_crate_another_crate_brings_in_is_reported(self):
+        self.track("Cargo.lock", self.lock(x_=["helper"], helper=["redis"], redis=[]))
+        self.assertEqual(
+            self.report_for('[dependencies]\nhelper = "1"\n'),
+            ["prohibited v1 dependency `redis` in Cargo.lock, required by `helper`"],
+        )
+
+    def crate(self, name, manifest=""):
+        self.track(f"{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{manifest}')
+        self.track(f"{name}/src/lib.rs", "")
+
+    def lock_with_cargo(self):
+        """Ours depends on `helper`, which may use `redis`; cargo writes the lockfile."""
+        self.crate("redis", "[features]\nextra = []\n")
+        self.crate("ours", '[workspace]\n[dependencies]\nhelper = { path = "../helper" }\n')
+        subprocess.run(
+            ["cargo", "generate-lockfile", "--offline", "--manifest-path", os.path.join(self.repo, "ours", "Cargo.toml")],
+            check=True, capture_output=True,
+        )
+        with open(os.path.join(self.repo, "ours", "Cargo.lock"), encoding="utf-8") as fh:
+            lock = fh.read()
+        self.assertIn('name = "redis"', lock)
+        self.track("ours/Cargo.lock", lock)
+        return [p for p in self.problems() if "Cargo.lock" in p]
+
+    def test_a_crate_cargo_locks_but_never_builds_is_not_reported(self):
+        # `redis?/extra` puts redis in the lockfile without switching it on.
+        self.crate("helper", '[dependencies]\nredis = { path = "../redis", optional = true }\n[features]\ndefault = ["redis?/extra"]\n')
+        self.assertEqual(self.lock_with_cargo(), [])
+
+    def test_a_crate_cargo_locks_and_builds_is_reported(self):
+        self.crate("helper", "[target.'cfg(any())'.dependencies]\nredis = { path = \"../redis\" }\n")
+        self.assertEqual(
+            self.lock_with_cargo(), ["prohibited v1 dependency `redis` in ours/Cargo.lock, required by `helper`"]
+        )
+
+    def test_a_crate_is_reported_when_cargo_cannot_be_asked(self):
+        self.track("Cargo.lock", self.lock(helper=["redis"], redis=[]))
+        for failure in (FileNotFoundError("cargo"), subprocess.TimeoutExpired("cargo", 1)):
+            with self.subTest(failure=failure), mock.patch.object(G, "cargo_tree", side_effect=failure):
+                self.assertEqual(
+                    self.problems(), ["prohibited v1 dependency `redis` in Cargo.lock, required by `helper`"]
+                )
+
+    def test_every_lockfile_is_read(self):
+        self.track("Cargo.lock", self.lock(serde=[]))
+        self.track("desktop/src-tauri/Cargo.lock", self.lock(helper=["kube 1.0.0"], kube=[]))
+        self.assertEqual(
+            self.problems(),
+            ["prohibited v1 dependency `kube` in desktop/src-tauri/Cargo.lock, required by `helper`"],
+        )
+
+    def test_every_crate_that_requires_it_is_named_once(self):
+        # Two versions of one crate are two entries in a lockfile.
+        two = self.lock(b=["redis 0.1.0"], a=["redis 0.2.0"], redis=[]) + self.lock(redis=[], b=["redis 0.2.0"])
+        self.track("Cargo.lock", two.replace("\nversion = 4\n", "\n"))
+        self.assertEqual(
+            self.problems(), ["prohibited v1 dependency `redis` in Cargo.lock, required by `a`, `b`"]
+        )
+
+    def test_a_clean_lockfile_passes(self):
+        # A third-party crate may use petgraph: containment is about ours.
+        self.track("Cargo.lock", self.lock(x_=["helper"], helper=["petgraph", "redis-protocol"], petgraph=[]))
+        self.assertEqual(self.report_for('[dependencies]\nhelper = "1"\n'), [])
+
+    def test_a_dependency_missing_from_the_lockfile_is_reported(self):
+        self.track("Cargo.lock", self.lock(x_=["serde"], serde=[]))
+        self.assertEqual(
+            self.report_for('[dependencies]\nserde = "1"\nh = { package = "helper", version = "1" }\n'),
+            ["crates/x/Cargo.toml declares `helper`, which its Cargo.lock does not list: "
+             "update the lockfile, or what it brings in goes unchecked"],
+        )
+
+    def test_a_lockfile_that_lists_a_crate_as_a_dependency_need_not_list_its_dev_dependencies(self):
+        # cartograph-core is in four lockfiles, and only its own workspace's has them.
+        self.track("Cargo.lock", self.lock(x_=["serde", "tempfile"], serde=[], tempfile=[]))
+        self.track("other/Cargo.lock", self.lock(y_=["x"], x_=["serde"], serde=[]))
+        self.assertEqual(
+            self.report_for('[dependencies]\nserde = "1"\n[dev-dependencies]\ntempfile = "3"\n'), []
+        )
+
+    def test_a_third_party_crate_of_the_same_name_does_not_stand_in_for_ours(self):
+        self.track("Cargo.lock", self.lock(x_=[]))
+        self.track("other/Cargo.lock", self.lock(x=["helper"], helper=[]))
+        problems = self.report_for('[dependencies]\nhelper = "1"\n')
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("declares `helper`, which its Cargo.lock does not list", problems[0])
+
+    def test_a_workspace_dependency_nobody_uses_need_not_be_locked(self):
+        self.track("Cargo.toml", '[package]\nname = "x"\n[workspace.dependencies]\nspare = "1"\n')
+        self.track("Cargo.lock", self.lock(x_=[]))
+        self.assertEqual(self.problems(), [])
+
+    def test_a_lockfile_that_is_not_toml_fails(self):
+        self.track("Cargo.lock", "<<<<<<< HEAD\n")
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("Cargo.lock cannot be read", problems[0])
+
 
 if __name__ == "__main__":
     unittest.main()

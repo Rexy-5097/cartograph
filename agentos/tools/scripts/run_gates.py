@@ -255,8 +255,8 @@ DEPENDENCY_TABLES = (
 )
 
 
-def load_manifests():
-    """Every tracked Cargo.toml as parsed TOML, and a problem for each unreadable one.
+def load_tracked_toml(filename):
+    """Every tracked file of this name as parsed TOML, and a problem for each unreadable one.
 
     Parsed rather than matched line by line: Cargo lets one dependency be
     written as a line, a table, a dotted key or under another name, and a
@@ -268,24 +268,24 @@ def load_manifests():
         import tomllib
     except ImportError:
         raise RuntimeError(
-            f"reading Cargo.toml needs `tomllib`, so Python 3.11 or newer; "
+            f"reading {filename} needs `tomllib`, so Python 3.11 or newer; "
             f"this is {sys.version.split()[0]}"
         ) from None
-    manifests, problems = {}, []
+    parsed, problems = {}, []
     for rel in tracked_files():
         path = os.path.join(ROOT, rel)
         # Deleted in the working tree: Cargo does not read it either.
-        if posixpath.basename(rel) != "Cargo.toml" or not os.path.exists(path):
+        if posixpath.basename(rel) != filename or not os.path.exists(path):
             continue
         try:
             # Cargo accepts a byte order mark; `tomllib` does not.
             with open(path, encoding="utf-8-sig", newline="") as fh:
-                manifests[rel] = tomllib.loads(fh.read())
+                parsed[rel] = tomllib.loads(fh.read())
         except (OSError, ValueError) as e:
             problems.append(
                 f"{rel} cannot be read as TOML 1.0, so its dependencies are unchecked: {e}"
             )
-    return manifests, problems
+    return parsed, problems
 
 
 def table(parent, key):
@@ -314,13 +314,18 @@ def workspace_dependencies(rel, manifests):
         here = posixpath.dirname(here)
 
 
-def dependencies(rel, manifests):
-    """Each dependency of one manifest, as `(crate, name it is used by)`."""
+def dependencies(rel, manifests, offered=True):
+    """Each dependency of one manifest, as `(crate, name it is used by)`.
+
+    `offered` includes what a workspace root offers its members, which no
+    member need use.
+    """
     manifest = manifests[rel]
     shared = workspace_dependencies(rel, manifests)
     scopes = [manifest, *(t for t in table(manifest, "target").values() if isinstance(t, dict))]
     tables = [table(scope, kind) for scope in scopes for kind in DEPENDENCY_TABLES]
-    tables.append(table(table(manifest, "workspace"), "dependencies"))
+    if offered:
+        tables.append(table(table(manifest, "workspace"), "dependencies"))
     found = []
     for entries in tables:
         for name, spec in entries.items():
@@ -332,15 +337,80 @@ def dependencies(rel, manifests):
     return found
 
 
+def locked_dependencies(lock):
+    """`(package, names of the crates it requires)` for each lockfile entry."""
+    return [
+        # An entry is `name`, or `name version` where one name has several.
+        (package, {entry.split()[0] for entry in package.get("dependencies", [])})
+        for package in lock.get("package", [])
+    ]
+
+
+def cargo_tree(lock, crate):
+    """`cargo tree` for what uses `crate`, over every target and feature."""
+    return subprocess.run(
+        ["cargo", "tree", "--locked", "--workspace", "--all-features", "--target", "all",
+         "--edges", "normal,build,dev", "--invert", crate,
+         "--manifest-path", os.path.join(ROOT, posixpath.dirname(lock), "Cargo.toml")],
+        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=300,
+    )
+
+
+def never_built(lock, crate):
+    """Whether Cargo says it locks `crate` without ever building it.
+
+    A feature written `redis?/tls` locks redis even where nothing switches it
+    on. Cargo then succeeds and prints no user. Any other answer, or none,
+    leaves the crate reported.
+    """
+    try:
+        asked = cargo_tree(lock, crate)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return asked.returncode == 0 and not asked.stdout.strip()
+
+
+def lockfile_problems(manifests):
+    """Prohibited crates that other crates bring in, which no manifest shows."""
+    locks, problems = load_tracked_toml("Cargo.lock")
+    ours = {}
+    for rel, lock in locks.items():
+        packages = locked_dependencies(lock)
+        for crate in sorted({p["name"] for p, _ in packages if p["name"].lower() in PROHIBITED_DEPS}):
+            if never_built(rel, crate):
+                print(f"       · `{crate}` is in {rel} but Cargo never builds it")
+                continue
+            users = sorted({f"`{p['name']}`" for p, needs in packages if crate in needs})
+            by = f", required by {', '.join(users)}" if users else ""
+            problems.append(f"prohibited v1 dependency `{crate}` in {rel}{by}")
+        for package, needs in packages:
+            if "source" not in package:  # a crate of this repository
+                ours.setdefault(package["name"], []).append(needs)
+    # A lockfile left behind by its manifest cannot show what a new dependency
+    # brings in. A crate is in several, and only its own workspace's lists its
+    # dev-dependencies, so one complete entry is enough.
+    for rel, manifest in manifests.items():
+        name = table(manifest, "package").get("name")
+        declared = {crate for crate, _ in dependencies(rel, manifests, offered=False)} - {name}
+        missing = min((declared - needs for needs in ours.get(name, [])), key=len, default=set())
+        for crate in sorted(missing):
+            problems.append(
+                f"{rel} declares `{crate}`, which its Cargo.lock does not list: "
+                "update the lockfile, or what it brings in goes unchecked"
+            )
+    return problems
+
+
 @gate("QG-006", "Architecture compliance")
 def qg006():
-    manifests, problems = load_manifests()
+    manifests, problems = load_tracked_toml("Cargo.toml")
     declared = {rel: dependencies(rel, manifests) for rel in manifests}
     for rel, deps in declared.items():
         for crate, name in deps:
             if crate.lower() in PROHIBITED_DEPS:
                 used_as = "" if name == crate else f" (as `{name}`)"
                 problems.append(f"prohibited v1 dependency `{crate}`{used_as} in {rel}")
+    problems += lockfile_problems(manifests)
     # petgraph containment: only cartograph-graph may depend on it...
     for rel, deps in declared.items():
         if rel in ("crates/cartograph-graph/Cargo.toml", "Cargo.toml"):

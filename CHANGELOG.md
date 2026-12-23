@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — the architecture gate sees a prohibited crate that another crate brings in
+
+QG-006 read what the manifests declare, so a crate that itself depends on
+`redis` passed. It now also reads every tracked `Cargo.lock` and names the
+crates that require a prohibited one. Cargo can lock a crate it never builds
+(an optional one behind a `redis?/tls` feature); when a prohibited crate turns
+up, `cargo tree` is asked, and one it never builds is noted, not failed. If
+Cargo cannot answer, the crate is reported.
+
+A dependency its lockfile does not list also fails the gate, because what it
+brings in cannot be seen. `petgraph` inside a third-party crate is allowed: the
+containment rule is about Cartograph's own crates. The four lockfiles in the
+repository were clean and up to date.
+
 ### Fixed — the architecture gate sees a dependency however its manifest writes it
 
 QG-006 matched `Cargo.toml` line by line and knew only `name = ...`. A
