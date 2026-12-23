@@ -7,6 +7,28 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a Flask blueprint's routes are matched at the path the application serves
+
+`url_prefix` was read neither on `Blueprint(...)` nor on `register_blueprint`.
+With `app.register_blueprint(bp, url_prefix="/auth")`, a request to
+`/auth/login` had no match, and one to `/login`, which Flask answers with 404,
+got a strong edge (#285).
+
+Blueprints are now composed as FastAPI's routers are, across modules, factory
+functions and nesting, by Flask's rules: the registration's prefix replaces the
+blueprint's own, and nested ones are joined with a single slash. This covers
+Quart, flask-smorest and a project's own `*Blueprint` classes. A prefix that is
+not a literal, or a registration that may be of any blueprint and adds one,
+makes the route a refused candidate marked `mount_prefix_unresolved`. Sanic's
+blueprints, a `bp.url_prefix` assigned later and a registration made through
+`functools.partial` are read as before. See
+[router prefix composition](docs/resolver/routers.md#flask-blueprints).
+
+A router or blueprint named through a submodule, `auth.views.bp` after `from app
+import auth`, is followed when the package's `__init__.py` says `from . import
+views`; before, it refused every router not seen mounted. InvenTree's results
+are unchanged.
+
 ### Fixed — a client's base URL is read for httpx, aiohttp, openapi-fetch, ky and their like
 
 `httpx.Client(base_url="https://api.github.com")`, `aiohttp.ClientSession(…)`,

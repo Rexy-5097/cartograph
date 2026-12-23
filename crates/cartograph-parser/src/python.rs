@@ -1002,8 +1002,14 @@ impl<'a> Walker<'a, '_> {
             .collect();
         let hands_out_router =
             |value: Node<'_>| match (value.kind(), value.child_by_field_name("function")) {
-                ("call", Some(function)) => self.slice(function).ends_with("Router"),
-                ("identifier" | "attribute", _) => self.slice(value).ends_with("router"),
+                ("call", Some(function)) => {
+                    let callee = self.slice(function);
+                    callee.ends_with("Router") || callee.ends_with("Blueprint")
+                }
+                ("identifier" | "attribute", _) => {
+                    let name = self.slice(value);
+                    name.ends_with("router") || is_named_as_a_blueprint(name)
+                }
                 _ => false,
             };
         let uses_routers = !self.analysis.routers.is_empty()
@@ -1395,7 +1401,7 @@ impl<'a> Walker<'a, '_> {
                 if parameter.child_by_field_name("type").is_some_and(|t| {
                     self.text(t)
                         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .any(|word| word.ends_with("Router"))
+                        .any(|word| word.ends_with("Router") || self.names_a_blueprint(word))
                 }) {
                     self.router_parameters.push(span_of(identifier));
                 }
@@ -1745,15 +1751,15 @@ impl<'a> Walker<'a, '_> {
             // parent, but the mount is real, and dropping it left the child
             // looking unmounted (issue #189). The parent is recorded as
             // written; an expression names no router, so the child refuses.
-            if function.kind() == "attribute"
-                && function
-                    .child_by_field_name("attribute")
-                    .is_some_and(|a| self.text(a) == "include_router")
-            {
+            let property = function
+                .child_by_field_name("attribute")
+                .map(|a| self.text(a))
+                .filter(|p| matches!(p.as_str(), "include_router" | "register_blueprint"));
+            if let Some(property) = property {
                 if let Some(object) = function.child_by_field_name("object") {
                     let callee = Callee::Member {
                         object: vec![self.text(object)],
-                        property: "include_router".to_owned(),
+                        property,
                     };
                     self.extract_router_inclusion(
                         &callee,
@@ -1837,6 +1843,9 @@ impl<'a> Walker<'a, '_> {
     /// Declared in a function body as at module scope (#251). Two functions may
     /// each use one name, so which router a use means depends on where the use
     /// is; the resolver decides that from the spans.
+    ///
+    /// A Flask blueprint is one as well, `auth = Blueprint("auth", __name__,
+    /// url_prefix="/auth")` (#285), with the same rule for its name.
     fn extract_router_declaration(&mut self, assignment: Node<'_>, name: &str) {
         let Some(right) = assignment.child_by_field_name("right") else {
             return;
@@ -1880,10 +1889,34 @@ impl<'a> Walker<'a, '_> {
                     }),
                 _ => false,
             };
+        let arguments = right.child_by_field_name("arguments");
+        if let Some(constructor) = self.flask_class(function) {
+            let declaration = RouterDeclaration {
+                name: name.to_owned(),
+                prefix: None,
+                prefix_unresolved: false,
+                constructor,
+                // Neither is built around another router.
+                arguments: Vec::new(),
+                span: span_of(assignment),
+            };
+            // Flask's own order: name, import name, static folder, static URL
+            // path, template folder, URL prefix.
+            let (prefix, prefix_unresolved) = if declaration.is_blueprint() {
+                self.url_prefix(arguments, Some(5))
+            } else {
+                (None, false)
+            };
+            self.analysis.routers.push(RouterDeclaration {
+                prefix,
+                prefix_unresolved,
+                ..declaration
+            });
+            return;
+        }
         if !application && !constructor.ends_with("Router") {
             return;
         }
-        let arguments = right.child_by_field_name("arguments");
         // An application takes no prefix, whatever `**settings` carries.
         let (prefix, prefix_unresolved) = if application {
             (None, false)
@@ -1900,7 +1933,102 @@ impl<'a> Walker<'a, '_> {
         });
     }
 
-    /// `parent.include_router(child, prefix="/x")`.
+    /// The class a call builds, when it is a Flask application or a blueprint:
+    /// `Flask(...)`, `flask.Blueprint(...)`, `BP(...)` after `from flask import
+    /// Blueprint as BP`.
+    ///
+    /// Quart's follow Flask's rules, and so do the blueprints of the libraries
+    /// built on either. Sanic's do not, and are left alone.
+    fn flask_class(&self, function: Node<'_>) -> Option<String> {
+        let (module, class) = match self.callee_shape(function)? {
+            Callee::Identifier { name } => match self.imported_as(&name) {
+                Some((module, imported)) => (module, imported.to_owned()),
+                None => ("", name),
+            },
+            Callee::Member { object, property } => {
+                let object = object.join(".");
+                let module = self.analysis.imports.iter().find(|i| {
+                    i.named.is_empty()
+                        && i.namespace_name.as_deref().unwrap_or(&i.specifier) == object
+                });
+                (module.map_or("", |i| i.specifier.as_str()), property)
+            }
+        };
+        let library = first_name(module);
+        let known = match class.as_str() {
+            "Flask" => library == "flask",
+            "Quart" => library == "quart",
+            _ => class.ends_with("Blueprint") && library != "sanic",
+        };
+        known.then_some(class)
+    }
+
+    /// Whether `word`, in an annotation, is a blueprint's class.
+    fn names_a_blueprint(&self, word: &str) -> bool {
+        let (module, class) = self.imported_as(word).unwrap_or(("", word));
+        class.ends_with("Blueprint") && first_name(module) != "sanic"
+    }
+
+    /// The module `name` is imported from, and what it is called there.
+    fn imported_as(&self, name: &str) -> Option<(&str, &str)> {
+        self.analysis.imports.iter().find_map(|import| {
+            let named = import
+                .named
+                .iter()
+                .find(|n| n.local.as_deref().unwrap_or(&n.imported) == name)?;
+            Some((import.specifier.as_str(), named.imported.as_str()))
+        })
+    }
+
+    /// A blueprint's `url_prefix`, and whether there may be one that is not
+    /// read. `None` is Flask's default, and written out it means the same.
+    /// `position` is its place when it is passed without its name.
+    fn url_prefix(
+        &self,
+        arguments: Option<Node<'_>>,
+        position: Option<usize>,
+    ) -> (Option<String>, bool) {
+        let Some(args) = arguments else {
+            return (None, false);
+        };
+        let mut cursor = args.walk();
+        let given: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let named = given.iter().find(|n| {
+            n.kind() == "keyword_argument"
+                && n.child_by_field_name("name")
+                    .is_some_and(|name| self.text(name) == "url_prefix")
+        });
+        let value = match (named, position) {
+            (Some(argument), _) => argument.child_by_field_name("value"),
+            // `Blueprint(*args)`: what is where is not known.
+            (None, Some(_)) if given.iter().any(|n| n.kind() == "list_splat") => {
+                return (None, true);
+            }
+            (None, Some(position)) => given
+                .iter()
+                .filter(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
+                .nth(position)
+                .copied(),
+            (None, None) => None,
+        };
+        let Some(value) = value.map(unwrap_python_value) else {
+            return (None, given.iter().any(|n| n.kind() == "dictionary_splat"));
+        };
+        match value.kind() {
+            "none" => (None, false),
+            "string" | "concatenated_string" => match self.url_observation(value) {
+                UrlObservation::Literal { value } => (Some(value), false),
+                _ => (None, true),
+            },
+            _ => (None, true),
+        }
+    }
+
+    /// `parent.include_router(child, prefix="/x")`, and Flask's
+    /// `parent.register_blueprint(child, url_prefix="/x")` (#285).
     ///
     /// Records the mounting, not a resolved path. Which routers these names
     /// refer to, and what prefix the chain composes to, is the resolver's
@@ -1914,9 +2042,15 @@ impl<'a> Walker<'a, '_> {
         let Callee::Member { object, property } = callee else {
             return;
         };
-        if property != "include_router" {
+        let registers_blueprint = property == "register_blueprint";
+        if !registers_blueprint && property != "include_router" {
             return;
         }
+        let child_keyword = if registers_blueprint {
+            "blueprint"
+        } else {
+            "router"
+        };
         let Some(args) = arguments else { return };
         let mut cursor = args.walk();
         let arguments_given: Vec<_> = args
@@ -1937,7 +2071,7 @@ impl<'a> Walker<'a, '_> {
                     .filter(|n| n.kind() == "keyword_argument")
                     .find(|n| {
                         n.child_by_field_name("name")
-                            .is_some_and(|name| self.text(name) == "router")
+                            .is_some_and(|name| self.text(name) == child_keyword)
                     })
                     .and_then(|n| n.child_by_field_name("value"))
             })
@@ -1946,7 +2080,14 @@ impl<'a> Walker<'a, '_> {
             return;
         };
         let child = unwrap_python_value(child);
-        let child_value = self.router_value(child);
+        let mut child_value = self.router_value(child);
+        // `[app.register_blueprint(bp) for bp in blueprints]` registers each,
+        // not what `bp` is outside.
+        if let RouterValue::Name(name) = &child_value {
+            if registers_blueprint && self.expression_binding(first_name(name)).is_some() {
+                child_value = RouterValue::Expression(vec![name.clone()]);
+            }
+        }
         let child = match &child_value {
             RouterValue::Name(name) => name.clone(),
             RouterValue::Call { callee, .. } => format!("{callee}()"),
@@ -1955,7 +2096,11 @@ impl<'a> Walker<'a, '_> {
             } => format!("{callee}().{attribute}"),
             RouterValue::Expression(_) => "(expression)".to_owned(),
         };
-        let (prefix, prefix_unresolved) = self.keyword_string(arguments, "prefix");
+        let (prefix, prefix_unresolved) = if registers_blueprint {
+            self.url_prefix(arguments, None)
+        } else {
+            self.keyword_string(arguments, "prefix")
+        };
         let prefix_attribute = args.named_children(&mut cursor).find_map(|arg| {
             if arg.kind() != "keyword_argument"
                 || self.text(arg.child_by_field_name("name")?) != "prefix"
@@ -1979,6 +2124,7 @@ impl<'a> Walker<'a, '_> {
             child_value,
             prefix,
             prefix_unresolved,
+            registers_blueprint,
             span: span_of(call),
         });
     }
@@ -2970,6 +3116,14 @@ fn is_named_as_a_router(text: &str) -> bool {
         || last.ends_with("router")
         || last.ends_with("_app")
         || last.ends_with("_api")
+        || is_named_as_a_blueprint(last)
+}
+
+/// Whether a name or attribute chain is one a blueprint goes by: `bp`,
+/// `auth_bp`, `views.blueprint`.
+fn is_named_as_a_blueprint(text: &str) -> bool {
+    let last = text.rsplit('.').next().unwrap_or(text);
+    last == "bp" || last.ends_with("_bp") || last.ends_with("blueprint")
 }
 
 /// Where those of `nodes` that are `wanted` start, in order.

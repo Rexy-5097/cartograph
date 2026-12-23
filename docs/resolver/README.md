@@ -80,6 +80,8 @@ On the server side, in Python:
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`
   mountings, which compose the path a route is actually served on;
+- Flask's `Blueprint(..., url_prefix=...)` and `register_blueprint(child,
+  url_prefix=...)`, which do the same by Flask's own rules;
 - Django mounts — `include(...)` of a module path, a list or a dotted name
   bound by an import, and a list spliced into `urlpatterns` (`*spread`, `+`,
   `+=`, `.extend()`) — which compose the path a URL-conf entry is served on

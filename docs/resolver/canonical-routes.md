@@ -159,9 +159,9 @@ needs it so clicking an eventual edge shows the original source position.
 ## Known limitations
 
 - Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint prefixes,
-  Django `include()`) are not applied — a route's canonical path is the path as
-  declared at its own site. Composing mounted prefixes needs cross-file
-  resolution and belongs with M04.
+  Django `include()`) are not applied here. They are composed into the declared
+  path before it is normalised: see [router prefix composition](routers.md) and
+  [Django URL confs](urlconf.md).
 - No relative-path resolution against a base URL; that is M05's work.
 - Regex patterns that *could* be read structurally (a bare `^orders/$`) are
   still refused, because the detector is deliberately generous.
