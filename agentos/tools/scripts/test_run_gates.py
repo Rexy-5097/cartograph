@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -387,6 +388,197 @@ class TrackedPathsWithoutFileContent(unittest.TestCase):
         self.track("secret.txt", f"token = {github_classic_token()}\n")
         self.link("alias.txt", "secret.txt")
         self.assertEqual(self.problems(), ["GitHub personal access token pattern in secret.txt"])
+
+
+class Qg006(unittest.TestCase):
+    """Issue #275: the gate must see the crate Cargo sees, however it is written."""
+
+    X = "crates/x/Cargo.toml"
+    PACKAGE = '[package]\nname = "x"\nversion = "0.1.0"\n\n'
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="qg006-")
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        self.saved_root = G.ROOT
+        G.ROOT = self.repo
+
+    def tearDown(self):
+        G.ROOT = self.saved_root
+        remove_tree(self.repo)
+
+    def track(self, rel, content):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+        subprocess.run(["git", "-C", self.repo, "add", "--", rel], check=True, capture_output=True)
+
+    def problems(self):
+        with redirect_stdout(io.StringIO()):
+            G.qg006()
+        gate_id, _, problems = G.RESULTS.pop()
+        self.assertEqual(gate_id, "QG-006")
+        return problems
+
+    def report_for(self, manifest, rel=X):
+        self.track(rel, self.PACKAGE + manifest)
+        return self.problems()
+
+    def prohibited(self, name, rel=X):
+        return [f"prohibited v1 dependency {name} in {rel}"]
+
+    # Reported before #275, in these words.
+
+    def test_a_plain_dependency_is_reported(self):
+        self.assertEqual(self.report_for('[dependencies]\nneo4j = "0.1"\n'), self.prohibited("`neo4j`"))
+
+    def test_plain_petgraph_outside_the_graph_crate_is_reported(self):
+        self.assertEqual(
+            self.report_for('[dependencies]\npetgraph = "0.6"\n'),
+            ["petgraph dependency outside cartograph-graph: crates/x/Cargo.toml"],
+        )
+
+    def test_core_depending_on_a_cartograph_crate_is_reported(self):
+        self.assertEqual(
+            self.report_for('[dependencies]\ncartograph-graph = "0.1"\n', "crates/cartograph-core/Cargo.toml"),
+            ["cartograph-core depends on another cartograph crate"],
+        )
+
+    def test_every_kind_of_dependency_table_is_read(self):
+        for table in (
+            "dev-dependencies",
+            "build-dependencies",
+            # Cargo still reads the underscored names.
+            "dev_dependencies",
+            "build_dependencies",
+            "target.'cfg(windows)'.dependencies",
+            "target.'cfg(windows)'.dev-dependencies",
+            "workspace.dependencies",
+        ):
+            with self.subTest(table=table):
+                self.assertEqual(self.report_for(f'[{table}]\nredis = "0.25"\n'), self.prohibited("`redis`"))
+
+    # The four forms in the issue.
+
+    def test_a_dependency_table_is_reported(self):
+        self.assertEqual(self.report_for('[dependencies.sqlx]\nversion = "0.7"\n'), self.prohibited("`sqlx`"))
+
+    def test_a_renamed_dependency_is_reported_with_both_names(self):
+        self.assertEqual(
+            self.report_for('[dependencies]\ndb = { package = "diesel", version = "2" }\n'),
+            self.prohibited("`diesel` (as `db`)"),
+        )
+
+    def test_a_dotted_key_is_reported(self):
+        for line in ("redis.workspace = true", 'redis.version = "0.25"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.report_for(f"[dependencies]\n{line}\n"), self.prohibited("`redis`"))
+
+    def test_petgraph_as_a_table_or_renamed_is_reported(self):
+        for manifest in (
+            '[dependencies.petgraph]\nversion = "0.6"\n',
+            '[dependencies]\ng = { package = "petgraph", version = "0.8" }\n',
+        ):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(
+                    self.report_for(manifest),
+                    ["petgraph dependency outside cartograph-graph: crates/x/Cargo.toml"],
+                )
+
+    def test_core_depending_on_a_cartograph_crate_is_reported_however_written(self):
+        for manifest in (
+            '[dependencies.cartograph-graph]\npath = "../cartograph-graph"\n',
+            '[dependencies]\ng = { package = "cartograph-graph", path = "../cartograph-graph" }\n',
+        ):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(
+                    self.report_for(manifest, "crates/cartograph-core/Cargo.toml"),
+                    ["cartograph-core depends on another cartograph crate"],
+                )
+
+    # A name given in the workspace root and used by a member.
+
+    def test_a_name_the_workspace_renames_is_followed(self):
+        self.track("Cargo.toml", '[workspace.dependencies]\ng = { package = "petgraph", version = "0.8" }\n')
+        self.assertEqual(
+            self.report_for("[dependencies]\ng.workspace = true\n"),
+            ["petgraph dependency outside cartograph-graph: crates/x/Cargo.toml"],
+        )
+
+    def test_a_member_uses_its_own_workspace_not_the_outer_one(self):
+        self.track("Cargo.toml", '[workspace.dependencies]\ng = { package = "petgraph", version = "0.8" }\n')
+        self.track("other/Cargo.toml", '[workspace.dependencies]\ng = "1"\n')
+        self.assertEqual(self.report_for("[dependencies]\ng.workspace = true\n", "other/x/Cargo.toml"), [])
+
+    def test_a_workspace_named_by_path_is_followed(self):
+        self.track("root/Cargo.toml", '[workspace.dependencies]\ng = { package = "petgraph", version = "0.8" }\n')
+        self.track("x/Cargo.toml", '[package]\nname = "x"\nworkspace = "../root"\n[dependencies]\ng.workspace = true\n')
+        self.assertIn("petgraph dependency outside cartograph-graph: x/Cargo.toml", self.problems())
+
+    # What must not be reported.
+
+    def test_a_clean_manifest_passes(self):
+        self.assertEqual(self.report_for('[dependencies]\nserde = "1"\nredis-protocol = "4"\n'), [])
+
+    def test_petgraph_is_allowed_in_the_graph_crate_and_the_workspace_root(self):
+        self.track("Cargo.toml", '[workspace.dependencies]\npetgraph = "0.8"\n')
+        self.assertEqual(
+            self.report_for("[dependencies]\npetgraph.workspace = true\n", "crates/cartograph-graph/Cargo.toml"), []
+        )
+
+    def test_a_name_outside_a_dependency_table_is_not_a_dependency(self):
+        for manifest in (
+            "[features]\npetgraph = []\nredis = []\n",
+            '[package.metadata.my-dependencies]\nredis = "a note"\n',
+            '# redis = "0.25"\n[dependencies]\n# petgraph = "0.8"\n',
+        ):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(self.report_for(manifest), [])
+
+    # A manifest the gate cannot read must never pass unread.
+
+    def test_a_manifest_that_is_not_toml_fails(self):
+        problems = self.report_for("[dependencies\nredis = 1\n")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("crates/x/Cargo.toml", problems[0])
+        self.assertIn("cannot be read", problems[0])
+
+    def test_an_unreadable_manifest_does_not_hide_the_others(self):
+        self.track("crates/a/Cargo.toml", "[dependencies\n")
+        problems = self.report_for('[dependencies]\nredis = "0.25"\n')
+        self.assertEqual(problems[1:], self.prohibited("`redis`"))
+
+    def test_newer_toml_that_cargo_reads_and_tomllib_may_not_never_passes(self):
+        self.assertNotEqual(
+            self.report_for('[dependencies]\ndb = {\n  package = "redis",\n  version = "0.25",\n}\n'), []
+        )
+
+    def test_a_byte_order_mark_is_accepted_as_cargo_accepts_it(self):
+        self.track(self.X, b"\xef\xbb\xbf" + (self.PACKAGE + '[dependencies]\nredis = "0.25"\n').encode())
+        self.assertEqual(self.problems(), self.prohibited("`redis`"))
+
+    def test_a_manifest_deleted_in_the_working_tree_is_skipped(self):
+        self.track(self.X, self.PACKAGE + '[dependencies]\nredis = "0.25"\n')
+        os.remove(os.path.join(self.repo, self.X))
+        self.assertEqual(self.problems(), [])
+
+    def test_a_file_whose_name_only_ends_like_a_manifest_is_not_one(self):
+        self.track("notes/NotCargo.toml", "not toml at all [")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_python_without_tomllib_fails_this_gate_and_says_why(self):
+        # `None` in sys.modules makes the import raise, as on Python 3.10.
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            problems = self.report_for('[dependencies]\nserde = "1"\n')
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("Python 3.11", problems[0])
+
+    def test_a_python_without_tomllib_can_still_run_the_other_gates(self):
+        loaded = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.modules['tomllib'] = None; import run_gates"],
+            cwd=HERE, capture_output=True, text=True,
+        )
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
 
 
 if __name__ == "__main__":
