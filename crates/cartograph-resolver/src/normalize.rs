@@ -123,6 +123,9 @@ pub fn normalize_client_call(
         _ => &observation.url,
     };
     let mut route = canonicalize(url, methods, provenance, ParameterSyntax::Literal);
+    if language != SourceLanguage::Python && is_relative_to_the_page(url, &route) {
+        route.status = NormalizationStatus::Unsupported;
+    }
     if matches!(
         observation.request_context,
         Some(cartograph_parser::model::RequestContext::FetchWithoutMethod)
@@ -201,6 +204,11 @@ fn axios_url(base: &str, url: &UrlObservation) -> Option<UrlObservation> {
         }
         UrlObservation::Dynamic { .. } => return None,
     };
+    // The root: nothing the call wrote changes where the path starts.
+    if base.is_empty() && !head.starts_with(['/', '\\']) {
+        head.insert(0, '/');
+        return Some(joined);
+    }
     if head.starts_with("//")
         || head.contains([':', '\\'])
         || head.split('/').any(|s| matches!(s, "." | ".."))
@@ -387,6 +395,37 @@ fn has_no_path(raw: &str) -> bool {
 /// keeps its own refusal, `ClientTargetsAbsoluteHost`.
 fn has_unresolved_dot_segment(path: &CanonicalPath) -> bool {
     path.authority.is_none() && path.has_dot_segment()
+}
+
+/// Whether a client URL is written without a leading `/`: `orders`,
+/// `api/orders/${id}`.
+///
+/// It resolves against the page that issues it, as `./orders` does: from
+/// `/shop/cart` it requests `/shop/orders`. Read as `/orders` it was joined to
+/// a route the call reaches only from a page at the root (#265). Asked once
+/// the client's base is in front, and not when that base is unknown: `orders`
+/// on an instance with a `baseURL` is a path below it.
+///
+/// Python has no page. `requests` sends no such URL, and an in-process client
+/// (Starlette's `TestClient`, Flask's) serves it from the root, so there it is
+/// read as `/orders`.
+fn is_relative_to_the_page(url: &UrlObservation, route: &CanonicalRoute) -> bool {
+    let head = match url {
+        UrlObservation::Literal { value } => value,
+        // An unknown prefix has its own refusal. An empty text decides
+        // nothing: what follows it does.
+        UrlObservation::Template { parts } => {
+            let written = parts
+                .iter()
+                .find(|p| !matches!(p, TemplatePart::Text { value } if value.is_empty()));
+            match written {
+                Some(TemplatePart::Text { value }) => value,
+                _ => return false,
+            }
+        }
+        UrlObservation::Dynamic { .. } => return false,
+    };
+    route.path.authority.is_none() && !head.starts_with('/')
 }
 
 /// Splits a raw path into its canonical parts.

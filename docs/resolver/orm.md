@@ -328,6 +328,13 @@ reach is not resolved. An attribute (`self.Part = ...`) binds no name and
 shadows nothing; neither does an import inside a function, which is resolved as
 an import.
 
+**A builtin's name is the builtin.** `raise Warning("…")` in a file that binds
+no `Warning` raises Python's, although a model is called `Warning` (#266). Other
+names that nothing in the file binds are still taken for the model, since a star
+import may supply them; for a builtin's name, the star import has to be one that
+brings the model in. `Warning.objects.all()` is always the model's: the builtin
+has no `objects`.
+
 **Ambiguous names resolve to nothing.** Two classes claiming one name are
 removed from the model set entirely and listed in `ambiguous` — 25 such names
 in SQLAlchemy's own repository, 158 in Django's.

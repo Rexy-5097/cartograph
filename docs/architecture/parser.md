@@ -163,6 +163,11 @@ the file binds `window`, `globalThis` or `self` itself (#215). Only that
 plain member form is read: `(window as any).fetch(…)`, `window['fetch'](…)`
 and `globalThis.window.fetch(…)` are not observed.
 
+The Fetch API upper-cases only `delete`, `get`, `head`, `options`, `post` and
+`put`. `fetch(url, { method: 'patch' })` sends the method `patch`, which is not
+`PATCH` and which servers refuse, so its method is unknown (#264). Axios
+upper-cases every name, so there `'patch'` is `PATCH`.
+
 ## Error tolerance
 
 tree-sitter yields a tree for any input. Error regions become structured
