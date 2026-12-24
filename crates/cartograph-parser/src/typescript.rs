@@ -3616,9 +3616,9 @@ impl<'src> Walker<'src> {
             // Fetch API library is, though not the global (no GET default).
             _ if global_fetch || library_fetch => (
                 true,
-                arg_nodes
-                    .get(1)
-                    .and_then(|n| self.literal_method_property(*n)),
+                arg_nodes.get(1).and_then(|n| {
+                    self.literal_method_property(*n, HttpMethodHint::from_fetch_name)
+                }),
             ),
             // An instance handed a config that came from elsewhere,
             // `const request = config => service(config)`, states no request.
@@ -3626,7 +3626,7 @@ impl<'src> Walker<'src> {
                 self.bound_to_http_client(name) || self.may_show_url(first, 0),
                 arg_nodes
                     .get(1)
-                    .and_then(|n| self.literal_method_property(*n)),
+                    .and_then(|n| self.literal_method_property(*n, HttpMethodHint::from_name)),
             ),
             Callee::Member { object, property } => {
                 let Some(verb) = HttpMethodHint::from_name(property) else {
@@ -4183,7 +4183,11 @@ impl<'src> Walker<'src> {
                     parts: template_parts(url_node, self.source),
                 },
             };
-            return Some((url, self.effective_method(*argument), url_node));
+            return Some((
+                url,
+                self.effective_method(*argument, HttpMethodHint::from_name),
+                url_node,
+            ));
         }
         None
     }
@@ -4320,7 +4324,13 @@ impl<'src> Walker<'src> {
     /// treat a spread as ruling nothing out. A computed key is different: it
     /// is written in this object and may itself be `method`, so it leaves the
     /// method undecided wherever it appears.
-    fn effective_method(&self, object: Node<'_>) -> StatedMethod {
+    ///
+    /// `read` is how the client reads a method's name.
+    fn effective_method(
+        &self,
+        object: Node<'_>,
+        read: fn(&str) -> Option<HttpMethodHint>,
+    ) -> StatedMethod {
         let mut stated = StatedMethod::Absent;
         let mut cursor = object.walk();
         for member in object.named_children(&mut cursor) {
@@ -4355,7 +4365,7 @@ impl<'src> Walker<'src> {
                         .flatten()
                         .filter(|v| v.kind() == "string");
                     stated = value
-                        .and_then(|v| HttpMethodHint::from_name(&string_content(v, self.source)))
+                        .and_then(|v| read(&string_content(v, self.source)))
                         .map_or(StatedMethod::Undecided, StatedMethod::Effective);
                 }
                 // A computed key may itself be `method`.
@@ -4482,11 +4492,15 @@ impl<'src> Walker<'src> {
     /// The effective literal `method` of an options object, or `None` when
     /// it states none or one that cannot be decided (#174): unknown stays
     /// unknown.
-    fn literal_method_property(&self, node: Node<'_>) -> Option<HttpMethodHint> {
+    fn literal_method_property(
+        &self,
+        node: Node<'_>,
+        read: fn(&str) -> Option<HttpMethodHint>,
+    ) -> Option<HttpMethodHint> {
         if node.kind() != "object" {
             return None;
         }
-        match self.effective_method(node) {
+        match self.effective_method(node, read) {
             StatedMethod::Effective(method) => Some(method),
             StatedMethod::Absent | StatedMethod::Undecided => None,
         }

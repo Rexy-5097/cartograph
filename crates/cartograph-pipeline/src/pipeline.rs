@@ -597,7 +597,12 @@ fn collect_routes(
 ) {
     // A decorator on a parameter serves one path for each router its function
     // is called with.
-    let served = analysis.routes.iter().flat_map(|route| {
+    let endpoints = analysis
+        .routes
+        .iter()
+        // `path("api/", api.urls)` mounts a django-ninja API (#262).
+        .filter(|route| !routers.is_ninja_mount(&analysis.path, route));
+    let served = endpoints.flat_map(|route| {
         let mut mounts = routers.prefixes_for_route(&analysis.path, route);
         let first = mounts.next();
         std::iter::once((route, first)).chain(mounts.map(move |mount| (route, Some(mount))))

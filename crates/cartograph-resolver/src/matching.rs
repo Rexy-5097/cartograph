@@ -293,7 +293,9 @@ pub enum UnsupportedReason {
     /// The client path could not be canonicalised (a dynamic expression, a
     /// regex). This includes a URL of which no text is determined — a
     /// variable, or a call this analysis does not follow (`apiUrl(endpoint)`):
-    /// the whole URL is unknown, not only its prefix (#165).
+    /// the whole URL is unknown, not only its prefix (#165). And a URL that
+    /// resolves against the page that issues it: one with no path, with a dot
+    /// segment, or with no leading `/` (#265).
     ClientPathNotCanonical,
     /// The client path's prefix is unknown, so its length is unknown and no
     /// alignment is safe: text after the unknown part is known — a template

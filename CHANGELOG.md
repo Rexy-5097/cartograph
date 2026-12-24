@@ -23,6 +23,26 @@ syntax, which Cargo reads and `tomllib` does not on every Python. QG-006 now
 needs Python 3.11 or newer; the other gates do not. No manifest in the
 repository was in breach.
 
+### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
+
+`path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
+declared with `@api.get("/users")` were matched with no prefix: `/users`, which
+Django answers with 404, got a strong edge, and `/api/v1/users` had no match
+(#262). The entry is now a mount. Its prefix, and that of each
+`api.add_router("/events", router)`, is composed into the routes, across modules
+and `include(...)`. An API no URL conf is seen to mount, or a prefix that is not
+a literal, makes the route a refused candidate marked
+`mount_prefix_unresolved`. See
+[django-ninja](docs/resolver/routers.md#django-ninja).
+
+### Fixed — a router is taken from what the package's `__init__.py` binds
+
+`include_router(users.router)` after `from app.routers import users` mounted the
+submodule `users.py` even when `app/routers/__init__.py` says `from . import admin
+as users` (#286). The route the application does not serve got a strong edge, and
+the one it serves had no match. The package's own binding now comes first. When
+it cannot be followed, the mount is reported as unresolved.
+
 ### Fixed — a Flask blueprint's routes are matched at the path the application serves
 
 `url_prefix` was read neither on `Blueprint(...)` nor on `register_blueprint`.
@@ -44,6 +64,30 @@ A router or blueprint named through a submodule, `auth.views.bp` after `from app
 import auth`, is followed when the package's `__init__.py` says `from . import
 views`; before, it refused every router not seen mounted. InvenTree's results
 are unchanged.
+
+### Fixed — a URL with no leading `/` is not read as one from the root
+
+`fetch('orders')` got a strong edge to `/orders`, and `axios.get('orders')` an
+exact one, although the browser resolves it against the page: from `/shop/cart`
+it requests `/shop/orders` (#265). It is now refused as `ClientPathNotCanonical`,
+as `./orders` already was, and `match` says why. A client whose base is `/` or
+`/api` keeps its matches, and so do Python's clients, which have no page. A page's
+`<base href>` is not read. See
+[canonical routes](docs/resolver/canonical-routes.md).
+
+### Fixed — a lower-case `patch` given to `fetch` is not `PATCH`
+
+The Fetch API upper-cases six method names, and `patch` is not one of them.
+`fetch(url, { method: 'patch' })` got an exact edge to a `PATCH` route that
+answers it with an error (#264). Its method is now unknown. Axios upper-cases
+every name and is unchanged.
+
+### Fixed — a builtin's name is not a model of the same name
+
+`raise Warning("…")` in a file that imports no such name was recorded as an
+access to a Django model called `Warning`, and led to its table (#266). A call to
+a builtin's name that the file binds nowhere is now the builtin, unless a star
+import brings the model in.
 
 ### Fixed — a client's base URL is read for httpx, aiohttp, openapi-fetch, ky and their like
 

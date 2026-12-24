@@ -111,6 +111,16 @@ are a segment a parameter route would bind, so a client URL with one
 merely contain dots, `.well-known` or `v1.2`, are ordinary segments. A URL
 naming a host keeps that refusal, and a route declaration is not affected.
 
+**A client URL with no leading `/` is page-relative.** `fetch('orders')` is
+`fetch('./orders')`: from `/shop/cart` it requests `/shop/orders`. It is
+`Unsupported`, not `/orders` (#265). The question is asked once the client's
+base is in front: `api.get('orders')` on an instance whose base is `/api` or
+`/` is `/api/orders` or `/orders`. A page's `<base href="/">` makes such a URL
+start at the root; it is not read, so there the call is refused although it
+would match. Python has no page: Starlette's `TestClient` and Flask's test client
+serve `orders` from the root, so there it stays `/orders`. A route declaration is not
+affected.
+
 **Percent-encoding is preserved, not decoded.** `%2F` is an encoded slash;
 decoding it would invent a segment boundary the source never contained.
 
