@@ -191,7 +191,8 @@ Known limits:
 
 ## What is out of scope
 
-- DRF routers and their `router.urls`.
+- DRF routers and their `router.urls`. A django-ninja API's `api.urls` is
+  followed, by [router composition](routers.md#django-ninja).
 - `path("admin/", admin.site.urls)`, which is still recorded as an entry whose
   handler is `admin.site.urls`.
 - `ROOT_URLCONF` and `urlconf=` overrides read from settings.

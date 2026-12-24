@@ -33,6 +33,12 @@ import router` in `items/__init__.py`, `items.router` is the router
 star import, assign it (`router = views.router`) or pass through several
 packages.
 
+`from app.routers import users` takes what `app/routers/__init__.py` binds
+`users` to, and the submodule `users.py` only when it binds nothing else
+(#286). After `from . import admin as users` there, `users.router` is the router
+of `admin.py`. A binding that is not one import of a module (`users, other =
+make()`, a function, a router) makes the mount one of an unidentified child.
+
 A decorator is resolved the same way. A route declared with
 `@router.get(...)` on a `router` imported from another module gets that
 router's prefix and every mount above it (#201).
@@ -177,6 +183,38 @@ prefix, one built in a function too. Not read, so that the route stays at the bl
 set later (`bp.url_prefix = "/x"`), and a registration made through a value
 (`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
 no route here.
+
+## django-ninja
+
+```text
+router = Router()
+@router.get("/{event_id}")                    events/api.py
+api = NinjaAPI()
+api.add_router("/events", router)             project/api.py
+path("api/", api.urls)                        project/urls.py
+                                              ─► /api/events/{event_id}
+```
+
+The `path(...)` entry is a mount, not a route, and the routes of the API are
+served under it (#262). Its own prefix is the one the [URL conf](urlconf.md)
+gives an entry there, every `include(...)` above it included. The API is any
+object built by `NinjaAPI`, by django-ninja-extra's `NinjaExtraAPI` or by a class
+whose name ends in `NinjaAPI`.
+
+`add_router` takes a router by name, as an attribute, or as an import path,
+`"events.api.router"`. Its prefix and those of the routers around it are joined
+with single slashes. It is read only in a project that imports django-ninja.
+
+An API or a router is not served until it is mounted, so the refusals are
+stricter than for `FastAPI`. A route is `Unresolved` when no URL conf is seen to
+mount its API, when its router is added to nothing that can be seen, when a
+prefix is not a literal, and when the mount's pattern does not end in a slash:
+Django would then run `api` and `users` into `apiusers`. An API mounted, or a
+router added, at two different paths is `Ambiguous`.
+
+Not read: django-ninja-extra's class-based controllers
+(`register_controllers`), and an API built by a class with another name, whose
+mount is still recorded as a route.
 
 ## What is out of scope
 

@@ -460,6 +460,34 @@ fn package_binds(
             if modules.in_another_tree((specifier, package), (&dotted, submodule), &from.path))
 }
 
+/// The package `specifier` names, imported in `from`, when it is one file and
+/// binds `name` to something other than its own submodule of that name; see
+/// [`package_binds`]. A star import from outside the project is taken not to.
+pub(crate) fn package_rebinding<'a>(
+    modules: &ModuleIndex<'a>,
+    from: &FileAnalysis,
+    specifier: &str,
+    name: &str,
+) -> Option<&'a FileAnalysis> {
+    let PythonModule::File(path) = modules.python_module(specifier, &from.path) else {
+        return None;
+    };
+    let package = modules.file(&path)?;
+    let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
+    binds_at_run_time(
+        modules,
+        package,
+        &Attribute {
+            name,
+            submodule: submodule.as_deref(),
+        },
+        &mut Vec::new(),
+        &mut HashSet::new(),
+        &mut ResolutionContext::new(),
+    )
+    .then_some(package)
+}
+
 /// The attribute [`binds_at_run_time`] asks about, and the file of the
 /// package's submodule of that name.
 struct Attribute<'q> {

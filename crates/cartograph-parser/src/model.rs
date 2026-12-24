@@ -1293,6 +1293,13 @@ impl RouterDeclaration {
     pub fn is_blueprint(&self) -> bool {
         self.constructor.ends_with("Blueprint")
     }
+
+    /// Whether this is a django-ninja API, which a Django URL conf mounts with
+    /// `path("api/", api.urls)` (issue #262).
+    #[must_use]
+    pub fn is_ninja_api(&self) -> bool {
+        self.constructor.ends_with("NinjaAPI") || self.constructor == "NinjaExtraAPI"
+    }
 }
 
 /// A Django URL conf mounting other URL patterns under a prefix.
@@ -1349,8 +1356,8 @@ pub enum IncludedUrlConf {
     },
 }
 
-/// One router being mounted inside another: `parent.include_router(child)`, or
-/// `parent.register_blueprint(child)`.
+/// One router being mounted inside another: `parent.include_router(child)`,
+/// `parent.register_blueprint(child)` or `parent.add_router("/x", child)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
     /// The binding and field in a simple prefix reference like settings.BASE.
@@ -1376,6 +1383,10 @@ pub struct RouterInclusion {
     /// blueprint's own; an `include_router`'s goes before the router's (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registers_blueprint: bool,
+    /// Whether this is django-ninja's `add_router("/x", child)` (#262). Any
+    /// object may have a method of that name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds_ninja_router: bool,
     /// Where the inclusion is.
     pub span: Span,
 }
@@ -1402,6 +1413,9 @@ pub enum RouterValue {
         /// The attribute.
         attribute: String,
     },
+    /// The dotted path of a module's attribute, in a string:
+    /// `"events.api.router"`.
+    ImportPath(String),
     /// Anything else, with every name and attribute chain in it: a list, a
     /// subscript, a conditional, a literal.
     Expression(Vec<String>),
