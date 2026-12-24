@@ -137,6 +137,11 @@ fn a_package_that_renames_a_module_is_followed_to_it() {
         ("relative", "from . import admin as users\n", MAIN),
         ("absolute", "from app.routers import admin as users\n", MAIN),
         ("aliased", "from . import admin as users\n", &aliased),
+        (
+            "optional",
+            "try:\n    from . import admin as users\nexcept ImportError:\n    users = None\n",
+            MAIN,
+        ),
     ] {
         check_package(tag, init, main, MOUNTS_ADMIN);
     }
@@ -158,6 +163,12 @@ fn a_package_that_does_not_rebind_the_name_keeps_the_submodule() {
         ),
         ("star", "from .admin import *\n"),
         ("library-star", "from fastapi import *\n"),
+        // `None.router` would stop the application from starting.
+        (
+            "optional",
+            "try:\n    from . import users\nexcept ImportError:\n    users = None\n",
+        ),
+        ("declared-first", "users = None\n\nfrom . import users\n"),
         (
             "for-a-type-checker",
             "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from . import admin as users\n",
@@ -198,7 +209,11 @@ fn a_package_binding_that_cannot_be_followed_refuses_the_mount() {
         ("a-router", "from .admin import router as users\n"),
         (
             "either",
-            "try:\n    from . import admin as users\nexcept ImportError:\n    users = None\n",
+            "try:\n    from . import admin as users\nexcept ImportError:\n    users = stub()\n",
+        ),
+        (
+            "either-module",
+            "try:\n    from . import admin as users\nexcept ImportError:\n    from . import users\n",
         ),
     ] {
         check_package(
@@ -391,7 +406,8 @@ fn a_ninja_router_added_where_it_cannot_be_read_is_refused() {
     }
 }
 
-/// `add_router` is not django-ninja's in a project that does not import it.
+/// `add_router` is not django-ninja's when neither side of it is, in a project
+/// that uses django-ninja elsewhere too.
 #[test]
 fn add_router_on_another_object_mounts_nothing() {
     let source = "from fastapi import APIRouter\n\nrouter = APIRouter(prefix='/x')\n\n@router.get('/y')\ndef y(): ...\n\nmesh.add_router('/z', router)\n";
@@ -399,5 +415,21 @@ fn add_router_on_another_object_mounts_nothing() {
         "another",
         &[("m.py", source)],
         &[("/x/y", Edge("y")), ("/z/x/y", Nothing)],
+    );
+    check(
+        "beside-ninja",
+        &[("m.py", source), ("proj/api.py", API)],
+        &[("/x/y", Edge("y")), ("/z/x/y", Nothing)],
+    );
+    let imports_both = source
+        .replace(
+            "from fastapi import APIRouter",
+            "import fastapi\nimport ninja",
+        )
+        .replace("APIRouter(", "fastapi.APIRouter(");
+    check(
+        "same-file",
+        &[("m.py", &imports_both)],
+        &[("/x/y", Edge("y"))],
     );
 }

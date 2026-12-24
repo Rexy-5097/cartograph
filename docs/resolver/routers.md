@@ -37,7 +37,9 @@ packages.
 `users` to, and the submodule `users.py` only when it binds nothing else
 (#286). After `from . import admin as users` there, `users.router` is the router
 of `admin.py`. A binding that is not one import of a module (`users, other =
-make()`, a function, a router) makes the mount one of an unidentified child.
+make()`, a function, a router) makes the mount one of an unidentified child. A
+literal is no binding here, in the package or in the file of the mount: after
+`except ImportError: users = None`, `users.router` can only be the import's.
 
 A decorator is resolved the same way. A route declared with
 `@router.get(...)` on a `router` imported from another module gets that
@@ -203,7 +205,8 @@ whose name ends in `NinjaAPI`.
 
 `add_router` takes a router by name, as an attribute, or as an import path,
 `"events.api.router"`. Its prefix and those of the routers around it are joined
-with single slashes. It is read only in a project that imports django-ninja.
+with single slashes. It is read only when what it is called on, or the router it
+is given, is django-ninja's.
 
 An API or a router is not served until it is mounted, so the refusals are
 stricter than for `FastAPI`. A route is `Unresolved` when no URL conf is seen to
@@ -213,8 +216,11 @@ Django would then run `api` and `users` into `apiusers`. An API mounted, or a
 router added, at two different paths is `Ambiguous`.
 
 Not read: django-ninja-extra's class-based controllers
-(`register_controllers`), and an API built by a class with another name, whose
-mount is still recorded as a route.
+(`register_controllers`); an API built by a class with another name, by a
+function (`api = make_api()`) or in a conditional expression, whose mount is still
+recorded as a route and whose routes are matched with no prefix; and a mount
+through a variable, `api_urls = api.urls` then `path("api/", api_urls)`, whose
+routes are refused.
 
 ## What is out of scope
 

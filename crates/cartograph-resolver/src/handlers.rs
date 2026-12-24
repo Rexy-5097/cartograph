@@ -47,7 +47,8 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    Callee, FileAnalysis, RouteDeclarationStyle, SourceLanguage, Span, Symbol, SymbolKind,
+    Callee, FileAnalysis, RouteDeclarationStyle, RouterBindingSource, RouterValue, SourceLanguage,
+    Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
@@ -442,6 +443,7 @@ fn package_binds(
     let question = Attribute {
         name,
         submodule: submodule.as_deref(),
+        may_be_literal: true,
     };
     packages
         .iter()
@@ -462,7 +464,8 @@ fn package_binds(
 
 /// The package `specifier` names, imported in `from`, when it is one file and
 /// binds `name` to something other than its own submodule of that name; see
-/// [`package_binds`]. A star import from outside the project is taken not to.
+/// [`package_binds`]. A star import from outside the project is taken not to,
+/// and a literal is not counted: see [`is_literal`].
 pub(crate) fn package_rebinding<'a>(
     modules: &ModuleIndex<'a>,
     from: &FileAnalysis,
@@ -480,6 +483,7 @@ pub(crate) fn package_rebinding<'a>(
         &Attribute {
             name,
             submodule: submodule.as_deref(),
+            may_be_literal: false,
         },
         &mut Vec::new(),
         &mut HashSet::new(),
@@ -493,6 +497,32 @@ pub(crate) fn package_rebinding<'a>(
 struct Attribute<'q> {
     name: &'q str,
     submodule: Option<&'q str>,
+    /// Whether a literal is an answer.
+    may_be_literal: bool,
+}
+
+/// Whether `symbol` is a variable of `file` that is given a literal: `users =
+/// None`, `users = []`.
+///
+/// Where an attribute of `users` is mounted, `users.router`, the literal is not
+/// what it was: it has none, and the application would not start. So the
+/// fallback of `try: from . import users` / `except ImportError: users = None`
+/// says nothing against the import.
+///
+/// The parser keeps what each module-level assignment gives a name, except a
+/// value with no name in it.
+pub(crate) fn is_literal(file: &FileAnalysis, symbol: &Symbol) -> bool {
+    let start = |span: Span| (span.start_line, span.start_column);
+    let given = || {
+        let mut bindings = file.router_facts.bindings.iter();
+        bindings.find(|b| b.name == symbol.name && start(b.span) == start(symbol.span))
+    };
+    symbol.kind == SymbolKind::Variable
+        && symbol.enclosing.is_none()
+        && symbol.value_span.is_some()
+        && given().is_none_or(|binding| {
+            matches!(&binding.source, RouterBindingSource::Assigned(RouterValue::Name(name)) if name == "None")
+        })
 }
 
 /// Whether running `module` binds the attribute at its top level to something
@@ -512,7 +542,11 @@ fn binds_at_run_time(
     visited: &mut HashSet<String>,
     deps: &mut ResolutionContext,
 ) -> bool {
-    let Attribute { name, submodule } = *attribute;
+    let Attribute {
+        name,
+        submodule,
+        may_be_literal,
+    } = *attribute;
     deps.record_file(&module.path);
     if !visited.insert(module.path.clone()) {
         return false; // a cycle adds nothing new
@@ -523,6 +557,7 @@ fn binds_at_run_time(
             && s.enclosing.is_none()
             && (s.kind != SymbolKind::Variable || s.value_span.is_some())
             && runs(s.span)
+            && (may_be_literal || !is_literal(module, s))
     });
     let bound = module
         .module_facts

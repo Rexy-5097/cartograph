@@ -70,7 +70,7 @@ use cartograph_parser::model::{
     RouterValue, Span, Symbol, SymbolKind, UrlObservation,
 };
 
-use crate::handlers::package_rebinding;
+use crate::handlers::{is_literal, package_rebinding};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::urlconf::UrlConfIndex;
 
@@ -622,7 +622,13 @@ struct Names<'a> {
     given: RefCell<HashMap<RouterId, Given>>,
     /// What each use of a method is on, by its file and place.
     objects: RefCell<HashMap<(&'a str, Span), Object<'a>>>,
+    /// What [`Self::rebinding`] answered.
+    rebindings: RefCell<Rebindings<'a>>,
 }
+
+/// A package that binds a name an import takes from it, or none, by the
+/// importing file, the package as it is written there, and the name.
+type Rebindings<'a> = HashMap<(&'a str, &'a str, &'a str), Option<&'a FileAnalysis>>;
 
 /// Every [`Use`], by what it may be of.
 #[derive(Default)]
@@ -1116,6 +1122,7 @@ impl<'a> Names<'a> {
             uses: OnceCell::new(),
             given: RefCell::default(),
             objects: RefCell::default(),
+            rebindings: RefCell::default(),
         };
         let mut declared: HashMap<RouterId, Declared> = HashMap::new();
         for file in files.iter().filter(|f| !f.routers.is_empty()) {
@@ -1831,13 +1838,14 @@ impl<'a> Names<'a> {
     /// Where each router is given to django-ninja's `add_router`. What is given
     /// but not built as a router goes to `unrecognised`.
     ///
-    /// Empty in a project that does not import django-ninja: other objects have
-    /// a method of that name.
+    /// Other objects have a method of that name, so one of the two must be
+    /// django-ninja's.
     fn ninja_parents(
         &self,
         unrecognised: &mut HashSet<RouterId>,
     ) -> HashMap<RouterId, Vec<NinjaMount>> {
         let mut parents: HashMap<RouterId, Vec<NinjaMount>> = HashMap::new();
+        let is_ninja = |id: &RouterId| self.declared.get(id).is_some_and(|d| d.ninja.is_some());
         if !self.files.iter().any(|f| f.imports.iter().any(from_ninja)) {
             return parents;
         }
@@ -1861,10 +1869,11 @@ impl<'a> Names<'a> {
                     Located::OneOf(all) => (false, all),
                     child => (true, vec![child]),
                 };
+                let on_ninja = parent.as_ref().is_some_and(is_ninja);
                 for child in children {
                     let (router, not_built) = child.mounted();
-                    unrecognised.extend(not_built);
-                    if let Some(router) = router {
+                    unrecognised.extend(not_built.filter(|_| on_ninja));
+                    if let Some(router) = router.filter(|r| on_ninja || is_ninja(r)) {
                         let parent = parent.clone().filter(|_| certain);
                         parents
                             .entry(router)
@@ -2193,7 +2202,8 @@ impl<'a> Names<'a> {
     ) -> Bound<'a> {
         let binding = qualifier.split('.').next().unwrap_or(qualifier);
         // An attribute of an object, not of a module.
-        if file.symbols.iter().any(|s| s.name == binding) || hops > MAX_VALUE_HOPS {
+        let is_object = |s: &Symbol| s.name == binding && !is_literal(file, s);
+        if file.symbols.iter().any(is_object) || hops > MAX_VALUE_HOPS {
             return Bound::Unknown;
         }
         let mut rebound = None;
@@ -2211,9 +2221,9 @@ impl<'a> Names<'a> {
                         format!("{}{join}{}", import.specifier, named.imported),
                         Some(import.specifier.as_str()),
                     ));
-                    rebound =
-                        package_rebinding(self.modules, file, &import.specifier, &named.imported)
-                            .map(|package| (package, named.imported.as_str()));
+                    rebound = self
+                        .rebinding(file, &import.specifier, &named.imported)
+                        .map(|package| (package, named.imported.as_str()));
                 }
             }
             // `import a.b.c as alias` binds the alias; `import a.b.c` binds
@@ -2272,11 +2282,27 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// [`package_rebinding`], asked once for each import.
+    fn rebinding(
+        &self,
+        file: &'a FileAnalysis,
+        specifier: &'a str,
+        name: &'a str,
+    ) -> Option<&'a FileAnalysis> {
+        let asked = (file.path.as_str(), specifier, name);
+        if let Some(known) = self.rebindings.borrow().get(&asked) {
+            return *known;
+        }
+        let package = package_rebinding(self.modules, file, specifier, name);
+        self.rebindings.borrow_mut().insert(asked, package);
+        package
+    }
+
     /// The module `auth.views` is after `from app import auth`, when that
     /// package's `__init__.py` says `from . import views` and binds the name
     /// to nothing else. Without that import the attribute may not be there, or
     /// be another thing.
-    fn imported_submodule(&self, file: &FileAnalysis, qualifier: &str) -> Option<String> {
+    fn imported_submodule(&self, file: &'a FileAnalysis, qualifier: &str) -> Option<String> {
         let (package, submodule) = qualifier.split_once('.')?;
         let mut packages = file.imports.iter().flat_map(|import| {
             import
@@ -2284,7 +2310,8 @@ impl<'a> Names<'a> {
                 .iter()
                 .filter(|n| n.local.as_deref().unwrap_or(&n.imported) == package)
                 .filter(|n| {
-                    package_rebinding(self.modules, file, &import.specifier, &n.imported).is_none()
+                    self.rebinding(file, &import.specifier, &n.imported)
+                        .is_none()
                 })
                 .map(|n| {
                     let dot = if import.specifier.ends_with('.') {
@@ -3137,7 +3164,7 @@ fn from_ninja(import: &cartograph_parser::model::Import) -> bool {
 }
 
 /// Whether a router's constructor is django-ninja's: `Router()`, or
-/// `ninja.Router()`, whose module is not kept.
+/// `ninja.Router()`, of which only the class is kept.
 fn is_ninjas(file: &FileAnalysis, constructor: &str) -> bool {
     let mut by_name = file
         .imports
@@ -3147,9 +3174,11 @@ fn is_ninjas(file: &FileAnalysis, constructor: &str) -> bool {
     if by_name.peek().is_some() {
         return by_name.any(from_ninja);
     }
-    file.imports
-        .iter()
-        .any(|i| from_ninja(i) && i.named.is_empty())
+    constructor == "Router"
+        && file
+            .imports
+            .iter()
+            .any(|i| from_ninja(i) && i.named.is_empty())
 }
 
 /// Restates a route with its composed prefix applied.
