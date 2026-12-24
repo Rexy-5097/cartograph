@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
+
+`path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
+declared with `@api.get("/users")` were matched with no prefix: `/users`, which
+Django answers with 404, got a strong edge, and `/api/v1/users` had no match
+(#262). The entry is now a mount. Its prefix, and that of each
+`api.add_router("/events", router)`, is composed into the routes, across modules
+and `include(...)`. An API no URL conf is seen to mount, or a prefix that is not
+a literal, makes the route a refused candidate marked
+`mount_prefix_unresolved`. See
+[django-ninja](docs/resolver/routers.md#django-ninja).
+
+### Fixed — a router is taken from what the package's `__init__.py` binds
+
+`include_router(users.router)` after `from app.routers import users` mounted the
+submodule `users.py` even when `app/routers/__init__.py` says `from . import admin
+as users` (#286). The route the application does not serve got a strong edge, and
+the one it serves had no match. The package's own binding now comes first. When
+it cannot be followed, the mount is reported as unresolved.
+
 ### Fixed — a Flask blueprint's routes are matched at the path the application serves
 
 `url_prefix` was read neither on `Blueprint(...)` nor on `register_blueprint`.
