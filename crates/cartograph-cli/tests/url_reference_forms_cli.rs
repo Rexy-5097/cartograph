@@ -255,10 +255,20 @@ fn a_client_on_the_page_s_origin_keeps_the_match() {
         const api = ky.create({ prefixUrl: '' });\n\
         export const a = () => http.get('orders');\n\
         export const b = () => client.get('orders');\n\
-        export const c = () => api.get('orders');\n";
+        export const c = () => api.get('orders');\n\
+        export const d = () => http.get('orders?since=10:00');\n\
+        export const e = (o: any) => http.get('orders', { ...o });\n\
+        export const f = () => http.get('./orders');\n";
     assert_eq!(
         orders_reached("265-origin", "web/a.ts", client),
-        ["root", "root", "ClientPathNotCanonical"]
+        [
+            "root",
+            "root",
+            "ClientPathNotCanonical",
+            "root",
+            "root",
+            "ClientPathNotCanonical"
+        ]
     );
 }
 

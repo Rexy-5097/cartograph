@@ -381,9 +381,8 @@ impl<'a> ClientBases<'a> {
             [] | [Base::None] => None,
             // An unknown start has its own refusal.
             [Base::Root] if leading_text(url).is_none() => None,
-            [Base::Root] if !options_are_open(request) => {
-                Some(RequestContext::ClientBase(String::new()))
-            }
+            // As for a client with no base, whatever its options may hold.
+            [Base::Root] => Some(RequestContext::ClientBase(String::new())),
             [Base::Literal(base, join)] if !options_are_open(request) => Some(
                 prefix(base, *join, url).map_or(RequestContext::ClientBaseUnresolved, |prefix| {
                     RequestContext::ClientBase(prefix)

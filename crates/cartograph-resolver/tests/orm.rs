@@ -3803,6 +3803,8 @@ fn a_model_named_like_a_builtin_is_reached_where_it_is_bound() {
     for source in [
         "from alerts.models import Warning\n\ndef log():\n    Warning(message='x')\n",
         "from alerts.models import *\n\ndef log():\n    Warning(message='x')\n",
+        "from os.path import *\nfrom alerts.models import *\n\ndef log():\n    Warning(message='x')\n",
+        "from alerts.models import *\nfrom os.path import *\n\ndef log():\n    Warning(message='x')\n",
         "def log():\n    from alerts.models import Warning\n    Warning(message='x')\n",
         "def log():\n    return Warning.objects.all()\n",
     ] {

@@ -204,6 +204,11 @@ fn axios_url(base: &str, url: &UrlObservation) -> Option<UrlObservation> {
         }
         UrlObservation::Dynamic { .. } => return None,
     };
+    // The root: nothing the call wrote changes where the path starts.
+    if base.is_empty() && !head.starts_with(['/', '\\']) {
+        head.insert(0, '/');
+        return Some(joined);
+    }
     if head.starts_with("//")
         || head.contains([':', '\\'])
         || head.split('/').any(|s| matches!(s, "." | ".."))

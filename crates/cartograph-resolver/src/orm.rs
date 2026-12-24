@@ -2829,11 +2829,44 @@ fn is_the_builtin<S: std::hash::BuildHasher>(
     {
         return false;
     }
-    !matches!(
-        index.resolve_python_star_tracked(file, name, deps),
-        Resolution::Declared { file: at, name: declared, .. }
-            if models.get(name).is_some_and(|m| m.file == at && m.name == declared)
-    )
+    let Some(model) = models.get(name) else {
+        return true;
+    };
+    match index.resolve_python_star_tracked(file, name, deps) {
+        Resolution::Declared {
+            file: at,
+            name: declared,
+            ..
+        } => model.file != at || model.name != declared,
+        Resolution::NotBound => true,
+        // Another star import may bind the name too, or an `__all__` cannot be
+        // read. The model is still taken when its module is star-imported.
+        _ => !star_imports(file, &model.file, index, &mut HashSet::new(), deps),
+    }
+}
+
+/// Whether the star imports of `file`, and of the modules they name, lead to
+/// the module at `target`.
+fn star_imports(
+    file: &FileAnalysis,
+    target: &str,
+    index: &ModuleIndex<'_>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    deps.record_file(&file.path);
+    deps.record_path_set();
+    file.imports
+        .iter()
+        .filter(|import| import.namespace_name.as_deref() == Some("*"))
+        .filter_map(|import| index.resolve_python_module(&import.specifier, &file.path))
+        .any(|path| {
+            path == target
+                || visited.insert(path.clone())
+                    && index
+                        .file(&path)
+                        .is_some_and(|module| star_imports(module, target, index, visited, deps))
+        })
 }
 
 /// The names in Python 3.13's `builtins` module, with the ones `site` adds
