@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — very deep folders no longer end the process
+
+Finding the source files used stack for every folder level, so on Windows
+`cartograph` stopped with a stack overflow at about 350 levels, and analysis on a
+2 MiB thread at about 700. The folders still to visit are now kept in a list.
+What is found, skipped and reported is unchanged.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
