@@ -333,10 +333,15 @@ the summary, `match`, `trace` and `blast` list the directory in
 `diagnostics`, with severity `warning` and kind `UnlistableDirectory`, and
 count it in `summary.diagnostics`; `diff` names it in its text and Markdown
 notes for either tree, since everything below it looks removed or added; and
-`--strict` exits `7` on it, as on a file that could not be read. `diff
---json` reports the after tree's diagnostics only, as it always has, and
-`parse` and `normalize` only the warning and `--strict`. Only the path given
-fails when it cannot be listed: that is `invalid-path`, exit `3`.
+`--strict` exits `7` on it, as on a file that could not be read.
+
+In `diff --json`, the top-level `summary` and `diagnostics` describe the
+after tree. If either tree has a parse problem or a directory that could
+not be listed, `result.parsing.before` and `result.parsing.after` report
+each tree's `files_failed` count and `diagnostics` (schema `1.5`).
+`parse` and `normalize` report unlistable directories only through the
+warning and `--strict`. If the path given on the command line cannot be
+listed, the command fails with `invalid-path` (exit `3`).
 
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
