@@ -53,17 +53,26 @@
 //! nearly always handed to a function, `def init_app(app)`, so a parent that is
 //! not found is taken for the application when it is named as one; a parent
 //! that may be another blueprint refuses.
+//!
+//! # django-ninja
+//!
+//! A `NinjaAPI` is mounted by a Django URL conf, `path("api/", api.urls)`, and
+//! its `add_router("/x", router)` adds routers (issue #262). Neither is served
+//! until then, so one with no mount in sight is unresolved: see
+//! [`compose_ninja`].
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    CallSite, Callee, FileAnalysis, RouteObservation, RouterArguments, RouterBinding,
-    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterReturn, RouterValue, Span,
-    Symbol, SymbolKind, UrlObservation,
+    CallSite, Callee, FileAnalysis, RouteDeclarationStyle, RouteObservation, RouterArguments,
+    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterReturn,
+    RouterValue, Span, Symbol, SymbolKind, UrlObservation,
 };
 
+use crate::handlers::{is_literal, package_rebinding};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
+use crate::urlconf::UrlConfIndex;
 
 /// A naming convention only. Keep every edge and never infer that an
 /// unmarked file is production code.
@@ -194,7 +203,21 @@ struct Declared {
     /// child of an `include_router`, so it is not suspected of being an
     /// unidentified one, and it is a root wherever it is built.
     application: bool,
+    /// Whether this is django-ninja's, an API or a router; see
+    /// [`compose_ninja`].
+    ninja: Option<Ninja>,
 }
+
+/// What a django-ninja object is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ninja {
+    Api,
+    Router,
+}
+
+/// Where django-ninja adds a router: the parent, when it is known, and the
+/// prefix, when it is a literal.
+type NinjaMount = (Option<RouterId>, Option<String>);
 
 /// Where a router is mounted: the parent, the prefix stated at the inclusion
 /// site, and whether that prefix was present but not a literal.
@@ -237,6 +260,10 @@ struct Mounts {
     /// and the blueprints. One that adds no prefix, on an application, leaves
     /// whichever it registers at its own.
     unidentified_blueprint: bool,
+    /// Where each django-ninja API is mounted, by the URL confs.
+    ninja_apis: HashMap<RouterId, PrefixResolution>,
+    /// Where each django-ninja router is added.
+    ninja_parents: HashMap<RouterId, Vec<NinjaMount>>,
     /// What each blueprint composes to, by how deep in a chain it was asked:
     /// blueprints that each register several others are met many times.
     composed: RefCell<HashMap<(RouterId, usize), PrefixResolution>>,
@@ -251,6 +278,8 @@ pub struct RouterIndex {
     /// #251), or a router declared in another (issue #201). Several when the
     /// receiver is a parameter that calls give routers with different prefixes.
     routes: HashMap<String, HashMap<Span, Vec<RouterId>>>,
+    /// The URL-conf entries that mount a django-ninja API, by file.
+    url_mounts: HashMap<String, HashSet<Span>>,
 }
 
 impl RouterIndex {
@@ -267,12 +296,17 @@ impl RouterIndex {
         let (mut unknown_parents, mut possible) = names.wrapped();
         // Included, but not built by a constructor recognised as a router.
         let mut unrecognised: HashSet<RouterId> = HashSet::new();
-        let mut unidentified_child = false;
-        let mut unidentified_blueprint = false;
+        let (mut unidentified_child, mut unidentified_blueprint) = (false, false);
         // Applications known only by the name another of the file has.
-        let mut same_named: Vec<RouterId> = Vec::new();
+        let mut same_named = Vec::new();
+        let (ninja_apis, url_mounts) = ninja_apis(&names, files, modules);
+        let ninja_parents = names.ninja_parents(&mut unrecognised);
         for file in files {
-            for inclusion in &file.router_inclusions {
+            for inclusion in file
+                .router_inclusions
+                .iter()
+                .filter(|i| !i.adds_ninja_router)
+            {
                 let child = names.child(file, inclusion);
                 let in_test = is_test_path(&file.path);
                 // A test app mounting a production router is not evidence
@@ -348,20 +382,15 @@ impl RouterIndex {
             }
         }
 
-        let mut declared = names.declared.clone();
-        for id in same_named {
-            declared.entry(id).or_insert(Declared {
-                application: true,
-                ..Declared::default()
-            });
-        }
         let mut mounts = Mounts {
-            declared,
+            declared: with_applications(names.declared.clone(), same_named),
             parents,
             unknown_parents,
             possible,
             unidentified_child,
             unidentified_blueprint,
+            ninja_apis,
+            ninja_parents,
             composed: RefCell::default(),
         };
         let mut prefixes = compose_all(&mounts, unrecognised);
@@ -371,7 +400,17 @@ impl RouterIndex {
             routes: receivers(&names, &mut prefixes),
             prefixes,
             defaults: conditional,
+            url_mounts,
         }
+    }
+
+    /// Whether the URL-conf entry `route` in `file` mounts a django-ninja API,
+    /// `path("api/", api.urls)`, and so is no route itself (issue #262).
+    #[must_use]
+    pub fn is_ninja_mount(&self, file: &str, route: &RouteObservation) -> bool {
+        self.url_mounts
+            .get(file)
+            .is_some_and(|mounts| mounts.contains(&route.span))
     }
 
     /// The composed prefix of the router bound to `name` at `file`'s module
@@ -430,6 +469,21 @@ impl RouterIndex {
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
+}
+
+/// `declared`, and the applications known only by the name another of the file
+/// has.
+fn with_applications(
+    mut declared: HashMap<RouterId, Declared>,
+    same_named: Vec<RouterId>,
+) -> HashMap<RouterId, Declared> {
+    for id in same_named {
+        declared.entry(id).or_insert(Declared {
+            application: true,
+            ..Declared::default()
+        });
+    }
+    declared
 }
 
 /// The prefix of every router declared, and none for those that are
@@ -568,7 +622,13 @@ struct Names<'a> {
     given: RefCell<HashMap<RouterId, Given>>,
     /// What each use of a method is on, by its file and place.
     objects: RefCell<HashMap<(&'a str, Span), Object<'a>>>,
+    /// What [`Self::rebinding`] answered.
+    rebindings: RefCell<Rebindings<'a>>,
 }
+
+/// A package that binds a name an import takes from it, or none, by the
+/// importing file, the package as it is written there, and the name.
+type Rebindings<'a> = HashMap<(&'a str, &'a str, &'a str), Option<&'a FileAnalysis>>;
 
 /// Every [`Use`], by what it may be of.
 #[derive(Default)]
@@ -1062,6 +1122,7 @@ impl<'a> Names<'a> {
             uses: OnceCell::new(),
             given: RefCell::default(),
             objects: RefCell::default(),
+            rebindings: RefCell::default(),
         };
         let mut declared: HashMap<RouterId, Declared> = HashMap::new();
         for file in files.iter().filter(|f| !f.routers.is_empty()) {
@@ -1099,6 +1160,11 @@ impl<'a> Names<'a> {
                     only_prefix_unread: !rebound && (router.prefix_unresolved || sets_its_own),
                     blueprint: router.is_blueprint(),
                     application,
+                    ninja: if router.is_ninja_api() {
+                        Some(Ninja::Api)
+                    } else {
+                        is_ninjas(file, &router.constructor).then_some(Ninja::Router)
+                    },
                 };
                 let id = RouterId {
                     file: file.path.clone(),
@@ -1237,6 +1303,17 @@ impl<'a> Names<'a> {
                 .instance_of(file, callee, at)
                 .and_then(|(module, class)| self.held_by(module, class, attribute))
                 .map_or(Called::Unknown, Called::Router),
+            RouterValue::ImportPath(path) => {
+                let found = path.rsplit_once('.').and_then(|(module, name)| {
+                    match self.modules.python_module(module, &file.path) {
+                        PythonModule::File(path) => Some((self.modules.file(&path)?, name)),
+                        _ => None,
+                    }
+                });
+                return found.map_or(Located::Unknown, |(module, name)| {
+                    self.followed(module, self.bind_module(module, name), hops)
+                });
+            }
             RouterValue::Expression(_) => Called::Unknown,
         };
         self.produced(result, variable)
@@ -1625,8 +1702,9 @@ impl<'a> Names<'a> {
                     }
                 });
             }
-            // Not followed at all: the child is unidentified.
-            RouterValue::Expression(_) => {}
+            // Not followed at all: the child is unidentified. An import path is
+            // only ever given to `add_router`.
+            RouterValue::Expression(_) | RouterValue::ImportPath(_) => {}
         }
     }
 
@@ -1690,6 +1768,7 @@ impl<'a> Names<'a> {
                             RouterValue::Call { arguments, .. }
                             | RouterValue::CallAttribute { arguments, .. } => arguments,
                             RouterValue::Expression(names) => names,
+                            RouterValue::ImportPath(_) => &[],
                         };
                         self.mentioned_in(module, inner, span, search);
                     }
@@ -1754,6 +1833,57 @@ impl<'a> Names<'a> {
             }
             child => child,
         }
+    }
+
+    /// Where each router is given to django-ninja's `add_router`. What is given
+    /// but not built as a router goes to `unrecognised`.
+    ///
+    /// Other objects have a method of that name, so one of the two must be
+    /// django-ninja's.
+    fn ninja_parents(
+        &self,
+        unrecognised: &mut HashSet<RouterId>,
+    ) -> HashMap<RouterId, Vec<NinjaMount>> {
+        let mut parents: HashMap<RouterId, Vec<NinjaMount>> = HashMap::new();
+        let is_ninja = |id: &RouterId| self.declared.get(id).is_some_and(|d| d.ninja.is_some());
+        if !self.files.iter().any(|f| f.imports.iter().any(from_ninja)) {
+            return parents;
+        }
+        for file in self.files {
+            for inclusion in file
+                .router_inclusions
+                .iter()
+                .filter(|i| i.adds_ninja_router)
+            {
+                let at = inclusion.span;
+                let child = self.value(file, &inclusion.child_value, at, None, 0);
+                if is_test_path(&file.path) && !child.id().is_some_and(|id| is_test_path(&id.file))
+                {
+                    continue;
+                }
+                let parent = match self.locate(file, &inclusion.parent, at, 0) {
+                    Located::At(id) | Located::Returned { router: id, .. } => Some(id),
+                    _ => None,
+                };
+                let (certain, children) = match child {
+                    Located::OneOf(all) => (false, all),
+                    child => (true, vec![child]),
+                };
+                let on_ninja = parent.as_ref().is_some_and(is_ninja);
+                for child in children {
+                    let (router, not_built) = child.mounted();
+                    unrecognised.extend(not_built.filter(|_| on_ninja));
+                    if let Some(router) = router.filter(|r| on_ninja || is_ninja(r)) {
+                        let parent = parent.clone().filter(|_| certain);
+                        parents
+                            .entry(router)
+                            .or_default()
+                            .push((parent, inclusion.prefix.clone()));
+                    }
+                }
+            }
+        }
+        parents
     }
 
     /// Whether a module-level blueprint's name may be bound to something else
@@ -1930,7 +2060,7 @@ impl<'a> Names<'a> {
             }
         }
         match name.rsplit_once('.') {
-            Some((qualifier, attribute)) => self.bind_attribute(file, qualifier, attribute),
+            Some((qualifier, attribute)) => self.bind_attribute(file, qualifier, attribute, 0),
             None => self.bind_module(file, name),
         }
     }
@@ -2058,17 +2188,25 @@ impl<'a> Names<'a> {
     /// The module may be a package whose `__init__.py` imports the router
     /// from the submodule that declares it, so the attribute is looked up
     /// there like any other name (issue #250).
+    ///
+    /// `from package import module` takes what `package/__init__.py` binds
+    /// `module` to, and the submodule only when it binds none. After `from .
+    /// import admin as users` there, `users` is `admin.py` whether or not there
+    /// is a `users.py` (issue #286). `hops` counts the packages gone through.
     fn bind_attribute(
         &self,
         file: &'a FileAnalysis,
         qualifier: &str,
         attribute: &str,
+        hops: usize,
     ) -> Bound<'a> {
         let binding = qualifier.split('.').next().unwrap_or(qualifier);
         // An attribute of an object, not of a module.
-        if file.symbols.iter().any(|s| s.name == binding) {
+        let is_object = |s: &Symbol| s.name == binding && !is_literal(file, s);
+        if file.symbols.iter().any(is_object) || hops > MAX_VALUE_HOPS {
             return Bound::Unknown;
         }
+        let mut rebound = None;
         let mut modules_named = Vec::new();
         for import in &file.imports {
             // `from package import module as alias`, which binds one name.
@@ -2083,6 +2221,9 @@ impl<'a> Names<'a> {
                         format!("{}{join}{}", import.specifier, named.imported),
                         Some(import.specifier.as_str()),
                     ));
+                    rebound = self
+                        .rebinding(file, &import.specifier, &named.imported)
+                        .map(|package| (package, named.imported.as_str()));
                 }
             }
             // `import a.b.c as alias` binds the alias; `import a.b.c` binds
@@ -2105,6 +2246,15 @@ impl<'a> Names<'a> {
             // known.
             return Bound::Unknown;
         };
+        if let Some((package, name)) = rebound {
+            // Its own import is followed when nothing else there binds it.
+            let only_imported = package.module_facts.bindings.iter().all(|b| b.name != name);
+            return if only_imported && package.path != file.path {
+                self.bind_attribute(package, name, attribute, hops + 1)
+            } else {
+                Bound::Unknown
+            };
+        }
         match self.modules.python_module(module, &file.path) {
             PythonModule::File(path) => {
                 return match self
@@ -2132,17 +2282,37 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// [`package_rebinding`], asked once for each import.
+    fn rebinding(
+        &self,
+        file: &'a FileAnalysis,
+        specifier: &'a str,
+        name: &'a str,
+    ) -> Option<&'a FileAnalysis> {
+        let asked = (file.path.as_str(), specifier, name);
+        if let Some(known) = self.rebindings.borrow().get(&asked) {
+            return *known;
+        }
+        let package = package_rebinding(self.modules, file, specifier, name);
+        self.rebindings.borrow_mut().insert(asked, package);
+        package
+    }
+
     /// The module `auth.views` is after `from app import auth`, when that
     /// package's `__init__.py` says `from . import views` and binds the name
     /// to nothing else. Without that import the attribute may not be there, or
     /// be another thing.
-    fn imported_submodule(&self, file: &FileAnalysis, qualifier: &str) -> Option<String> {
+    fn imported_submodule(&self, file: &'a FileAnalysis, qualifier: &str) -> Option<String> {
         let (package, submodule) = qualifier.split_once('.')?;
         let mut packages = file.imports.iter().flat_map(|import| {
             import
                 .named
                 .iter()
                 .filter(|n| n.local.as_deref().unwrap_or(&n.imported) == package)
+                .filter(|n| {
+                    self.rebinding(file, &import.specifier, &n.imported)
+                        .is_none()
+                })
                 .map(|n| {
                     let dot = if import.specifier.ends_with('.') {
                         ""
@@ -2656,12 +2826,18 @@ fn compose(
     seen: &mut HashSet<RouterId>,
     depth: usize,
 ) -> PrefixResolution {
-    if let Some(blueprint) = graph.declared.get(id).filter(|d| d.blueprint) {
+    let declared = graph.declared.get(id);
+    let ninja = graph.ninja_parents.contains_key(id) || declared.is_some_and(|d| d.ninja.is_some());
+    if let Some(declared) = declared.filter(|d| d.blueprint || ninja) {
         let asked = (id.clone(), depth);
         if let Some(known) = graph.composed.borrow().get(&asked) {
             return known.clone();
         }
-        let prefix = compose_blueprint(id, blueprint, graph, depth);
+        let prefix = if ninja {
+            compose_ninja(id, declared, graph, depth)
+        } else {
+            compose_blueprint(id, declared, graph, depth)
+        };
         graph.composed.borrow_mut().insert(asked, prefix.clone());
         return prefix;
     }
@@ -2669,7 +2845,7 @@ fn compose(
         return too_deep();
     }
 
-    let Some(declared) = graph.declared.get(id) else {
+    let Some(declared) = declared else {
         return PrefixResolution::Unresolved {
             reason: "not a router this project declares".to_owned(),
         };
@@ -2833,6 +3009,176 @@ fn compose_blueprint(
             parents: mounts.len(),
         }
     }
+}
+
+/// The prefix a django-ninja API or router is served under (issue #262).
+///
+/// An API is served where a URL conf mounts it. A router is served where it is
+/// added, its own path and those of the routers around it joined with single
+/// slashes. Neither is served at all until then, so one added nowhere this
+/// analysis can see is refused, not taken for a root.
+fn compose_ninja(
+    id: &RouterId,
+    declared: &Declared,
+    graph: &Mounts,
+    depth: usize,
+) -> PrefixResolution {
+    if depth > MAX_INCLUSION_DEPTH {
+        return too_deep();
+    }
+    let refuse = |why: &str| PrefixResolution::Unresolved {
+        reason: format!("`{}` {why}", id.name),
+    };
+    if let Some(reason) = declared.unreadable {
+        return refuse(reason);
+    }
+    if declared.ninja == Some(Ninja::Api) {
+        return graph
+            .ninja_apis
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| refuse("is mounted by no URL conf this analysis can see"));
+    }
+    let added = graph
+        .ninja_parents
+        .get(id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    agreed(added.iter().map(|(parent, prefix)| {
+        let Some(parent) = parent else {
+            return refuse("is added to an API this analysis cannot identify");
+        };
+        let Some(prefix) = prefix else {
+            return refuse("is added with a prefix that is not a string literal");
+        };
+        match compose(parent, graph, &mut HashSet::new(), depth + 1) {
+            PrefixResolution::Known {
+                prefix: outer,
+                mut chain,
+            } => {
+                chain.push(id.name.clone());
+                PrefixResolution::Known {
+                    prefix: if prefix.is_empty() {
+                        outer
+                    } else {
+                        format!(
+                            "{}/{}",
+                            outer.trim_end_matches('/'),
+                            prefix.trim_start_matches('/')
+                        )
+                    },
+                    chain,
+                }
+            }
+            other => other,
+        }
+    }))
+    .unwrap_or_else(|| refuse("is added to no API this analysis can see"))
+}
+
+/// What several mounts of one thing come to: the prefix they agree on, or that
+/// they do not. `None` for no mount.
+fn agreed(mut places: impl Iterator<Item = PrefixResolution>) -> Option<PrefixResolution> {
+    let first = places.next()?;
+    let (mut parents, mut same) = (1, true);
+    for place in places {
+        parents += 1;
+        same &= place.known().is_some() && place.known() == first.known();
+    }
+    Some(if same {
+        first
+    } else {
+        PrefixResolution::Ambiguous { parents }
+    })
+}
+
+/// Where the project's URL confs mount each django-ninja API, and the entries
+/// that do, by file.
+fn ninja_apis(
+    names: &Names<'_>,
+    files: &[FileAnalysis],
+    modules: &ModuleIndex<'_>,
+) -> (
+    HashMap<RouterId, PrefixResolution>,
+    HashMap<String, HashSet<Span>>,
+) {
+    let is_api = |id: &RouterId| {
+        names
+            .declared
+            .get(id)
+            .is_some_and(|d| d.ninja == Some(Ninja::Api))
+    };
+    let mut entries: HashMap<String, HashSet<Span>> = HashMap::new();
+    if !names.declared.keys().any(is_api) {
+        return (HashMap::new(), entries);
+    }
+    let urlconfs = UrlConfIndex::build(files, modules);
+    let mut places: HashMap<RouterId, Vec<PrefixResolution>> = HashMap::new();
+    for file in names.files {
+        for route in &file.routes {
+            let Some(object) = route
+                .handler
+                .as_deref()
+                .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+                .and_then(|handler| handler.strip_suffix(".urls"))
+            else {
+                continue;
+            };
+            let id = match names.locate(file, object, route.span, 0) {
+                Located::At(id) | Located::Returned { router: id, .. } if is_api(&id) => id,
+                _ => continue,
+            };
+            entries
+                .entry(file.path.clone())
+                .or_default()
+                .insert(route.span);
+            // A test's URL conf says nothing of where production serves it.
+            if is_test_path(&file.path) && !is_test_path(&id.file) {
+                continue;
+            }
+            let place = match urlconfs.mount_prefix(&file.path, route) {
+                Some(prefix) => PrefixResolution::Known {
+                    prefix,
+                    chain: vec![id.name.clone()],
+                },
+                None => PrefixResolution::Unresolved {
+                    reason: format!("`{}` is mounted at a path that is not known", id.name),
+                },
+            };
+            places.entry(id).or_default().push(place);
+        }
+    }
+    let apis = places
+        .into_iter()
+        .filter_map(|(id, places)| Some((id, agreed(places.into_iter())?)))
+        .collect();
+    (apis, entries)
+}
+
+/// Whether an import is from django-ninja, or django-ninja-extra built on it.
+fn from_ninja(import: &cartograph_parser::model::Import) -> bool {
+    matches!(
+        import.specifier.split('.').next(),
+        Some("ninja" | "ninja_extra")
+    )
+}
+
+/// Whether a router's constructor is django-ninja's: `Router()`, or
+/// `ninja.Router()`, of which only the class is kept.
+fn is_ninjas(file: &FileAnalysis, constructor: &str) -> bool {
+    let mut by_name = file
+        .imports
+        .iter()
+        .filter(|i| imports_name(i, constructor))
+        .peekable();
+    if by_name.peek().is_some() {
+        return by_name.any(from_ninja);
+    }
+    constructor == "Router"
+        && file
+            .imports
+            .iter()
+            .any(|i| from_ninja(i) && i.named.is_empty())
 }
 
 /// Restates a route with its composed prefix applied.

@@ -1890,13 +1890,13 @@ impl<'a> Walker<'a, '_> {
                 _ => false,
             };
         let arguments = right.child_by_field_name("arguments");
-        if let Some(constructor) = self.flask_class(function) {
+        if let Some(constructor) = self.framework_class(function) {
             let declaration = RouterDeclaration {
                 name: name.to_owned(),
                 prefix: None,
                 prefix_unresolved: false,
                 constructor,
-                // Neither is built around another router.
+                // None is built around another router.
                 arguments: Vec::new(),
                 span: span_of(assignment),
             };
@@ -1933,13 +1933,13 @@ impl<'a> Walker<'a, '_> {
         });
     }
 
-    /// The class a call builds, when it is a Flask application or a blueprint:
-    /// `Flask(...)`, `flask.Blueprint(...)`, `BP(...)` after `from flask import
-    /// Blueprint as BP`.
+    /// The class a call builds, when it is a Flask application, a blueprint or
+    /// a django-ninja API: `Flask(...)`, `flask.Blueprint(...)`, `BP(...)`
+    /// after `from flask import Blueprint as BP`, `NinjaAPI(...)`.
     ///
     /// Quart's follow Flask's rules, and so do the blueprints of the libraries
     /// built on either. Sanic's do not, and are left alone.
-    fn flask_class(&self, function: Node<'_>) -> Option<String> {
+    fn framework_class(&self, function: Node<'_>) -> Option<String> {
         let (module, class) = match self.callee_shape(function)? {
             Callee::Identifier { name } => match self.imported_as(&name) {
                 Some((module, imported)) => (module, imported.to_owned()),
@@ -1958,6 +1958,8 @@ impl<'a> Walker<'a, '_> {
         let known = match class.as_str() {
             "Flask" => library == "flask",
             "Quart" => library == "quart",
+            "NinjaExtraAPI" => library == "ninja_extra",
+            _ if class.ends_with("NinjaAPI") => true,
             _ => class.ends_with("Blueprint") && library != "sanic",
         };
         known.then_some(class)
@@ -2042,6 +2044,10 @@ impl<'a> Walker<'a, '_> {
         let Callee::Member { object, property } = callee else {
             return;
         };
+        if property == "add_router" {
+            self.extract_ninja_router(object, arguments, call);
+            return;
+        }
         let registers_blueprint = property == "register_blueprint";
         if !registers_blueprint && property != "include_router" {
             return;
@@ -2088,14 +2094,7 @@ impl<'a> Walker<'a, '_> {
                 child_value = RouterValue::Expression(vec![name.clone()]);
             }
         }
-        let child = match &child_value {
-            RouterValue::Name(name) => name.clone(),
-            RouterValue::Call { callee, .. } => format!("{callee}()"),
-            RouterValue::CallAttribute {
-                callee, attribute, ..
-            } => format!("{callee}().{attribute}"),
-            RouterValue::Expression(_) => "(expression)".to_owned(),
-        };
+        let child = shown(&child_value);
         let (prefix, prefix_unresolved) = if registers_blueprint {
             self.url_prefix(arguments, None)
         } else {
@@ -2125,6 +2124,75 @@ impl<'a> Walker<'a, '_> {
             prefix,
             prefix_unresolved,
             registers_blueprint,
+            adds_ninja_router: false,
+            span: span_of(call),
+        });
+    }
+
+    /// django-ninja's `parent.add_router("/x", child)` (#262), where the child
+    /// may be the import path of a router, `"events.api.router"`.
+    fn extract_ninja_router(
+        &mut self,
+        parent: &[String],
+        arguments: Option<Node<'_>>,
+        call: Node<'_>,
+    ) {
+        let Some(args) = arguments else { return };
+        let mut cursor = args.walk();
+        let given: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let splatted = given.iter().any(|n| n.kind() == "list_splat");
+        let argument = |position: usize, keyword: &str| {
+            let mut positional = given.iter().filter(|n| {
+                !matches!(
+                    n.kind(),
+                    "keyword_argument" | "dictionary_splat" | "list_splat"
+                )
+            });
+            let named = given.iter().find(|n| {
+                n.kind() == "keyword_argument"
+                    && n.child_by_field_name("name")
+                        .is_some_and(|name| self.text(name) == keyword)
+            });
+            match named {
+                Some(argument) => argument.child_by_field_name("value"),
+                None if splatted => None,
+                None => positional.nth(position).copied(),
+            }
+        };
+        let Some(child) = argument(1, "router").map(unwrap_python_value) else {
+            return;
+        };
+        let literal = |node: Node<'_>| match self.url_observation(node) {
+            UrlObservation::Literal { value }
+                if matches!(node.kind(), "string" | "concatenated_string") =>
+            {
+                Some(value)
+            }
+            _ => None,
+        };
+        let prefix = argument(0, "prefix").and_then(literal);
+        let child_value = match (literal(child), self.router_value(child)) {
+            (Some(path), _) => RouterValue::ImportPath(path),
+            // Each of a comprehension's, not what the name is outside.
+            (None, RouterValue::Name(name))
+                if self.expression_binding(first_name(&name)).is_some() =>
+            {
+                RouterValue::Expression(vec![name])
+            }
+            (None, value) => value,
+        };
+        self.analysis.router_inclusions.push(RouterInclusion {
+            prefix_attribute: None,
+            parent: parent.join("."),
+            child: shown(&child_value),
+            child_value,
+            prefix_unresolved: prefix.is_none(),
+            prefix,
+            registers_blueprint: false,
+            adds_ninja_router: true,
             span: span_of(call),
         });
     }
@@ -2884,6 +2952,18 @@ fn anchored_literal_prefix(pattern: &str) -> Option<String> {
         '^', '$', '\\', '.', '[', ']', '(', ')', '{', '}', '*', '+', '?', '|',
     ]);
     (!regex).then(|| rest.to_owned())
+}
+
+/// An included router as an inclusion names it.
+fn shown(value: &RouterValue) -> String {
+    match value {
+        RouterValue::Name(name) | RouterValue::ImportPath(name) => name.clone(),
+        RouterValue::Call { callee, .. } => format!("{callee}()"),
+        RouterValue::CallAttribute {
+            callee, attribute, ..
+        } => format!("{callee}().{attribute}"),
+        RouterValue::Expression(_) => "(expression)".to_owned(),
+    }
 }
 
 /// The text of a string literal, or of adjacent literals (`"/api/" "x/"`),
