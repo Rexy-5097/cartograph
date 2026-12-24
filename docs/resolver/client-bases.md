@@ -33,6 +33,11 @@ ways with different bases.
 
 A URL that names its own host (`client.get("https://…")`) ignores the base.
 
+A base of `/` adds nothing to a path that starts with one, and makes `orders` be
+`/orders`. So does the page's own origin with ky and got, which put a `/` after
+it. In TypeScript, `orders` on a client with no base is relative to the page and
+refused ([canonical routes](canonical-routes.md)).
+
 `window.location.origin`, `location.origin` and `self.origin` are the page's own
 origin, with no path: as the base of one of the TypeScript clients below they
 are no base, and `` `${location.origin}/api/v1` `` is `/api/v1`. A base that is

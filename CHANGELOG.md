@@ -29,6 +29,30 @@ import auth`, is followed when the package's `__init__.py` says `from . import
 views`; before, it refused every router not seen mounted. InvenTree's results
 are unchanged.
 
+### Fixed — a URL with no leading `/` is not read as one from the root
+
+`fetch('orders')` got a strong edge to `/orders`, and `axios.get('orders')` an
+exact one, although the browser resolves it against the page: from `/shop/cart`
+it requests `/shop/orders` (#265). It is now refused as `ClientPathNotCanonical`,
+as `./orders` already was, and `match` says why. A client whose base is `/` or
+`/api` keeps its matches, and so do Python's clients, which have no page. A page's
+`<base href>` is not read. See
+[canonical routes](docs/resolver/canonical-routes.md).
+
+### Fixed — a lower-case `patch` given to `fetch` is not `PATCH`
+
+The Fetch API upper-cases six method names, and `patch` is not one of them.
+`fetch(url, { method: 'patch' })` got an exact edge to a `PATCH` route that
+answers it with an error (#264). Its method is now unknown. Axios upper-cases
+every name and is unchanged.
+
+### Fixed — a builtin's name is not a model of the same name
+
+`raise Warning("…")` in a file that imports no such name was recorded as an
+access to a Django model called `Warning`, and led to its table (#266). A call to
+a builtin's name that the file binds nowhere is now the builtin, unless a star
+import brings the model in.
+
 ### Fixed — a client's base URL is read for httpx, aiohttp, openapi-fetch, ky and their like
 
 `httpx.Client(base_url="https://api.github.com")`, `aiohttp.ClientSession(…)`,

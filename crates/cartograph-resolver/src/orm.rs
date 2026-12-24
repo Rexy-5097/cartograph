@@ -2324,6 +2324,11 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
         if !resolves_to_the_model(file, &model, models, index, deps) {
             continue;
         }
+        if matches!(call.callee, Callee::Identifier { .. })
+            && is_the_builtin(file, &model, models, index, deps)
+        {
+            continue;
+        }
         sites.push(OrmAccessSite {
             handler: enclosing_symbol(file, call.span),
             expression: call.callee.to_string(),
@@ -2771,7 +2776,8 @@ fn classify_access<S: std::hash::BuildHasher>(
 /// The one permissive case is [`Resolution::NotBound`]: a star import, a
 /// conditional import or a name bound by machinery this analysis does not
 /// model. Refusing those would trade M07's false positives for false
-/// negatives, so they are allowed and the reason is recorded here.
+/// negatives, so they are allowed and the reason is recorded here. A builtin's
+/// name is the exception: see [`is_the_builtin`].
 fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
@@ -2802,6 +2808,64 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
         Resolution::NotBound => true,
     }
 }
+
+/// Whether `name(...)` in `file` calls Python's builtin of that name rather
+/// than the model: `raise Warning("...")`, where a model is called `Warning`
+/// (#266).
+///
+/// A builtin needs no import, so nothing in the file binding the name, which
+/// [`resolves_to_the_model`] lets through for any other name, means the
+/// builtin here. Only a star import that brings the model in says otherwise.
+/// `Warning.objects` is not asked: the builtin has no `objects`.
+fn is_the_builtin<S: std::hash::BuildHasher>(
+    file: &FileAnalysis,
+    name: &str,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    if PYTHON_BUILTINS.binary_search(&name).is_err()
+        || index.resolve_python_tracked(file, name, deps) != Resolution::NotBound
+    {
+        return false;
+    }
+    !matches!(
+        index.resolve_python_star_tracked(file, name, deps),
+        Resolution::Declared { file: at, name: declared, .. }
+            if models.get(name).is_some_and(|m| m.file == at && m.name == declared)
+    )
+}
+
+/// The names in Python 3.13's `builtins` module, with the ones `site` adds
+/// and Windows' `WindowsError`. Sorted.
+#[rustfmt::skip]
+const PYTHON_BUILTINS: [&str; 148] = [
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException",
+    "BaseExceptionGroup", "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning",
+    "ChildProcessError", "ConnectionAbortedError", "ConnectionError",
+    "ConnectionRefusedError", "ConnectionResetError", "DeprecationWarning", "EOFError",
+    "Ellipsis", "EncodingWarning", "EnvironmentError", "Exception", "ExceptionGroup",
+    "FileExistsError", "FileNotFoundError", "FloatingPointError", "FutureWarning",
+    "GeneratorExit", "IOError", "ImportError", "ImportWarning", "IndentationError",
+    "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
+    "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError",
+    "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
+    "PendingDeprecationWarning", "PermissionError", "ProcessLookupError",
+    "PythonFinalizationError", "RecursionError", "ReferenceError", "ResourceWarning",
+    "RuntimeError", "RuntimeWarning", "StopAsyncIteration", "StopIteration", "SyntaxError",
+    "SyntaxWarning", "SystemError", "SystemExit", "TabError", "TimeoutError", "TypeError",
+    "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+    "UnicodeTranslateError", "UnicodeWarning", "UserWarning", "ValueError", "Warning",
+    "WindowsError", "ZeroDivisionError", "abs", "aiter", "all", "anext", "any", "ascii",
+    "bin", "bool", "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod",
+    "compile", "complex", "copyright", "credits", "delattr", "dict", "dir", "divmod",
+    "enumerate", "eval", "exec", "exit", "filter", "float", "format", "frozenset", "getattr",
+    "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+    "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview",
+    "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit",
+    "range", "repr", "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
+    "str", "sum", "super", "tuple", "type", "vars", "zip",
+];
 
 /// Is a model name rebound where this access can see it?
 ///

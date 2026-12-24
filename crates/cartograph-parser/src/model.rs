@@ -1105,6 +1105,17 @@ impl HttpMethodHint {
             _ => None,
         }
     }
+
+    /// The method the Fetch API sends for `init.method`.
+    ///
+    /// Fetch upper-cases only `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and
+    /// `PUT`, and sends any other name as written. Method names are
+    /// case-sensitive, so `"patch"` is not `PATCH` (#264). Axios upper-cases
+    /// every name, and [`Self::from_name`] is right for it.
+    #[must_use]
+    pub fn from_fetch_name(name: &str) -> Option<Self> {
+        Self::from_name(name).filter(|method| *method != Self::Patch || name == "PATCH")
+    }
 }
 
 /// The URL argument of an HTTP-looking call, as observed.

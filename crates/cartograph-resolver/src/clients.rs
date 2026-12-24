@@ -75,6 +75,8 @@ enum Join {
 enum Base {
     /// Nothing.
     None,
+    /// `/`, which a rooted path already has and `orders` does not (#265).
+    Root,
     /// This, joined this way.
     Literal(String, Join),
     /// What the caller of a function gives for a parameter: the function's scope
@@ -83,6 +85,17 @@ enum Base {
     /// Something that is not known.
     Unknown,
 }
+
+impl Base {
+    /// Whether nothing comes before the `/` a path starts with.
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None | Self::Root)
+    }
+}
+
+/// The text of the origin of the page a script runs in, which no source writes.
+/// It has no path, as `""` has none, but `orders` after it is below the root.
+const PAGE_ORIGIN: &str = "\0";
 
 /// How a base's text is read: for which library, and whether by a client that
 /// calls an application object; see [`ClientBases::in_process`].
@@ -350,9 +363,13 @@ impl<'a> ClientBases<'a> {
             Value::Package(name) => library_of(name),
             _ => None,
         });
+        let rooted = leading_text(url).is_some_and(|text| text.starts_with('/'));
         let mut bases: Vec<Base> = Vec::new();
         for value in &values {
-            let base = self.base_of(value);
+            let base = match self.base_of(value) {
+                Base::Root if rooted => Base::None,
+                base => base,
+            };
             if !bases.contains(&base) {
                 bases.push(base);
             }
@@ -362,6 +379,11 @@ impl<'a> ClientBases<'a> {
         }
         match bases.as_slice() {
             [] | [Base::None] => None,
+            // An unknown start has its own refusal.
+            [Base::Root] if leading_text(url).is_none() => None,
+            [Base::Root] if !options_are_open(request) => {
+                Some(RequestContext::ClientBase(String::new()))
+            }
             [Base::Literal(base, join)] if !options_are_open(request) => Some(
                 prefix(base, *join, url).map_or(RequestContext::ClientBaseUnresolved, |prefix| {
                     RequestContext::ClientBase(prefix)
@@ -374,8 +396,7 @@ impl<'a> ClientBases<'a> {
     fn base_of(&self, value: &Value<'a>) -> Base {
         match value {
             Value::Client { at, base, .. } => {
-                if self.rebased.contains(at) || (*base != Base::None && self.rewritten.contains(at))
-                {
+                if self.rebased.contains(at) || (!base.is_empty() && self.rewritten.contains(at)) {
                     Base::Unknown
                 } else {
                     base.clone()
@@ -397,7 +418,7 @@ impl<'a> ClientBases<'a> {
         self.followed.set(self.followed.get() + 1);
         match expr {
             ClientExpr::Ref(chain) if is_page_origin(chain, place) => {
-                vec![Value::Text(String::new())]
+                vec![Value::Text(PAGE_ORIGIN.to_owned())]
             }
             ClientExpr::Ref(chain) => self.chain(chain, place, at),
             ClientExpr::Attr(object, name) => self.attribute(&self.follow(object, place, at), name),
@@ -1236,7 +1257,7 @@ impl<'a> ClientBases<'a> {
     }
 
     fn is_based(&self, value: &Value<'a>) -> bool {
-        matches!(value, Value::Client { .. }) && self.base_of(value) != Base::None
+        matches!(value, Value::Client { .. }) && !self.base_of(value).is_empty()
     }
 
     /// Whether a call is given a base under one of its usual names.
@@ -1251,7 +1272,8 @@ impl<'a> ClientBases<'a> {
     }
 
     fn not_empty(&self, base: &'a ClientExpr, place: Place<'a>) -> bool {
-        *base != ClientExpr::Nothing && self.text(base, place).as_deref() != Some("")
+        *base != ClientExpr::Nothing
+            && !matches!(self.text(base, place).as_deref(), Some("" | PAGE_ORIGIN))
     }
 
     /// Whether a call builds a project class with a base its constructor names:
@@ -1356,11 +1378,13 @@ impl<'a> ClientBases<'a> {
             _ => Base::Unknown,
         });
         let first = found.next().unwrap_or(Base::Unknown);
-        if found.all(|other| other == first) {
-            first
-        } else {
-            Base::Unknown
-        }
+        found.fold(first, |known, other| match (known, other) {
+            (known, other) if known == other => known,
+            // `typeof window === 'undefined' ? '' : location.origin`: only
+            // where there is a page does `orders` go anywhere.
+            (Base::None | Base::Root, Base::None | Base::Root) => Base::Root,
+            _ => Base::Unknown,
+        })
     }
 
     /// `client` as `call` makes it, by calling `function` with the base it
@@ -1427,7 +1451,7 @@ impl<'a> ClientBases<'a> {
         }
         let base = self.given(found, place, (library, None));
         // A hook may replace the request, as an axios interceptor may.
-        if base != Base::None && config.entries.iter().any(|(key, _)| key == "hooks") {
+        if !base.is_empty() && config.entries.iter().any(|(key, _)| key == "hooks") {
             return Base::Unknown;
         }
         base
@@ -1451,7 +1475,7 @@ impl<'a> ClientBases<'a> {
             ClientExpr::Text(UrlObservation::Literal { value }) => return Some(value.clone()),
             ClientExpr::Text(url) => url.clone(),
             ClientExpr::Ref(chain) if is_page_origin(chain, place) => {
-                return Some(String::new());
+                return Some(PAGE_ORIGIN.to_owned());
             }
             ClientExpr::Ref(chain) => UrlObservation::Dynamic {
                 source: chain.clone(),
@@ -1462,6 +1486,9 @@ impl<'a> ClientBases<'a> {
             if matches!(parts.first(), Some(TemplatePart::Expression { source, .. }) if is_page_origin(source, place))
             {
                 parts.remove(0);
+                if parts.is_empty() {
+                    return Some(PAGE_ORIGIN.to_owned());
+                }
             }
         }
         let sources: Vec<&str> = match &url {
@@ -1560,6 +1587,13 @@ fn parameter<'a>(base: &ClientExpr, place: Place<'a>) -> Option<(Place<'a>, usiz
 
 /// The base a text is to a client.
 fn read_base(text: &str, (library, in_process): Reading) -> Base {
+    if text == PAGE_ORIGIN {
+        return match library {
+            // These put a `/` after it.
+            Library::Ky | Library::Got => Base::Root,
+            _ => Base::None,
+        };
+    }
     match library {
         Library::Httpx | Library::TestClient => match in_process {
             None => Base::Unknown,
@@ -1736,9 +1770,8 @@ fn literal(base: &str, join: Join) -> Base {
     if path.contains(['?', '#', '\\']) || path.split('/').any(|s| matches!(s, "." | "..")) {
         return Base::Unknown;
     }
-    // `/` in front of a path is no base, however it is joined.
     if base == "/" && join != Join::Text {
-        return Base::None;
+        return Base::Root;
     }
     Base::Literal(base.to_owned(), join)
 }

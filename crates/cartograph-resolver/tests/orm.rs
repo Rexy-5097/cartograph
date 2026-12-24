@@ -3757,3 +3757,71 @@ fn a_star_re_exported_model_is_not_confused_with_a_namesake() {
     ]);
     assert!(accessed(&a).is_empty(), "{:?}", accessed(&a));
 }
+
+// ── A model named like a Python builtin (#266) ──────────────────────
+
+const WARNING_MODEL: &str = r#"
+from django.db import models
+
+class Warning(models.Model):
+    message = models.TextField()
+
+    class Meta:
+        db_table = "alert_warnings"
+"#;
+
+/// The accesses recorded in `alerts/validation.py`.
+fn warning_accesses(source: &str) -> usize {
+    let analysis = orm(&[
+        ("alerts/__init__.py", ""),
+        ("alerts/models.py", WARNING_MODEL),
+        ("alerts/other.py", "LIMIT = 10\n"),
+        ("alerts/validation.py", source),
+    ]);
+    assert_eq!(analysis.models.len(), 1, "{:?}", analysis.models);
+    analysis
+        .accesses
+        .iter()
+        .filter(|a| a.file == "alerts/validation.py")
+        .count()
+}
+
+#[test]
+fn a_builtin_is_not_a_model_of_the_same_name() {
+    for source in [
+        "def check(value):\n    raise Warning('too high')\n",
+        "import logging\n\ndef check(value):\n    return Warning('too high')\n",
+        "from alerts.other import *\n\ndef check(value):\n    raise Warning('too high')\n",
+        "from os.path import *\n\ndef check(value):\n    raise Warning('too high')\n",
+    ] {
+        assert_eq!(warning_accesses(source), 0, "{source}");
+    }
+}
+
+#[test]
+fn a_model_named_like_a_builtin_is_reached_where_it_is_bound() {
+    for source in [
+        "from alerts.models import Warning\n\ndef log():\n    Warning(message='x')\n",
+        "from alerts.models import *\n\ndef log():\n    Warning(message='x')\n",
+        "def log():\n    from alerts.models import Warning\n    Warning(message='x')\n",
+        "def log():\n    return Warning.objects.all()\n",
+    ] {
+        assert_eq!(warning_accesses(source), 1, "{source}");
+    }
+    let in_its_own_file = format!("{WARNING_MODEL}\ndef log():\n    Warning(message='x')\n");
+    let analysis = orm(&[("alerts/models.py", &in_its_own_file)]);
+    assert_eq!(analysis.accesses.len(), 1, "{:?}", analysis.accesses);
+}
+
+/// A name that no builtin has is still taken for the model.
+#[test]
+fn an_unbound_name_that_is_no_builtin_is_still_the_model() {
+    let analysis = orm(&[
+        ("api/models.py", SQLALCHEMY_MODELS),
+        (
+            "api/handlers.py",
+            "def create_order(p):\n    return Order(**p)\n",
+        ),
+    ]);
+    assert_eq!(analysis.accesses.len(), 1, "{:?}", analysis.accesses);
+}
