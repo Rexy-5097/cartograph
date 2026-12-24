@@ -63,6 +63,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, RouteDeclarationStyle, RouteObservation, RouterArguments,
@@ -624,6 +625,8 @@ struct Names<'a> {
     objects: RefCell<HashMap<(&'a str, Span), Object<'a>>>,
     /// What [`Self::rebinding`] answered.
     rebindings: RefCell<Rebindings<'a>>,
+    /// What [`Self::reading`] answered.
+    readings: RefCell<Readings<'a>>,
 }
 
 /// A package that binds a name an import takes from it, or none, by the
@@ -789,16 +792,19 @@ enum Kind {
     Unsaid,
 }
 
-/// The routers found so far, and the assignments and `return`s looked into.
+/// The routers found so far, by their place in [`Readings::routers`], and the
+/// names, assignments and `return`s looked into.
 #[derive(Default)]
 struct Mentions<'a> {
-    found: Vec<RouterId>,
+    found: HashSet<usize>,
     /// Those only reached through an import that matches several files.
-    possible: Vec<RouterId>,
+    possible: HashSet<usize>,
     /// Whether the search has gone through such an import.
     doubtful: bool,
     /// Kept apart by `doubtful`: a statement reached both ways counts as both.
     seen: HashSet<(&'a str, Span, bool)>,
+    /// The readings already added, kept apart in the same way.
+    asked: HashSet<(usize, bool)>,
 }
 
 impl<'a> Mentions<'a> {
@@ -807,16 +813,56 @@ impl<'a> Mentions<'a> {
         self.seen.insert((&file.path, span, self.doubtful))
     }
 
-    fn add(&mut self, id: RouterId) {
-        let to = if self.doubtful {
-            &mut self.possible
+    fn add(&mut self, router: usize) {
+        if self.doubtful {
+            self.possible.insert(router);
         } else {
-            &mut self.found
-        };
-        if !to.contains(&id) {
-            to.push(id);
+            self.found.insert(router);
         }
     }
+}
+
+/// What each name handed to a call means, worked out once.
+///
+/// In `VersionedRouter(VersionedRouter(items.router))` each call is handed
+/// what the calls in it are, so working a name out at every mention took time
+/// growing with the square of the depth.
+#[derive(Default)]
+struct Readings<'a> {
+    /// A name means the same everywhere directly in one function, and
+    /// `self.router` in one class: each file, function and class, by its
+    /// place in `names`.
+    places: HashMap<(&'a str, Option<Span>, Option<Span>), usize>,
+    /// The names read in each place, by their place in `all`.
+    names: Vec<HashMap<&'a str, usize>>,
+    all: Vec<Rc<[Handed<'a>]>>,
+    /// Every router any of them hands on, and the place of each.
+    routers: Vec<RouterId>,
+    numbered: HashMap<RouterId, usize>,
+}
+
+impl Readings<'_> {
+    fn number(&mut self, id: RouterId) -> usize {
+        let next = self.routers.len();
+        *self.numbered.entry(id).or_insert_with_key(|id| {
+            self.routers.push(id.clone());
+            next
+        })
+    }
+}
+
+/// One thing a name handed to a call hands on.
+struct Handed<'a> {
+    what: HandedOn<'a>,
+    /// Whether an import that matches several files is what says so.
+    doubtful: bool,
+}
+
+enum HandedOn<'a> {
+    /// The router at this place in [`Readings::routers`].
+    Router(usize),
+    /// Whatever the value assigned here names.
+    Assigned(&'a FileAnalysis, &'a RouterValue, Span),
 }
 
 /// What a call produces.
@@ -1123,6 +1169,7 @@ impl<'a> Names<'a> {
             given: RefCell::default(),
             objects: RefCell::default(),
             rebindings: RefCell::default(),
+            readings: RefCell::default(),
         };
         let mut declared: HashMap<RouterId, Declared> = HashMap::new();
         for file in files.iter().filter(|f| !f.routers.is_empty()) {
@@ -1611,11 +1658,13 @@ impl<'a> Names<'a> {
     /// or a call whose result is included. Those an ambiguous import may hand
     /// over are returned apart.
     fn wrapped(&self) -> (HashMap<RouterId, usize>, PossibleMounts) {
-        let mut wrapped = HashMap::new();
-        let mut possible = PossibleMounts::new();
+        let mut wrapped: HashMap<usize, usize> = HashMap::new();
+        let mut possible: HashMap<usize, Vec<_>> = HashMap::new();
         for file in self.files {
             let in_test = is_test_path(&file.path);
-            let counts = |router: &RouterId| !in_test || is_test_path(&router.file);
+            let counts = |router: &usize| {
+                !in_test || is_test_path(&self.readings.borrow().routers[*router].file)
+            };
             let built = file
                 .routers
                 .iter()
@@ -1634,13 +1683,18 @@ impl<'a> Names<'a> {
                 }
             }
         }
-        (wrapped, possible)
+        let routers = &self.readings.borrow().routers;
+        let named = |router: usize| routers[router].clone();
+        (
+            wrapped.into_iter().map(|(r, n)| (named(r), n)).collect(),
+            possible.into_iter().map(|(r, m)| (named(r), m)).collect(),
+        )
     }
 
     /// The routers handed to the calls an included value comes from:
     /// `versioned(items.router)`. What the call makes of them, and under what
     /// path, is not read, so each is mounted by an unknown parent.
-    fn handed(&self, file: &'a FileAnalysis, value: &RouterValue, at: Span) -> Mentions<'a> {
+    fn handed(&self, file: &'a FileAnalysis, value: &'a RouterValue, at: Span) -> Mentions<'a> {
         let mut search = Mentions::default();
         self.handed_in(file, value, at, &mut search);
         search
@@ -1671,20 +1725,12 @@ impl<'a> Names<'a> {
     fn handed_in(
         &self,
         file: &'a FileAnalysis,
-        value: &RouterValue,
+        value: &'a RouterValue,
         at: Span,
         search: &mut Mentions<'a>,
     ) {
         match value {
-            RouterValue::Name(name) => {
-                self.each_reading(file, name, at, search, |bound, search| {
-                    if let Some((module, value, span)) = self.assignment(file, bound) {
-                        if search.visit(module, span) {
-                            self.handed_in(module, value, span, search);
-                        }
-                    }
-                });
-            }
+            RouterValue::Name(name) => self.handed_by(file, name, at, search),
             RouterValue::Call { callee, arguments }
             | RouterValue::CallAttribute {
                 callee, arguments, ..
@@ -1692,7 +1738,7 @@ impl<'a> Names<'a> {
                 self.mentioned_in(file, arguments, at, search);
                 // `versions = Versions(items.router)`, then `versions.build()`.
                 if let Some((object, _)) = callee.rsplit_once('.') {
-                    self.handed_in(file, &RouterValue::Name(object.to_owned()), at, search);
+                    self.handed_by(file, object, at, search);
                 }
                 self.each_reading(file, callee, at, search, |bound, search| {
                     for (module, returned) in self.returns_of(&bound) {
@@ -1708,9 +1754,20 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// [`handed_in`](Self::handed_in), for the value `name` was assigned.
+    fn handed_by(&self, file: &'a FileAnalysis, name: &str, at: Span, search: &mut Mentions<'a>) {
+        self.each_reading(file, name, at, search, |bound, search| {
+            if let Some((module, value, span)) = self.assignment(file, bound) {
+                if search.visit(module, span) {
+                    self.handed_in(module, value, span, search);
+                }
+            }
+        });
+    }
+
     /// The routers `names` name, directly or through the assignments of the
     /// variables among them.
-    fn mentioned(&self, file: &'a FileAnalysis, names: &[String], at: Span) -> Mentions<'a> {
+    fn mentioned(&self, file: &'a FileAnalysis, names: &'a [String], at: Span) -> Mentions<'a> {
         let mut search = Mentions::default();
         self.mentioned_in(file, names, at, &mut search);
         search
@@ -1719,65 +1776,125 @@ impl<'a> Names<'a> {
     fn mentioned_in(
         &self,
         file: &'a FileAnalysis,
-        names: &[String],
+        names: &'a [String],
         at: Span,
         search: &mut Mentions<'a>,
     ) {
+        if names.is_empty() {
+            return;
+        }
+        let place = self.place(file, at);
         for name in names {
-            // `items.router.routes` hands on what `items.router` serves;
-            // `items.router.prefix` only reads it.
-            let whole = name.as_str();
-            let prefixes = std::iter::successors(Some(name.as_str()), |n| {
-                n.rsplit_once('.').map(|(of, _)| of)
-            });
-            for name in prefixes {
-                let served = matches!(&whole[name.len()..], "" | ".routes");
-                // An application is no child of anything.
-                let hand_on = |located: Located, search: &mut Mentions<'a>| match located {
-                    Located::At(id) | Located::Returned { router: id, .. } => {
-                        if served && !self.is_application(&id) {
-                            search.add(id);
-                        }
-                        true
-                    }
-                    _ => false,
-                };
-                match self.locate(file, name, at, 0) {
-                    Located::OneOf(all) => {
-                        let before = std::mem::replace(&mut search.doubtful, true);
-                        for located in all {
-                            hand_on(located, search);
-                        }
-                        search.doubtful = before;
-                    }
-                    located => {
-                        if hand_on(located, search) {
-                            break;
+            let reading = self.reading(place, file, name, at);
+            // The first time added all it hands on.
+            if !search.asked.insert((reading, search.doubtful)) {
+                continue;
+            }
+            let all = Rc::clone(&self.readings.borrow().all[reading]);
+            for handed in all.iter() {
+                let before = search.doubtful;
+                search.doubtful |= handed.doubtful;
+                match handed.what {
+                    HandedOn::Router(router) => search.add(router),
+                    HandedOn::Assigned(module, value, span) => {
+                        if search.visit(module, span) {
+                            let inner = match value {
+                                RouterValue::Name(name) => std::slice::from_ref(name),
+                                RouterValue::Call { arguments, .. }
+                                | RouterValue::CallAttribute { arguments, .. } => arguments,
+                                RouterValue::Expression(names) => names,
+                                RouterValue::ImportPath(_) => &[],
+                            };
+                            self.mentioned_in(module, inner, span, search);
                         }
                     }
                 }
-                let mut assigned = false;
-                self.each_reading(file, name, at, search, |bound, search| {
-                    let Some((module, value, span)) = self.assignment(file, bound) else {
-                        return;
-                    };
-                    assigned = true;
-                    if search.visit(module, span) {
-                        let inner = match value {
-                            RouterValue::Name(name) => std::slice::from_ref(name),
-                            RouterValue::Call { arguments, .. }
-                            | RouterValue::CallAttribute { arguments, .. } => arguments,
-                            RouterValue::Expression(names) => names,
-                            RouterValue::ImportPath(_) => &[],
-                        };
-                        self.mentioned_in(module, inner, span, search);
-                    }
-                });
-                if assigned {
-                    break;
-                }
+                search.doubtful = before;
             }
         }
+    }
+
+    /// Where `at` is, of the places [`Readings`] tells apart. What
+    /// [`bind`](Self::bind) answers depends on nothing else about `at`.
+    fn place(&self, file: &'a FileAnalysis, at: Span) -> usize {
+        let place = (
+            file.path.as_str(),
+            self.function_of(file, at),
+            self.class_of(file, at),
+        );
+        let readings = &mut *self.readings.borrow_mut();
+        *readings.places.entry(place).or_insert_with(|| {
+            readings.names.push(HashMap::new());
+            readings.names.len() - 1
+        })
+    }
+
+    /// The place in [`Readings::all`] of what `name` hands on when a call at
+    /// `at`, in `place`, is handed it.
+    fn reading(&self, place: usize, file: &'a FileAnalysis, name: &'a str, at: Span) -> usize {
+        if let Some(known) = self.readings.borrow().names[place].get(name) {
+            return *known;
+        }
+        let handed = self.read(file, name, at).into();
+        let readings = &mut *self.readings.borrow_mut();
+        readings.all.push(handed);
+        readings.names[place].insert(name, readings.all.len() - 1);
+        readings.all.len() - 1
+    }
+
+    fn read(&self, file: &'a FileAnalysis, whole: &str, at: Span) -> Vec<Handed<'a>> {
+        let mut handed = Vec::new();
+        // `items.router.routes` hands on what `items.router` serves;
+        // `items.router.prefix` only reads it.
+        let prefixes = std::iter::successors(Some(whole), |n| n.rsplit_once('.').map(|(of, _)| of));
+        for name in prefixes {
+            let served = matches!(&whole[name.len()..], "" | ".routes");
+            // An application is no child of anything.
+            let mut hand_on = |located: Located, doubtful: bool| match located {
+                Located::At(id) | Located::Returned { router: id, .. } => {
+                    if served && !self.is_application(&id) {
+                        let router = self.readings.borrow_mut().number(id);
+                        handed.push(Handed {
+                            what: HandedOn::Router(router),
+                            doubtful,
+                        });
+                    }
+                    true
+                }
+                _ => false,
+            };
+            match self.locate(file, name, at, 0) {
+                Located::OneOf(all) => {
+                    for located in all {
+                        hand_on(located, true);
+                    }
+                }
+                located => {
+                    if hand_on(located, false) {
+                        break;
+                    }
+                }
+            }
+            let mut assigned = false;
+            let mut follow = |bound: Bound<'a>, doubtful: bool| {
+                let Some((module, value, span)) = self.assignment(file, bound) else {
+                    return;
+                };
+                assigned = true;
+                handed.push(Handed {
+                    what: HandedOn::Assigned(module, value, span),
+                    doubtful,
+                });
+            };
+            match self.bind(file, name, at) {
+                Bound::OneOf(all) => all.into_iter().for_each(|bound| follow(bound, true)),
+                bound => follow(bound, false),
+            }
+            if assigned {
+                break;
+            }
+        }
+        handed
     }
 
     /// The `return`s of the project function a callee is bound to.
@@ -3327,5 +3444,155 @@ mod tests {
             large <= small * 5,
             "{small} spans compared for 100 factories, {large} for 400"
         );
+    }
+
+    fn analysed(path: &str, source: &str) -> FileAnalysis {
+        cartograph_parser::Analyzer::new()
+            .expect("grammars load")
+            .analyze_source(path, source)
+            .expect("the source parses")
+    }
+
+    /// How many names were worked out, and how often each router is handed on,
+    /// for `opening(0) opening(1) … r0 ) … )`, `depth` calls deep, in a function.
+    fn wrapping(depth: usize, opening: impl Fn(usize) -> String) -> (usize, Vec<usize>) {
+        let mut source = String::from("from fastapi import APIRouter, FastAPI\n");
+        for i in 0..depth {
+            source.push('r');
+            source.push_str(&i.to_string());
+            source.push_str(" = APIRouter()\n");
+        }
+        source.push_str("def create():\n    app = FastAPI()\n    app.include_router(");
+        for i in 0..depth {
+            source.push_str(&opening(i));
+        }
+        source.push_str("r0");
+        source.push_str(&")".repeat(source.matches('(').count() - source.matches(')').count()));
+        source.push('\n');
+        let files = [analysed("app/main.py", &source)];
+        let modules = ModuleIndex::build(&files);
+        let names = Names::new(&files, &modules);
+        let (wrapped, possible) = names.wrapped();
+        assert!(possible.is_empty());
+        let worked_out = names.readings.borrow().all.len();
+        let mut counts: Vec<usize> = wrapped.into_values().collect();
+        counts.sort_unstable();
+        (worked_out, counts)
+    }
+
+    /// Each call is handed every name in the calls inside it, so the mentions
+    /// grow with the square of the depth. Names must not be worked out that
+    /// often, whether they are few or all different.
+    #[test]
+    fn a_name_handed_through_nested_calls_is_worked_out_once() {
+        for depth in [50, 200] {
+            // `app` is the one name but `r0`.
+            let (few, counts) = wrapping(depth, |_| "app.include_router(".to_owned());
+            assert!(few <= 4, "{few} for {depth} calls of one name");
+            // To every inclusion but the innermost, whose child it is itself.
+            assert_eq!(counts, [depth]);
+
+            let (all, counts) = wrapping(depth, |i| format!("app.include_router(wrap(r{i}, "));
+            assert!(all <= depth + 4, "{all} for {depth} different names");
+            // `r0` is in all of the inclusions, the outermost of which adds
+            // one; `r1` is in three of them, `r2` in four, and so on.
+            let expected: Vec<usize> = (3..=depth + 1).chain([depth + 1]).collect();
+            assert_eq!(counts, expected);
+        }
+    }
+
+    /// One name means another router in another function, class or file.
+    #[test]
+    fn a_name_worked_out_in_one_place_is_not_reused_in_another() {
+        let files = [
+            analysed(
+                "app/a.py",
+                "from fastapi import APIRouter, FastAPI\nfrom lib import wrap\n\
+                 r = APIRouter()\napp = FastAPI()\napp.include_router(wrap(r))\n\
+                 def one():\n    r = APIRouter()\n    app.include_router(wrap(r))\n\
+                 def two():\n    r = APIRouter()\n    app.include_router(wrap(r))\n    app.include_router(wrap(r))\n\
+                 class A:\n    def __init__(self):\n        self.r = APIRouter()\n        app.include_router(wrap(self.r))\n\
+                 class B:\n    def __init__(self):\n        self.r = APIRouter()\n        app.include_router(wrap(self.r))\n",
+            ),
+            analysed(
+                "app/b.py",
+                "from fastapi import APIRouter, FastAPI\nfrom lib import wrap\n\
+                 r = APIRouter()\napp = FastAPI()\napp.include_router(wrap(r))\n",
+            ),
+        ];
+        let modules = ModuleIndex::build(&files);
+        let (wrapped, possible) = Names::new(&files, &modules).wrapped();
+        assert!(possible.is_empty());
+        let mut counts: Vec<(&str, &str, bool, usize)> = wrapped
+            .iter()
+            .map(|(r, n)| (&*r.file, &*r.name, r.scope.is_some(), *n))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(
+            counts,
+            [
+                ("app/a.py", "r", false, 1),
+                ("app/a.py", "r", true, 1),
+                ("app/a.py", "r", true, 2),
+                ("app/a.py", "self.r", true, 1),
+                ("app/a.py", "self.r", true, 1),
+                ("app/b.py", "r", false, 1),
+            ]
+        );
+    }
+
+    /// `self.r` in a class body, which no function tells apart.
+    #[test]
+    fn a_name_worked_out_in_one_class_is_not_reused_in_another() {
+        let class = |name: &str, include: &str| {
+            format!(
+                "class {name}:\n    def __init__(self):\n        self.r = APIRouter()\n{include}"
+            )
+        };
+        let include = "    app.include_router(wrap(self.r))\n";
+        let source = format!(
+            "from fastapi import APIRouter, FastAPI\nfrom lib import wrap\napp = FastAPI()\n{}{}",
+            class("A", include),
+            class("B", &include.repeat(2)),
+        );
+        let files = [analysed("app/main.py", &source)];
+        let modules = ModuleIndex::build(&files);
+        let (wrapped, _) = Names::new(&files, &modules).wrapped();
+        let mut counts: Vec<usize> = wrapped.into_values().collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2]);
+    }
+
+    /// `shared` may be either of two files, so a router reached through it is
+    /// only possibly handed on, and one also reached through `svc.shared` is
+    /// handed on as well, whichever is looked at first.
+    #[test]
+    fn a_name_worked_out_in_doubt_is_looked_at_again_without_it() {
+        let shared = "from fastapi import APIRouter\nfrom lib import wrap\nr = APIRouter()\n\
+                      held = wrap(r)\nother = wrap(r)\n";
+        for handed in ["held", "held, other", "other, held"] {
+            let files = [
+                analysed("svc/shared.py", shared),
+                analysed("lib2/shared.py", shared),
+                analysed(
+                    "app/main.py",
+                    &format!(
+                        "from fastapi import FastAPI\nfrom lib import wrap\nfrom shared import held\n\
+                         from svc.shared import other\napp = FastAPI()\napp.include_router(wrap({handed}))\n"
+                    ),
+                ),
+            ];
+            let modules = ModuleIndex::build(&files);
+            let (wrapped, possible) = Names::new(&files, &modules).wrapped();
+            let mut maybe: Vec<&str> = possible.keys().map(|r| &*r.file).collect();
+            maybe.sort_unstable();
+            assert_eq!(maybe, ["lib2/shared.py", "svc/shared.py"], "{handed}");
+            let certain: Vec<(&str, usize)> = wrapped.iter().map(|(r, n)| (&*r.file, *n)).collect();
+            if handed == "held" {
+                assert!(certain.is_empty(), "{certain:?}");
+            } else {
+                assert_eq!(certain, [("svc/shared.py", 1)], "{handed}");
+            }
+        }
     }
 }

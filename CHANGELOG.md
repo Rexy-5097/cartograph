@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — routers handed through deeply nested calls are found faster
+
+In `VersionedRouter(VersionedRouter(items.router))` each call is handed the names
+in every call inside it, and each was worked out again at every mention. It is
+now worked out once for each function or class it is used in. On a generated file
+of 3,000 nested calls with different names, that step was most of the time taken.
+Results are unchanged.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
