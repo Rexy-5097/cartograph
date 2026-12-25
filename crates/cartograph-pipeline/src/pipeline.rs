@@ -39,6 +39,7 @@ use crate::error::{CliError, ErrorCode};
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::test_path::{self, TestClass};
+use crate::unread::Unread;
 
 /// Progress is reported once every this many files.
 ///
@@ -332,17 +333,39 @@ pub struct Analysis {
     /// [`UNLISTABLE_DIRECTORY`] diagnostic, and `--strict` fails on them as
     /// it does on a file that could not be read.
     pub unlistable_directories: Vec<String>,
+    /// Repository-relative paths of the source files, and of the directories
+    /// that hold or may hold one, whose own name is not valid UTF-8, sorted
+    /// (#271); see [`discovery::Sources::non_utf8`]. Nothing in them was read,
+    /// each is also a [`NON_UTF8_NAME`] diagnostic, and `--strict` fails on
+    /// them.
+    pub non_utf8_names: Vec<String>,
 }
 
 impl Analysis {
-    /// Whether any file failed to parse.
+    /// Whether something found under the path was not read: a file that could
+    /// not be parsed at all, a directory that could not be listed, or source
+    /// under a name that is not valid UTF-8.
     ///
-    /// This is what `--strict` turns into a non-zero exit: a file the analyser
-    /// could not read at all means the graph is missing whatever that file
-    /// contained, and a caller may reasonably want to know.
+    /// The graph is then missing whatever that held, so a result that finds
+    /// nothing is not a finding, and `--strict` exits non-zero.
     #[must_use]
     pub fn is_partial(&self) -> bool {
-        self.totals.files_failed > 0
+        !self.unread().is_empty()
+    }
+
+    /// What was found under the path and not read, by path.
+    #[must_use]
+    pub fn unread(&self) -> Unread {
+        Unread {
+            files: self
+                .read_files
+                .iter()
+                .filter(|file| file.status == ParseStatus::Failed)
+                .map(|file| file.path.clone())
+                .collect(),
+            unlistable: self.unlistable_directories.clone(),
+            non_utf8: self.non_utf8_names.clone(),
+        }
     }
 }
 
@@ -416,20 +439,20 @@ fn analyse(
         files,
         manifests,
         unlistable,
+        non_utf8,
         javascript,
         module_config,
         ..
     } = sources;
 
+    // The files that fail to parse are known only once they are read.
+    let passed_over = Unread {
+        files: Vec::new(),
+        unlistable,
+        non_utf8,
+    };
     if files.is_empty() {
-        return Err(CliError::new(
-            ErrorCode::NoSupportedSources,
-            format!(
-                "no TypeScript, TSX or Python source files were found under `{}`",
-                repository.requested
-            ),
-        )
-        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
+        return Err(no_sources(&repository, &passed_over));
     }
 
     let mut analyzer = Analyzer::new().map_err(|error| {
@@ -496,7 +519,7 @@ fn analyse(
         Some(state),
     )?;
     let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
-    unlistable_diagnostics(&unlistable, &mut diagnostics, &mut totals);
+    unread_diagnostics(&passed_over, &mut diagnostics, &mut totals);
     // After the tally, which counts every observation read, so the filter can
     // take back the ones it leaves out; before `finish_totals`, which then
     // counts the filtered graph exactly as it counts a full one.
@@ -526,8 +549,24 @@ fn analyse(
         manifests,
         elapsed: started.elapsed(),
         test_exclusion,
-        unlistable_directories: unlistable,
+        unlistable_directories: passed_over.unlistable,
+        non_utf8_names: passed_over.non_utf8,
     })
+}
+
+/// The error for a path that holds nothing to analyse.
+fn no_sources(repository: &Repository, passed_over: &Unread) -> CliError {
+    CliError::new(
+        ErrorCode::NoSupportedSources,
+        format!(
+            "no TypeScript, TSX or Python source files were found under `{}`",
+            repository.requested
+        ),
+    )
+    .with_hint(discovery::no_sources_hint(
+        &repository.skipped_directories,
+        passed_over,
+    ))
 }
 
 /// Applies `--exclude-tests` to a resolved analysis.
@@ -956,7 +995,13 @@ fn tally_files(analyses: &[FileAnalysis], totals: &mut Totals) -> (Languages, Ve
 /// file in it reached the parser.
 pub const UNLISTABLE_DIRECTORY: &str = "UnlistableDirectory";
 
-/// One warning diagnostic per directory that could not be listed, after the
+/// The diagnostic `kind` of a source file, or a directory that holds or may
+/// hold one, whose name is not valid UTF-8 (#271). Not the parser's `NotUtf8`,
+/// which is about what a file holds. The diagnostic's `file` has U+FFFD in
+/// place of what is not UTF-8.
+pub const NON_UTF8_NAME: &str = "NonUtf8Name";
+
+/// One warning diagnostic per path discovery found and did not read, after the
 /// parse diagnostics, and counted with them.
 ///
 /// The stderr warning `discover` logs is not enough: a `--json` consumer, or
@@ -965,19 +1010,34 @@ pub const UNLISTABLE_DIRECTORY: &str = "UnlistableDirectory";
 /// readable part of the tree shows. The diagnostic travels in the document
 /// itself, in the array every success document already has, so no field is
 /// added. Counted in `totals.diagnostics`, which then stays the length of
-/// that array; not in `files_with_diagnostics`, because it is no file.
-fn unlistable_diagnostics(
-    unlistable: &[String],
+/// that array; not in `files_with_diagnostics` or `files_failed`, which count
+/// among the files that were opened.
+fn unread_diagnostics(
+    passed_over: &Unread,
     diagnostics: &mut Vec<FileDiagnostic>,
     totals: &mut Totals,
 ) {
-    for directory in unlistable {
+    let unlistable = passed_over.unlistable.iter().map(|path| {
+        (
+            path,
+            UNLISTABLE_DIRECTORY,
+            "directory could not be listed, so nothing in it was analysed",
+        )
+    });
+    let non_utf8 = passed_over.non_utf8.iter().map(|path| {
+        (
+            path,
+            NON_UTF8_NAME,
+            "name is not valid UTF-8, so what it holds was not analysed",
+        )
+    });
+    for (path, kind, message) in unlistable.chain(non_utf8) {
         totals.diagnostics += 1;
         diagnostics.push(FileDiagnostic {
-            file: directory.clone(),
+            file: path.clone(),
             severity: "warning".to_owned(),
-            kind: UNLISTABLE_DIRECTORY.to_owned(),
-            message: "directory could not be listed, so nothing in it was analysed".to_owned(),
+            kind: kind.to_owned(),
+            message: message.to_owned(),
             line: None,
         });
     }

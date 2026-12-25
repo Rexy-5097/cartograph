@@ -199,11 +199,7 @@ pub fn run(
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = tests.analyse(path, pipeline::Options { quiet: json })?;
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if json {
         render_json(&analysis, complaint.as_ref())?
     } else {

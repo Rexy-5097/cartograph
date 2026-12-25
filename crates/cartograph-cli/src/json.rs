@@ -43,14 +43,16 @@
 //! result's `excluded_tests` for both trees. Only a document produced with
 //! the flag carries them, and only such a document declares 1.4: every
 //! document produced without it is byte-for-byte what it was, 1.3 included,
-//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — two
+//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — three
 //! additive changes. A `trace` result says when it was cut short by something
 //! other than the graph: `truncated` and `max_paths` when `--max-paths` stopped
 //! the walk (#197), and the `stop` value `excluded-tests` where `--exclude-tests`
 //! did (#206). The `diff` result gains `parsing`, each tree's failed-file count
 //! and diagnostics (issue #179): the envelope's are the after tree's, so the
-//! before tree's parse failures were reported nowhere. Only a document carrying
-//! one of these declares 1.5; 1.5 keeps 1.4's optional `excluded_tests`.
+//! before tree's parse failures were reported nowhere. The `trace`, `blast` and
+//! `diff` results gain `incomplete`, present only when something under the path
+//! was not read (#256, #270). Only a document carrying one of these declares
+//! 1.5; 1.5 keeps 1.4's optional `excluded_tests`.
 //!
 //! # Compatibility
 //!
@@ -94,6 +96,10 @@ pub const SCHEMA_VERSION_DIFF_PARSING: &str = "1.5";
 /// told `chain-end` where the walk stopped looking. A trace that neither cut
 /// reached is unchanged and still declares 1.3 or 1.4.
 pub const SCHEMA_VERSION_TRACE_CUT: &str = "1.5";
+
+/// The version a `trace` or `blast` document declares when its result carries
+/// `incomplete` (#256).
+pub const SCHEMA_VERSION_INCOMPLETE: &str = "1.5";
 
 /// The version a document declares, given whether its analysis left test code
 /// out.

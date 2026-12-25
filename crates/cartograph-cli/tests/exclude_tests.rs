@@ -642,8 +642,9 @@ fn strict_and_exclude_tests_compose() {
             document["errors"][0]["code"], "partial-analysis",
             "{args:?}"
         );
-        // The trace stops where the filter cut it, which 1.5 records (#206).
-        let version = if args[0] == "trace" { "1.5" } else { "1.4" };
+        // A trace or blast over an unparsed file says it is incomplete, which
+        // 1.5 records (#256).
+        let version = if args[0] == "match" { "1.4" } else { "1.5" };
         assert_eq!(document["schema_version"], version, "{args:?}");
         let excluded = document["totals"]
             .get("excluded_tests")
