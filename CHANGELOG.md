@@ -19,6 +19,26 @@ a literal, makes the route a refused candidate marked
 `mount_prefix_unresolved`. See
 [django-ninja](docs/resolver/routers.md#django-ninja).
 
+### Fixed — an MCP answer says when part of the tree could not be read
+
+`cartograph-mcp` answered from what was parsed and said nothing about the rest.
+With one file that is not UTF-8 in the after tree, `diff` reported its
+relationships as removed, `trace` said its functions are "not in the graph", and
+`blast` gave an empty `dependents` (#257). `map`, `trace`, `blast` and `diff`
+now carry `parsing`, the counts of files that failed and directories that could
+not be listed with a list of at most ten paths and reasons, and a `warning` when
+something was not read at all. `diff` has one block for each tree. A
+symbol-not-found message names the files. An answer over a tree with no parse
+problem is unchanged. See
+[what an MCP answer says about unread files](docs/architecture/json-schema.md#what-an-mcp-answer-says-about-unread-files).
+
+### Fixed — the MCP `trace` tool refuses a `max_depth` that is not an integer
+
+A string, a float, a negative number or `null` was read as if no `max_depth` had
+been given, so `"1"` walked ten hops and `"501"` passed the limit (#268). Each is
+now refused with the range, 0 to 500, as `501` was; only an absent `max_depth`
+takes the default.
+
 ### Fixed — a router is taken from what the package's `__init__.py` binds
 
 `include_router(users.router)` after `from app.routers import users` mounted the

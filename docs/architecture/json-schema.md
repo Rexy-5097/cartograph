@@ -290,6 +290,47 @@ dispatches on `schema_version`, should treat `version` as its own shape.
 `version --json` cannot fail in practice; if it did, the error would be
 reported in the standard error envelope, with `command: "version"`.
 
+## What an MCP answer says about unread files
+
+The answers of `cartograph-mcp` are not this document: they are short, carry no
+`schema_version`, and none of the schema files describe them. They do say, as
+this one does, when part of a tree could not be read (#257). Each of `map`,
+`trace`, `blast` and `diff` then has two keys, in front of the answer's own:
+
+```jsonc
+{
+  "warning": "1 file or directory in this tree could not be read, so …",
+  "parsing": {
+    "files_failed": 1,             // as summary.files_failed
+    "directories_not_listed": 0,   // nothing in them was analysed
+    "diagnostics": [               // the shape above: one a path, at most ten
+      { "file": "api/routes.py", "severity": "error", "kind": "NotUtf8",
+        "message": "file is not valid UTF-8" }
+    ],
+    "diagnostics_omitted": 0       // the tree's other diagnostics
+  }
+}
+```
+
+- `parsing` is present when the tree has any parse problem. Paths that were
+  not read come first in its list, before files that were read but hold a
+  syntax error.
+- `warning` is present only when something was not read at all. An empty
+  `dependents`, or a relationship that is not shown, is then not evidence that
+  there is none.
+- A file with a syntax error is in `parsing` without a `warning`: it was read,
+  as in the CLI, but a route or a call in the part the parser could not follow
+  may be missing.
+- In a `diff`, `parsing` holds one such block for each tree, `before` and
+  `after`, whenever either has a problem, and `warning` names the tree. A
+  `removed` count over a file the after tree could not parse is not a clean
+  comparison.
+- A symbol that is not found, or is ambiguous, is a tool error, which is text
+  alone. The message names up to five of the paths that were not read, with the
+  reason, and up to five of the files read only in part.
+
+An answer over a tree with no parse problem has neither key.
+
 ## Stability of the per-stage commands
 
 `parse`, `normalize` and `match` carry the same envelope, but their bodies

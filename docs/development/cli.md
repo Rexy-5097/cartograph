@@ -142,8 +142,9 @@ unchanged. `--max-depth` is capped at `500`: the walk keeps its own stack, but
 every renderer of its tree nests once per hop, and a value past the cap exits
 `2` rather than risking a crash. The MCP `trace` tool uses the same walk and
 the same default path limit, reports a cut walk with the same two keys, and
-refuses a `max_depth` past `500`; the desktop trace uses the same walk and
-limits too.
+refuses a `max_depth` that is not an integer from `0` to `500`, a string or
+`null` included: only an absent one takes the default. The desktop trace uses
+the same walk and limits too.
 
 ### `cartograph blast <symbol>`
 
