@@ -16,8 +16,11 @@ http.ts  (file)  http.ts:1
    UNKNOWN /orders/{pk}/  (route)  python/django_urls.py:8
      ⊘ chain ends here — no outgoing edge from this node
 
-This path does not reach a database table. Every hop shown is an
-edge the resolver produced; a missing hop was refused, not hidden.
+This path was not found to reach a database table, but the analysis is
+incomplete. Every hop shown is an edge the resolver produced; a missing
+hop was refused, or is in what was not read, named below.
 Confidence values are uncalibrated priors, not measured probabilities.
 
 Repository fixtures — 6 nodes, 5 edges, analysed in <duration>.
+
+Incomplete: 2 files could not be parsed (invalid-utf8.ts, python/invalid_utf8.py). What was not read is not in the graph, so a relationship may be missing above.

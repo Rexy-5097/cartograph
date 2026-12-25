@@ -49,6 +49,43 @@ import auth`, is followed when the package's `__init__.py` says `from . import
 views`; before, it refused every router not seen mounted. InvenTree's results
 are unchanged.
 
+### Fixed — `trace` and `blast` say when part of the tree was not read
+
+Over a tree with a file that could not be parsed, `trace` ended with "does not
+reach a database table ... a missing hop was refused, not hidden", and `blast`
+with "nothing depends on it", although the hop could be in that file (#256).
+Both now end with an `Incomplete:` line that names what was not read, and
+neither states a missing relationship as a finding. The not-found hint names it
+too. In `--json`, the result has `"incomplete": true` and the document declares
+schema 1.5; over a tree read in full, both are unchanged.
+
+### Fixed — an empty `diff` over an unlistable directory is called incomplete
+
+`diff` said "the two trees assert the same relationships" when a directory
+could not be listed, although a relationship below it had changed (#270). The
+text and Markdown verdicts now say the comparison is incomplete, as they do for
+an unparsed file, and `--json` has `"incomplete": true` in the result for both.
+
+### Fixed — source under a name that is not valid UTF-8 is reported
+
+A source file or directory with such a name, for example a latin-1 one, was
+skipped without a word: the summary said every file parsed cleanly, `--strict`
+passed, and `diff` said the trees agreed (#271). It still cannot be analysed. It
+is now a warning on stderr and a `NonUtf8Name` diagnostic, `trace`, `blast` and
+`diff` call the result incomplete, and `--strict` exits 7. Such a name on
+something Cartograph never reads, an image or a skipped directory, reports
+nothing. The text of `parse` and `normalize` has a `Not read` line for these
+names and for unlistable directories. See
+[what is analysed](docs/development/cli.md#what-is-analysed).
+
+### Fixed — a subcommand name after an option is a usage error
+
+`cartograph --json version` read `version` as a repository path: it exited 3
+with a JSON document on stdout, or analysed a directory of that name (#269).
+Every subcommand name after an option, `help` included, now exits 2 with a
+message on stderr and nothing on stdout, as the CLI reference said. A directory
+of that name is `./version`.
+
 ### Fixed — a URL with no leading `/` is not read as one from the root
 
 `fetch('orders')` got a strong edge to `/orders`, and `axios.get('orders')` an

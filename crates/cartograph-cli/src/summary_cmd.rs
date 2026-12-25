@@ -32,6 +32,7 @@ use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, Summary};
 use crate::pipeline::{self, Analysis};
+use crate::unread;
 use crate::version::VersionInfo;
 
 /// How many diagnostics are listed before the rest are summarised as a count.
@@ -53,11 +54,7 @@ pub fn run(
     // trees contain files no parser handles. It becomes an error only when the
     // caller asked for that with `--strict` — and even then the analysis is
     // still reported in full, because the results found are still results.
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
         render_json(&analysis, complaint.as_ref())?
     } else {
@@ -343,11 +340,23 @@ pub(crate) fn render_diagnostics(out: &mut String, analysis: &Analysis) {
     if totals.diagnostics == 0 {
         let _ = writeln!(out, "  none — every analysed file parsed cleanly");
     } else {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "  {} diagnostic(s) across {} file(s); {} file(s) could not be parsed",
             totals.diagnostics, totals.files_with_diagnostics, totals.files_failed
         );
+        // Counted here because the list below ends before it reaches them
+        // when enough files have a diagnostic.
+        let unread = analysis.unread();
+        if !unread.unlistable.is_empty() {
+            let count = unread::count_unlistable(unread.unlistable.len());
+            let _ = write!(out, "; {count}");
+        }
+        if !unread.non_utf8.is_empty() {
+            let count = unread::count_non_utf8(unread.non_utf8.len());
+            let _ = write!(out, "; {count}");
+        }
+        let _ = writeln!(out);
         for diagnostic in analysis.diagnostics.iter().take(DIAGNOSTIC_PREVIEW) {
             match diagnostic.line {
                 Some(line) => {

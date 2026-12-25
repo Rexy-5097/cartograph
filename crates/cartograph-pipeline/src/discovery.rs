@@ -34,6 +34,11 @@
 //! about must not stop the analysis of everything else. Only the path the
 //! user named fails when it cannot be listed, because then there is nothing
 //! to analyse.
+//!
+//! A file or directory whose name is not valid UTF-8 has no
+//! repository-relative path to report facts under, so it is not analysed.
+//! When it is, or may hold, source the walk would have read, it is reported
+//! as an unlistable directory is (#271).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,6 +47,7 @@ use cartograph_parser::model::SourceLanguage;
 use cartograph_resolver::ProjectConfig;
 
 use crate::error::{CliError, ErrorCode};
+use crate::unread::Unread;
 
 /// Directories never worth descending into, whatever they hold.
 const ALWAYS_SKIPPED: [&str; 8] = [
@@ -142,6 +148,13 @@ pub struct Sources {
     /// without saying otherwise (#198). A build-named directory that cannot
     /// be listed is not here: [`SKIP_RULE`] skips it, and it is in `skipped`.
     pub unlistable: Vec<String>,
+    /// Repository-relative paths of the source files, and of the directories
+    /// that hold or may hold one, whose own name is not valid UTF-8, sorted,
+    /// with U+FFFD in place of what is not. Nothing in them was analysed, and
+    /// [`discover`] warns of each. One the walk would have passed over
+    /// anyway, such as an image or a hidden directory, is not here. Two names
+    /// can read the same once written this way; each has its own entry.
+    pub non_utf8: Vec<String>,
     /// Repository-relative JavaScript files (`.js`, `.jsx`, `.mjs`, `.cjs`)
     /// the walk passed, sorted. Never analysed. Kept so that an import of
     /// `./config.js` is followed to `config.ts` only when no `config.js`
@@ -162,6 +175,7 @@ impl Sources {
         self.skipped.sort();
         self.read_build_named.sort();
         self.unlistable.sort();
+        self.non_utf8.sort();
         self.javascript.sort();
         self.module_config.sort();
         // The walk collects every manifest in one list; the analysed folder's
@@ -398,14 +412,18 @@ fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Optio
 /// The hint for an analysis that found nothing to read: what Cartograph
 /// reads, what it skips by design, and — when discovery skipped any — the
 /// build-output directories by name, since they may be where the source was.
+/// So may what discovery could not read, which is named too.
 #[must_use]
-pub fn no_sources_hint(skipped: &[String]) -> String {
+pub fn no_sources_hint(skipped: &[String], unread: &Unread) -> String {
     let mut hint = format!(
         "Cartograph analyses {SUPPORTED} files. Vendored and generated trees \
          (node_modules, __pycache__, .venv, migrations) are skipped by design."
     );
     if let Some(line) = describe_skipped(skipped) {
         let _ = write!(hint, " Also skipped: {line}.");
+    }
+    if let Some(line) = unread.describe() {
+        let _ = write!(hint, " Not read: {line}.");
     }
     hint
 }
@@ -468,6 +486,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             read_build_named: Vec::new(),
             manifests: ManifestInventory::default(),
             unlistable: Vec::new(),
+            non_utf8: Vec::new(),
             javascript: Vec::new(),
             module_config: Vec::new(),
         });
@@ -487,6 +506,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         read_build_named: Vec::new(),
         manifests: ManifestInventory::default(),
         unlistable: Vec::new(),
+        non_utf8: Vec::new(),
         javascript: Vec::new(),
         module_config: Vec::new(),
     };
@@ -496,6 +516,12 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         tracing::warn!(
             directory = %directory,
             "directory cannot be listed, so nothing in it was analysed; skipped"
+        );
+    }
+    for path in &sources.non_utf8 {
+        tracing::warn!(
+            path = %path,
+            "name is not valid UTF-8, so what it holds was not analysed; skipped"
         );
     }
     Ok(sources)
@@ -575,10 +601,17 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
         // with the build-named ones.
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue; // non-UTF-8 names cannot become repository-relative paths
-        };
         let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            // Such a name cannot become a repository-relative path, so the
+            // entry is not analysed, and is recorded when that loses source.
+            if loses_source(&path, file_type) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.non_utf8.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
             continue;
         };
 
@@ -635,6 +668,67 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// Whether passing over the entry at `path`, whose name is not valid UTF-8,
+/// leaves out source the walk would have read under a valid name.
+///
+/// The name is judged as it reads with U+FFFD for what is not valid: the
+/// extension of a file, or the leading `.` of a hidden directory, is there to
+/// see. No name on the skip lists holds U+FFFD, so none is matched by one.
+fn loses_source(path: &Path, file_type: std::fs::FileType) -> bool {
+    let name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_string_lossy)
+        .unwrap_or_default();
+    if file_type.is_symlink() {
+        false
+    } else if file_type.is_dir() {
+        skip(path, &name).is_none() && may_hold_source(path, PROBE_LIMIT)
+    } else {
+        SourceLanguage::from_path(&name).is_some()
+    }
+}
+
+/// How many entries [`may_hold_source`] looks at before it gives up.
+const PROBE_LIMIT: usize = 100_000;
+
+/// Whether the walk would find a source file somewhere below `dir`, by the
+/// walk's own rules: no symbolic link, and nothing under a skipped directory.
+///
+/// Stops at the first one. `true` as well when that cannot be ruled out: a
+/// directory below cannot be listed, or `limit` entries held none and there
+/// are more.
+fn may_hold_source(dir: &Path, limit: usize) -> bool {
+    let mut looked_at = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            if looked_at == limit {
+                return true;
+            }
+            looked_at += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if skip(&entry.path(), &name).is_none() {
+                    pending.push(entry.path());
+                }
+            } else if SourceLanguage::from_path(&name).is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1275,10 +1369,10 @@ mod tests {
 
     #[test]
     fn the_no_sources_hint_names_skipped_directories_only_when_there_are_some() {
-        let plain = no_sources_hint(&[]);
+        let plain = no_sources_hint(&[], &Unread::default());
         assert!(plain.contains(".pyi"), "{plain}");
         assert!(!plain.contains("Also skipped"), "{plain}");
-        let named = no_sources_hint(&["web/dist".to_owned()]);
+        let named = no_sources_hint(&["web/dist".to_owned()], &Unread::default());
         assert!(named.starts_with(&plain), "{named}");
         assert!(
             named.ends_with(&format!(
@@ -1381,11 +1475,13 @@ mod tests {
                 ],
             },
             unlistable: vec!["web/pgdata".to_owned(), "data/postgres".to_owned()],
+            non_utf8: vec!["web/\u{FFFD}.ts".to_owned(), "api/\u{FFFD}".to_owned()],
             javascript: vec!["web/b.js".to_owned(), "web/a.mjs".to_owned()],
             module_config: vec!["web/tsconfig.json".to_owned(), "package.json".to_owned()],
         };
         sources.sort();
         assert_eq!(sources.unlistable, ["data/postgres", "web/pgdata"]);
+        assert_eq!(sources.non_utf8, ["api/\u{FFFD}", "web/\u{FFFD}.ts"]);
         assert_eq!(sources.javascript, ["web/a.mjs", "web/b.js"]);
         assert_eq!(sources.module_config, ["package.json", "web/tsconfig.json"]);
         // The walk collects every manifest in one list; sorting separates the
@@ -1502,5 +1598,132 @@ mod tests {
         };
         let error = discover(&root).expect_err("the named directory cannot be listed");
         assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    /// `stem` followed by what no UTF-8 name holds: a lone `0xE9` byte, or on
+    /// Windows, where names are UTF-16, an unpaired surrogate.
+    fn non_utf8_name(stem: &str, end: &str) -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = stem.as_bytes().to_vec();
+            bytes.push(0xE9);
+            bytes.extend_from_slice(end.as_bytes());
+            std::ffi::OsString::from_vec(bytes)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut units: Vec<u16> = stem.encode_utf16().collect();
+            units.push(0xDCE9);
+            units.extend(end.encode_utf16());
+            std::ffi::OsString::from_wide(&units)
+        }
+    }
+
+    /// Writes an empty file at `path`, making its directories. `false`, said
+    /// on stderr, when the file system takes no such name (APFS): nothing to
+    /// check there.
+    fn write_non_utf8(path: &Path) -> bool {
+        let made = std::fs::create_dir_all(path.parent().expect("a parent"))
+            .and_then(|()| std::fs::write(path, ""));
+        if let Err(error) = &made {
+            eprintln!("skipped: this file system takes only UTF-8 names ({error})");
+        }
+        made.is_ok()
+    }
+
+    /// Issue #271. A source file, or a directory holding one, whose name is
+    /// not valid UTF-8 was passed over without a word.
+    #[test]
+    fn source_under_a_name_that_is_not_utf_8_is_recorded() {
+        let tree = Tree::new("non-utf8", &["app/main.py"]);
+        let dir = tree.0.join("app").join(non_utf8_name("caf", ""));
+        if !write_non_utf8(&dir.join("deep/views.py")) {
+            return;
+        }
+        assert!(write_non_utf8(
+            &tree.0.join(non_utf8_name("caf", "_views.PY"))
+        ));
+        // Nested: the directory that holds it is what is recorded, once.
+        assert!(write_non_utf8(
+            &tree
+                .0
+                .join(non_utf8_name("outer", ""))
+                .join(non_utf8_name("inner", ""))
+                .join(non_utf8_name("f", ".tsx"))
+        ));
+
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["app/main.py"]);
+        assert_eq!(
+            sources.non_utf8,
+            ["app/caf\u{FFFD}", "caf\u{FFFD}_views.PY", "outer\u{FFFD}"]
+        );
+        assert!(sources.unlistable.is_empty(), "{:?}", sources.unlistable);
+    }
+
+    /// What the walk passes over under any name is not a gap in the analysis.
+    #[test]
+    fn a_name_that_is_not_utf_8_on_what_is_never_analysed_is_not_recorded() {
+        let tree = Tree::new("non-utf8-ignored", &["app/main.py"]);
+        let root = &tree.0;
+        if !write_non_utf8(&root.join(non_utf8_name("logo", ".png"))) {
+            return;
+        }
+        let named = |stem: &str| root.join(non_utf8_name(stem, ""));
+        for path in [
+            // The extension itself is what is not UTF-8, or is not read.
+            root.join(non_utf8_name("script.p", "")),
+            root.join(non_utf8_name("legacy", ".js")),
+            named("images").join("a.png"),
+            named("images").join("deep/b.jpg"),
+            // Hidden, whatever it holds.
+            named(".cache").join("main.py"),
+            // Only skipped trees hold source.
+            named("vendor").join("node_modules/lib/index.ts"),
+            named("vendor").join(".venv/site.py"),
+            named("vendor").join("build/lib/app.py"),
+            // The name is below a skipped tree.
+            root.join("node_modules").join(non_utf8_name("lib", ".ts")),
+        ] {
+            assert!(write_non_utf8(&path), "{}", path.display());
+        }
+        std::fs::create_dir_all(named("empty")).expect("directory");
+
+        let sources = discover(root).expect("discoverable");
+        assert_eq!(sources.files, ["app/main.py"]);
+        assert!(sources.non_utf8.is_empty(), "{:?}", sources.non_utf8);
+    }
+
+    /// The look below such a directory ends, and an answer it did not reach
+    /// is not "nothing there".
+    #[test]
+    fn the_look_for_source_is_bounded_and_unknown_is_not_none() {
+        let tree = Tree::new("probe", &["a/1.png", "a/2.png", "a/3.png"]);
+        assert!(!may_hold_source(&tree.0, 4), "one directory, three images");
+        assert!(may_hold_source(&tree.0, 3), "an entry was not looked at");
+
+        let Some(_locked) = Unlistable::deny(&tree.0.join("a")) else {
+            return;
+        };
+        assert!(may_hold_source(&tree.0, 4), "a directory was not listed");
+    }
+
+    /// The error for a tree with nothing to read does not hide that some of
+    /// it was found and not read.
+    #[test]
+    fn the_no_sources_hint_names_what_was_not_read() {
+        let unread = Unread {
+            non_utf8: vec!["caf\u{FFFD}.py".to_owned()],
+            ..Unread::default()
+        };
+        let hint = no_sources_hint(&[], &unread);
+        assert!(
+            hint.contains("Not read: 1 file or directory name"),
+            "{hint}"
+        );
+        assert!(hint.contains("caf\u{FFFD}.py"), "{hint}");
+        assert!(!no_sources_hint(&[], &Unread::default()).contains("Not read"));
     }
 }
