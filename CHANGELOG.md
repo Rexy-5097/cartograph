@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the architecture gate sees a dependency however its manifest writes it
+
+QG-006 matched `Cargo.toml` line by line and knew only `name = ...`. A
+prohibited crate written as `[dependencies.sqlx]`, as `db = { package =
+"diesel" }` or as `redis.workspace = true` passed, as did `petgraph` in a table
+outside `cartograph-graph` (#275). The rule that `cartograph-core` depends on no
+Cartograph crate had the same gap.
+
+The gate now parses each manifest with the standard library's `tomllib` and
+reads real crate names, following names the workspace root renames. It no longer
+takes a feature called `petgraph`, or a key in a `[package.metadata]` table with
+`dependencies` in its name, for a dependency. A manifest it cannot parse fails the gate; that includes TOML 1.1
+syntax, which Cargo reads and `tomllib` does not on every Python. QG-006 now
+needs Python 3.11 or newer; the other gates do not. No manifest in the
+repository was in breach.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
