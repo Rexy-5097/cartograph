@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — the Windows release binary runs without the Visual C++ runtime
+
+`cartograph.exe` imported `VCRUNTIME140.dll`, which a Windows without the Visual
+C++ Redistributable does not have, so it would not start there. The release
+workflow now builds the C runtime in, and fails if the binary imports a file of
+the redistributable. No Windows binary had been released before this. A build
+from source with plain `cargo build` still needs that file.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes

@@ -319,6 +319,9 @@ jobs:
       - name: Test the release checksums
         working-directory: .github/scripts
         run: node release-checksums.test.js
+      - name: Test the Windows runtime check
+        working-directory: .github/scripts
+        run: node windows-runtime-imports.test.js
 
   # MAP's desktop shell (M11). It is a separate cargo workspace on purpose —
   # `tauri` links a system webview, and the jobs above have never needed GUI

@@ -65,7 +65,19 @@ jobs:
         env:
           # So a binary built from an exported archive still names its source.
           CARTOGRAPH_BUILD_COMMIT: ${{ github.sha }}
+          # Windows only: build the C runtime in. Otherwise the binary needs
+          # VCRUNTIME140.dll, which a Windows without the Visual C++
+          # Redistributable does not have. Other targets ignore this.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --target ${{ matrix.target }} -p cartograph-cli
+
+      # The runner has the Visual C++ runtime, so the smoke tests below would
+      # pass without it. Only the import table shows what the binary needs.
+      # Tested in CI: .github/scripts/windows-runtime-imports.test.js.
+      - name: Check that the binary needs no Visual C++ runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: node .github/scripts/windows-runtime-imports.js "target/${{ matrix.target }}/release/${{ matrix.binary }}"
 
       # A binary that has not been run is not a release artefact. Each check
       # below asserts something the CLI contract promises, on this platform.
