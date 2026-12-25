@@ -69,7 +69,8 @@ def run(*argv):
     quoting, so a path with spaces or backslashes reaches git as written.
     """
     try:
-        proc = subprocess.run(list(argv), capture_output=True, text=True, check=False)
+        proc = subprocess.run(list(argv), capture_output=True, encoding="utf-8",
+                              errors="replace", check=False)
     except OSError as exc:
         return None, str(exc)
     return proc.returncode, proc.stdout.strip()

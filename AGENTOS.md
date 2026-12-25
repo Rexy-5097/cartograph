@@ -28,7 +28,7 @@ agentos/
   standards/                     What quality means, per domain
   checklists/                    Framework gate checklists
   context/                       Cartograph's project layer (vision, state, …)
-  gates/                         Cartograph's quality gates QG-001 … QG-008
+  gates/                         Cartograph's quality gates QG-001 … QG-009
   milestones/                    M00 … M17 definitions and acceptance criteria
   artifacts/
     project-state.yaml           Machine-readable milestone state
@@ -65,7 +65,7 @@ AgentOS ships eight generic checklist gates. Cartograph defines nine
 | QG-005 | Security and secrets | `run_gates.py` |
 | QG-006 | Architecture compliance | `run_gates.py` |
 | QG-007 | Documentation and change tracking | `run_gates.py` |
-| QG-008 | Milestone acceptance criteria | `run_gates.py` |
+| QG-008 | Frozen M04-M07 deliverables, not the active milestone | `run_gates.py` |
 | QG-009 | Continuous verification — negative-test ratio, standing invariants, real-repository validation, verification findings | `run_gates.py` |
 
 The framework's own checklist mapping is preserved in `agentos/AGENTOS.md` and

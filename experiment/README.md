@@ -30,7 +30,7 @@ This is Cartograph's real analysis of a randomly drawn repository (Flagsmith at 
 
 ## Outside the repository
 
-`D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer/` holds the material deliberately kept out of the repository:
+`<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer/` holds the material deliberately kept out of the repository:
 
 - the pinned clone;
 - the CLI and server binaries, with their SHA-256 sums;
