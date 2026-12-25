@@ -58,7 +58,10 @@ use cartograph_pipeline::incremental::CacheStats;
 use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
 
+pub mod parsing;
 pub mod server;
+
+use parsing::{DiffParsing, Parsing};
 
 /// What the launcher granted this process.
 ///
@@ -197,8 +200,13 @@ impl Session {
     ///
     /// Refused when the tree was not granted; otherwise whatever the pipeline
     /// could not do.
-    pub fn map(&self, tree: &Path) -> Result<map::SystemMap, QueryError> {
-        Ok(map::system_map(&self.analyse(tree)?.graph))
+    pub fn map(&self, tree: &Path) -> Result<MapAnswer, QueryError> {
+        let analysis = self.analyse(tree)?;
+        Ok(MapAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
+            map: map::system_map(&analysis.graph),
+        })
     }
 
     /// **trace** — follow one symbol's relationships outward.
@@ -223,10 +231,7 @@ impl Session {
         // Refused rather than clamped: an answer for a depth other than the
         // one asked for, without saying so, is the quiet kind of wrong.
         if max_depth > trace::MAX_DEPTH_LIMIT {
-            return Err(QueryError::Invalid(format!(
-                "`max_depth` may be at most {}",
-                trace::MAX_DEPTH_LIMIT
-            )));
+            return Err(not_an_integer_up_to("max_depth", trace::MAX_DEPTH_LIMIT));
         }
 
         let analysis = self.analyse(tree)?;
@@ -234,20 +239,24 @@ impl Session {
 
         let start = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
             trace::SymbolError::NotFound { near } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}{}",
+                "no symbol named `{symbol}` is in the graph{}{}{}",
                 describe_candidates(graph, &near, "; near matches: "),
-                miscased_kind_note(symbol)
+                miscased_kind_note(symbol),
+                parsing::error_note(&analysis)
             )),
             trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}",
+                "`{symbol}` matches {} symbols{}{}{}",
                 matches.len(),
                 describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches)
+                qualifier_advice(graph, &matches),
+                parsing::error_note(&analysis)
             )),
         })?;
 
         let walk = trace::trace(graph, start, max_depth);
         Ok(TraceAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
             from: describe_node(graph, walk.from),
             max_depth: walk.max_depth,
             reaches_table: reaches_table(graph, &walk.steps),
@@ -271,19 +280,23 @@ impl Session {
 
         let target = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
             trace::SymbolError::NotFound { .. } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}",
-                miscased_kind_note(symbol)
+                "no symbol named `{symbol}` is in the graph{}{}",
+                miscased_kind_note(symbol),
+                parsing::error_note(&analysis)
             )),
             trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}",
+                "`{symbol}` matches {} symbols{}{}{}",
                 matches.len(),
                 describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches)
+                qualifier_advice(graph, &matches),
+                parsing::error_note(&analysis)
             )),
         })?;
 
         let radius = blast::blast_radius(graph, target);
         Ok(BlastAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
             target: describe_node(graph, target),
             dependents: radius
                 .reached
@@ -303,6 +316,10 @@ impl Session {
     /// one repository and `after` from another is refused whole, in either
     /// position, because the second was never granted.
     ///
+    /// A file one tree could not parse is missing from that side, so its
+    /// relationships are counted as added or removed whatever the code did.
+    /// [`DiffAnswer::warning`] says so.
+    ///
     /// # Errors
     ///
     /// Refused when either tree was not granted; otherwise an analysis failure.
@@ -315,6 +332,8 @@ impl Session {
 
         let result = diff::diff(&left.graph, &right.graph);
         Ok(DiffAnswer {
+            warning: parsing::diff_warning(&left, &right),
+            parsing: parsing::diff_parsing(&left, &right),
             added: result.added.len(),
             removed: result.removed.len(),
             changed: result.changed.len(),
@@ -365,9 +384,31 @@ pub struct Step {
     pub stop: Option<&'static str>,
 }
 
+/// A system map, with what the analysis could not read.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MapAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
+    /// The map itself. Its fields are the answer's own.
+    #[serde(flatten)]
+    pub map: map::SystemMap,
+}
+
 /// A completed trace.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TraceAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
     /// Where the walk began.
     pub from: NodeRef,
     /// The hops.
@@ -401,8 +442,15 @@ pub struct Dependent {
 }
 
 /// A blast radius.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct BlastAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
     /// The artefact asked about.
     pub target: NodeRef,
     /// What depends on it, most-affected first.
@@ -410,8 +458,15 @@ pub struct BlastAnswer {
 }
 
 /// A structural diff, in counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DiffAnswer {
+    /// Says that part of either tree was not read, so the counts are not a
+    /// clean comparison. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Both trees' parse problems. Absent when neither has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<DiffParsing>,
     /// Relationships only in the after tree.
     pub added: usize,
     /// Relationships only in the before tree.
@@ -420,6 +475,13 @@ pub struct DiffAnswer {
     pub changed: usize,
     /// Relationships in both, unchanged.
     pub unchanged: usize,
+}
+
+/// The refusal of an integer argument that is out of range or not an integer.
+///
+/// One wording for both, so the range is stated whatever was sent.
+fn not_an_integer_up_to(name: &str, max: usize) -> QueryError {
+    QueryError::Invalid(format!("`{name}` must be an integer from 0 to {max}"))
 }
 
 // ── shaping helpers ─────────────────────────────────────────────────

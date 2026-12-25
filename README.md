@@ -208,7 +208,7 @@ See the [complete list of limitations](docs/resolver/README.md#known-limitations
 |---|---|
 | **CLI** | Everything above. Start here. |
 | **Desktop app** | Draws your architecture as an interactive graph; click any edge to see its evidence. Lives in [`desktop/`](desktop/) and must be built from source for now. |
-| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. |
+| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. An answer says when a file could not be read. |
 | **Pull-request review** | Run `cartograph diff --markdown` in CI to comment on each PR with what changed in the architecture. This repo does that for its own PRs ([workflow](.github/workflows/architecture-review.yml)); there is no packaged GitHub Action yet. |
 
 To set up the MCP server:

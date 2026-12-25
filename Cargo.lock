@@ -391,6 +391,7 @@ version = "0.1.0"
 dependencies = [
  "cartograph-core",
  "cartograph-graph",
+ "cartograph-parser",
  "cartograph-pipeline",
  "cartograph-testkit",
  "clap",

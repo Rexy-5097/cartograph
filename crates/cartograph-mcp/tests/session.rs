@@ -113,8 +113,11 @@ fn the_authorized_repository_answers() {
     let session = session(vec![repo.clone()]);
 
     let map = session.map(&repo).expect("the granted tree is analysed");
-    assert!(map.totals.artefacts > 0, "the fixture must produce a graph");
-    assert!(!map.languages.is_empty());
+    assert!(
+        map.map.totals.artefacts > 0,
+        "the fixture must produce a graph"
+    );
+    assert!(!map.map.languages.is_empty());
 }
 
 #[test]
@@ -788,4 +791,204 @@ fn the_tools_say_how_to_select_an_ambiguous_symbol() {
             .expect_err("not found"),
     );
     assert!(miscased.contains("kind tokens are lowercase"), "{miscased}");
+}
+
+// ── a tree that was not read in full (#257) ─────────────────────────
+
+/// A repository with a TypeScript caller, and one whose routes file holds a
+/// byte that is not UTF-8.
+fn read_and_unread(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let trees = ["before", "after"].map(|name| {
+        let repo = fixture.repo(name);
+        std::fs::create_dir_all(repo.join("web")).expect("create");
+        std::fs::write(
+            repo.join("web/client.ts"),
+            "export async function loadOrders() {\n  return fetch('/api/orders');\n}\n",
+        )
+        .expect("write");
+        repo
+    });
+    let [before, after] = trees;
+    let mut routes = std::fs::read(after.join("api/routes.py")).expect("read");
+    routes.extend_from_slice(b"# caf\xe9\n");
+    std::fs::write(after.join("api/routes.py"), routes).expect("write");
+    (before, after)
+}
+
+fn answer(session: &Session, tool: &str, args: &serde_json::Value) -> serde_json::Value {
+    let result = dispatch(session, tool, &call(tool, args)).expect("answers");
+    let value = serde_json::to_value(&result).expect("serialises");
+    serde_json::from_str(value["content"][0]["text"].as_str().expect("text")).expect("JSON")
+}
+
+#[test]
+fn a_diff_over_an_unparsed_file_is_not_a_clean_comparison() {
+    let fixture = Fixture::new("unparsed-diff");
+    let (before, after) = read_and_unread(&fixture);
+    let session = session(vec![before.clone(), after.clone()]);
+    let (before, after) = (before.to_str().unwrap(), after.to_str().unwrap());
+
+    let value = answer(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": before, "after": after }),
+    );
+    assert_eq!(value["removed"], 2, "{value:#}");
+    let warning = value["warning"].as_str().expect("warned");
+    assert!(
+        warning.contains("incomplete") && warning.contains("in the after tree"),
+        "{warning}"
+    );
+    assert_eq!(value["parsing"]["before"]["files_failed"], 0, "{value:#}");
+    assert_eq!(
+        value["parsing"]["after"],
+        serde_json::json!({
+            "files_failed": 1,
+            "directories_not_listed": 0,
+            "diagnostics": [{
+                "file": "api/routes.py",
+                "severity": "error",
+                "kind": "NotUtf8",
+                "message": "file is not valid UTF-8",
+            }],
+            "diagnostics_omitted": 0,
+        }),
+        "{value:#}"
+    );
+
+    // The other way round, the before tree is the one named.
+    let value = answer(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": after, "after": before }),
+    );
+    let warning = value["warning"].as_str().expect("warned");
+    assert!(warning.contains("in the before tree"), "{warning}");
+    assert_eq!(value["parsing"]["before"]["files_failed"], 1, "{value:#}");
+}
+
+#[test]
+fn every_answer_over_an_unparsed_file_says_so() {
+    let fixture = Fixture::new("unparsed-answers");
+    let (_, after) = read_and_unread(&fixture);
+    let session = session(vec![after.clone()]);
+    let tree = after.to_str().expect("UTF-8");
+
+    for (tool, symbol) in [("map", ""), ("trace", "Order"), ("blast", "Order")] {
+        let value = answer(
+            &session,
+            tool,
+            &serde_json::json!({ "tree": tree, "symbol": symbol }),
+        );
+        assert!(
+            value["warning"].as_str().is_some_and(|w| w.contains("1 ")),
+            "{tool}: {value:#}"
+        );
+        assert_eq!(value["parsing"]["files_failed"], 1, "{tool}: {value:#}");
+        assert_eq!(
+            value["parsing"]["diagnostics"][0]["file"], "api/routes.py",
+            "{tool}: {value:#}"
+        );
+        if tool == "blast" {
+            assert_eq!(value["dependents"], serde_json::json!([]));
+        }
+    }
+
+    // A tool error is text alone, so the text names the file.
+    for message in [
+        refusal(&session.trace(&after, "loadOrders", 10).expect_err("none")),
+        refusal(&session.blast(&after, "loadOrders").expect_err("none")),
+    ] {
+        assert!(message.contains("is in the graph"), "{message}");
+        assert!(
+            message.contains("api/routes.py (file is not valid UTF-8)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(fixture.root.to_str().expect("UTF-8")),
+            "{message}"
+        );
+    }
+}
+
+/// The document of a tree read in full has neither key, and the map's own
+/// fields stay at the top of it.
+#[test]
+fn an_answer_over_a_tree_read_in_full_carries_no_parsing_block() {
+    let fixture = Fixture::new("parsed");
+    let (before, _) = read_and_unread(&fixture);
+    let session = session(vec![before.clone()]);
+    let tree = before.to_str().expect("UTF-8");
+
+    for (tool, args) in [
+        ("map", serde_json::json!({ "tree": tree })),
+        (
+            "trace",
+            serde_json::json!({ "tree": tree, "symbol": "loadOrders" }),
+        ),
+        (
+            "blast",
+            serde_json::json!({ "tree": tree, "symbol": "Order" }),
+        ),
+        ("diff", serde_json::json!({ "before": tree, "after": tree })),
+    ] {
+        let value = answer(&session, tool, &args);
+        let keys = value.as_object().expect("an object");
+        assert!(
+            !keys.contains_key("warning") && !keys.contains_key("parsing"),
+            "{tool}: {value:#}"
+        );
+        assert!(tool != "map" || keys.contains_key("totals"), "{value:#}");
+    }
+    let message = refusal(&session.trace(&before, "nowhere", 10).expect_err("none"));
+    assert_eq!(message, "no symbol named `nowhere` is in the graph");
+}
+
+// ── an argument of the wrong kind (#268) ────────────────────────────
+
+/// Only an absent `max_depth` takes the default. Anything else that is not an
+/// integer in range is refused with the range, before the tree is read.
+#[test]
+fn a_depth_that_is_not_an_integer_in_range_is_refused() {
+    let fixture = Fixture::new("depth-kind");
+    let repo = fixture.repo("granted");
+    let session = session(vec![repo.clone()]);
+    let tree = repo.to_str().expect("UTF-8");
+
+    for depth in [
+        serde_json::json!("1"),
+        serde_json::json!("501"),
+        serde_json::json!(1.0),
+        serde_json::json!(1.5),
+        serde_json::json!(-1),
+        serde_json::json!(501),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!([1]),
+    ] {
+        let args = serde_json::json!({
+            "tree": tree, "symbol": "list_orders", "max_depth": depth,
+        });
+        let error = dispatch(&session, "trace", &call("trace", &args)).expect_err("refused");
+        assert!(matches!(error, QueryError::Invalid(_)), "{depth}");
+        assert_eq!(
+            refusal(&error),
+            "`max_depth` must be an integer from 0 to 500",
+            "{depth}"
+        );
+    }
+    assert_eq!(session.last_analysis(&repo), None, "nothing was analysed");
+
+    for depth in [0, 1, 500] {
+        let args = serde_json::json!({
+            "tree": tree, "symbol": "list_orders", "max_depth": depth,
+        });
+        assert_eq!(answer(&session, "trace", &args)["max_depth"], depth);
+    }
+    let args = serde_json::json!({ "tree": tree, "symbol": "list_orders" });
+    assert_eq!(
+        answer(&session, "trace", &args)["max_depth"],
+        cartograph_graph::trace::DEFAULT_MAX_DEPTH
+    );
 }
