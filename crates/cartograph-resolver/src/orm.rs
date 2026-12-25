@@ -38,6 +38,7 @@ use crate::model_base::{
 };
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
+    TypeCheckingBlock,
 };
 use serde::{Deserialize, Serialize};
 
@@ -495,7 +496,7 @@ fn derive_django_default_table(
     if model.flavor != OrmFlavor::Django || !matches!(model.table, TableName::Unresolved { .. }) {
         return;
     }
-    if model_declares_attribute(python, model, "db_table") {
+    if model_meta_option(python, model, "db_table").is_some() {
         return; // declared but not a literal: unresolved stays unresolved
     }
     // R7-C4 iteration 2: an abstract model has no table, a proxy model shares
@@ -557,11 +558,10 @@ fn derive_django_default_table(
 /// literal: the label is then known to be overridden, and not known to what.
 fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<String, String>> {
     let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, "app_label")?;
-    if meta_assignments(file, model, "app_label") > 1 {
-        return Some(Err("Meta.app_label is assigned more than once".to_owned()));
-    }
-    let literal = assigned_literal(file, declaration);
+    let literal = match model_meta_option(python, model, "app_label")? {
+        Ok(declaration) => assigned_literal(file, declaration),
+        Err(reason) => return Some(Err(format!("Meta.{reason}"))),
+    };
     Some(match literal {
         Some(label) if !label.is_empty() => Ok(label),
         _ => Err("Meta.app_label is not a string literal".to_owned()),
@@ -578,18 +578,14 @@ fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<S
 /// that the source does not settle. So is an option assigned twice: which
 /// assignment Django sees depends on control flow.
 fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> Option<String> {
-    let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, flag)?;
-    if meta_assignments(file, model, flag) > 1 {
-        return Some(format!("Meta.{flag} is assigned more than once"));
-    }
-    // The parser records a binding it does not read as a plain assignment
-    // (under `if`/`try`, a tuple target, `:=`, `|=`) with no value at all.
-    if declaration.value_span.is_none() {
-        return Some(format!(
-            "Meta.{flag} is bound conditionally or in a form not read: whether the model has a table of its own is unknown"
-        ));
-    }
+    let declaration = match model_meta_option(python, model, flag)? {
+        Ok(declaration) => declaration,
+        Err(reason) => {
+            return Some(format!(
+                "Meta.{reason}: whether the model has a table of its own is unknown"
+            ));
+        }
+    };
     match declaration.value_bool {
         Some(true) => Some(format!(
             "Meta declares `{flag} = True`: no table of its own is derived"
@@ -909,30 +905,18 @@ pub(crate) fn import_binds(import: &Import, name: &str) -> bool {
 }
 
 /// The `Meta` classes nested directly in `class`.
-fn metas_of<'f>(file: &'f FileAnalysis, class: &Symbol) -> impl Iterator<Item = &'f Symbol> {
-    let (start, end, owner) = (
-        class.span.start_line,
-        class.span.end_line,
-        class.name.clone(),
-    );
-    file.symbols.iter().filter(move |s| {
-        s.kind == SymbolKind::Class
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(owner.as_str())
-            && s.span.start_line >= start
-            && s.span.end_line <= end
-    })
+fn metas_of<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> impl Iterator<Item = &'f Symbol> {
+    class_bindings(file, class, "Meta").filter(|s| s.kind == SymbolKind::Class)
 }
 
 /// A `Meta` this analysis cannot read completely: one that extends a class
 /// other than its owner's own base's `Meta`, or `Meta` bound by assignment.
 fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
-    let assigned = file.symbols.iter().any(|s| {
+    // `class Meta` under an `if` is recorded as a variable too, inside it. Its
+    // options are read, and refused one by one (`meta_option`).
+    let assigned = class_bindings(file, class, "Meta").any(|s| {
         s.kind == SymbolKind::Variable
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && s.span.start_line >= class.span.start_line
-            && s.span.end_line <= class.span.end_line
+            && !metas_of(file, class).any(|meta| within(s.span, meta.span))
     });
     assigned
         || metas_of(file, class).any(|meta| {
@@ -955,55 +939,69 @@ fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
 /// with `class Meta(Base.Meta)`, inherits it and has no table of its own.
 fn meta_sets_table_option(file: &FileAnalysis, class: &Symbol) -> bool {
     metas_of(file, class).any(|meta| {
-        file.symbols.iter().any(|s| {
-            s.kind == SymbolKind::Variable
-                && (s.name == "app_label"
-                    || s.name == "db_table"
-                    || (s.name == "proxy" && s.value_bool != Some(false)))
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= meta.span.start_line
-                && s.span.end_line <= meta.span.end_line
-        })
+        let binds = |option| class_bindings(file, meta, option);
+        binds("app_label").chain(binds("db_table")).next().is_some()
+            || binds("proxy").any(|s| s.value_bool != Some(false))
     })
 }
 
-/// How many times `attribute` is assigned inside a model's own `Meta`.
-fn meta_assignments(file: &FileAnalysis, model: &OrmModel, attribute: &str) -> usize {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            s.kind == SymbolKind::Variable
-                && s.name == attribute
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= model.span.start_line
-                && s.span.end_line <= model.span.end_line
-        })
-        .count()
-}
-
-/// The assignment to `attribute` inside a model's own `Meta`, if there is one.
+/// The one assignment that gives a `Meta` option its value in the class's own
+/// `Meta`; see [`one_assignment`]. An error too when which `Meta` the class
+/// has is not known: two of them, or one under an `if`.
 ///
 /// Inside `Meta`, not merely inside the model: a *field* called `abstract`,
 /// `proxy` or `app_label` is a column, and says nothing about the table.
-fn meta_declaration<'f>(
+fn meta_option<'f>(
     file: &'f FileAnalysis,
-    model: &OrmModel,
-    attribute: &str,
-) -> Option<&'f Symbol> {
-    file.symbols.iter().find(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing.as_deref() == Some("Meta")
-            && s.span.start_line >= model.span.start_line
-            && s.span.end_line <= model.span.end_line
+    class: &'f Symbol,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let bindings = metas_of(file, class).flat_map(|meta| class_bindings(file, meta, option));
+    let assignment = one_assignment(option, bindings)?;
+    if class_bindings(file, class, "Meta").nth(1).is_some() {
+        return Some(Err(format!(
+            "{option} is in a Meta bound conditionally or more than once"
+        )));
+    }
+    Some(assignment)
+}
+
+/// The assignment a class body gives `name` its value with, out of every
+/// binding of it there; `None` when there is none.
+///
+/// An error, saying why, when the value is not that of one plain assignment.
+/// Bound twice, the value is whatever the last one to run says, and reading
+/// the first named a table Django does not use (second review, S-06). The
+/// parser records a binding it does not read (under `if`/`try`, a tuple
+/// target, `:=`, `+=`, `del`) with no value at all.
+fn one_assignment<'f>(
+    name: &str,
+    mut bindings: impl Iterator<Item = &'f Symbol>,
+) -> Option<Result<&'f Symbol, String>> {
+    let first = bindings.next()?;
+    Some(if bindings.next().is_some() {
+        Err(format!("{name} is assigned more than once"))
+    } else if first.value_span.is_none() {
+        Err(format!(
+            "{name} is bound conditionally or in a form not read"
+        ))
+    } else {
+        Ok(first)
     })
 }
 
-fn model_declares_attribute(python: &[&FileAnalysis], model: &OrmModel, attribute: &str) -> bool {
-    python
+/// [`meta_option`] of a model's class.
+fn model_meta_option<'f>(
+    python: &[&'f FileAnalysis],
+    model: &OrmModel,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let file = python.iter().copied().find(|f| f.path == model.file)?;
+    let class = file
+        .symbols
         .iter()
-        .filter(|f| f.path == model.file)
-        .any(|f| meta_declaration(f, model, attribute).is_some())
+        .find(|s| s.kind == SymbolKind::Class && s.name == model.name && s.span == model.span)?;
+    meta_option(file, class, option)
 }
 
 fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String, String> {
@@ -1038,12 +1036,8 @@ fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String
     }) {
         // Assigned twice, the label is whatever the last assignment says;
         // which one that is depends on control flow, so two refuse.
-        let attr = |name: &str| {
-            let mut found = apps.symbols.iter().filter(|s| {
-                s.kind == SymbolKind::Variable
-                    && s.name == name
-                    && s.enclosing.as_deref() == Some(config.name.as_str())
-            });
+        let attr = |name| {
+            let mut found = class_bindings(apps, config, name);
             match (found.next(), found.next()) {
                 (Some(only), None) => Some(Ok(only)),
                 (Some(_), Some(_)) => Some(Err(())),
@@ -1724,22 +1718,15 @@ fn speaks_django_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
         || metas_of(file, class).any(|meta| {
             file.symbols.iter().any(|s| {
                 s.kind == SymbolKind::Variable
-                    && s.enclosing.as_deref() == Some("Meta")
-                    && s.span.start_line >= meta.span.start_line
-                    && s.span.end_line <= meta.span.end_line
                     && MODEL_ONLY_META_OPTIONS.contains(&s.name.as_str())
+                    && binds_in(file, meta, s)
             })
         })
 }
 
 /// Whether a class assigns `__tablename__` in its body.
 fn declares_tablename(file: &FileAnalysis, class: &Symbol) -> bool {
-    file.symbols.iter().any(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == "__tablename__"
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && within(s.span, class.span)
-    })
+    class_bindings(file, class, "__tablename__").any(|s| s.kind == SymbolKind::Variable)
 }
 
 /// Whether a call constructs a Django model field: `models.CharField(…)`,
@@ -1909,12 +1896,10 @@ fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
 
 /// The `__tablename__` or `__table__` a class body binds, by assignment or by
 /// a method (`@declared_attr`).
-fn table_member<'f>(file: &'f FileAnalysis, class: &Symbol) -> Option<&'f Symbol> {
-    file.symbols.iter().find(|s| {
-        matches!(s.name.as_str(), "__tablename__" | "__table__")
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && within(s.span, class.span)
-    })
+fn table_member<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> Option<&'f Symbol> {
+    class_bindings(file, class, "__tablename__")
+        .chain(class_bindings(file, class, "__table__"))
+        .min_by_key(|s| (s.span.start_line, s.span.start_column))
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -2020,14 +2005,42 @@ pub(crate) fn runtime_declarations<'f>(
 /// Whether `span` lies inside an `if TYPE_CHECKING:` block whose guard is
 /// `typing`'s (or `typing_extensions`'), by the file's imports.
 pub(crate) fn checker_only(file: &FileAnalysis, span: Span) -> bool {
-    file.type_checking_blocks.iter().any(|block| {
-        within(span, block.body) && {
-            let root = block.guard.split('.').next().unwrap_or(&block.guard);
-            ["typing", "typing_extensions"]
-                .iter()
-                .any(|package| imported_from_package(file, root, package))
-        }
-    })
+    file.type_checking_blocks
+        .iter()
+        .any(|block| within(span, block.body) && is_typing_guard(file, block))
+}
+
+fn is_typing_guard(file: &FileAnalysis, block: &TypeCheckingBlock) -> bool {
+    let root = block.guard.split('.').next().unwrap_or(&block.guard);
+    ["typing", "typing_extensions"]
+        .iter()
+        .any(|package| imported_from_package(file, root, package))
+}
+
+/// Every binding of `name` in the body of the class `owner`, of any kind: an
+/// assignment, a method, a nested class, or one recorded with no value.
+fn class_bindings<'f>(
+    file: &'f FileAnalysis,
+    owner: &'f Symbol,
+    name: &'f str,
+) -> impl Iterator<Item = &'f Symbol> {
+    file.symbols
+        .iter()
+        .filter(move |s| s.name == name && binds_in(file, owner, s))
+}
+
+/// Whether `symbol` is bound in the body of the class `owner` when that runs.
+///
+/// One in an `if TYPE_CHECKING:` block of the body never is
+/// (`__tablename__: str`, for the checker, beside the real one).
+fn binds_in(file: &FileAnalysis, owner: &Symbol, symbol: &Symbol) -> bool {
+    symbol.enclosing.as_deref() == Some(owner.name.as_str())
+        && within(symbol.span, owner.span)
+        && !file.type_checking_blocks.iter().any(|block| {
+            within(block.body, owner.span)
+                && within(symbol.span, block.body)
+                && is_typing_guard(file, block)
+        })
 }
 
 /// Whether a module-level declaration in `file` is a declarative base.
@@ -2204,52 +2217,24 @@ fn resolve_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Tabl
 
 /// An explicitly declared table name, if the class states one.
 fn declared_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Option<TableName> {
-    let attribute = match flavor {
-        OrmFlavor::SqlAlchemy => "__tablename__",
-        OrmFlavor::Django => "db_table",
+    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
+    let (attribute, assignment) = match flavor {
+        // A method alone (`@declared_attr`) declares no name to read.
+        OrmFlavor::SqlAlchemy if !declares_tablename(file, class) => return None,
+        OrmFlavor::SqlAlchemy => (
+            "__tablename__",
+            one_assignment(
+                "__tablename__",
+                class_bindings(file, class, "__tablename__"),
+            )?,
+        ),
+        OrmFlavor::Django => ("db_table", meta_option(file, class, "db_table")?),
         OrmFlavor::Unspecified => return None,
     };
-
-    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
-    //
-    // Ownership is decided by *span containment*, not by the owning class's
-    // name. Every Django model nests a class called `Meta`, so matching on the
-    // name alone attributes the first `db_table` in the file to every model —
-    // a real defect this rule replaced, in which a model with a dynamic
-    // `db_table` inherited an unrelated model's table.
-    let within_class = |s: &Symbol| {
-        s.span.start_line >= class.span.start_line && s.span.end_line <= class.span.end_line
+    let declaration = match assignment {
+        Ok(declaration) => declaration,
+        Err(reason) => return Some(TableName::Unresolved { reason }),
     };
-    let owner_names: Vec<String> = match flavor {
-        OrmFlavor::SqlAlchemy | OrmFlavor::Unspecified => vec![class.name.clone()],
-        OrmFlavor::Django => file
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.kind == SymbolKind::Class
-                    && s.enclosing.as_deref() == Some(class.name.as_str())
-                    && within_class(s)
-            })
-            .map(|s| s.name.clone())
-            .collect(),
-    };
-
-    let mut declarations = file.symbols.iter().filter(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing
-                .as_ref()
-                .is_some_and(|e| owner_names.contains(e))
-            && within_class(s)
-    });
-    let declaration = declarations.next()?;
-    // Assigned twice, the table is whatever the last assignment says. Reading
-    // the first named a table Django does not use (second review, S-06).
-    if declarations.next().is_some() {
-        return Some(TableName::Unresolved {
-            reason: format!("{attribute} is assigned more than once"),
-        });
-    }
 
     // The value must *be* a string literal, not merely contain one.
     let literal = assigned_literal(file, declaration);

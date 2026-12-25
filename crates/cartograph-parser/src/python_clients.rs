@@ -105,7 +105,12 @@ impl Builder<'_> {
 
     fn bind_scope(&mut self, node: Node<'_>, scope: usize, inner: usize) {
         if let Some(name) = self.field(node, "name") {
-            self.bind_local(name, ClientExpr::Scope(inner), scope, (span_of(node), None));
+            self.bind_local(
+                name,
+                ClientExpr::Scope(inner),
+                scope,
+                (span_of(node, self.source), None),
+            );
         }
     }
 
@@ -131,7 +136,7 @@ impl Builder<'_> {
             let module = self.field(child, "name").filter(|_| alias.is_some());
             let (module, local) = (module.unwrap_or(head.clone()), alias.unwrap_or(head));
             let value = ClientExpr::Import { module, name: None };
-            self.bind_local(local, value, scope, (span_of(node), None));
+            self.bind_local(local, value, scope, (span_of(node, self.source), None));
         }
     }
 
@@ -155,7 +160,7 @@ impl Builder<'_> {
             if let (Some(_), Some(alias)) = (&name, alias) {
                 let module = module.clone();
                 let value = ClientExpr::Import { module, name };
-                self.bind_local(alias, value, scope, (span_of(node), None));
+                self.bind_local(alias, value, scope, (span_of(node, self.source), None));
             }
         }
     }
@@ -246,7 +251,7 @@ impl Builder<'_> {
                     && self.facts.scopes[*parent].kind == ScopeKind::Class
             });
             let value = method_of.map_or(ClientExpr::Param(index), ClientExpr::Instance);
-            self.bind_name(inner, name, value, inner, span_of(named));
+            self.bind_name(inner, name, value, inner, span_of(named, self.source));
         }
     }
 
@@ -267,7 +272,7 @@ impl Builder<'_> {
                 .and_then(|alias| children(alias).into_iter().next());
             if let Some(target) = target {
                 let entered = children(value).into_iter().next();
-                self.bind(target, entered, scope, Some(span_of(node)));
+                self.bind(target, entered, scope, Some(span_of(node, self.source)));
             }
         }
     }
@@ -319,7 +324,7 @@ impl Builder<'_> {
         scope: usize,
         within: Option<Span>,
     ) {
-        let at = span_of(target);
+        let at = span_of(target, self.source);
         match target.kind() {
             "identifier" => {
                 let name = self.text(target);
@@ -354,7 +359,7 @@ impl Builder<'_> {
     fn read_call(&mut self, node: Node<'_>, scope: usize) {
         let callee = ends(node).map(|(callee, _)| callee);
         if let Some((object, method)) = callee.and_then(attribute_of) {
-            let span = request_span(node, Some(method));
+            let span = request_span(node, Some(method), self.source);
             if self.requests.contains(&span) {
                 let receiver = self.expr(object, scope, 0);
                 self.facts.requests.push(ClientRequest {

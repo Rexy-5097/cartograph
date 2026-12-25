@@ -150,7 +150,9 @@ and every edge. An import never resolves to a stub either
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
 | Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`, or `proxy` to anything but a literal `False`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
-| `db_table`, `app_label`, or an `apps.py` `label`/`name` assigned twice, or not a whole string literal, or holding an escape | **Unresolved** |
+| `__tablename__`, `db_table`, `app_label`, or an `apps.py` `label`/`name` assigned twice, or not a whole string literal, or holding an escape | **Unresolved** |
+| one of those bound other than by a plain assignment in the class body: under `if`, `try`, `with` or `for`, by `+=`, `:=`, a tuple target, an import or a `def`, deleted with `del`, or annotated with no value | **Unresolved** — not the default, nor what an earlier assignment gave |
+| any of these options in a `Meta` that is itself under an `if` or `try`, or is one of two | **Unresolved** — not known to be the model's `Meta` |
 | Django without `db_table` or `Meta.app_label`, app package's `apps.py` states its label or name | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, no `apps.py`, or one that is contradictory, non-literal or names another app | **Unresolved** |
 | Django model whose own `Meta` says `abstract = True` or `proxy = True` | **Unresolved** — no table of its own |
@@ -204,7 +206,10 @@ are decided by the same resolution, so a subclass of a project model is never
 said to inherit Django's own `models.Model` from outside the tree.
 
 `abstract`, `proxy`, `db_table` and `app_label` count only when assigned inside
-the model's own `Meta`. A field with one of those names is a column.
+the model's own `Meta`. A field with one of those names is a column. A binding
+in a method, a nested class, a `lambda` or a comprehension is not the class's,
+and one under `if TYPE_CHECKING:` (`typing`'s) never runs: `__tablename__: str`
+there leaves the real `__tablename__ = "orders"` as it is.
 
 SQLAlchemy 2.0 requires
 `__tablename__` on a concrete model, so its absence means abstract or a naming
@@ -364,7 +369,7 @@ be traced through the view to its table.
 | `queryset = build()`, or two assignments in one body | nothing, and the search stops here |
 | `queryset = A.objects.all() if c else B.objects.all()` | nothing: a second manager call in the value that is not an argument of another call |
 | `queryset = A.objects.prefetch_related(Prefetch("b", queryset=B.objects.all()))` | `A`: the second call is an argument of `Prefetch` |
-| `queryset` under an `if` or `try`, or a `queryset` method or property | nothing, and the search stops here |
+| `queryset` under an `if` or `try`, bound by a tuple target, `+=` or the like, or a `queryset` method or property | nothing, and the search stops here |
 
 Only module-level classes are read, and only a name declared once in its
 file: Python binds the last of two `class V`, and the graph would merge them

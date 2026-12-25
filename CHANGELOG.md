@@ -155,6 +155,27 @@ as `./orders` already was, and `match` says why. A client whose base is `/` or
 `<base href>` is not read. See
 [canonical routes](docs/resolver/canonical-routes.md).
 
+### Fixed — a table name is not taken from a class body that may bind it again
+
+`db_table += "_x"` after `db_table = "orders"` was read as `orders`, and
+`db_table` under an `if`, in a tuple target or bound with `:=` as not there, so
+the model got Django's default table (#261). `app_label`, `__tablename__` and
+the `label` and `name` of an `apps.py` were read the same way, and so was a
+`class Meta` under an `if`. The table is now unresolved, with the reason, unless
+one plain assignment gives the name; `del` and an import count as binding it.
+What is under `if TYPE_CHECKING:` does not: a `__tablename__: str` there keeps
+the table. See
+[table names](docs/resolver/orm.md#table-name-resolution).
+
+### Fixed — a column counts characters, and a byte order mark takes none
+
+`start_column` and `end_column` in `parse --json` counted UTF-8 bytes, so what
+follows `é` or `日本` on its line was reported too far right, and a file that
+starts with a byte order mark had its whole first line three columns off (#263).
+They now count characters. Column 1 is also what tells a Python import that
+always runs from a conditional one, so an import on the marked line was read as
+conditional, and a request whose URL uses a constant it brings in had no match.
+
 ### Fixed — a lower-case `patch` given to `fetch` is not `PATCH`
 
 The Fetch API upper-cases six method names, and `patch` is not one of them.
