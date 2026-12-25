@@ -27,6 +27,44 @@ as users` (#286). The route the application does not serve got a strong edge, an
 the one it serves had no match. The package's own binding now comes first. When
 it cannot be followed, the mount is reported as unresolved.
 
+### Fixed — QG-009 checks a milestone in progress
+
+QG-009 took a milestone with no registered tests for one that had not started,
+so it reported M17 as "not yet started" and passed without checking it, with
+merged work in the tree (#259). Now only `status: NOT_STARTED` in
+`project-state.yaml` ends the gate there. A milestone in progress must have
+registered tests, and they are held to the refusal ratio and the standing
+invariants. What is read from its `CHECKPOINTS.md` entry is printed as due at
+acceptance. The tests of M08 to M17 are registered, and the gate fails when the
+table no longer matches the tree or the accepted milestones. See
+[QG-009](agentos/gates/QG-009-continuous-verification.md).
+
+### Fixed — QG-005 sees capitalised homes, mounted volumes and every drive
+
+A path under `/Users/<name>/` with a capital in the name, under
+`/Volumes/<name>/`, or on a Windows drive other than `C:` or written with
+forward slashes passed the machine-path check (#260). Each is now reported,
+also as a JSON string escapes it. Placeholders, web addresses, relative paths
+and escapes in strings and patterns still pass. Six documents in `experiment/`
+and one source comment named such a path; it is now a placeholder.
+
+### Fixed — QG-007 looks for the active milestone, and QG-008 says what it is
+
+QG-007 looked for the literal `M04` in the changelog, the checkpoints and the
+state file, so an entry missing for the active milestone was not noticed
+(#273). It now looks for `current_milestone`, and a range such as "M00 – M17"
+is not an entry. QG-008 was called "Milestone acceptance (M07)", and is now
+"Frozen M04-M07 deliverables": it never read the active milestone. What it
+checks is unchanged.
+
+### Fixed — the benchmark runner reads the analyser's output as UTF-8
+
+`benchmarks/run_benchmark.py` decoded it with the locale's code page. On
+Windows `/api/café` was recorded as `/api/cafÃ©`, and `/api/Łódź` ended the run
+with a traceback and no result (#274). Output that is not UTF-8 is now recorded
+as that repository's status, `BAD_OUTPUT`. The gates and `evaluate.py` read
+their commands' output the same way.
+
 ### Fixed — a Flask blueprint's routes are matched at the path the application serves
 
 `url_prefix` was read neither on `Blueprint(...)` nor on `register_blueprint`.

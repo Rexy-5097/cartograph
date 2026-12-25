@@ -43,7 +43,7 @@
 
 ## Reproduction
 
-The commands use the external experiment folder `R=D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer`.
+The commands use the external experiment folder `R=<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer`.
 
 ```powershell
 # 1. Build the front end (desktop/)

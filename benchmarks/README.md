@@ -46,6 +46,10 @@ GNU `-v` on Linux. Where there is no such `time`, as on Windows, or it cannot
 run, the analyser runs directly and peak memory is `null`, never estimated.
 `--out` may name a file in the working directory.
 
+The analyser's output is read as UTF-8 on every platform. Output that is not
+UTF-8 or not JSON is recorded as that repository's status, `BAD_OUTPUT`, or
+`NORMALIZE_BAD_OUTPUT` under `normalize`, and the run goes on to the next one.
+
 Regenerating ground truth requires re-running `evaluate.py`: QG-009 binds each
 result set to the digest of the ground truth it was scored against, so an
 edited record fails the gate until the evaluation is redone.

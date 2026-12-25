@@ -32,10 +32,38 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def git(repo, *args):
+def run(argv):
+    """Runs a command, reading its output as UTF-8 on every platform.
+
+    The analyser writes UTF-8. `text=True` alone decodes with the locale's
+    code page, which on Windows recorded `/api/café` as `/api/cafÃ©`, or lost
+    the output. A byte that is not UTF-8 is kept as a lone surrogate, so
+    `parse_report` can refuse it instead of recording a replacement for it.
+    """
     return subprocess.run(
-        ["git", "-C", repo, *args], capture_output=True, text=True, check=False
-    ).stdout.strip()
+        argv, capture_output=True, encoding="utf-8", errors="surrogateescape", check=False
+    )
+
+
+def parse_report(stdout):
+    """The JSON document an analysis printed. Raises ValueError if it is not one."""
+    try:
+        stdout.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        byte = ord(stdout[exc.start]) - 0xDC00
+        raise ValueError(
+            f"output is not UTF-8: byte 0x{byte:02x} at character {exc.start}"
+        ) from exc
+    return json.loads(stdout)
+
+
+def tail(stderr, length):
+    """The end of a command's stderr, any byte that is not UTF-8 replaced."""
+    return stderr[-length:].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def git(repo, *args):
+    return run(["git", "-C", repo, *args]).stdout.strip()
 
 
 def toolchain_metadata(binary):
@@ -46,12 +74,8 @@ def toolchain_metadata(binary):
     time, so the results carry what actually ran.
     """
     return {
-        "rustc": subprocess.run(
-            ["rustc", "--version"], capture_output=True, text=True, check=False
-        ).stdout.strip(),
-        "cartograph_version": subprocess.run(
-            [binary, "version"], capture_output=True, text=True, check=False
-        ).stdout.strip(),
+        "rustc": run(["rustc", "--version"]).stdout.strip(),
+        "cartograph_version": run([binary, "version"]).stdout.strip(),
         "cartograph_commit": git(ROOT, "rev-parse", "HEAD"),
         "cartograph_tree_clean": git(ROOT, "status", "--porcelain") == "",
         "binary_sha256": sha256_file(binary),
@@ -69,15 +93,12 @@ def capture_normalize(binary, target, raw_dir, name):
     file, line and handler, which is what a ground-truth route record has to
     be compared against.
     """
-    proc = subprocess.run(
-        [binary, "normalize", "--json", target],
-        capture_output=True, text=True, check=False,
-    )
+    proc = run([binary, "normalize", "--json", target])
     if proc.returncode != 0:
-        return None, {"status": "NORMALIZE_FAILED", "stderr_tail": proc.stderr[-1000:]}
+        return None, {"status": "NORMALIZE_FAILED", "stderr_tail": tail(proc.stderr, 1000)}
     try:
-        report = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        report = parse_report(proc.stdout)
+    except ValueError as exc:
         return None, {"status": "NORMALIZE_BAD_OUTPUT", "error": str(exc)}
 
     path = os.path.join(raw_dir, f"{name}.normalize.json")
@@ -119,7 +140,7 @@ def measure(binary, target, system=None):
         prefix, pattern, unit = timer
         started = time.monotonic()
         try:
-            proc = subprocess.run(prefix + command, capture_output=True, text=True, check=False)
+            proc = run(prefix + command)
         except OSError:
             proc = None
         elapsed = time.monotonic() - started
@@ -136,7 +157,7 @@ def measure(binary, target, system=None):
         # again without `time` and let that run be the result.
 
     started = time.monotonic()
-    proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    proc = run(command)
     return proc, time.monotonic() - started, None
 
 
@@ -172,13 +193,13 @@ def analyse(entry, args, metadata):
             "name": name,
             "status": "ANALYSIS_FAILED",
             "returncode": proc.returncode,
-            "stderr_tail": proc.stderr[-2000:],
+            "stderr_tail": tail(proc.stderr, 2000),
             "wall_seconds": round(elapsed, 3),
         }
 
     try:
-        report = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        report = parse_report(proc.stdout)
+    except ValueError as exc:
         return {"name": name, "status": "BAD_OUTPUT", "error": str(exc)}
 
     os.makedirs(args.raw, exist_ok=True)

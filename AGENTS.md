@@ -100,7 +100,7 @@ A milestone is done when its quality gate passes — not when the code compiles.
 
 ```bash
 make check          # fmt, clippy, test, AgentOS validator
-make gates          # QG-001 … QG-008
+make gates          # QG-001 … QG-009
 ```
 
 Then: commit, push the branch, open a pull request, wait for CI, self-review the

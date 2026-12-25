@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -156,6 +157,305 @@ class Qg005(unittest.TestCase):
         # git listed the files and there are none: nothing to report, and no
         # reason to refuse.
         self.assertEqual(self.problems(), [])
+
+
+class MachinePaths(unittest.TestCase):
+    """Which text QG-005 reads as a machine-specific path (#260).
+
+    Its pattern knew lower-case home names and `C:` with backslashes only, so
+    a capitalised home, a mounted volume and any other drive passed. Paths are
+    joined at runtime here for the reason credentials are.
+    """
+
+    write = Qg005.write
+    track = Qg005.track
+    problems = Qg005.problems
+    setUp = Qg005.setUp
+    tearDown = Qg005.tearDown
+
+    @staticmethod
+    def windows(*parts, sep="\\"):
+        return sep.join(parts)
+
+    def assert_found(self, texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(len(G.machine_paths(text)), 1, G.machine_paths(text))
+
+    def assert_not_found(self, texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(G.machine_paths(text), [])
+
+    def test_the_gate_reports_each_form(self):
+        self.track("a.md", "Notes: " + "/Users" + "/Alice/projects/app/\n")
+        self.track("b.md", "Mounted at " + "/Volumes" + "/Work/code/app/\n")
+        self.track("c.md", "Raw output at " + "D:" + "/WorkSpace/reviews/x\n")
+        self.track("d.md", "Home is " + "C:" + "/Users" + "/alice/AppData/x\n")
+        self.track("e.md", f"Control: {machine_path()}\n")
+        self.assertEqual([p.rsplit(" ", 1)[1] for p in self.problems()],
+                         ["a.md", "b.md", "c.md", "d.md", "e.md"])
+
+    def test_homes_and_volumes(self):
+        self.assert_found([
+            "/Users" + "/Alice/app/",
+            "/Users" + "/José/app/",
+            "/home" + "/Bob/app",
+            "/Volumes" + "/My Disk 2/app",
+            "/c" + "/Users" + "/Alice/app",
+            "/mnt/c" + "/Users" + "/Alice/app",
+            "file://" + "/Users" + "/Alice/app",
+            "-I" + "/Users" + "/Alice/include",
+            "http://localhost:5173/@fs" + "/Users" + "/Alice/app/",
+        ])
+
+    def test_windows_drives_with_either_separator(self):
+        for sep in ("\\", "\\\\", "/", "\\/"):
+            self.assert_found([
+                self.windows("C:", "Users", "Alice", "app", sep=sep),
+                self.windows("c:", "users", "alice", "app", sep=sep),
+                self.windows("D:", "Code", "app", sep=sep),
+                self.windows("e:", "My Files (old)", "app", sep=sep),
+                '"root": "' + self.windows("D:", "Code", "app", sep=sep) + '"',
+            ])
+        self.assert_found([
+            self.windows("C:", "Users", "alice"),
+            self.windows("\\\\?", "D:", "Code", "app"),
+            # The `n` before the drive ends an escape, not a word.
+            '"at\\n' + "D:" + '/Code/app"',
+        ])
+
+    def test_a_placeholder_does_not_hide_the_path_after_it(self):
+        self.assert_found(["D:" + "/dev" + "/Users" + "/alice/app/"])
+
+    def test_placeholders_pass(self):
+        self.assert_not_found([
+            "/Users/<name>/app/", "/Users/.../", "/home/user/app/", "/home/dev/app/",
+            "C:/path/to/repo/", "D:\\path\\to\\repo\\",
+            "/Volumes/<your-volume>/x/", "/Volumes/External/app/", "/Volumes/...",
+            self.windows("C:", "Users", "<name>", "app"),
+            self.windows("C:", "Users", "...", "app"),
+            self.windows("C:", "Users", "%USERNAME%", "app"),
+            self.windows("C:", "Users", "username", "app", sep="\\\\"),
+            self.windows("C:", "Users", "dev"),
+            self.windows("C:", "workspace", "acme-secret"),
+            "D:/dev/app/", "D:/<folder>/app/",
+        ])
+
+    def test_folders_every_machine_has_pass(self):
+        self.assert_not_found([
+            "C:/Program Files/Git/", self.windows("C:", "Windows", "System32"),
+            self.windows("C:", "Program Files (x86)", "x"), "/Users/Shared/app/",
+        ])
+
+    def test_addresses_and_routes_pass(self):
+        self.assert_not_found([
+            "http://example.org/a/b/", "s3://bucket/a/b/", "x://foo/bar/",
+            "https://host.org/Users/List/", "https://host.org:8080/Users/List/",
+            "src/Users/Models/user.cs", "../Users/Models/user.cs", "/Users/1/",
+            "GET:/users/42/", "POST:/users/list/",
+        ])
+
+    def test_ordinary_text_and_code_pass(self):
+        self.assert_not_found([
+            "x:/ in text", "a ratio of a:/b", "$X:/app/bin/", "%s:/foo/bar/",
+            "{a:/foo/g}", "PWD:/app/bin/",
+            # Escapes in a string or a pattern, not folders.
+            '"class A:\\n    pass\\n"', '"with x as c:\\n  y\\n"',
+            r"\d\d:\d\d:\d\d", r"x:\s*\w", r"x:\u0041\u0042",
+        ])
+
+
+class ActiveMilestone(unittest.TestCase):
+    """QG-007 and QG-009 follow `current_milestone` and its `status` (#259, #273).
+
+    QG-009 took an unregistered milestone for one not started and checked
+    nothing, while M17 was in progress with merged work. QG-007 looked for the
+    literal `M04`.
+    """
+
+    REFUSAL = "#[test]\nfn refuses() {\n    assert!(x.is_none());\n}\n"
+    PLAIN = "#[test]\nfn works() {\n    assert_eq!(x, 1);\n}\n"
+    OWN = "crates/a/tests/own.rs"
+    FINDINGS = "### Verification findings\n" + "Ran the suite on a real repository. " * 5
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="milestone-")
+        self.addCleanup(remove_tree, self.dir)
+        patcher = mock.patch.object(G, "ROOT", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, rel, content):
+        path = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+
+    def state(self, milestone, status, accepted=()):
+        self.write("agentos/artifacts/project-state.yaml",
+                   f"current_milestone: {milestone}\nstatus: {status}   # a comment\nmilestones:\n"
+                   + "".join(f"  {m}:\n    status: ACCEPTED\n" for m in accepted))
+
+    def run_gate(self, gate, table=None):
+        out = io.StringIO()
+        with mock.patch.object(G, "MILESTONE_TESTS", table or {}), redirect_stdout(out):
+            gate()
+        return out.getvalue(), G.RESULTS.pop()[2]
+
+    # QG-009.
+
+    def test_a_milestone_in_progress_without_registered_tests_fails(self):
+        self.state("M18", "IN_PROGRESS")
+        out, problems = self.run_gate(G.qg009)
+        self.assertEqual(
+            problems, ["M18 is IN_PROGRESS but has no test files in MILESTONE_TESTS"])
+        self.assertNotIn("not yet started", out)
+
+    def test_other_milestones_tests_do_not_stand_in_for_its_own(self):
+        self.state("M18", "IN_PROGRESS", accepted=["M17"])
+        self.write(self.OWN, self.REFUSAL)
+        self.write("crates/a/tests/new.rs", self.REFUSAL)
+        _, problems = self.run_gate(G.qg009, {"M17": [self.OWN]})
+        self.assertEqual(
+            problems, ["M18 is IN_PROGRESS but has no test files in MILESTONE_TESTS"])
+
+    def test_a_milestone_in_progress_is_checked_and_says_what_is_due(self):
+        self.state("M18", "IN_PROGRESS")
+        self.write(self.OWN, self.REFUSAL)
+        out, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(problems, [])
+        self.assertIn("M18 is in progress; not checked, due at acceptance", out)
+        self.assertNotIn("not yet started", out)
+
+    def test_the_refusal_ratio_applies_while_in_progress(self):
+        self.state("M18", "IN_PROGRESS")
+        self.write(self.OWN, self.PLAIN * 8 + self.REFUSAL)
+        _, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("only 1 of 9 tests assert a refusal", problems[0])
+
+    def test_the_invariants_apply_while_in_progress(self):
+        self.state("M18", "IN_PROGRESS")
+        self.write(self.OWN, self.REFUSAL)
+        self.write("crates/cartograph-resolver/src/edge.rs", "")
+        _, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(len([p for p in problems if "invariant" in p]), 3, problems)
+
+    def test_a_new_file_is_counted_as_the_milestones_in_progress(self):
+        self.state("M18", "IN_PROGRESS")
+        self.write(self.OWN, self.REFUSAL)
+        self.write("crates/a/tests/new.rs", self.PLAIN * 8)
+        out, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertIn("crates/a/tests/new.rs", out)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("only 1 of 9 tests", problems[0])
+
+    def test_an_entry_written_early_is_checked(self):
+        self.state("M18", "IN_PROGRESS")
+        self.write(self.OWN, self.REFUSAL)
+        self.write("CHECKPOINTS.md", "## M18 — Title\n")
+        _, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(
+            problems, ["M18 checkpoint has no '### Verification findings' section"])
+
+    def test_an_accepted_milestone_needs_its_entry(self):
+        self.state("M18", "ACCEPTED", accepted=["M18"])
+        self.write(self.OWN, self.REFUSAL)
+        _, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(problems, ["CHECKPOINTS.md has no entry for M18"])
+        self.write("CHECKPOINTS.md", f"## M18 — Title\n\n{self.FINDINGS}\n")
+        self.assertEqual(self.run_gate(G.qg009, {"M18": [self.OWN]})[1], [])
+
+    def test_no_test_file_is_left_unregistered_after_acceptance(self):
+        self.state("M18", "ACCEPTED", accepted=["M18"])
+        self.write(self.OWN, self.REFUSAL)
+        self.write("crates/a/tests/new.rs", self.REFUSAL)
+        self.write("CHECKPOINTS.md", f"## M18 — Title\n\n{self.FINDINGS}\n")
+        _, problems = self.run_gate(G.qg009, {"M18": [self.OWN]})
+        self.assertEqual(problems, ["1 test file(s) belong to no milestone in "
+                                    "MILESTONE_TESTS: crates/a/tests/new.rs"])
+
+    def test_a_milestone_not_started_is_not_asked_for_evidence(self):
+        self.state("M18", "NOT_STARTED", accepted=["M17"])
+        self.write(self.OWN, self.REFUSAL)
+        out, problems = self.run_gate(G.qg009, {"M17": [self.OWN]})
+        self.assertEqual(problems, [])
+        self.assertIn("M18 not yet started", out)
+
+    def test_not_started_is_not_believed_beside_new_tests(self):
+        self.state("M18", "NOT_STARTED")
+        self.write("crates/a/tests/new.rs", self.REFUSAL)
+        out, problems = self.run_gate(G.qg009)
+        self.assertNotIn("not yet started", out)
+        self.assertTrue(any("crates/a/tests/new.rs" in p for p in problems), problems)
+
+    def test_a_missing_status_is_not_read_as_not_started(self):
+        self.write("agentos/artifacts/project-state.yaml", "current_milestone: M18\n")
+        out, problems = self.run_gate(G.qg009)
+        self.assertNotIn("not yet started", out)
+        self.assertIn("project-state.yaml gives no status for M18", problems)
+
+    def test_the_table_is_held_to_the_ledger_and_the_tree(self):
+        self.state("M18", "IN_PROGRESS", accepted=["M16", "M17"])
+        self.write(self.OWN, self.REFUSAL)
+        _, problems = self.run_gate(
+            G.qg009, {"M16": ["crates/a/tests/gone.rs"], "M18": [self.OWN]})
+        self.assertEqual(problems, [
+            "M16 declares test files that do not exist: crates/a/tests/gone.rs",
+            "M17 is accepted but has no test files in MILESTONE_TESTS",
+        ])
+
+    # QG-007.
+
+    def track_changes(self, text):
+        for rel in ("CHANGELOG.md", "CHECKPOINTS.md", "agentos/context/state.md"):
+            self.write(rel, text)
+
+    def test_an_entry_for_an_earlier_milestone_is_not_enough(self):
+        self.state("M17", "IN_PROGRESS")
+        self.track_changes("## M04 - done\n")
+        _, problems = self.run_gate(G.qg007)
+        self.assertEqual(problems, [
+            f"{f} has no entry for the active milestone, M17"
+            for f in ("CHANGELOG.md", "CHECKPOINTS.md", "agentos/context/state.md")])
+
+    def test_a_range_ending_at_the_milestone_is_not_an_entry(self):
+        self.state("M17", "IN_PROGRESS")
+        for text in ("Definitions M00 – M17, the state", "definitions M00…M17;", "M170"):
+            with self.subTest(text=text):
+                self.track_changes(text)
+                self.assertEqual(len(self.run_gate(G.qg007)[1]), 3)
+
+    def test_an_entry_for_the_active_milestone_passes(self):
+        self.state("M17", "IN_PROGRESS")
+        self.track_changes("M00–M16 accepted; M17 in progress\n")
+        self.assertEqual(self.run_gate(G.qg007)[1], [])
+
+    def test_a_milestone_not_started_needs_only_the_state_file(self):
+        self.state("M18", "NOT_STARTED")
+        self.track_changes("M17\n")
+        self.assertEqual(self.run_gate(G.qg007)[1], [
+            "agentos/context/state.md has no entry for the active milestone, M18"])
+
+
+class GateOutput(unittest.TestCase):
+    def test_a_commands_output_is_read_as_utf_8(self):
+        code = "import sys; sys.stdout.buffer.write('Łódź '.encode() + bytes([0xff]))"
+        self.assertEqual(G.run([sys.executable, "-c", code]).stdout, "Łódź \ufffd")
+
+    def test_a_problem_the_console_cannot_show_does_not_end_the_run(self):
+        code = (
+            f"import sys; sys.path.insert(0, {HERE!r}); import run_gates as G\n"
+            "for n in range(1, 10):\n"
+            "    setattr(G, f'qg00{n}', G.gate(f'QG-00{n}', 'x')(lambda: ['\\u6587']))\n"
+            "sys.exit(G.main())\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                              env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, b"")
+        self.assertIn(b"RESULT: FAIL (9/9 gates failed)", proc.stdout)
 
 
 class WhereGitCannotListFiles(unittest.TestCase):

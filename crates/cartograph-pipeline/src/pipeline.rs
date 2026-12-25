@@ -54,7 +54,7 @@ const PROGRESS_THRESHOLD: usize = 500;
 /// What was analysed, named without leaking where it lives on this machine.
 ///
 /// The absolute path is deliberately absent from every serialised form. A
-/// graph is a set of facts about a repository, and `/Volumes/T7 Shield/...`
+/// graph is a set of facts about a repository, and `/Volumes/<name>/...`
 /// is a fact about the laptop that ran the analysis (PART 12, RULE 015).
 #[derive(Debug, Clone, Serialize)]
 pub struct Repository {
