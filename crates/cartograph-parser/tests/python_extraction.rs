@@ -1556,6 +1556,160 @@ fn a_call_in_a_lambda_body_or_a_generator_is_marked_deferred() {
     );
 }
 
+// ── Indentation depth guard (issue #258) ───────────────────────────
+
+/// A Python file whose indentation nests `depth` blocks deep, with a string
+/// literal in the innermost block: the shape that aborted the process at 511
+/// levels in issue #258.
+fn nested_python_with_a_string_literal(depth: usize) -> String {
+    let mut source = String::new();
+    for level in 0..depth {
+        source.push_str(&" ".repeat(level));
+        source.push_str("if x:\n");
+    }
+    source.push_str(&" ".repeat(depth));
+    source.push_str("x = 'a'\n");
+    source
+}
+
+#[test]
+fn deeply_nested_python_with_a_string_literal_fails_softly_instead_of_aborting() {
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep.py", &nested_python_with_a_string_literal(511))
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(
+        analysis.diagnostics[0].severity,
+        cartograph_parser::diagnostics::Severity::Error
+    );
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(
+        analysis.diagnostics[0].message.contains("indentation"),
+        "unexpected message: {:?}",
+        analysis.diagnostics[0].message
+    );
+    assert!(analysis.symbols.is_empty() && analysis.routes.is_empty());
+}
+
+#[test]
+fn python_nesting_up_to_the_guard_limit_still_parses() {
+    let source = nested_python_with_a_string_literal(256);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("at_limit.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}
+
+/// Like `nested_python_with_a_string_literal`, but with a triple-quoted
+/// string at `string_depth` whose interior and closing delimiter start at
+/// column 0. Those continuation lines do not close indentation blocks.
+fn nested_python_with_multiline_string(depth: usize, string_depth: usize) -> String {
+    let mut source = String::new();
+    for level in 0..depth {
+        if level == string_depth {
+            let indent = " ".repeat(level);
+            source.push_str(&indent);
+            source.push_str("doc = \"\"\"\npayload\n\"\"\"\n");
+        }
+        source.push_str(&" ".repeat(level));
+        source.push_str("if x:\n");
+    }
+    source.push_str(&" ".repeat(depth));
+    source.push_str("x = 'a'\n");
+    source
+}
+
+#[test]
+fn deeply_nested_python_with_an_unindented_multiline_string_is_still_caught() {
+    let source = nested_python_with_multiline_string(511, 256);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(
+        analysis.diagnostics[0].message.contains("indentation"),
+        "unexpected message: {:?}",
+        analysis.diagnostics[0].message
+    );
+}
+
+#[test]
+fn python_nesting_at_the_guard_limit_with_a_multiline_string_still_parses() {
+    let source = nested_python_with_multiline_string(256, 128);
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("at_limit_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}
+
+/// A Python 3.12 f-string whose replacement field reuses the outer quote
+/// character (`f"{text.replace("(", "")}"`) must lex cleanly: an unbalanced
+/// bracket from a misread nested string would let the scanner overflow again.
+#[test]
+fn deeply_nested_python_after_nested_fstring_quotes_is_still_caught() {
+    let mut source = String::from("value = f\"{text.replace(\"(\", \"\")}\"\n");
+    source.push_str(&nested_python_with_a_string_literal(511));
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("deep_fstring.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(analysis.diagnostics[0].message.contains("indentation"));
+}
+
+/// A top-level triple-quoted f-string containing a nested triple-quoted
+/// string in its replacement field and deeply indented content lines has no
+/// Python blocks: its content lines must not be measured as indentation.
+#[test]
+fn shallow_multiline_fstring_with_nested_triple_quote_is_not_deep() {
+    let mut source = String::from("f\"\"\"{\"\"\"#\"\"\"}\n");
+    for level in 1..=257 {
+        source.push_str(&" ".repeat(level));
+        source.push_str("content\n");
+    }
+    source.push_str("\"\"\"\n");
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("shallow_fstring.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Complete);
+    assert!(analysis.diagnostics.is_empty());
+}
+
+/// An unterminated triple-quoted literal at EOF must not discard the
+/// lexical pass's measured depth: a syntax error at EOF cannot let the
+/// overflowing prefix reach the scanner.
+#[test]
+fn unterminated_multiline_string_keeps_measured_depth() {
+    let mut source = nested_python_with_multiline_string(511, 256);
+    source.push_str("\"\"\"\n");
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("unterminated_deep_string.py", &source)
+        .expect("supported path");
+
+    assert_eq!(analysis.status, ParseStatus::Failed);
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
+    assert!(analysis.diagnostics[0].message.contains("indentation"));
+}
 // ── Columns are characters, and a byte order mark is not text (#263) ─
 
 #[test]
