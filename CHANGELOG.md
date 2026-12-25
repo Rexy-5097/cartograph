@@ -63,7 +63,8 @@ checks is unchanged.
 Windows `/api/café` was recorded as `/api/cafÃ©`, and `/api/Łódź` ended the run
 with a traceback and no result (#274). Output that is not UTF-8 is now recorded
 as that repository's status, `BAD_OUTPUT`. The gates and `evaluate.py` read
-their commands' output the same way.
+their commands' output the same way. A `--raw` folder on another Windows drive
+than the checkout no longer ends the run either.
 
 ### Fixed — a Flask blueprint's routes are matched at the path the application serves
 

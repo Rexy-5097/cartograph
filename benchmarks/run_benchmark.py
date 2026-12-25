@@ -57,6 +57,18 @@ def parse_report(stdout):
     return json.loads(stdout)
 
 
+def recorded_path(path):
+    """`path` as the results name it: from the repository root, when it has one.
+
+    On Windows a path on another drive has no relative form, and asking for one
+    raises. It is recorded in full, which `os.path.join(ROOT, ...)` still opens.
+    """
+    try:
+        return os.path.relpath(path, ROOT)
+    except ValueError:
+        return os.path.abspath(path)
+
+
 def tail(stderr, length):
     """The end of a command's stderr, any byte that is not UTF-8 replaced."""
     return stderr[-length:].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
@@ -106,7 +118,7 @@ def capture_normalize(binary, target, raw_dir, name):
         json.dump(report, handle, indent=1, sort_keys=True)
     return path, {
         "status": "OK",
-        "raw_path": os.path.relpath(path, ROOT),
+        "raw_path": recorded_path(path),
         "raw_sha256": sha256_file(path),
         "route_declarations": report["totals"]["route_declarations"],
         "client_calls": report["totals"]["client_calls"],
@@ -224,7 +236,7 @@ def analyse(entry, args, metadata):
         # PART 23, item 2: the evaluator records the digest of the output it
         # scored, so output edited after the fact no longer matches.
         "raw_sha256": sha256_file(raw_path),
-        "raw_path": os.path.relpath(raw_path, ROOT),
+        "raw_path": recorded_path(raw_path),
         "normalize": normalize,
         "measurements": {
             "files_analysed": totals["files"],

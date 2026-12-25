@@ -278,6 +278,21 @@ class OutputEncoding(unittest.TestCase):
         self.assertEqual(row["stderr_tail"], "Łódź \ufffd")
 
 
+class RecordedPath(unittest.TestCase):
+    """Results may be written to another drive than the checkout's."""
+
+    def test_a_path_in_the_repository_is_relative(self):
+        inside = os.path.join(R.ROOT, "benchmarks", "raw", "demo.json")
+        self.assertEqual(R.recorded_path(inside), os.path.join("benchmarks", "raw", "demo.json"))
+
+    def test_a_path_with_no_relative_form_is_recorded_in_full(self):
+        path = os.path.abspath("demo.json")
+        with mock.patch.object(R.os.path, "relpath", side_effect=ValueError("another mount")):
+            recorded = R.recorded_path(path)
+        self.assertEqual(recorded, path)
+        self.assertEqual(os.path.join(R.ROOT, recorded), path)
+
+
 class MissingBinary(unittest.TestCase):
     """A `--binary` that does not exist is refused before anything runs."""
 
