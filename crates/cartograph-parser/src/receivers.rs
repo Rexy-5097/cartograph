@@ -14,7 +14,7 @@ use crate::model::{
     ClassMember, ClassShape, FunctionResult, HeldValue, MemberWrite, ObjectMember, ReceiverFacts,
     ThisClass, ValueShape,
 };
-use crate::syntax::{has_keyword_child, parent_of, span_of, text_of};
+use crate::syntax::{Source, has_keyword_child, parent_of, span_of, text_of};
 use crate::typescript::{function_value, hoisted_var, string_content, unwrap_typescript_value};
 
 /// How deeply nested a literal is read. Deeper members are
@@ -28,7 +28,7 @@ const MAX_ALTERNATIVES: usize = 16;
 
 /// How the names in a value are read, where the value is written.
 pub(crate) struct Reading<'r, 't> {
-    source: &'r str,
+    source: &'r Source<'r>,
     /// Whether a name is not the module's own there, but a parameter's or a
     /// local's, or no name of the module at all.
     hides: &'r dyn Fn(&str) -> bool,
@@ -41,7 +41,7 @@ pub(crate) struct Reading<'r, 't> {
 
 impl<'r, 't> Reading<'r, 't> {
     pub(crate) fn new(
-        source: &'r str,
+        source: &'r Source<'r>,
         hides: &'r dyn Fn(&str) -> bool,
         this: Option<&'r str>,
     ) -> Self {
@@ -101,7 +101,7 @@ impl<'r, 't> Reading<'r, 't> {
         } else if declared.kind() == "function_declaration" {
             // A `var` of the name is the same variable, given another value.
             hoisted_var(locals.body, name, self.source).map_or_else(
-                || ValueShape::Function(span_of(declared)),
+                || ValueShape::Function(span_of(declared, self.source)),
                 |_| ValueShape::Unknown,
             )
         } else {
@@ -189,7 +189,7 @@ impl Assigned {
 
 /// Reads what the names of a module hold and what its functions return.
 pub(crate) struct Module<'r, 't> {
-    pub(crate) source: &'r str,
+    pub(crate) source: &'r Source<'r>,
     pub(crate) assigned: &'r Assigned,
     /// Whether a name used at a node is not the module's own there.
     pub(crate) hides: &'r dyn Fn(&str, Node<'t>) -> bool,
@@ -257,7 +257,7 @@ impl<'t> Module<'_, 't> {
 
     fn function(&self, name: String, function: Node<'t>) {
         if !self.assigned.values.contains_key(&name) {
-            let result = self.result(function, span_of(function), None);
+            let result = self.result(function, span_of(function, self.source), None);
             self.results
                 .borrow_mut()
                 .extend(result.map(|result| FunctionResult {
@@ -305,7 +305,7 @@ impl<'t> Module<'_, 't> {
                 let is_static = has_keyword_child(method, "static");
                 if is_static || has_keyword_child(method, "get") {
                     let this = name.filter(|_| is_static);
-                    let result = self.result(method, span_of(method), this);
+                    let result = self.result(method, span_of(method, self.source), this);
                     self.results.borrow_mut().extend(result);
                 }
             }
@@ -630,7 +630,7 @@ fn object_members<'t>(
                 Some(property(
                     name,
                     if function_value(value).is_some() {
-                        ValueShape::Function(span_of(member))
+                        ValueShape::Function(span_of(member, source))
                     } else {
                         value_shape(value, reading, depth + 1)
                     },
@@ -640,7 +640,7 @@ fn object_members<'t>(
                 let key = member.child_by_field_name("name")?;
                 Some(
                     key_name(key, source).map_or(ObjectMember::Computed, |name| {
-                        property(name, method_shape(member))
+                        property(name, method_shape(member, source))
                     }),
                 )
             }
@@ -668,7 +668,7 @@ fn class_shape<'t>(class: Node<'t>, reading: &Reading<'_, 't>, depth: usize) -> 
         base: None,
         members: Vec::new(),
         computed: false,
-        span: span_of(class),
+        span: span_of(class, source),
     };
     let mut cursor = class.walk();
     let heritage = class
@@ -695,7 +695,7 @@ fn class_shape<'t>(class: Node<'t>, reading: &Reading<'_, 't>, depth: usize) -> 
     let mut cursor = body.walk();
     for member in body.named_children(&mut cursor) {
         let value = match member.kind() {
-            "method_definition" => method_shape(member),
+            "method_definition" => method_shape(member, source),
             "public_field_definition" => member
                 .child_by_field_name("value")
                 .map_or(ValueShape::Nothing, |value| {
@@ -754,13 +754,13 @@ fn parameter_properties(constructor: Node<'_>, source: &str) -> Vec<ClassMember>
 
 /// A method is the function its symbol names, and a getter what it returns.
 /// What a setter's property holds is not read.
-fn method_shape(method: Node<'_>) -> ValueShape {
+fn method_shape(method: Node<'_>, source: &Source<'_>) -> ValueShape {
     if has_keyword_child(method, "get") {
-        ValueShape::Getter(span_of(method))
+        ValueShape::Getter(span_of(method, source))
     } else if has_keyword_child(method, "set") {
         ValueShape::Unknown
     } else {
-        ValueShape::Function(span_of(method))
+        ValueShape::Function(span_of(method, source))
     }
 }
 
@@ -813,7 +813,7 @@ pub(crate) fn member_write<'t>(
     Some(MemberWrite {
         this: this.filter(|_| path[0] == "this"),
         path,
-        span: span_of(assignment),
+        span: span_of(assignment, reading.source),
         value: assigned_value(assignment, reading),
         always_runs,
     })

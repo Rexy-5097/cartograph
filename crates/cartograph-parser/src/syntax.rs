@@ -9,16 +9,84 @@ use tree_sitter::Node;
 
 use crate::model::Span;
 
-/// Converts a node's extent to a 1-based [`Span`].
-pub(crate) fn span_of(node: Node<'_>) -> Span {
+/// How many bytes apart [`Source`] notes its character counts.
+const STRIDE: usize = 64;
+
+/// One file's text, as the extractors read it, with what [`span_of`] needs to
+/// give a column in characters.
+///
+/// tree-sitter counts a column in bytes. Counting the characters from the
+/// start of the line for every node would be quadratic in a minified file,
+/// which is one long line, so the counts are taken once, every [`STRIDE`]
+/// bytes.
+pub(crate) struct Source<'a> {
+    text: &'a str,
+    /// How many characters start before each multiple of [`STRIDE`]. Empty
+    /// for an ASCII file, where bytes and characters are the same.
+    characters: Vec<u32>,
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        let mut characters = Vec::new();
+        if !text.is_ascii() {
+            let mut before = 0;
+            characters.reserve_exact(text.len() / STRIDE + 1);
+            characters.push(before);
+            for block in text.as_bytes().chunks_exact(STRIDE) {
+                before += characters_in(block);
+                characters.push(before);
+            }
+        }
+        Self { text, characters }
+    }
+
+    /// The 1-based character column of a position tree-sitter gives as a byte
+    /// offset in the file and one in the line.
+    fn column(&self, byte: usize, in_line: usize) -> u32 {
+        #[allow(clippy::cast_possible_truncation)] // >4G-column lines are not a real input
+        let bytes = in_line as u32;
+        if self.characters.is_empty() {
+            return bytes + 1;
+        }
+        self.characters_before(byte) - self.characters_before(byte - in_line) + 1
+    }
+
+    /// How many characters start before a byte offset.
+    fn characters_before(&self, byte: usize) -> u32 {
+        let block = byte / STRIDE;
+        self.characters[block] + characters_in(&self.text.as_bytes()[block * STRIDE..byte])
+    }
+}
+
+/// Every reader of the text itself takes a `&str`.
+impl std::ops::Deref for Source<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.text
+    }
+}
+
+/// How many characters start in `bytes`, which are UTF-8: every byte but a
+/// continuation byte starts one.
+fn characters_in(bytes: &[u8]) -> u32 {
+    bytes.iter().map(|b| u32::from(b & 0xC0 != 0x80)).sum()
+}
+
+/// Converts a node's extent to a 1-based [`Span`], columns in characters.
+///
+/// The only place a span is made from a node: spans are compared with each
+/// other throughout the resolver, so all of them must count the same thing.
+pub(crate) fn span_of(node: Node<'_>, source: &Source<'_>) -> Span {
     let start = node.start_position();
     let end = node.end_position();
     #[allow(clippy::cast_possible_truncation)] // >4G-line files are not a real input
     Span {
         start_line: start.row as u32 + 1,
-        start_column: start.column as u32 + 1,
+        start_column: source.column(node.start_byte(), start.column),
         end_line: end.row as u32 + 1,
-        end_column: end.column as u32 + 1,
+        end_column: source.column(node.end_byte(), end.column),
     }
 }
 
@@ -37,10 +105,14 @@ pub(crate) fn span_of(node: Node<'_>) -> Span {
 /// member callee; `None`, for a plain name such as `fetch`, keeps the call's
 /// own start, which is already where its name is. Only the start moves: the
 /// span still ends where the call does.
-pub(crate) fn request_span(call: Node<'_>, method_name: Option<Node<'_>>) -> Span {
-    let mut span = span_of(call);
+pub(crate) fn request_span(
+    call: Node<'_>,
+    method_name: Option<Node<'_>>,
+    source: &Source<'_>,
+) -> Span {
+    let mut span = span_of(call, source);
     if let Some(name) = method_name {
-        let start = span_of(name);
+        let start = span_of(name, source);
         span.start_line = start.start_line;
         span.start_column = start.start_column;
     }
@@ -80,4 +152,32 @@ pub(crate) fn parent_of(node: Node<'_>) -> Option<Node<'_>> {
     #[cfg(test)]
     PARENT_LOOKUPS.with(|v| v.set(v.get() + 1));
     node.parent()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A column is one more than the characters before it on its line, at
+    /// every character of a text longer than several strides.
+    #[test]
+    fn a_column_counts_the_characters_before_it_on_the_line() {
+        let line = "aéb☕c日本 d😀e ".repeat(40);
+        for text in [
+            format!("{line}\n\n{line}{line}\nplain\né"),
+            "only ASCII\non two lines, longer than one stride of sixty-four bytes".into(),
+            String::new(),
+        ] {
+            let source = Source::new(&text);
+            assert_eq!(source.characters.is_empty(), text.is_ascii());
+            let (mut line_start, mut column) = (0, 1);
+            for (byte, character) in text.char_indices().chain([(text.len(), ' ')]) {
+                assert_eq!(source.column(byte, byte - line_start), column, "{byte}");
+                column += 1;
+                if character == '\n' {
+                    (line_start, column) = (byte + 1, 1);
+                }
+            }
+        }
+    }
 }

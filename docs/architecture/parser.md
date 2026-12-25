@@ -40,7 +40,10 @@ source text ──► Analyzer ──► FileAnalysis (facts + diagnostics)
 | `Diagnostic` | severity, kind, structural-metadata message, span |
 
 Spans are 1-based lines/columns (end column exclusive), matching the
-`CheckoutButton.tsx:34` rendering the product promises. An
+`CheckoutButton.tsx:34` rendering the product promises. A column counts
+characters (Unicode scalar values), not bytes: `é`, `日` and `😀` are one
+column each. A language server counting UTF-16 units puts what follows `😀` one
+further right. A UTF-8 byte order mark takes no column (#263). An
 `HttpCallObservation` starts at the method name a member call invokes, not at
 its receiver: `api` on one line and `.get(url)` on the next is a request on
 the `.get` line, whether behind `await`, through `client.api.v2`, with type

@@ -199,3 +199,23 @@ def items(): ...
     assert_eq!(value["totals"]["strong"], 0, "{}", value["totals"]);
     assert_eq!(value["totals"]["exact"], 0, "{}", value["totals"]);
 }
+
+/// A byte order mark moved the first line three columns right, and column 1
+/// is what tells an import that always runs: the constant this one binds was
+/// not read, and the request had no match (#263).
+#[test]
+fn a_byte_order_mark_does_not_make_the_first_import_conditional() {
+    for (tag, mark) in [("nobom", ""), ("bom", "\u{feff}")] {
+        let tree = Tree::new(tag);
+        tree.write(
+            "api/main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/api/users\")\ndef users(): ...\n",
+        );
+        tree.write("client/config.py", "ROOT = \"/api\"\n");
+        let client = "from client.config import ROOT\nimport requests\n\ndef load():\n    return requests.get(f\"{ROOT}/users\")\n";
+        tree.write("client/calls.py", &format!("{mark}{client}"));
+
+        let value = tree.json("match");
+        assert_eq!(value["totals"]["exact"], 1, "{tag}: {}", value["matches"]);
+    }
+}

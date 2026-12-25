@@ -1555,3 +1555,60 @@ fn a_call_in_a_lambda_body_or_a_generator_is_marked_deferred() {
         ]
     );
 }
+
+// ── Columns are characters, and a byte order mark is not text (#263) ─
+
+#[test]
+fn python_columns_count_characters_and_skip_a_byte_order_mark() {
+    let source = "from app import x\nlabel = \"日本\"; requests.get(f\"/é/{x}\")\n";
+    let analyze = |source: &str| {
+        Analyzer::new()
+            .expect("grammars load")
+            .analyze_source("client.py", source)
+            .expect("analyses")
+    };
+    let analysis = analyze(source);
+    let columns = |a: &FileAnalysis| {
+        let spans = [a.symbols[0].span, a.calls[0].span, a.http_calls[0].span];
+        spans.map(|span| (span.start_column, span.end_column))
+    };
+    assert_eq!(columns(&analysis)[1], (15, 38));
+    let ascii = source.replace(['日', '本', 'é'], "z");
+    assert_eq!(columns(&analysis), columns(&analyze(&ascii)));
+    // The import on the marked line included.
+    assert_eq!(analysis, analyze(&format!("\u{feff}{source}")));
+}
+
+/// In a class body, what binds a name that decides the class's table other
+/// than by a plain assignment is a variable with no value (#261).
+#[test]
+fn an_unread_binding_of_a_table_option_has_no_value() {
+    let source = "class A:
+    db_table = 'a'
+    db_table += 'b'
+    del db_table
+    if X:
+        db_table = 'c'
+    x, y = 1, 2
+    def f(self, db_table): db_table = 1
+";
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("models.py", source)
+        .expect("analyses");
+    let bound: Vec<_> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| (s.name.as_str(), s.span.start_line, s.value_span.is_some()))
+        .collect();
+    assert_eq!(
+        bound,
+        [
+            ("db_table", 2, true),
+            ("db_table", 3, false),
+            ("db_table", 4, false),
+            ("db_table", 6, false),
+        ]
+    );
+}
