@@ -35,13 +35,17 @@
 //! own private extractor module; [`Analyzer`]'s private `dispatch` is the
 //! single place files are routed to one.
 
+pub mod clients;
 pub mod diagnostics;
 pub mod error;
 pub mod model;
 
 mod python;
+mod python_clients;
+mod receivers;
 mod syntax;
 mod typescript;
+mod typescript_clients;
 
 use std::path::Path;
 
@@ -143,6 +147,8 @@ impl Analyzer {
     /// The single place languages are dispatched; each extractor is handed a
     /// flavor type it can actually parse.
     fn dispatch(&mut self, path: &str, language: SourceLanguage, source: &str) -> FileAnalysis {
+        // A UTF-8 byte order mark is not part of the text it announces.
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         match language {
             SourceLanguage::TypeScript => {
                 self.typescript
@@ -189,8 +195,13 @@ fn failed_analysis(
         url_facts: Vec::new(),
         name_bindings: Vec::new(),
         type_checking_blocks: Vec::new(),
+        dunder_all: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
+        clients: clients::ClientFacts::default(),
+        receivers: crate::model::ReceiverFacts::default(),
+        module_facts: crate::model::ModuleFacts::default(),
+        router_facts: crate::model::RouterFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

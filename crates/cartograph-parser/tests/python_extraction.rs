@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
-    Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf, ParseStatus,
-    RouteDeclarationStyle, RouteObservation, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, UrlObservation,
+    AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
+    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
+    Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -813,9 +813,14 @@ fn python_analysis_round_trips_through_json() {
         "django_urls.py",
         "strings.py",
     ] {
-        let analysis = analyze(fixture);
+        let mut analysis = analyze(fixture);
+        // For the resolver only, and not in the document.
+        analysis.router_facts = RouterFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
+        // The client facts (#247) are `#[serde(skip)]`, for the resolver to
+        // read; every serialised field must still round-trip.
+        analysis.clients = cartograph_parser::clients::ClientFacts::default();
         assert_eq!(analysis, back, "round trip lost information for {fixture}");
     }
 }
@@ -1201,6 +1206,62 @@ fn a_literal_boolean_value_is_recorded_and_nothing_else_is() {
     assert!(json.get("value_bool").is_none(), "{json}");
     let json = serde_json::to_value(find(&analysis, "b")).unwrap();
     assert_eq!(json["value_bool"], serde_json::json!(false));
+}
+
+// ── Issue #255: what a base class's name is bound to ─────────────────
+
+#[test]
+fn a_variable_records_the_names_its_value_can_be() {
+    let analysis = analyze_source(
+        "A = db.Model\nB = Base\nC: type = (db . Model)\nD = E = a.b.c\nF = make()\nG = make().Model\nH = bases[0]\nI = \"db.Model\"\nJ = True\nK = x or y\nL = None\nM = a.b if c else object\nN = a.b if c else f()\nO = t.cast(Any, db.Model)\nP = cast(Any)\nQ = cast(typ=Any, val=x)\n",
+    );
+    let name = |text: &str| AssignedValue::Name {
+        name: text.to_owned(),
+    };
+    let value = |variable: &str| find(&analysis, variable).assigned.clone();
+    assert_eq!(value("A"), Some(name("db.Model")));
+    assert_eq!(value("B"), Some(name("Base")));
+    assert_eq!(value("C"), Some(name("db.Model")));
+    assert_eq!(value("D"), Some(name("a.b.c")));
+    assert_eq!(value("L"), Some(name("None")));
+    assert_eq!(
+        value("M"),
+        Some(AssignedValue::Choice {
+            values: vec![name("a.b"), name("object")]
+        })
+    );
+    assert_eq!(
+        value("O"),
+        Some(AssignedValue::Cast {
+            function: "t.cast".to_owned(),
+            value: Box::new(name("db.Model"))
+        })
+    );
+    for variable in ["F", "G", "H", "I", "J", "K", "N", "P", "Q"] {
+        assert_eq!(value(variable), None, "`{variable}` is not a name");
+    }
+    // The `parse --json` document does not change.
+    let json = serde_json::to_value(find(&analysis, "A")).unwrap();
+    assert!(json.get("assigned").is_none(), "{json}");
+}
+
+#[test]
+fn bases_that_are_not_names_and_dunder_all_are_recorded_for_the_resolver() {
+    let analysis = analyze_source(
+        "from m import X\n__all__ = [\"X\", 'Y']\nclass A(B, make(), G[T], metaclass=M):\n    pass\nclass C(metaclass=abc.ABCMeta, total=False):\n    pass\n",
+    );
+    let class = find(&analysis, "A");
+    assert_eq!(class.bases, vec!["B"]);
+    let make = Callee::Identifier {
+        name: "make".to_owned(),
+    };
+    assert_eq!(class.other_bases, vec![Some(make), None, None]);
+    // An abstract class is an ordinary one; no other keyword is a base.
+    assert!(find(&analysis, "C").other_bases.is_empty());
+    assert_eq!(analysis.dunder_all, vec!["X", "Y"]);
+    let json = serde_json::to_value(&analysis).unwrap();
+    assert!(json.get("dunder_all").is_none(), "{json}");
+    assert!(json["symbols"][1].get("other_bases").is_none(), "{json}");
 }
 
 #[test]
@@ -1648,4 +1709,60 @@ fn unterminated_multiline_string_keeps_measured_depth() {
     assert_eq!(analysis.diagnostics.len(), 1);
     assert_eq!(analysis.diagnostics[0].kind, DiagnosticKind::NestingTooDeep);
     assert!(analysis.diagnostics[0].message.contains("indentation"));
+}
+// ── Columns are characters, and a byte order mark is not text (#263) ─
+
+#[test]
+fn python_columns_count_characters_and_skip_a_byte_order_mark() {
+    let source = "from app import x\nlabel = \"日本\"; requests.get(f\"/é/{x}\")\n";
+    let analyze = |source: &str| {
+        Analyzer::new()
+            .expect("grammars load")
+            .analyze_source("client.py", source)
+            .expect("analyses")
+    };
+    let analysis = analyze(source);
+    let columns = |a: &FileAnalysis| {
+        let spans = [a.symbols[0].span, a.calls[0].span, a.http_calls[0].span];
+        spans.map(|span| (span.start_column, span.end_column))
+    };
+    assert_eq!(columns(&analysis)[1], (15, 38));
+    let ascii = source.replace(['日', '本', 'é'], "z");
+    assert_eq!(columns(&analysis), columns(&analyze(&ascii)));
+    // The import on the marked line included.
+    assert_eq!(analysis, analyze(&format!("\u{feff}{source}")));
+}
+
+/// In a class body, what binds a name that decides the class's table other
+/// than by a plain assignment is a variable with no value (#261).
+#[test]
+fn an_unread_binding_of_a_table_option_has_no_value() {
+    let source = "class A:
+    db_table = 'a'
+    db_table += 'b'
+    del db_table
+    if X:
+        db_table = 'c'
+    x, y = 1, 2
+    def f(self, db_table): db_table = 1
+";
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source("models.py", source)
+        .expect("analyses");
+    let bound: Vec<_> = analysis
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Variable)
+        .map(|s| (s.name.as_str(), s.span.start_line, s.value_span.is_some()))
+        .collect();
+    assert_eq!(
+        bound,
+        [
+            ("db_table", 2, true),
+            ("db_table", 3, false),
+            ("db_table", 4, false),
+            ("db_table", 6, false),
+        ]
+    );
 }

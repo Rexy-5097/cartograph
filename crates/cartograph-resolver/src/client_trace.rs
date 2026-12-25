@@ -15,7 +15,10 @@
 //! # What refuses
 //!
 //! A callee whose name resolves to nothing, to a module outside the project,
-//! or to a build-tool alias. A call whose enclosing function is unknown, since
+//! or to a build-tool alias. A callee whose name a parameter or a local hides
+//! where the call is made. A member call `api.get()` whose receiver is not
+//! known to have that member: which values are, `crate::receivers` says, and
+//! a function that is merely called `get` is never the answer (#252). A call whose enclosing function is unknown, since
 //! an edge needs both ends. A call made in a class body, which no function
 //! makes. A call to a name declared more than once in its file, since the
 //! graph merges those declarations into one node and the edge could not say
@@ -31,6 +34,7 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
 
 use crate::imports::{ModuleIndex, Resolution};
+use crate::receivers::{Function, Receivers};
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -106,6 +110,8 @@ struct ResolvedCall {
     to: FunctionId,
     at_file: String,
     at: Span,
+    /// What resolving it took for granted, as a clause of the evidence.
+    assumes: Option<String>,
 }
 
 /// Resolves every `TypeScript` call whose callee reaches a declaration.
@@ -113,7 +119,8 @@ struct ResolvedCall {
 /// Resolution is memoised per (file, name): a large frontend re-imports the
 /// same handful of modules thousands of times.
 fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<ResolvedCall> {
-    let mut memo: HashMap<(String, String), Option<(String, String)>> = HashMap::new();
+    let mut memo: HashMap<(String, String), Option<Function>> = HashMap::new();
+    let mut receivers = Receivers::new(modules);
     let mut resolved = Vec::new();
 
     for file in files {
@@ -121,6 +128,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             continue;
         }
         let callables = callable_spans(file);
+        let certain = |id: FunctionId| Function { id, assumes: None };
         for call in &file.calls {
             // The parser's scope, the one a request written here would get.
             // Which recorded symbol spans the line is not the same question:
@@ -139,36 +147,53 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             if !made_by_origin {
                 continue;
             }
-            // `invoked` is `None` for a plain call: what it reaches is the
-            // declaration the name resolves to, under that declaration's own
-            // name. `import { loadItems as fetchItems }` and `export {
-            // loadItems as fetchItems }` both call `loadItems` (#193).
-            let (root, invoked) = match &call.callee {
-                Callee::Identifier { name } => (name.clone(), None),
-                Callee::Member { object, property } => {
-                    let Some(first) = object.first() else {
-                        continue;
-                    };
-                    (first.clone(), Some(property.clone()))
+            let to = match (&call.callee, call.local_binding) {
+                // A plain call reaches the declaration the name resolves to,
+                // under that declaration's own name. `import { loadItems as
+                // fetchItems }` and `export { loadItems as fetchItems }` both
+                // call `loadItems` (#193).
+                (Callee::Identifier { name }, None) => memo
+                    .entry((file.path.clone(), name.clone()))
+                    .or_insert_with(|| match modules.resolve_typescript(file, name) {
+                        Resolution::Declared { file: at, name, .. } => Some(certain((at, name))),
+                        Resolution::Local { .. } => {
+                            Some(certain((file.path.clone(), name.clone())))
+                        }
+                        // Unresolved, ambiguous, unbound or a module: none of
+                        // those names a declaration, and guessing which was
+                        // meant is the defect this module exists to avoid.
+                        _ => None,
+                    })
+                    .clone(),
+                // A parameter or a local hides the module's binding of the
+                // name. A function declared in a module-level callback is one
+                // the file records; a parameter is nothing that can be named.
+                (Callee::Identifier { name }, Some(binding)) => file
+                    .symbols
+                    .iter()
+                    .any(|s| {
+                        &s.name == name
+                            && s.enclosing.is_none()
+                            && matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
+                            && contains(s.span, binding)
+                    })
+                    .then(|| certain((file.path.clone(), name.clone()))),
+                // `api.get()` reaches the member `get` of what `api` holds,
+                // and not a function that happens to be called `get` (#252).
+                (Callee::Member { object, property }, None) => {
+                    let mut path = object.clone();
+                    path.push(property.clone());
+                    memo.entry((file.path.clone(), path.join(".")))
+                        .or_insert_with(|| receivers.member_function(file, &path))
+                        .clone()
                 }
+                (Callee::Member { .. }, Some(_)) => None,
             };
-            let declared = memo
-                .entry((file.path.clone(), root.clone()))
-                .or_insert_with(|| match modules.resolve_typescript(file, &root) {
-                    Resolution::Declared { file: at, name, .. } => Some((at, name)),
-                    Resolution::Local { .. } => Some((file.path.clone(), root.clone())),
-                    // Unresolved, ambiguous or unbound: none of those names a
-                    // declaration, and guessing which was meant is the defect
-                    // this module exists to avoid.
-                    _ => None,
-                })
-                .clone();
-            let Some((declaring_file, declared_name)) = declared else {
+            let Some(Function { id: to, assumes }) = to else {
                 continue;
             };
 
             let from = (file.path.clone(), origin.clone());
-            let to = (declaring_file, invoked.unwrap_or(declared_name));
             if from == to {
                 continue; // recursion is not a relationship worth an edge
             }
@@ -177,6 +202,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
                 to,
                 at_file: file.path.clone(),
                 at: call.span,
+                assumes,
             });
         }
     }
@@ -357,10 +383,13 @@ pub fn add_client_call_edges(
     // A call that names no single callee is dropped before reachability is
     // worked out, not only when edges are drawn: kept, it would let its caller
     // appear to reach another declaration's request.
-    let calls: Vec<ResolvedCall> = resolve_calls(files, modules)
+    let mut calls: Vec<ResolvedCall> = resolve_calls(files, modules)
         .into_iter()
         .filter(|call| callee_line(call, &declarations).is_some())
         .collect();
+    // Of several calls between two functions the first gives the evidence: one
+    // that assumes nothing, if there is one.
+    calls.sort_by_key(|call| call.assumes.is_some());
     let reaching = reaching_functions(&calls, &clients);
 
     let mut seen: std::collections::HashSet<(FunctionId, FunctionId)> =
@@ -402,7 +431,7 @@ pub fn add_client_call_edges(
             confidence: Provenance::StaticImportResolution.prior_confidence(),
             provenance: Provenance::StaticImportResolution,
             evidence: Evidence::new(format!(
-                "{} calls {} declared at {}:{}, which {}",
+                "{} calls {} declared at {}:{}, which {}{}",
                 call.from.1,
                 call.to.1,
                 call.to.0,
@@ -411,7 +440,9 @@ pub fn add_client_call_edges(
                     "issues an HTTP request"
                 } else {
                     "reaches one through a call it makes"
-                }
+                },
+                call.assumes
+                    .map_or_else(String::new, |assumes| format!("; {assumes}"))
             ))
             .map_err(|_| bad_node())?,
             location: SourceLocation::new(call.at_file, call.at.start_line)

@@ -7,8 +7,9 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
-**A `trace` cut short by `--max-paths` or `--exclude-tests`, or a `diff` with a
-parse problem in either tree:**
+**A `trace` cut short by `--max-paths` or `--exclude-tests`, a `trace` or `blast`
+over a tree that was not read in full, or a `diff` with a parse problem in
+either tree:**
 [`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
 · **Version:** `1.5`. See [Versioning](#versioning).
 
@@ -109,6 +110,17 @@ declares `1.3`, or `1.4` with `--exclude-tests`. `1.5` keeps `1.4`'s optional
 
 A file a tree could not parse is missing from that side of the comparison,
 so an empty diff is not evidence that nothing changed in it.
+
+`1.5` also adds `"incomplete": true` to the `trace`, `blast` and `diff` results
+when something under a path given was found and not read: a file that could not
+be parsed at all, a directory that could not be listed, or source under a name
+that is not valid UTF-8 (#256, #270, #271). What it holds is not in the graph,
+so nothing the result leaves out is a finding: not `reaches_table: false`, not
+a `chain-end`, not an empty `reached`, not an empty diff. Each path is in
+`diagnostics`, or in `result.parsing` for the before tree. The key is absent
+otherwise, never `false`. A `trace` or `blast` document that carries it
+declares `1.5`; a `diff` that carries it always has `parsing` too. A
+recoverable diagnostic does not set it.
 
 ## Shape
 
@@ -243,14 +255,16 @@ serialised output is meant to be shareable.
   "reaches_table": true,
   "max_depth": 10,
   "truncated": true,            // 1.5; present only when --max-paths cut the walk
-  "max_paths": 1000             // 1.5; present exactly when truncated is
+  "max_paths": 1000,            // 1.5; present exactly when truncated is
+  "incomplete": true            // 1.5; present only when something was not read
 }
 ```
 
 `steps` is a **tree**, not a list: a node with two outgoing edges has two steps
 at the same level. `stop` is how a consumer distinguishes "the chain genuinely
 ends here" from "we stopped looking" — never infer completeness from an empty
-`next`. Only `chain-end` means the chain ends; `max-depth`, `cycle` and
+`next`. Only `chain-end` means the chain ends, and only as far as the tree was
+read when the result has `incomplete`; `max-depth`, `cycle` and
 `excluded-tests` each mean the walk stopped looking. `truncated` says the
 whole tree is the start of a longer walk: the paths shown are the first
 `max_paths`, in walk order, and a node may have fewer branches shown than it
@@ -289,6 +303,47 @@ A consumer that validates every `--json` document against a schema file, or
 dispatches on `schema_version`, should treat `version` as its own shape.
 `version --json` cannot fail in practice; if it did, the error would be
 reported in the standard error envelope, with `command: "version"`.
+
+## What an MCP answer says about unread files
+
+The answers of `cartograph-mcp` are not this document: they are short, carry no
+`schema_version`, and none of the schema files describe them. They do say, as
+this one does, when part of a tree could not be read (#257). Each of `map`,
+`trace`, `blast` and `diff` then has two keys, in front of the answer's own:
+
+```jsonc
+{
+  "warning": "1 file or directory in this tree could not be read, so …",
+  "parsing": {
+    "files_failed": 1,             // as summary.files_failed
+    "directories_not_listed": 0,   // nothing in them was analysed
+    "diagnostics": [               // the shape above: one a path, at most ten
+      { "file": "api/routes.py", "severity": "error", "kind": "NotUtf8",
+        "message": "file is not valid UTF-8" }
+    ],
+    "diagnostics_omitted": 0       // the tree's other diagnostics
+  }
+}
+```
+
+- `parsing` is present when the tree has any parse problem. Paths that were
+  not read come first in its list, before files that were read but hold a
+  syntax error.
+- `warning` is present only when something was not read at all. An empty
+  `dependents`, or a relationship that is not shown, is then not evidence that
+  there is none.
+- A file with a syntax error is in `parsing` without a `warning`: it was read,
+  as in the CLI, but a route or a call in the part the parser could not follow
+  may be missing.
+- In a `diff`, `parsing` holds one such block for each tree, `before` and
+  `after`, whenever either has a problem, and `warning` names the tree. A
+  `removed` count over a file the after tree could not parse is not a clean
+  comparison.
+- A symbol that is not found, or is ambiguous, is a tool error, which is text
+  alone. The message names up to five of the paths that were not read, with the
+  reason, and up to five of the files read only in part.
+
+An answer over a tree with no parse problem has neither key.
 
 ## Stability of the per-stage commands
 

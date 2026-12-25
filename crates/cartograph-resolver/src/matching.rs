@@ -293,7 +293,9 @@ pub enum UnsupportedReason {
     /// The client path could not be canonicalised (a dynamic expression, a
     /// regex). This includes a URL of which no text is determined — a
     /// variable, or a call this analysis does not follow (`apiUrl(endpoint)`):
-    /// the whole URL is unknown, not only its prefix (#165).
+    /// the whole URL is unknown, not only its prefix (#165). And a URL that
+    /// resolves against the page that issues it: one with no path, with a dot
+    /// segment, or with no leading `/` (#265).
     ClientPathNotCanonical,
     /// The client path's prefix is unknown, so its length is unknown and no
     /// alignment is safe: text after the unknown part is known — a template
@@ -301,7 +303,8 @@ pub enum UnsupportedReason {
     /// is unknown (`BASE + "/orders"`; `buildBase() + "/orders"` is
     /// [`Self::ClientPathNotCanonical`]). M05's constant propagation is what
     /// unlocks these. Also a written path sent on an axios base that is not
-    /// known for the call (`NormalizationNote::AxiosBaseUnresolved`, #218).
+    /// known for the call (`NormalizationNote::AxiosBaseUnresolved`, #218),
+    /// or on another client's (`NormalizationNote::ClientBaseUnresolved`).
     ClientPrefixUnresolved,
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.
@@ -548,11 +551,13 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     if client.path.authority.is_some() {
         return Some(UnsupportedReason::ClientTargetsAbsoluteHost);
     }
-    // The path was written; the axios base it is sent on is not known (#218).
-    if client
-        .notes
-        .contains(&NormalizationNote::AxiosBaseUnresolved)
-    {
+    // The path was written; the base it is sent on is not known (#218).
+    if client.notes.iter().any(|note| {
+        matches!(
+            note,
+            NormalizationNote::AxiosBaseUnresolved | NormalizationNote::ClientBaseUnresolved
+        )
+    }) {
         return Some(UnsupportedReason::ClientPrefixUnresolved);
     }
     None

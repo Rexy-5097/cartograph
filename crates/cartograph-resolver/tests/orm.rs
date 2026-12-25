@@ -227,9 +227,9 @@ class Broken(models.Model):
 #[test]
 fn a_conditionally_declared_table_name_is_not_read() {
     // `if DEBUG: __tablename__ = "..."` is not statically determined — the
-    // attribute only exists on one branch. The parser records class-body
-    // assignments, not assignments nested inside control flow, so this
-    // resolves to Unresolved rather than picking a branch.
+    // attribute only exists on one branch. The parser records such a binding
+    // with no value, so this resolves to Unresolved rather than picking a
+    // branch.
     let a = orm(&[(
         "api/models.py",
         r#"
@@ -647,6 +647,8 @@ fn a_shared_model_base_with_a_tablename_is_sqlalchemy() {
     let analysis = orm(&[(
         "superset/models.py",
         r#"
+from flask_appbuilder import Model
+
 class TableColumn(AuditMixinNullable, ImportExportMixin, Model):
     __tablename__ = "table_columns"
 "#,
@@ -667,6 +669,8 @@ fn a_shared_model_base_with_meta_db_table_is_django() {
     let analysis = orm(&[(
         "app/models.py",
         r#"
+from django.db.models import Model
+
 class Invoice(Model):
     class Meta:
         db_table = "invoice_records"
@@ -679,11 +683,18 @@ class Invoice(Model):
 
 #[test]
 fn a_shared_model_base_declaring_neither_table_attribute_says_so() {
-    // `Model` alone does not identify an ORM, and neither declaration is
-    // present. Naming one would be a guess, and the table stays unresolved.
+    // `Model` is an ORM's either way, but not one ORM's, and neither
+    // declaration is present. Naming one would be a guess, and the table
+    // stays unresolved. Bound to no ORM's base, it is no evidence at all
+    // (#255, `orm_model_base_identity.rs`).
     let analysis = orm(&[(
         "app/models.py",
         r"
+if USE_DJANGO:
+    from django.db.models import Model
+else:
+    from flask_appbuilder import Model
+
 class Ambiguous(Model):
     pass
 ",
@@ -2215,6 +2226,9 @@ class Guarded(B):
     except Exception:
         pass
 
+class Pair(B):
+    queryset, other = Contact.objects.all(), 1
+
 class Method(B):
     def queryset(self):
         return Contact.objects.all()
@@ -2739,6 +2753,158 @@ fn an_abstract_or_proxy_option_bound_in_a_form_not_read_is_refused_as_unknown() 
         ),
     ]);
     assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+/// The ways a class body binds a name other than by one plain assignment.
+/// `NAME` stands for the name.
+const UNREAD_BINDINGS: [(&str, &str); 18] = [
+    ("augmented", "NAME = 'a'\n    NAME += '_x'"),
+    ("tuple", "NAME, other = 'a', 1"),
+    ("list", "[NAME, other] = 'a', 1"),
+    ("starred", "other, *NAME = 'a', 'b'"),
+    ("tuple after", "NAME = 'a'\n    NAME, other = 'b', 1"),
+    ("walrus", "(NAME := 'a')"),
+    ("chained", "other = NAME = 'a'"),
+    ("if", "if DEBUG:\n        NAME = 'a'"),
+    ("if after", "NAME = 'a'\n    if DEBUG:\n        NAME = 'b'"),
+    (
+        "try",
+        "try:\n        NAME = 'a'\n    except E:\n        pass",
+    ),
+    ("with", "with ctx():\n        NAME = 'a'"),
+    ("with target", "with ctx() as NAME:\n        pass"),
+    ("for target", "for NAME in ('a', 'b'):\n        pass"),
+    ("del", "NAME = 'a'\n    del NAME"),
+    ("del of two", "NAME = other = 'a'\n    del (other, NAME)"),
+    ("import", "from names import TABLE as NAME"),
+    ("annotation alone", "NAME: str"),
+    ("def after", "NAME = 'a'\n    def NAME(self): ..."),
+];
+
+#[test]
+fn a_table_option_not_given_by_one_plain_assignment_is_refused() {
+    let indented = |body: &str| body.replace('\n', "\n    ");
+    for (label, binding) in UNREAD_BINDINGS {
+        for option in ["db_table", "app_label"] {
+            let body = indented(&binding.replace("NAME", option));
+            let source = format!(
+                "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {body}\n"
+            );
+            let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+            let reason = unresolved_reason(&a, "Order");
+            assert!(reason.contains(option), "{option}, {label}: {reason}");
+        }
+        let body = binding.replace("NAME", "__tablename__");
+        let source = format!(
+            "from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Order(Base):\n    {body}\n"
+        );
+        let a = orm(&[("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(reason.contains("__tablename__ is"), "{label}: {reason}");
+    }
+}
+
+#[test]
+fn an_app_label_not_given_by_one_plain_assignment_is_refused() {
+    let models = "from django.db import models\n\n\nclass Order(models.Model):\n    pass\n";
+    for (label, binding) in UNREAD_BINDINGS {
+        for option in ["label", "name"] {
+            let body = binding.replace("NAME", option).replace("'a'", "'shop'");
+            let apps = format!(
+                "from django.apps import AppConfig\n\n\nclass ShopConfig(AppConfig):\n    {body}\n"
+            );
+            let a = orm(&[("shop/apps.py", &apps), ("shop/models.py", models)]);
+            let reason = unresolved_reason(&a, "Order");
+            assert!(reason.contains("apps.py"), "{option}, {label}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn what_does_not_bind_a_table_option_in_its_class_body_leaves_the_table() {
+    // Functions, nested classes, lambdas and comprehensions have scopes of
+    // their own, `del x.db_table` deletes no name, and a block for the type
+    // checker does not run.
+    let body = "def save(self, NAME='x', *args):
+        NAME, other = 'y', 1
+        for NAME in (): pass
+        del NAME
+    class Inner:
+        NAME = 'inner'
+        if DEBUG: NAME = 'z'
+    pick = lambda: (NAME := 1)
+    names = [NAME for NAME in range(3)]
+    del pick.NAME, names[NAME]
+    if TYPE_CHECKING:
+        NAME: str
+    if typing.TYPE_CHECKING:
+        NAME = 'checker'";
+    let head = "import typing\nfrom typing import TYPE_CHECKING\n";
+    let meta = body.replace("NAME", "db_table").replace('\n', "\n    ");
+    let django = format!(
+        "{head}from django.db import models\n\n\nclass Order(models.Model):\n    {}\n    class Meta:\n        db_table = 'orders'\n        {meta}\n\n\nclass Line(models.Model):\n    class Meta:\n        {meta}\n",
+        body.replace("NAME", "db_table"),
+    );
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &django)]);
+    assert_eq!(a.models["Order"].table.name(), Some("orders"));
+    assert_eq!(a.models["Line"].table.name(), Some("shop_line"));
+
+    let sqlalchemy = format!(
+        "{head}from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Order(Base):\n    __tablename__ = 'orders'\n    {}\n",
+        body.replace("NAME", "__tablename__"),
+    );
+    let a = orm(&[("shop/models.py", &sqlalchemy)]);
+    assert_eq!(a.models["Order"].table.name(), Some("orders"));
+}
+
+#[test]
+fn a_block_guarded_by_a_name_that_is_not_typings_may_run() {
+    let source = "from settings import TYPE_CHECKING\nfrom django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        db_table = 'orders'\n        if TYPE_CHECKING:\n            db_table = 'other'\n";
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", source)]);
+    let reason = unresolved_reason(&a, "Order");
+    assert!(reason.contains("assigned more than once"), "{reason}");
+}
+
+#[test]
+fn a_conditional_option_in_an_abstract_base_refuses_the_subclass() {
+    let source = "from django.db import models\n\n\nclass Root(models.Model):\n    class Meta:\n        abstract = True\n        if BILLING:\n            app_label = 'billing'\n\n\nclass Order(Root):\n    pass\n";
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", source)]);
+    let reason = unresolved_reason(&a, "Order");
+    assert!(reason.contains("inherited"), "{reason}");
+}
+
+#[test]
+fn a_table_option_in_a_meta_that_may_not_be_the_models_is_refused() {
+    let table = |body: &str| {
+        let source = format!(
+            "from typing import TYPE_CHECKING\nfrom django.db import models\n\n\nclass Order(models.Model):\n{body}"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        a.models["Order"].table.clone()
+    };
+    for body in [
+        "    if DEBUG:\n        class Meta:\n            db_table = 'debug'\n",
+        "    if DEBUG:\n        class Meta:\n            app_label = 'debug'\n",
+        "    if DEBUG:\n        Meta = Other\n",
+        "    class Meta:\n        db_table = 'a'\n    class Meta:\n        ordering = ['id']\n",
+        "    class Meta:\n        db_table = 'a'\n    Meta = Other\n",
+        "    if TYPE_CHECKING:\n        pass\n    elif DEBUG:\n        pass\n    else:\n        class Meta:\n            db_table = 'a'\n",
+    ] {
+        assert_eq!(table(body).name(), None, "{body}");
+    }
+    // Neither says anything of the table, and the last always runs.
+    for (body, name) in [
+        (
+            "    if DEBUG:\n        class Meta:\n            ordering = ['id']\n",
+            "shop_order",
+        ),
+        (
+            "    if TYPE_CHECKING:\n        class Meta: ...\n    else:\n        class Meta:\n            db_table = 'orders'\n",
+            "orders",
+        ),
+    ] {
+        assert_eq!(table(body).name(), Some(name), "{body}");
+    }
 }
 
 #[test]
@@ -3745,4 +3911,74 @@ fn a_star_re_exported_model_is_not_confused_with_a_namesake() {
         ),
     ]);
     assert!(accessed(&a).is_empty(), "{:?}", accessed(&a));
+}
+
+// ── A model named like a Python builtin (#266) ──────────────────────
+
+const WARNING_MODEL: &str = r#"
+from django.db import models
+
+class Warning(models.Model):
+    message = models.TextField()
+
+    class Meta:
+        db_table = "alert_warnings"
+"#;
+
+/// The accesses recorded in `alerts/validation.py`.
+fn warning_accesses(source: &str) -> usize {
+    let analysis = orm(&[
+        ("alerts/__init__.py", ""),
+        ("alerts/models.py", WARNING_MODEL),
+        ("alerts/other.py", "LIMIT = 10\n"),
+        ("alerts/validation.py", source),
+    ]);
+    assert_eq!(analysis.models.len(), 1, "{:?}", analysis.models);
+    analysis
+        .accesses
+        .iter()
+        .filter(|a| a.file == "alerts/validation.py")
+        .count()
+}
+
+#[test]
+fn a_builtin_is_not_a_model_of_the_same_name() {
+    for source in [
+        "def check(value):\n    raise Warning('too high')\n",
+        "import logging\n\ndef check(value):\n    return Warning('too high')\n",
+        "from alerts.other import *\n\ndef check(value):\n    raise Warning('too high')\n",
+        "from os.path import *\n\ndef check(value):\n    raise Warning('too high')\n",
+    ] {
+        assert_eq!(warning_accesses(source), 0, "{source}");
+    }
+}
+
+#[test]
+fn a_model_named_like_a_builtin_is_reached_where_it_is_bound() {
+    for source in [
+        "from alerts.models import Warning\n\ndef log():\n    Warning(message='x')\n",
+        "from alerts.models import *\n\ndef log():\n    Warning(message='x')\n",
+        "from os.path import *\nfrom alerts.models import *\n\ndef log():\n    Warning(message='x')\n",
+        "from alerts.models import *\nfrom os.path import *\n\ndef log():\n    Warning(message='x')\n",
+        "def log():\n    from alerts.models import Warning\n    Warning(message='x')\n",
+        "def log():\n    return Warning.objects.all()\n",
+    ] {
+        assert_eq!(warning_accesses(source), 1, "{source}");
+    }
+    let in_its_own_file = format!("{WARNING_MODEL}\ndef log():\n    Warning(message='x')\n");
+    let analysis = orm(&[("alerts/models.py", &in_its_own_file)]);
+    assert_eq!(analysis.accesses.len(), 1, "{:?}", analysis.accesses);
+}
+
+/// A name that no builtin has is still taken for the model.
+#[test]
+fn an_unbound_name_that_is_no_builtin_is_still_the_model() {
+    let analysis = orm(&[
+        ("api/models.py", SQLALCHEMY_MODELS),
+        (
+            "api/handlers.py",
+            "def create_order(p):\n    return Order(**p)\n",
+        ),
+    ]);
+    assert_eq!(analysis.accesses.len(), 1, "{:?}", analysis.accesses);
 }

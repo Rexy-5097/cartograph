@@ -40,7 +40,10 @@ source text ──► Analyzer ──► FileAnalysis (facts + diagnostics)
 | `Diagnostic` | severity, kind, structural-metadata message, span |
 
 Spans are 1-based lines/columns (end column exclusive), matching the
-`CheckoutButton.tsx:34` rendering the product promises. An
+`CheckoutButton.tsx:34` rendering the product promises. A column counts
+characters (Unicode scalar values), not bytes: `é`, `日` and `😀` are one
+column each. A language server counting UTF-16 units puts what follows `😀` one
+further right. A UTF-8 byte order mark takes no column (#263). An
 `HttpCallObservation` starts at the method name a member call invokes, not at
 its receiver: `api` on one line and `.get(url)` on the next is a request on
 the `.get` line, whether behind `await`, through `client.api.v2`, with type
@@ -123,7 +126,8 @@ call sites `foo()` / `a.b.c()` / `new Foo()` · string literals · template
 literals with substitution structure · `+` concatenation chains · HTTP-shaped
 calls (the global `fetch`, `axios.*`, known client verbs, any receiver bound by an
 import to axios's default or namespace export — `import Axios from 'axios'` —
-whatever its local name, path-like heuristic).
+whatever its local name, an axios instance the file creates, called through a
+method or itself, path-like heuristic).
 
 An `export { a as b }` clause exports the name `b`, not `a` (#193). `b` is
 recorded as a symbol of its own, `exported`, with the kind, span and value of
@@ -161,6 +165,11 @@ nothing (#194). `window.fetch(…)`, `globalThis.fetch(…)` and
 the file binds `window`, `globalThis` or `self` itself (#215). Only that
 plain member form is read: `(window as any).fetch(…)`, `window['fetch'](…)`
 and `globalThis.window.fetch(…)` are not observed.
+
+The Fetch API upper-cases only `delete`, `get`, `head`, `options`, `post` and
+`put`. `fetch(url, { method: 'patch' })` sends the method `patch`, which is not
+`PATCH` and which servers refuse, so its method is unknown (#264). Axios
+upper-cases every name, so there `'patch'` is `PATCH`.
 
 ## Error tolerance
 

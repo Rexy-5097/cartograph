@@ -1,6 +1,6 @@
 # Visual and usability review
 
-All screenshots show the real Flagsmith analysis served by `cartograph-serve`. There are no mock figures and no synthetic edges. They are in `D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer/screenshots/`. Screenshots 01–07 were taken at 1440×900 in the built-in Chromium browser pane.
+All screenshots show the real Flagsmith analysis served by `cartograph-serve`. There are no mock figures and no synthetic edges. They are in `<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer/screenshots/`. Screenshots 01–07 were taken at 1440×900 in the built-in Chromium browser pane.
 
 | # | File | Shows |
 |---|---|---|

@@ -24,7 +24,7 @@
 //! contradictory or not a literal, or when the model is abstract or a proxy.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
@@ -32,9 +32,13 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 
 use crate::access_cache::{AccessCache, AccessCacheError, GlobalFingerprints};
 use crate::dependencies::ResolutionContext;
-use crate::imports::{ModuleIndex, Resolution};
+use crate::imports::{ModuleIndex, PythonModule, Resolution};
+use crate::model_base::{
+    BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
+};
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
+    TypeCheckingBlock,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,31 +51,26 @@ pub enum OrmFlavor {
     SqlAlchemy,
     /// A `Django` model.
     Django,
-    /// A model whose base is used by more than one ORM, declaring neither
+    /// A model whose base is bound to more than one ORM's, declaring neither
     /// ORM's table attribute.
     ///
-    /// `Model` is the base name used by `Django`, `Flask-SQLAlchemy` and
-    /// `Flask-AppBuilder`. When a class inheriting it declares neither
-    /// `__tablename__` nor `Meta.db_table`, the source does not say which ORM
-    /// it belongs to, and naming one would be a guess.
+    /// `Model` imported from `Django` in one branch and from
+    /// `Flask-AppBuilder` in the other is a model either way. When a class
+    /// inheriting it declares neither `__tablename__` nor `Meta.db_table`,
+    /// the source does not say which ORM it belongs to, and naming one would
+    /// be a guess.
     Unspecified,
 }
 
-/// Base classes that mark a `SQLAlchemy` declarative model and nothing else.
+/// The base name whose meaning [`is_declarative_base`] traces rather than
+/// reads.
 ///
-/// `DeclarativeBase` is the 2.0 style and `db.Model` the `Flask-SQLAlchemy`
-/// one. A bare `Model` is deliberately absent — see [`SHARED_BASES`].
-///
-/// `Base` is absent too, although it is the near-universal name for
-/// `declarative_base()`'s result: it is just as natural a name for a Django
-/// abstract model or a plugin class. Read by its spelling, it made Django
-/// models `SQLAlchemy` ones without a table, and made a plain class a phantom
-/// model that removed a real namesake as ambiguous (#202). What a base
-/// written `Base` is, is read from the source instead — see
-/// [`is_declarative_base`].
-const SQLALCHEMY_BASES: [&str; 2] = ["DeclarativeBase", "db.Model"];
-
-/// The name whose meaning [`is_declarative_base`] traces rather than reads.
+/// `Base` is the near-universal name for `declarative_base()`'s result, and
+/// just as natural a name for a Django abstract model or a plugin class. Read
+/// by its spelling, it made Django models `SQLAlchemy` ones without a table,
+/// and made a plain class a phantom model that removed a real namesake as
+/// ambiguous (#202). What a base written `Model`, `models.Model` or
+/// `db.Model` is, [`crate::model_base`] traces.
 const TRACED_BASE: &str = "Base";
 
 /// `SQLAlchemy` functions whose result is a declarative base:
@@ -81,16 +80,6 @@ const DECLARATIVE_FACTORIES: [&str; 2] = ["declarative_base", "automap_base"];
 /// The `SQLAlchemy` class decorator that makes a class a declarative base:
 /// `@as_declarative() class Base: ...`.
 const DECLARATIVE_DECORATOR: &str = "as_declarative";
-
-/// Base classes more than one ORM uses, so the name alone decides nothing.
-///
-/// `Model` is `Django`'s conventional import (`from django.db.models import
-/// Model`) and equally `Flask-SQLAlchemy`'s and `Flask-AppBuilder`'s. Reading
-/// it as `Django` cost every Superset and Airflow model its table at M07: the
-/// class was searched for a `Meta.db_table` it does not have while its
-/// `__tablename__` sat one line below. Which ORM it is has to be read from
-/// what the class declares, not from what the base is called.
-const SHARED_BASES: [&str; 1] = ["Model"];
 
 /// How a model's table name was determined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +145,10 @@ pub struct OrmModel {
     pub file: String,
     /// Where the class is declared.
     pub span: Span,
+    /// What reaching its base took for granted, as a clause of the evidence
+    /// (#252). `None` when the project's files show all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumes: Option<String>,
 }
 
 /// Where an ORM model was used, and how.
@@ -185,6 +178,10 @@ pub struct OrmAccessSite {
     /// it. `None` when the access is written where `handler` is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<InheritedQueryset>,
+    /// What reaching the model, or the class the `queryset` is inherited
+    /// from, took for granted; see [`OrmModel::assumes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumes: Option<String>,
 }
 
 /// What an [`OrmAccessSite`]'s `handler` names.
@@ -410,13 +407,14 @@ impl OrmAnalysis {
             .copied()
             .filter(|f| !is_stub(&f.path))
             .collect();
-        let discovered = discover_project_models(&declaring, &index);
-        let recognised: HashSet<(String, String)> = discovered
+        let mut trace = ModelTrace::new(Some(&index));
+        let discovered = discover_project_models(&declaring, &index, &mut trace);
+        let recognised: HashMap<(String, String), OrmFlavor> = discovered
             .iter()
-            .map(|m| (m.file.clone(), m.name.clone()))
+            .map(|m| ((m.file.clone(), m.name.clone()), m.flavor))
             .collect();
         analysis.unresolved_candidates =
-            discover_unresolved_candidates(&declaring, &index, &recognised);
+            discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         for mut model in discovered {
             derive_django_default_table(&mut model, &python, &index);
             *seen.entry(model.name.clone()).or_insert(0) += 1;
@@ -498,7 +496,7 @@ fn derive_django_default_table(
     if model.flavor != OrmFlavor::Django || !matches!(model.table, TableName::Unresolved { .. }) {
         return;
     }
-    if model_declares_attribute(python, model, "db_table") {
+    if model_meta_option(python, model, "db_table").is_some() {
         return; // declared but not a literal: unresolved stays unresolved
     }
     // R7-C4 iteration 2: an abstract model has no table, a proxy model shares
@@ -516,11 +514,8 @@ fn derive_django_default_table(
     // that sets `app_label`, `db_table` or `proxy` therefore decides this
     // model's table too, and neither this file's `Meta` nor the package's apps.py
     // says what it is (review R-12). Refused rather than derived wrongly.
-    if inherits_table_options(model, python, index) {
-        model.table = TableName::Unresolved {
-            reason: "Meta options that name or decide the table are inherited from a base class"
-                .into(),
-        };
+    if let Some(reason) = inherited_table_options(model, python, index) {
+        model.table = TableName::Unresolved { reason };
         return;
     }
     // `Meta.app_label` overrides the app the model's module belongs to, so it
@@ -563,11 +558,10 @@ fn derive_django_default_table(
 /// literal: the label is then known to be overridden, and not known to what.
 fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<String, String>> {
     let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, "app_label")?;
-    if meta_assignments(file, model, "app_label") > 1 {
-        return Some(Err("Meta.app_label is assigned more than once".to_owned()));
-    }
-    let literal = assigned_literal(file, declaration);
+    let literal = match model_meta_option(python, model, "app_label")? {
+        Ok(declaration) => assigned_literal(file, declaration),
+        Err(reason) => return Some(Err(format!("Meta.{reason}"))),
+    };
     Some(match literal {
         Some(label) if !label.is_empty() => Ok(label),
         _ => Err("Meta.app_label is not a string literal".to_owned()),
@@ -584,18 +578,14 @@ fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<S
 /// that the source does not settle. So is an option assigned twice: which
 /// assignment Django sees depends on control flow.
 fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> Option<String> {
-    let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, flag)?;
-    if meta_assignments(file, model, flag) > 1 {
-        return Some(format!("Meta.{flag} is assigned more than once"));
-    }
-    // The parser records a binding it does not read as a plain assignment
-    // (under `if`/`try`, a tuple target, `:=`, `|=`) with no value at all.
-    if declaration.value_span.is_none() {
-        return Some(format!(
-            "Meta.{flag} is bound conditionally or in a form not read: whether the model has a table of its own is unknown"
-        ));
-    }
+    let declaration = match model_meta_option(python, model, flag)? {
+        Ok(declaration) => declaration,
+        Err(reason) => {
+            return Some(format!(
+                "Meta.{reason}: whether the model has a table of its own is unknown"
+            ));
+        }
+    };
     match declaration.value_bool {
         Some(true) => Some(format!(
             "Meta declares `{flag} = True`: no table of its own is derived"
@@ -650,58 +640,68 @@ fn assigned_literal(file: &FileAnalysis, declaration: &Symbol) -> Option<String>
 /// A base whose import leaves the project (`models.Model`, `AbstractUser`, a
 /// third-party mixin) cannot be read. It is **assumed** to set no table
 /// option, and the derived table's rule says so ([`external_bases`]).
-fn inherits_table_options(
+fn inherited_table_options(
     model: &OrmModel,
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
-) -> bool {
+) -> Option<String> {
+    let unread = |base: &str| {
+        Some(format!(
+            "base `{base}` does not resolve to one class, so whether a Meta option that names \
+             or decides the table is inherited is unknown"
+        ))
+    };
+    let inherited = || {
+        Some("Meta options that name or decide the table are inherited from a base class".into())
+    };
     let Some(file) = python.iter().find(|f| f.path == model.file) else {
-        return true;
+        return inherited();
     };
     let Some(class) = file
         .symbols
         .iter()
         .find(|s| s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == model.name)
     else {
-        return true;
+        return inherited();
     };
 
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut pending: Vec<(&FileAnalysis, &Symbol, bool)> = vec![(file, class, false)];
     while let Some((at, current, is_base)) = pending.pop() {
         if meta_is_unreadable(at, current) {
-            return true;
+            return inherited();
         }
         if is_base && meta_sets_table_option(at, current) {
-            return true;
+            return inherited();
         }
         for base in &current.bases {
             match classify_base(index, at, base) {
                 BaseKind::External => {}
-                BaseKind::Unreadable => return true,
+                BaseKind::Unreadable => return unread(base),
                 BaseKind::Project(declared_in, name) => {
                     if !seen.insert((declared_in.clone(), name.clone())) {
                         continue;
                     }
                     let Some(base_file) = python.iter().find(|f| f.path == declared_in) else {
-                        return true;
+                        return unread(base);
                     };
                     let mut declarations = base_file.symbols.iter().filter(|s| {
                         s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name
                     });
                     // Declared twice (`if …: class X … else: class X …`), the
                     // base is whichever runs; neither can be read as the one
-                    // (third review, U-08).
+                    // (third review, U-08). Not declared as a class, it is an
+                    // assignment (`Model = models.Model`).
                     let (Some(base_class), None) = (declarations.next(), declarations.next())
                     else {
-                        return true;
+                        return unread(base);
                     };
                     pending.push((base_file, base_class, true));
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// What a base class written in `at` refers to.
@@ -727,6 +727,11 @@ fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Base
         StarBase::Class(declared_in, name) => return BaseKind::Project(declared_in, name),
         StarBase::Unreadable => return BaseKind::Unreadable,
         StarBase::NotStarImported => {}
+    }
+    // `from core import base`, where two directories hold a `core/base.py`,
+    // is not an import that leaves the project.
+    if index.ambiguous_python(at, base).is_some() {
+        return BaseKind::Unreadable;
     }
     let head = base.split('.').next().unwrap_or(base);
     match index.resolve_python(at, head) {
@@ -777,6 +782,19 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
     }
 }
 
+/// A project class, as its file and name, and what reaching it assumes.
+type ProjectBase = ((String, String), Option<String>);
+
+/// `first` and `second`, as one clause of an edge's evidence.
+fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) if !first.contains(second.as_str()) => {
+            Some(format!("{first}; {second}"))
+        }
+        (first, second) => first.or_else(|| second.cloned()),
+    }
+}
+
 /// The project class a base written in `at` resolves to: by its import, or
 /// through a star import (#203).
 ///
@@ -786,15 +804,11 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
 /// candidate walk followed a star import to a project model that model
 /// discovery could not reach, and reported Django's own `models.Model`,
 /// one class further on, as the base outside the tree.
-fn project_base(
-    index: &ModuleIndex<'_>,
-    at: &FileAnalysis,
-    base: &str,
-) -> Option<(String, String)> {
+fn project_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> Option<ProjectBase> {
     crate::handlers::resolve_reference(index, at, base)
-        .map(|(declared_in, name, _, _)| (declared_in, name))
+        .map(|(declared_in, name, _, route)| ((declared_in, name), route.assumes))
         .or_else(|| match star_imported_base(index, at, base) {
-            StarBase::Class(declared_in, name) => Some((declared_in, name)),
+            StarBase::Class(declared_in, name) => Some(((declared_in, name), None)),
             StarBase::NotStarImported | StarBase::Unreadable => None,
         })
 }
@@ -867,16 +881,19 @@ fn imported_from_package(file: &FileAnalysis, name: &str, package: &str) -> bool
 
 /// Whether `import` imports from `package` or one of its submodules.
 fn import_is_from(import: &Import, package: &str) -> bool {
-    import.specifier == package
-        || import
-            .specifier
-            .strip_prefix(package)
-            .is_some_and(|rest| rest.starts_with('.'))
+    module_is_in(&import.specifier, package)
+}
+
+/// Whether `module` is `package` or one of its submodules.
+pub(crate) fn module_is_in(module: &str, package: &str) -> bool {
+    module
+        .strip_prefix(package)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Whether `import` binds `name`: by name or alias, as a namespace, or as the
 /// root of a plain `import a.b`.
-fn import_binds(import: &Import, name: &str) -> bool {
+pub(crate) fn import_binds(import: &Import, name: &str) -> bool {
     import
         .named
         .iter()
@@ -888,30 +905,18 @@ fn import_binds(import: &Import, name: &str) -> bool {
 }
 
 /// The `Meta` classes nested directly in `class`.
-fn metas_of<'f>(file: &'f FileAnalysis, class: &Symbol) -> impl Iterator<Item = &'f Symbol> {
-    let (start, end, owner) = (
-        class.span.start_line,
-        class.span.end_line,
-        class.name.clone(),
-    );
-    file.symbols.iter().filter(move |s| {
-        s.kind == SymbolKind::Class
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(owner.as_str())
-            && s.span.start_line >= start
-            && s.span.end_line <= end
-    })
+fn metas_of<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> impl Iterator<Item = &'f Symbol> {
+    class_bindings(file, class, "Meta").filter(|s| s.kind == SymbolKind::Class)
 }
 
 /// A `Meta` this analysis cannot read completely: one that extends a class
 /// other than its owner's own base's `Meta`, or `Meta` bound by assignment.
 fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
-    let assigned = file.symbols.iter().any(|s| {
+    // `class Meta` under an `if` is recorded as a variable too, inside it. Its
+    // options are read, and refused one by one (`meta_option`).
+    let assigned = class_bindings(file, class, "Meta").any(|s| {
         s.kind == SymbolKind::Variable
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && s.span.start_line >= class.span.start_line
-            && s.span.end_line <= class.span.end_line
+            && !metas_of(file, class).any(|meta| within(s.span, meta.span))
     });
     assigned
         || metas_of(file, class).any(|meta| {
@@ -934,55 +939,69 @@ fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
 /// with `class Meta(Base.Meta)`, inherits it and has no table of its own.
 fn meta_sets_table_option(file: &FileAnalysis, class: &Symbol) -> bool {
     metas_of(file, class).any(|meta| {
-        file.symbols.iter().any(|s| {
-            s.kind == SymbolKind::Variable
-                && (s.name == "app_label"
-                    || s.name == "db_table"
-                    || (s.name == "proxy" && s.value_bool != Some(false)))
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= meta.span.start_line
-                && s.span.end_line <= meta.span.end_line
-        })
+        let binds = |option| class_bindings(file, meta, option);
+        binds("app_label").chain(binds("db_table")).next().is_some()
+            || binds("proxy").any(|s| s.value_bool != Some(false))
     })
 }
 
-/// How many times `attribute` is assigned inside a model's own `Meta`.
-fn meta_assignments(file: &FileAnalysis, model: &OrmModel, attribute: &str) -> usize {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            s.kind == SymbolKind::Variable
-                && s.name == attribute
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= model.span.start_line
-                && s.span.end_line <= model.span.end_line
-        })
-        .count()
-}
-
-/// The assignment to `attribute` inside a model's own `Meta`, if there is one.
+/// The one assignment that gives a `Meta` option its value in the class's own
+/// `Meta`; see [`one_assignment`]. An error too when which `Meta` the class
+/// has is not known: two of them, or one under an `if`.
 ///
 /// Inside `Meta`, not merely inside the model: a *field* called `abstract`,
 /// `proxy` or `app_label` is a column, and says nothing about the table.
-fn meta_declaration<'f>(
+fn meta_option<'f>(
     file: &'f FileAnalysis,
-    model: &OrmModel,
-    attribute: &str,
-) -> Option<&'f Symbol> {
-    file.symbols.iter().find(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing.as_deref() == Some("Meta")
-            && s.span.start_line >= model.span.start_line
-            && s.span.end_line <= model.span.end_line
+    class: &'f Symbol,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let bindings = metas_of(file, class).flat_map(|meta| class_bindings(file, meta, option));
+    let assignment = one_assignment(option, bindings)?;
+    if class_bindings(file, class, "Meta").nth(1).is_some() {
+        return Some(Err(format!(
+            "{option} is in a Meta bound conditionally or more than once"
+        )));
+    }
+    Some(assignment)
+}
+
+/// The assignment a class body gives `name` its value with, out of every
+/// binding of it there; `None` when there is none.
+///
+/// An error, saying why, when the value is not that of one plain assignment.
+/// Bound twice, the value is whatever the last one to run says, and reading
+/// the first named a table Django does not use (second review, S-06). The
+/// parser records a binding it does not read (under `if`/`try`, a tuple
+/// target, `:=`, `+=`, `del`) with no value at all.
+fn one_assignment<'f>(
+    name: &str,
+    mut bindings: impl Iterator<Item = &'f Symbol>,
+) -> Option<Result<&'f Symbol, String>> {
+    let first = bindings.next()?;
+    Some(if bindings.next().is_some() {
+        Err(format!("{name} is assigned more than once"))
+    } else if first.value_span.is_none() {
+        Err(format!(
+            "{name} is bound conditionally or in a form not read"
+        ))
+    } else {
+        Ok(first)
     })
 }
 
-fn model_declares_attribute(python: &[&FileAnalysis], model: &OrmModel, attribute: &str) -> bool {
-    python
+/// [`meta_option`] of a model's class.
+fn model_meta_option<'f>(
+    python: &[&'f FileAnalysis],
+    model: &OrmModel,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let file = python.iter().copied().find(|f| f.path == model.file)?;
+    let class = file
+        .symbols
         .iter()
-        .filter(|f| f.path == model.file)
-        .any(|f| meta_declaration(f, model, attribute).is_some())
+        .find(|s| s.kind == SymbolKind::Class && s.name == model.name && s.span == model.span)?;
+    meta_option(file, class, option)
 }
 
 fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String, String> {
@@ -1017,12 +1036,8 @@ fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String
     }) {
         // Assigned twice, the label is whatever the last assignment says;
         // which one that is depends on control flow, so two refuse.
-        let attr = |name: &str| {
-            let mut found = apps.symbols.iter().filter(|s| {
-                s.kind == SymbolKind::Variable
-                    && s.name == name
-                    && s.enclosing.as_deref() == Some(config.name.as_str())
-            });
+        let attr = |name| {
+            let mut found = class_bindings(apps, config, name);
             match (found.next(), found.next()) {
                 (Some(only), None) => Some(Ok(only)),
                 (Some(_), Some(_)) => Some(Err(())),
@@ -1072,7 +1087,12 @@ fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String
 /// `django.contrib.auth.models`.
 #[must_use]
 pub fn discover_models(file: &FileAnalysis) -> Vec<OrmModel> {
-    let mut models = discover_direct_models(file);
+    discover_file_models(file, &mut ModelTrace::new(None))
+}
+
+/// [`discover_models`], with what the bases are bound to followed by `trace`.
+fn discover_file_models(file: &FileAnalysis, trace: &mut ModelTrace<'_, '_>) -> Vec<OrmModel> {
+    let mut models = discover_direct_models(file, trace);
     let auth_bases: Vec<String> = file
         .imports
         .iter()
@@ -1106,6 +1126,7 @@ pub fn discover_models(file: &FileAnalysis) -> Vec<OrmModel> {
                     table: resolve_table(file, class, OrmFlavor::Django),
                     file: file.path.clone(),
                     span: class.span,
+                    assumes: None,
                 })
             })
             .collect();
@@ -1127,21 +1148,25 @@ pub fn discover_models(file: &FileAnalysis) -> Vec<OrmModel> {
 /// The step repeats until nothing is added, so a chain of bases across
 /// several files is followed. A base that is merely *named* like a model, or
 /// whose import is ambiguous or leaves the project, makes nothing a model.
-fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) -> Vec<OrmModel> {
+fn discover_project_models(
+    python: &[&FileAnalysis],
+    index: &ModuleIndex<'_>,
+    trace: &mut ModelTrace<'_, '_>,
+) -> Vec<OrmModel> {
     let mut models: Vec<OrmModel> = python
         .iter()
-        .flat_map(|file| discover_models(file))
+        .flat_map(|file| discover_file_models(file, trace))
         .collect();
     // What a base resolves to does not change between rounds; only which
     // classes are known to be models does. Resolved once per (file, base).
-    let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    let mut resolved: HashMap<(usize, String), Option<ProjectBase>> = HashMap::new();
     // Whether each file's `Base` is a declarative base, likewise fixed.
     let mut declarative: HashMap<usize, bool> = HashMap::new();
     loop {
-        let known: HashMap<(&str, &str), OrmFlavor> = models
+        let known: HashMap<(&str, &str), &OrmModel> = models
             .iter()
             .filter(|model| model.flavor != OrmFlavor::Unspecified)
-            .map(|model| ((model.file.as_str(), model.name.as_str()), model.flavor))
+            .map(|model| ((model.file.as_str(), model.name.as_str()), model))
             .collect();
         let is_model: HashSet<(&str, &str)> = models
             .iter()
@@ -1158,13 +1183,21 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
                     continue;
                 }
                 let inherited = class.bases.iter().find_map(|base| {
-                    if let Some((declared_in, name)) = resolved
+                    if let Some(((declared_in, name), assumes)) = resolved
                         .entry((file_index, base.clone()))
                         .or_insert_with(|| project_base(index, file, base))
                         .as_ref()
                     {
-                        if let Some(flavor) = known.get(&(declared_in.as_str(), name.as_str())) {
-                            return Some((base.clone(), *flavor));
+                        let parent = known.get(&(declared_in.as_str(), name.as_str()));
+                        let evidence = parent.and_then(|parent| match parent.flavor {
+                            OrmFlavor::Django => Some(BaseEvidence::Django),
+                            OrmFlavor::SqlAlchemy => Some(BaseEvidence::SqlAlchemy),
+                            OrmFlavor::Unspecified => None,
+                        });
+                        if let Some(evidence) = evidence {
+                            let inherited = parent.and_then(|parent| parent.assumes.as_ref());
+                            let assumes = both_assumed(assumes.clone(), inherited);
+                            return Some((base.clone(), evidence, assumes));
                         }
                     }
                     // `from app.db import Base`, where `app/db.py` says
@@ -1175,16 +1208,12 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
                         && *declarative.entry(file_index).or_insert_with(|| {
                             traces_to_declarative_base(file, TRACED_BASE, Some(index), 0)
                         }))
-                    .then(|| (base.clone(), OrmFlavor::SqlAlchemy))
+                    .then(|| (base.clone(), BaseEvidence::SqlAlchemy, None))
                 });
-                if let Some((base, flavor)) = inherited {
+                if let Some((base, evidence, assumes)) = inherited {
                     added.push(OrmModel {
-                        name: class.name.clone(),
-                        flavor,
-                        base,
-                        table: resolve_table(file, class, flavor),
-                        file: file.path.clone(),
-                        span: class.span,
+                        assumes,
+                        ..model_with_base(file, class, evidence, base)
                     });
                 }
             }
@@ -1207,12 +1236,13 @@ fn discover_project_models(python: &[&FileAnalysis], index: &ModuleIndex<'_>) ->
 // Which classes qualify is deliberately narrow. Forms, serializers, filter
 // sets, factories, enums, exceptions and test cases all subclass an imported
 // name, so that alone says nothing. A candidate must also say something only a
-// Django model says: assign a field class from `django.db.models` in its body,
-// or set a `Meta` option only a model's `Meta` takes. A bare `Meta` does not
-// count — forms, serializers, filter sets and factories each have one — and
-// neither does use with `.objects`, which mongoengine documents share. A class
-// inheriting, inside the project, from a candidate is one too: it inherits the
-// fields that made its base one.
+// model says: assign a field class from `django.db.models` in its body, set a
+// `Meta` option only a model's `Meta` takes, or assign SQLAlchemy's
+// `__tablename__` (#255). A bare `Meta` does not count — forms, serializers,
+// filter sets and factories each have one — and neither does use with
+// `.objects`, which mongoengine documents share. A class inheriting, inside
+// the project, from a candidate is one too: it inherits the fields that made
+// its base one.
 
 /// `Meta` options that only a Django model's `Meta` takes.
 ///
@@ -1245,66 +1275,116 @@ const MODEL_FIELD_MODULES: [&str; 4] = [
     "django.contrib.contenttypes.fields",
 ];
 
-/// Classes that may be models but inherit from a class outside the analysed
-/// tree, each as an [`OrmModel`] whose table is unresolved with the reason.
+/// What [`discover_unresolved_candidates`] knows about a class it took.
+struct Taken {
+    flavor: OrmFlavor,
+    /// The base written `Model`, `models.Model` or `db.Model` that is not
+    /// shown to be an ORM's, and the class inheriting it directly when that is
+    /// not this one.
+    unproven: Option<(String, Option<String>)>,
+    /// Taken for a base that may be a model, because its import matches a
+    /// file where it is one and another file too.
+    ambiguous: bool,
+}
+
+/// Classes that may be models although nothing proves it, each as an
+/// [`OrmModel`] whose table is unresolved with the reason: those that speak a
+/// model's vocabulary and inherit from a class outside the analysed tree
+/// (#162) or from one that several project files may hold, those whose base is
+/// spelled as an ORM's but not shown to be one (#255), and those with a base
+/// that is a model in one of the files its import matches.
 ///
 /// `recognised` holds every class already found to be a model, which is never
 /// also a candidate.
 fn discover_unresolved_candidates(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
-    recognised: &HashSet<(String, String)>,
+    recognised: &HashMap<(String, String), OrmFlavor>,
+    trace: &mut ModelTrace<'_, '_>,
 ) -> Vec<OrmModel> {
     let mut candidates: Vec<OrmModel> = Vec::new();
-    let mut taken: HashSet<(String, String)> = HashSet::new();
+    let mut taken: HashMap<(String, String), Taken> = HashMap::new();
 
-    // Classes that speak a model's vocabulary themselves.
+    // Classes that are candidates by what they say themselves.
     for file in python {
         for class in top_level(file) {
             let key = (file.path.clone(), class.name.clone());
-            if recognised.contains(&key)
-                || taken.contains(&key)
-                || !speaks_model_vocabulary(file, class)
-            {
+            if recognised.contains_key(&key) || taken.contains_key(&key) {
                 continue;
             }
-            if let Some(model) = unresolved_candidate(python, index, file, class) {
-                taken.insert(key);
-                candidates.push(model);
+            let Some(this) = taken_for_itself(file, class, trace) else {
+                continue;
+            };
+            let candidate = unresolved_candidate(python, index, file, class, &this);
+            // An abstract class is not listed, but what inherits from it is
+            // no more proven than it is.
+            if candidate.is_some() || this.unproven.is_some() {
+                taken.insert(key, this);
             }
+            candidates.extend(candidate);
         }
     }
 
-    // Classes inheriting, through the project's imports, from a candidate,
-    // repeated until nothing is added. Each base is resolved once.
-    let mut resolved: HashMap<(usize, String), Option<(String, String)>> = HashMap::new();
+    // Classes inheriting, through the project's imports, from a candidate, or
+    // from what may be one or a model, repeated until nothing is added. Each
+    // base is resolved once.
+    let mut resolved: HashMap<(usize, String), Option<ProjectBase>> = HashMap::new();
+    let mut possible: HashMap<(usize, String), Vec<(String, String)>> = HashMap::new();
     loop {
-        let mut added: Vec<((String, String), OrmModel)> = Vec::new();
+        let mut added: Vec<((String, String), Taken, Option<OrmModel>)> = Vec::new();
         for (file_index, file) in python.iter().enumerate() {
             for class in top_level(file) {
                 let key = (file.path.clone(), class.name.clone());
-                if recognised.contains(&key) || taken.contains(&key) {
+                if recognised.contains_key(&key) || taken.contains_key(&key) {
                     continue;
                 }
-                let inherits = class.bases.iter().any(|base| {
-                    resolved
+                let parent = class.bases.iter().find_map(|base| {
+                    let (target, _) = resolved
                         .entry((file_index, base.clone()))
                         .or_insert_with(|| project_base(index, file, base))
-                        .as_ref()
-                        .is_some_and(|target| taken.contains(target))
+                        .as_ref()?;
+                    Some((target.1.clone(), taken.get(target)?))
                 });
-                if !inherits {
-                    continue;
-                }
-                if let Some(model) = unresolved_candidate(python, index, file, class) {
-                    added.push((key, model));
+                let this = if let Some((parent_name, parent)) = parent {
+                    Taken {
+                        flavor: spoken_orm(file, class).unwrap_or(parent.flavor),
+                        unproven: parent.unproven.as_ref().map(|(base, through)| {
+                            let through = through.clone().unwrap_or(parent_name);
+                            (base.clone(), Some(through))
+                        }),
+                        ambiguous: parent.ambiguous,
+                    }
+                } else {
+                    let flavor = class.bases.iter().find_map(|base| {
+                        let declarations = possible
+                            .entry((file_index, base.clone()))
+                            .or_insert_with(|| {
+                                index
+                                    .ambiguous_python(file, base)
+                                    .map_or_else(Vec::new, |found| found.declarations)
+                            });
+                        possible_flavor(declarations, index, recognised, &taken)
+                    });
+                    let Some(flavor) = flavor else {
+                        continue;
+                    };
+                    Taken {
+                        flavor: spoken_orm(file, class).unwrap_or(flavor),
+                        unproven: None,
+                        ambiguous: true,
+                    }
+                };
+                let candidate = unresolved_candidate(python, index, file, class, &this);
+                if candidate.is_some() || this.unproven.is_some() || this.ambiguous {
+                    added.push((key, this, candidate));
                 }
             }
         }
         let mut grew = false;
-        for (key, model) in added {
-            if taken.insert(key) {
-                candidates.push(model);
+        for (key, this, candidate) in added {
+            if let std::collections::hash_map::Entry::Vacant(entry) = taken.entry(key) {
+                entry.insert(this);
+                candidates.extend(candidate);
                 grew = true;
             }
         }
@@ -1316,6 +1396,66 @@ fn discover_unresolved_candidates(
     candidates
 }
 
+/// What makes a class a candidate whatever its bases turn out to be: it speaks
+/// a model's vocabulary, or has a base spelled as an ORM's and not shown to be
+/// one.
+fn taken_for_itself(
+    file: &FileAnalysis,
+    class: &Symbol,
+    trace: &mut ModelTrace<'_, '_>,
+) -> Option<Taken> {
+    let unproven = class
+        .bases
+        .iter()
+        .find(|base| {
+            is_model_spelling(base) && trace.base(file, base) == Some(BaseVerdict::Unproven)
+        })
+        .cloned();
+    let flavor = match (spoken_orm(file, class), &unproven) {
+        (Some(flavor), _) => flavor,
+        (None, Some(base)) => match conventional_evidence(base) {
+            Some(BaseEvidence::Django) => OrmFlavor::Django,
+            Some(BaseEvidence::SqlAlchemy) => OrmFlavor::SqlAlchemy,
+            _ => OrmFlavor::Unspecified,
+        },
+        (None, None) => return None,
+    };
+    Some(Taken {
+        flavor,
+        unproven: unproven.map(|base| (base, None)),
+        ambiguous: false,
+    })
+}
+
+/// The ORM of the models among `declarations`, each a class a base may be;
+/// `None` when none is a model or a candidate. `SQLAlchemy`'s when one is a
+/// declarative base, which is no model but makes its subclasses ones.
+fn possible_flavor(
+    declarations: &[(String, String)],
+    index: &ModuleIndex<'_>,
+    recognised: &HashMap<(String, String), OrmFlavor>,
+    taken: &HashMap<(String, String), Taken>,
+) -> Option<OrmFlavor> {
+    let mut flavors = declarations.iter().filter_map(|at| {
+        recognised
+            .get(at)
+            .copied()
+            .or_else(|| taken.get(at).map(|t| t.flavor))
+            .or_else(|| {
+                index
+                    .file(&at.0)
+                    .is_some_and(|file| traces_to_declarative_base(file, &at.1, Some(index), 0))
+                    .then_some(OrmFlavor::SqlAlchemy)
+            })
+    });
+    let first = flavors.next()?;
+    Some(if flavors.all(|flavor| flavor == first) {
+        first
+    } else {
+        OrmFlavor::Unspecified
+    })
+}
+
 /// The module-level classes of a file.
 fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
     file.symbols
@@ -1323,32 +1463,54 @@ fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
         .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
 }
 
-/// A candidate for `class`, when some class it inherits from is outside the
-/// analysed tree.
+/// The candidate `class` is, when some class it inherits from is outside the
+/// analysed tree or in one of several files, or its base is not shown to be an
+/// ORM's.
 fn unresolved_candidate(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
     file: &FileAnalysis,
     class: &Symbol,
+    taken: &Taken,
 ) -> Option<OrmModel> {
     // An abstract class never has a table, so listing it says nothing. Its
     // subclasses are judged on their own evidence.
     if declares_abstract(file, class) {
         return None;
     }
-    let outside = outside_bases(python, index, file, class);
-    let first = outside.first()?;
+    let outside = unread_bases(python, index, file, class);
+    let (base, reason) = match &taken.unproven {
+        // A base that is not read says it better, unless it stands beside the
+        // unproven one: a library mixin.
+        Some((base, through))
+            if !outside
+                .iter()
+                .any(|o| o.base == *base || (through.is_none() && o.through.is_some())) =>
+        {
+            let through = through
+                .as_ref()
+                .map(|class| format!(" (inherited through `{class}`)"))
+                .unwrap_or_default();
+            (
+                base.clone(),
+                format!(
+                    "base `{base}`{through} is not shown to be an ORM's model base, so whether \
+                     the class is a model, and its table, are unknown"
+                ),
+            )
+        }
+        _ => (outside.first()?.base.clone(), unread_reason(&outside)),
+    };
     Some(OrmModel {
         name: class.name.clone(),
-        // What made it a candidate is Django's vocabulary; whether it is a
-        // model at all is what the reason leaves open.
-        flavor: OrmFlavor::Django,
-        base: first.base.clone(),
-        table: TableName::Unresolved {
-            reason: outside_reason(&outside),
-        },
+        // Whose vocabulary or base made it a candidate; whether it is a model
+        // at all is what the reason leaves open.
+        flavor: taken.flavor,
+        base,
+        table: TableName::Unresolved { reason },
         file: file.path.clone(),
         span: class.span,
+        assumes: None,
     })
 }
 
@@ -1369,8 +1531,9 @@ fn declares_abstract(file: &FileAnalysis, class: &Symbol) -> bool {
     })
 }
 
-/// A base class whose import leaves the project.
-struct OutsideBase {
+/// A base class whose import leaves the project, or matches several files in
+/// it.
+struct UnreadBase {
     /// The base as written where it is inherited.
     base: String,
     /// The module its import names.
@@ -1378,54 +1541,55 @@ struct OutsideBase {
     /// The project class that inherits it directly — the nearest one to the
     /// unread base — when that is not the class itself.
     through: Option<String>,
+    /// Why that module is refused, when files in the project match it.
+    ambiguous: Option<&'static str>,
 }
 
 /// Every base, at any depth through classes in the project, whose import
-/// leaves the project; in the order Python lists them, nearest first.
+/// leaves the project or matches several files in it; in the order Python
+/// lists them, nearest first.
 ///
-/// `object` is not one: it is the absence of a base. A base inside the
-/// project that does not resolve to one class is not followed, and is not
-/// named either, since it is not known to leave the tree.
-fn outside_bases(
+/// `object` is not one: it is the absence of a base. A base that does not
+/// resolve to one class for any other reason is not followed, and is not
+/// named either, since neither is known of it.
+fn unread_bases(
     python: &[&FileAnalysis],
     index: &ModuleIndex<'_>,
     file: &FileAnalysis,
     class: &Symbol,
-) -> Vec<OutsideBase> {
-    let mut out: Vec<OutsideBase> = Vec::new();
+) -> Vec<UnreadBase> {
+    let mut out: Vec<UnreadBase> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut pending: std::collections::VecDeque<(&FileAnalysis, &Symbol, Option<String>)> =
         std::collections::VecDeque::from([(file, class, None)]);
     while let Some((at, current, through)) = pending.pop_front() {
         for base in current.bases.iter().filter(|b| b.as_str() != "object") {
+            let mut add = |module: String, ambiguous: Option<&'static str>| {
+                if !out.iter().any(|o| o.base == *base && o.module == module) {
+                    out.push(UnreadBase {
+                        base: base.clone(),
+                        module,
+                        through: through.clone(),
+                        ambiguous,
+                    });
+                }
+            };
             match classify_base(index, at, base) {
                 BaseKind::External => {
                     let head = base.split('.').next().unwrap_or(base);
-                    let Resolution::Unresolved { module, .. } = index.resolve_python(at, head)
-                    else {
-                        continue;
-                    };
-                    if !out.iter().any(|o| o.base == *base && o.module == module) {
-                        out.push(OutsideBase {
-                            base: base.clone(),
-                            module,
-                            through: through.clone(),
-                        });
+                    if let Resolution::Unresolved { module, .. } = index.resolve_python(at, head) {
+                        add(module, None);
                     }
                 }
                 BaseKind::Unreadable => {
-                    // `import polymorphic.models as poly` then
-                    // `class M(poly.PolymorphicModel)`: a module import, which
-                    // `classify_base` does not follow, of a module the
-                    // project does not contain.
-                    if let Some(module) = outside_module_import(index, at, base)
-                        && !out.iter().any(|o| o.base == *base && o.module == module)
-                    {
-                        out.push(OutsideBase {
-                            base: base.clone(),
-                            module,
-                            through: through.clone(),
-                        });
+                    if let Some(found) = index.ambiguous_python(at, base) {
+                        add(found.module, Some(found.reason));
+                    } else if let Some(module) = outside_module_import(index, at, base) {
+                        // `import polymorphic.models as poly` then
+                        // `class M(poly.PolymorphicModel)`: a module import,
+                        // which `classify_base` does not follow, of a module
+                        // the project does not contain.
+                        add(module, None);
                     }
                 }
                 BaseKind::Project(declared_in, name) => {
@@ -1475,16 +1639,15 @@ fn outside_module_import(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str)
     let (Some(import), None, false) = (bindings.next(), bindings.next(), named_elsewhere) else {
         return None;
     };
-    index
-        .resolve_python_module(&import.specifier, &at.path)
-        .is_none()
+    (index.python_module(&import.specifier, &at.path) == PythonModule::Outside)
         .then(|| import.specifier.clone())
 }
 
 /// Why a candidate's table, and whether it is a model, are unknown.
-fn outside_reason(outside: &[OutsideBase]) -> String {
-    let named: Vec<String> = outside
+fn unread_reason(unread: &[UnreadBase]) -> String {
+    let outside: Vec<String> = unread
         .iter()
+        .filter(|o| o.ambiguous.is_none())
         .map(|o| match &o.through {
             None => format!("`{}` (imported from `{}`)", o.base, o.module),
             Some(via) => format!(
@@ -1493,19 +1656,47 @@ fn outside_reason(outside: &[OutsideBase]) -> String {
             ),
         })
         .collect();
-    let (subject, verb) = match named.split_last() {
-        Some((only, [])) => (format!("base {only}"), "is"),
-        Some((last, init)) => (format!("bases {} and {last}", init.join(", ")), "are"),
-        None => ("its base".to_owned(), "is"),
-    };
+    let mut clauses: Vec<String> = Vec::new();
+    match outside.split_last() {
+        Some((only, [])) => clauses.push(format!("base {only} is not in the analysed tree")),
+        Some((last, init)) => clauses.push(format!(
+            "bases {} and {last} are not in the analysed tree",
+            init.join(", ")
+        )),
+        None => {}
+    }
+    clauses.extend(unread.iter().filter_map(|o| {
+        let refused = o.ambiguous?;
+        let through = o
+            .through
+            .as_ref()
+            .map(|class| format!(" (inherited through `{class}`)"))
+            .unwrap_or_default();
+        Some(format!(
+            "base `{}`{through} is imported from `{}`, which {refused}",
+            o.base, o.module
+        ))
+    }));
     format!(
-        "{subject} {verb} not in the analysed tree, so whether the class is a model, and its table, are unknown"
+        "{}, so whether the class is a model, and its table, are unknown",
+        clauses.join(", and ")
     )
+}
+
+/// The ORM only whose models say what a class says of itself:
+/// `__tablename__` is `SQLAlchemy`'s, a model field or a model-only `Meta`
+/// option Django's.
+fn spoken_orm(file: &FileAnalysis, class: &Symbol) -> Option<OrmFlavor> {
+    if declares_tablename(file, class) {
+        Some(OrmFlavor::SqlAlchemy)
+    } else {
+        speaks_django_vocabulary(file, class).then_some(OrmFlavor::Django)
+    }
 }
 
 /// Whether a class says something only a Django model says: a model field
 /// assigned in its body, or a model-only option in its own `Meta`.
-fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
+fn speaks_django_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
     let declares_field = file
         .symbols
         .iter()
@@ -1527,12 +1718,15 @@ fn speaks_model_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
         || metas_of(file, class).any(|meta| {
             file.symbols.iter().any(|s| {
                 s.kind == SymbolKind::Variable
-                    && s.enclosing.as_deref() == Some("Meta")
-                    && s.span.start_line >= meta.span.start_line
-                    && s.span.end_line <= meta.span.end_line
                     && MODEL_ONLY_META_OPTIONS.contains(&s.name.as_str())
+                    && binds_in(file, meta, s)
             })
         })
+}
+
+/// Whether a class assigns `__tablename__` in its body.
+fn declares_tablename(file: &FileAnalysis, class: &Symbol) -> bool {
+    class_bindings(file, class, "__tablename__").any(|s| s.kind == SymbolKind::Variable)
 }
 
 /// Whether a call constructs a Django model field: `models.CharField(…)`,
@@ -1561,11 +1755,9 @@ fn is_model_field(file: &FileAnalysis, callee: &Callee) -> bool {
 
 /// Whether `module` is one of [`MODEL_FIELD_MODULES`] or inside one.
 fn is_field_module(module: &str) -> bool {
-    MODEL_FIELD_MODULES.iter().any(|fields| {
-        module
-            .strip_prefix(fields)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    })
+    MODEL_FIELD_MODULES
+        .iter()
+        .any(|fields| module_is_in(module, fields))
 }
 
 /// The module a dotted callee's object names, through the file's imports:
@@ -1616,44 +1808,44 @@ fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
     Some(path)
 }
 
-fn discover_direct_models(file: &FileAnalysis) -> Vec<OrmModel> {
+fn discover_direct_models(file: &FileAnalysis, trace: &mut ModelTrace<'_, '_>) -> Vec<OrmModel> {
     file.symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
         .filter_map(|class| {
-            let (evidence, base_name) = model_base(file, class)?;
-            let (flavor, table) = match evidence {
-                BaseEvidence::Django => (
-                    OrmFlavor::Django,
-                    resolve_table(file, class, OrmFlavor::Django),
-                ),
-                BaseEvidence::SqlAlchemy => (
-                    OrmFlavor::SqlAlchemy,
-                    resolve_table(file, class, OrmFlavor::SqlAlchemy),
-                ),
-                BaseEvidence::Either => resolve_shared_base(file, class),
-            };
-            Some(OrmModel {
-                name: class.name.clone(),
-                flavor,
-                base: base_name,
-                table,
-                file: file.path.clone(),
-                span: class.span,
-            })
+            let (evidence, base) = model_base(file, class, trace)?;
+            Some(model_with_base(file, class, evidence, base))
         })
         .collect()
 }
 
-/// What a recognised base tells us about which ORM a class belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BaseEvidence {
-    /// The base belongs to `Django` alone.
-    Django,
-    /// The base belongs to `SQLAlchemy` alone.
-    SqlAlchemy,
-    /// The base name is shared; the class's own declarations decide.
-    Either,
+/// The model `class` is, given what its base proves.
+fn model_with_base(
+    file: &FileAnalysis,
+    class: &Symbol,
+    evidence: BaseEvidence,
+    base: String,
+) -> OrmModel {
+    let (flavor, table) = match evidence {
+        BaseEvidence::Django => (
+            OrmFlavor::Django,
+            resolve_table(file, class, OrmFlavor::Django),
+        ),
+        BaseEvidence::SqlAlchemy => (
+            OrmFlavor::SqlAlchemy,
+            resolve_table(file, class, OrmFlavor::SqlAlchemy),
+        ),
+        BaseEvidence::Either => resolve_shared_base(file, class),
+    };
+    OrmModel {
+        name: class.name.clone(),
+        flavor,
+        base,
+        table,
+        file: file.path.clone(),
+        span: class.span,
+        assumes: None,
+    }
 }
 
 /// The ORM base a class inherits from, if any.
@@ -1661,27 +1853,53 @@ enum BaseEvidence {
 /// Only an exact base name counts: a class named `OrderBase` is not a model,
 /// and neither is one inheriting from an unrelated class. A base written
 /// `Base` counts only when this file shows it is a declarative base
-/// ([`is_declarative_base`]); one imported from elsewhere in the project is
-/// traced by [`discover_project_models`].
-fn model_base(file: &FileAnalysis, class: &Symbol) -> Option<(BaseEvidence, String)> {
+/// ([`is_declarative_base`]), one imported from elsewhere in the project being
+/// traced by [`discover_project_models`]; one written `Model`, `models.Model`
+/// or `db.Model` only as [`ModelTrace::base`] reads it, or, where that neither
+/// shows an ORM's base nor rules one out, when the class names its own table.
+/// A base that says which ORM by its own spelling goes before a bare `Model`.
+fn model_base(
+    file: &FileAnalysis,
+    class: &Symbol,
+    trace: &mut ModelTrace<'_, '_>,
+) -> Option<(BaseEvidence, String)> {
+    let mut found: Option<(u8, BaseEvidence, &String)> = None;
     for base in &class.bases {
-        if base == "models.Model" {
-            return Some((BaseEvidence::Django, base.clone()));
+        let evidence = match trace.base(file, base) {
+            Some(BaseVerdict::Orm(evidence)) => evidence,
+            Some(BaseVerdict::Unproven) if names_its_table(file, class) => BaseEvidence::Either,
+            None if base == TRACED_BASE && is_declarative_base(file, base) => {
+                BaseEvidence::SqlAlchemy
+            }
+            _ => continue,
+        };
+        let rank = match (conventional_evidence(base), evidence) {
+            (Some(BaseEvidence::Django), _) => 0,
+            (Some(_), _) => 1,
+            (None, _) if base == TRACED_BASE => 1,
+            (None, _) => 2,
+        };
+        if found.is_none_or(|(known, _, _)| rank < known) {
+            found = Some((rank, evidence, base));
         }
     }
-    for base in &class.bases {
-        if SQLALCHEMY_BASES.contains(&base.as_str())
-            || (base == TRACED_BASE && is_declarative_base(file, base))
-        {
-            return Some((BaseEvidence::SqlAlchemy, base.clone()));
-        }
-    }
-    for base in &class.bases {
-        if SHARED_BASES.contains(&base.as_str()) {
-            return Some((BaseEvidence::Either, base.clone()));
-        }
-    }
-    None
+    found.map(|(_, evidence, base)| (evidence, base.clone()))
+}
+
+/// Whether a class itself says it has a table: `__tablename__` or `__table__`
+/// in its body, or `db_table` in its `Meta`.
+fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
+    table_member(file, class).is_some()
+        || (metas_of(file, class).next().is_some()
+            && declared_table(file, class, OrmFlavor::Django).is_some())
+}
+
+/// The `__tablename__` or `__table__` a class body binds, by assignment or by
+/// a method (`@declared_attr`).
+fn table_member<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> Option<&'f Symbol> {
+    class_bindings(file, class, "__tablename__")
+        .chain(class_bindings(file, class, "__table__"))
+        .min_by_key(|s| (s.span.start_line, s.span.start_column))
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -1769,7 +1987,7 @@ fn traces_to_declarative_base(
 
 /// Module-level declarations of `name` in `file` that run: those outside an
 /// `if TYPE_CHECKING:` block.
-fn runtime_declarations<'f>(
+pub(crate) fn runtime_declarations<'f>(
     file: &'f FileAnalysis,
     name: &'f str,
 ) -> impl Iterator<Item = &'f Symbol> {
@@ -1786,45 +2004,53 @@ fn runtime_declarations<'f>(
 
 /// Whether `span` lies inside an `if TYPE_CHECKING:` block whose guard is
 /// `typing`'s (or `typing_extensions`'), by the file's imports.
-fn checker_only(file: &FileAnalysis, span: Span) -> bool {
-    file.type_checking_blocks.iter().any(|block| {
-        within(span, block.body) && {
-            let root = block.guard.split('.').next().unwrap_or(&block.guard);
-            ["typing", "typing_extensions"]
-                .iter()
-                .any(|package| imported_from_package(file, root, package))
-        }
-    })
+pub(crate) fn checker_only(file: &FileAnalysis, span: Span) -> bool {
+    file.type_checking_blocks
+        .iter()
+        .any(|block| within(span, block.body) && is_typing_guard(file, block))
+}
+
+fn is_typing_guard(file: &FileAnalysis, block: &TypeCheckingBlock) -> bool {
+    let root = block.guard.split('.').next().unwrap_or(&block.guard);
+    ["typing", "typing_extensions"]
+        .iter()
+        .any(|package| imported_from_package(file, root, package))
+}
+
+/// Every binding of `name` in the body of the class `owner`, of any kind: an
+/// assignment, a method, a nested class, or one recorded with no value.
+fn class_bindings<'f>(
+    file: &'f FileAnalysis,
+    owner: &'f Symbol,
+    name: &'f str,
+) -> impl Iterator<Item = &'f Symbol> {
+    file.symbols
+        .iter()
+        .filter(move |s| s.name == name && binds_in(file, owner, s))
+}
+
+/// Whether `symbol` is bound in the body of the class `owner` when that runs.
+///
+/// One in an `if TYPE_CHECKING:` block of the body never is
+/// (`__tablename__: str`, for the checker, beside the real one).
+fn binds_in(file: &FileAnalysis, owner: &Symbol, symbol: &Symbol) -> bool {
+    symbol.enclosing.as_deref() == Some(owner.name.as_str())
+        && within(symbol.span, owner.span)
+        && !file.type_checking_blocks.iter().any(|block| {
+            within(block.body, owner.span)
+                && within(symbol.span, block.body)
+                && is_typing_guard(file, block)
+        })
 }
 
 /// Whether a module-level declaration in `file` is a declarative base.
-fn declares_declarative_base(file: &FileAnalysis, declaration: &Symbol) -> bool {
+pub(crate) fn declares_declarative_base(file: &FileAnalysis, declaration: &Symbol) -> bool {
     match declaration.kind {
         SymbolKind::Variable => {
             let Some(value) = declaration.value_span else {
                 return false;
             };
-            let direct = file.calls.iter().any(|call| {
-                call.span == value
-                    && match &call.callee {
-                        Callee::Identifier { name } => sqlalchemy_original(file, name)
-                            .is_some_and(|original| DECLARATIVE_FACTORIES.contains(&original)),
-                        Callee::Member { object, property } => {
-                            (DECLARATIVE_FACTORIES.contains(&property.as_str())
-                                && sqlalchemy_root(file, object))
-                                || (property == "generate_base" && is_registry(file, object))
-                        }
-                    }
-            });
-            // `registry(metadata=m).generate_base()`.
-            direct
-                || file.chained_calls.iter().any(|chained| {
-                    chained.span == value
-                        && chained.property == "generate_base"
-                        && file.calls.iter().any(|call| {
-                            call.span == chained.receiver && is_registry_call(file, call)
-                        })
-                })
+            is_declarative_call(file, value)
         }
         SymbolKind::Class => declaration.decorators.iter().any(|decorator| {
             let object: Vec<String> = decorator.split('.').map(str::to_owned).collect();
@@ -1841,6 +2067,36 @@ fn declares_declarative_base(file: &FileAnalysis, declaration: &Symbol) -> bool 
         }),
         _ => false,
     }
+}
+
+/// Whether calling `callee` returns a declarative base.
+pub(crate) fn is_declarative_callee(file: &FileAnalysis, callee: &Callee) -> bool {
+    match callee {
+        Callee::Identifier { name } => sqlalchemy_original(file, name)
+            .is_some_and(|original| DECLARATIVE_FACTORIES.contains(&original)),
+        Callee::Member { object, property } => {
+            (DECLARATIVE_FACTORIES.contains(&property.as_str()) && sqlalchemy_root(file, object))
+                || (property == "generate_base" && is_registry(file, object))
+        }
+    }
+}
+
+/// Whether the call at `value` returns a declarative base.
+fn is_declarative_call(file: &FileAnalysis, value: Span) -> bool {
+    let direct = file
+        .calls
+        .iter()
+        .any(|call| call.span == value && is_declarative_callee(file, &call.callee));
+    // `registry(metadata=m).generate_base()`.
+    direct
+        || file.chained_calls.iter().any(|chained| {
+            chained.span == value
+                && chained.property == "generate_base"
+                && file
+                    .calls
+                    .iter()
+                    .any(|call| call.span == chained.receiver && is_registry_call(file, call))
+        })
 }
 
 /// The name a `sqlalchemy` import gave `local`, when every import binding it
@@ -1908,7 +2164,7 @@ fn is_registry_call(file: &FileAnalysis, call: &CallSite) -> bool {
 /// Decides a shared-base class's ORM from what it declares.
 ///
 /// `__tablename__` is `SQLAlchemy`'s and `Meta.db_table` is Django's, so either
-/// one settles the question the base name left open. When the class declares
+/// one settles the question the base left open. When the class declares
 /// neither, the flavour stays [`OrmFlavor::Unspecified`] rather than being
 /// guessed, and the table is unresolved either way.
 fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, TableName) {
@@ -1918,10 +2174,14 @@ fn resolve_shared_base(file: &FileAnalysis, class: &Symbol) -> (OrmFlavor, Table
     if let Some(table) = declared_table(file, class, OrmFlavor::Django) {
         return (OrmFlavor::Django, table);
     }
+    if let Some(member) = table_member(file, class) {
+        let reason = format!("{} is not a string literal", member.name);
+        return (OrmFlavor::SqlAlchemy, TableName::Unresolved { reason });
+    }
     (
         OrmFlavor::Unspecified,
         TableName::Unresolved {
-            reason: "base `Model` is used by Django and SQLAlchemy alike, and the class \
+            reason: "the base is not shown to be Django's or SQLAlchemy's alone, and the class \
                      declares neither __tablename__ nor Meta.db_table"
                 .into(),
         },
@@ -1957,52 +2217,24 @@ fn resolve_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Tabl
 
 /// An explicitly declared table name, if the class states one.
 fn declared_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Option<TableName> {
-    let attribute = match flavor {
-        OrmFlavor::SqlAlchemy => "__tablename__",
-        OrmFlavor::Django => "db_table",
+    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
+    let (attribute, assignment) = match flavor {
+        // A method alone (`@declared_attr`) declares no name to read.
+        OrmFlavor::SqlAlchemy if !declares_tablename(file, class) => return None,
+        OrmFlavor::SqlAlchemy => (
+            "__tablename__",
+            one_assignment(
+                "__tablename__",
+                class_bindings(file, class, "__tablename__"),
+            )?,
+        ),
+        OrmFlavor::Django => ("db_table", meta_option(file, class, "db_table")?),
         OrmFlavor::Unspecified => return None,
     };
-
-    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
-    //
-    // Ownership is decided by *span containment*, not by the owning class's
-    // name. Every Django model nests a class called `Meta`, so matching on the
-    // name alone attributes the first `db_table` in the file to every model —
-    // a real defect this rule replaced, in which a model with a dynamic
-    // `db_table` inherited an unrelated model's table.
-    let within_class = |s: &Symbol| {
-        s.span.start_line >= class.span.start_line && s.span.end_line <= class.span.end_line
+    let declaration = match assignment {
+        Ok(declaration) => declaration,
+        Err(reason) => return Some(TableName::Unresolved { reason }),
     };
-    let owner_names: Vec<String> = match flavor {
-        OrmFlavor::SqlAlchemy | OrmFlavor::Unspecified => vec![class.name.clone()],
-        OrmFlavor::Django => file
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.kind == SymbolKind::Class
-                    && s.enclosing.as_deref() == Some(class.name.as_str())
-                    && within_class(s)
-            })
-            .map(|s| s.name.clone())
-            .collect(),
-    };
-
-    let mut declarations = file.symbols.iter().filter(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing
-                .as_ref()
-                .is_some_and(|e| owner_names.contains(e))
-            && within_class(s)
-    });
-    let declaration = declarations.next()?;
-    // Assigned twice, the table is whatever the last assignment says. Reading
-    // the first named a table Django does not use (second review, S-06).
-    if declarations.next().is_some() {
-        return Some(TableName::Unresolved {
-            reason: format!("{attribute} is assigned more than once"),
-        });
-    }
 
     // The value must *be* a string literal, not merely contain one.
     let literal = assigned_literal(file, declaration);
@@ -2077,6 +2309,11 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
         if !resolves_to_the_model(file, &model, models, index, deps) {
             continue;
         }
+        if matches!(call.callee, Callee::Identifier { .. })
+            && is_the_builtin(file, &model, models, index, deps)
+        {
+            continue;
+        }
         sites.push(OrmAccessSite {
             handler: enclosing_symbol(file, call.span),
             expression: call.callee.to_string(),
@@ -2086,6 +2323,7 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
             span: call.span,
             owner: AccessOwner::Function,
             inherited_from: None,
+            assumes: None,
         });
     }
     sites
@@ -2111,6 +2349,7 @@ enum OwnQueryset {
         model: String,
         expression: String,
         span: Span,
+        assumes: Option<String>,
     },
     /// It assigns something this analysis cannot read: another expression,
     /// a name that is not the model, or more than one assignment.
@@ -2181,7 +2420,7 @@ fn own_queryset<S: BuildHasher>(
     if another {
         return OwnQueryset::Unknown;
     }
-    let model = match &object[..object.len() - 1] {
+    let (model, assumes) = match &object[..object.len() - 1] {
         // `Company.objects`: the rule every other access follows.
         [name] => {
             if !models.contains_key(name)
@@ -2190,18 +2429,18 @@ fn own_queryset<S: BuildHasher>(
             {
                 return OwnQueryset::Unknown;
             }
-            name.clone()
+            (name.clone(), None)
         }
         // `models.Company.objects`: the module, then the model inside it,
         // which must be the model of that name.
         path => {
-            let Some((declared_in, name, _, _)) =
+            let Some((declared_in, name, _, route)) =
                 crate::handlers::resolve_reference_tracked(index, file, &path.join("."), deps)
             else {
                 return OwnQueryset::Unknown;
             };
             match models.get(&name) {
-                Some(m) if m.file == declared_in && m.name == name => name,
+                Some(m) if m.file == declared_in && m.name == name => (name, route.assumes),
                 _ => return OwnQueryset::Unknown,
             }
         }
@@ -2210,6 +2449,7 @@ fn own_queryset<S: BuildHasher>(
         model,
         expression: call.callee.to_string(),
         span: call.span,
+        assumes,
     }
 }
 
@@ -2241,6 +2481,7 @@ fn class_queryset_sites<S: BuildHasher>(
                 model,
                 expression,
                 span,
+                assumes,
             } => sites.push(OrmAccessSite {
                 model,
                 handler: Some(class.name.clone()),
@@ -2250,6 +2491,7 @@ fn class_queryset_sites<S: BuildHasher>(
                 span,
                 owner,
                 inherited_from: None,
+                assumes,
             }),
             OwnQueryset::Unknown => {}
             OwnQueryset::Absent => {
@@ -2288,13 +2530,13 @@ fn inherited_queryset<S: BuildHasher>(
     models: &HashMap<String, OrmModel, S>,
     index: &ModuleIndex<'_>,
     deps: &mut ResolutionContext,
-    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
+    memo: &mut HashMap<Ancestor, Linearized>,
 ) -> Option<OrmAccessSite> {
     if class.bases.is_empty() {
         return None;
     }
     let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
-    let order = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
+    let (order, reached) = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
     for ancestor in order.iter().skip(1) {
         let Ancestor::Class(path, name, line) = ancestor else {
             return None;
@@ -2309,6 +2551,7 @@ fn inherited_queryset<S: BuildHasher>(
                 model,
                 expression,
                 span,
+                assumes,
             } => {
                 return Some(OrmAccessSite {
                     model,
@@ -2325,12 +2568,20 @@ fn inherited_queryset<S: BuildHasher>(
                         file: holder.path.clone(),
                         line: span.start_line,
                     }),
+                    // Which class comes first rests on every base having been
+                    // reached, not only on those leading to this one.
+                    assumes: reached
+                        .iter()
+                        .fold(assumes, |all, one| both_assumed(all, Some(one))),
                 });
             }
         }
     }
     None
 }
+
+/// A class's ancestors in order, itself first, and what reaching them assumes.
+type Linearized = (Vec<Ancestor>, BTreeSet<String>);
 
 /// The C3 linearisation of a class, with unreadable bases as opaque leaves.
 fn linearize(
@@ -2340,8 +2591,8 @@ fn linearize(
     me: &Ancestor,
     stack: &mut Vec<Ancestor>,
     deps: &mut ResolutionContext,
-    memo: &mut HashMap<Ancestor, Vec<Ancestor>>,
-) -> Option<Vec<Ancestor>> {
+    memo: &mut HashMap<Ancestor, Linearized>,
+) -> Option<Linearized> {
     // A class's order does not depend on who asks, so each is computed once:
     // without this a ladder of diamonds is exponential in its depth. Only a
     // success is kept, since a refusal may come from the depth of the caller.
@@ -2354,11 +2605,16 @@ fn linearize(
     stack.push(me.clone());
     let mut lists = Vec::new();
     let mut direct = Vec::new();
+    let mut assumed = BTreeSet::new();
     for base in class.bases.iter().filter(|b| b.as_str() != "object") {
-        let (ancestor, declared) = resolve_base(index, file, base, deps);
+        let (ancestor, declared, taken) = resolve_base(index, file, base, deps);
+        assumed.extend(taken);
         let order = match declared {
             Some((holder, symbol)) => {
-                linearize(index, holder, symbol, &ancestor, stack, deps, memo)?
+                let (order, above) =
+                    linearize(index, holder, symbol, &ancestor, stack, deps, memo)?;
+                assumed.extend(above);
+                order
             }
             None => vec![ancestor.clone()],
         };
@@ -2369,8 +2625,8 @@ fn linearize(
     lists.push(direct);
     let mut order = vec![me.clone()];
     order.extend(merge(lists)?);
-    memo.insert(me.clone(), order.clone());
-    Some(order)
+    memo.insert(me.clone(), (order.clone(), assumed.clone()));
+    Some((order, assumed))
 }
 
 /// C3's merge step: `None` when the bases' orders cannot be reconciled.
@@ -2396,17 +2652,21 @@ fn merge(mut lists: Vec<Vec<Ancestor>>) -> Option<Vec<Ancestor>> {
 }
 
 /// A base class as written, resolved to its declaration when it is a class
-/// this analysis can read.
+/// this analysis can read, with what reaching it assumes.
 fn resolve_base<'a>(
     index: &ModuleIndex<'a>,
     file: &'a FileAnalysis,
     base: &str,
     deps: &mut ResolutionContext,
-) -> (Ancestor, Option<(&'a FileAnalysis, &'a Symbol)>) {
-    let opaque = || (Ancestor::Opaque(base.to_owned()), None);
+) -> (
+    Ancestor,
+    Option<(&'a FileAnalysis, &'a Symbol)>,
+    Option<String>,
+) {
+    let opaque = || (Ancestor::Opaque(base.to_owned()), None, None);
     // `Mixin` and `mixins.Mixin` alike; a library base such as
     // `generics.ListAPIView` names no file in the repository and stays opaque.
-    let Some((path, name, line, _)) =
+    let Some((path, name, line, route)) =
         crate::handlers::resolve_reference_tracked(index, file, base, deps)
     else {
         return opaque();
@@ -2419,6 +2679,7 @@ fn resolve_base<'a>(
         Some(symbol) => (
             Ancestor::Class(holder.path.clone(), symbol.name.clone(), line),
             Some((holder, symbol)),
+            route.assumes,
         ),
         None => opaque(),
     }
@@ -2451,7 +2712,7 @@ fn declared_once(file: &FileAnalysis, name: &str) -> bool {
 }
 
 /// Whether `inner` lies inside `outer`.
-fn within(inner: Span, outer: Span) -> bool {
+pub(crate) fn within(inner: Span, outer: Span) -> bool {
     (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
@@ -2500,7 +2761,8 @@ fn classify_access<S: std::hash::BuildHasher>(
 /// The one permissive case is [`Resolution::NotBound`]: a star import, a
 /// conditional import or a name bound by machinery this analysis does not
 /// model. Refusing those would trade M07's false positives for false
-/// negatives, so they are allowed and the reason is recorded here.
+/// negatives, so they are allowed and the reason is recorded here. A builtin's
+/// name is the exception: see [`is_the_builtin`].
 fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
@@ -2524,11 +2786,104 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
         // (second review, S-09).
         Resolution::Declared { file: at, name, .. } => at == declared.file && name == declared.name,
         // An unresolvable module, or several equally good ones. Neither
-        // answers which symbol was meant.
-        Resolution::Unresolved { .. } | Resolution::Ambiguous { .. } => false,
+        // answers which symbol was meant. A module is no model.
+        Resolution::Unresolved { .. }
+        | Resolution::Ambiguous { .. }
+        | Resolution::Module { .. } => false,
         Resolution::NotBound => true,
     }
 }
+
+/// Whether `name(...)` in `file` calls Python's builtin of that name rather
+/// than the model: `raise Warning("...")`, where a model is called `Warning`
+/// (#266).
+///
+/// A builtin needs no import, so nothing in the file binding the name, which
+/// [`resolves_to_the_model`] lets through for any other name, means the
+/// builtin here. Only a star import that brings the model in says otherwise.
+/// `Warning.objects` is not asked: the builtin has no `objects`.
+fn is_the_builtin<S: std::hash::BuildHasher>(
+    file: &FileAnalysis,
+    name: &str,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    if PYTHON_BUILTINS.binary_search(&name).is_err()
+        || index.resolve_python_tracked(file, name, deps) != Resolution::NotBound
+    {
+        return false;
+    }
+    let Some(model) = models.get(name) else {
+        return true;
+    };
+    match index.resolve_python_star_tracked(file, name, deps) {
+        Resolution::Declared {
+            file: at,
+            name: declared,
+            ..
+        } => model.file != at || model.name != declared,
+        Resolution::NotBound => true,
+        // Another star import may bind the name too, or an `__all__` cannot be
+        // read. The model is still taken when its module is star-imported.
+        _ => !star_imports(file, &model.file, index, &mut HashSet::new(), deps),
+    }
+}
+
+/// Whether the star imports of `file`, and of the modules they name, lead to
+/// the module at `target`.
+fn star_imports(
+    file: &FileAnalysis,
+    target: &str,
+    index: &ModuleIndex<'_>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    deps.record_file(&file.path);
+    deps.record_path_set();
+    file.imports
+        .iter()
+        .filter(|import| import.namespace_name.as_deref() == Some("*"))
+        .filter_map(|import| index.resolve_python_module(&import.specifier, &file.path))
+        .any(|path| {
+            path == target
+                || visited.insert(path.clone())
+                    && index
+                        .file(&path)
+                        .is_some_and(|module| star_imports(module, target, index, visited, deps))
+        })
+}
+
+/// The names in Python 3.13's `builtins` module, with the ones `site` adds
+/// and Windows' `WindowsError`. Sorted.
+#[rustfmt::skip]
+const PYTHON_BUILTINS: [&str; 148] = [
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException",
+    "BaseExceptionGroup", "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning",
+    "ChildProcessError", "ConnectionAbortedError", "ConnectionError",
+    "ConnectionRefusedError", "ConnectionResetError", "DeprecationWarning", "EOFError",
+    "Ellipsis", "EncodingWarning", "EnvironmentError", "Exception", "ExceptionGroup",
+    "FileExistsError", "FileNotFoundError", "FloatingPointError", "FutureWarning",
+    "GeneratorExit", "IOError", "ImportError", "ImportWarning", "IndentationError",
+    "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
+    "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError",
+    "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
+    "PendingDeprecationWarning", "PermissionError", "ProcessLookupError",
+    "PythonFinalizationError", "RecursionError", "ReferenceError", "ResourceWarning",
+    "RuntimeError", "RuntimeWarning", "StopAsyncIteration", "StopIteration", "SyntaxError",
+    "SyntaxWarning", "SystemError", "SystemExit", "TabError", "TimeoutError", "TypeError",
+    "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+    "UnicodeTranslateError", "UnicodeWarning", "UserWarning", "ValueError", "Warning",
+    "WindowsError", "ZeroDivisionError", "abs", "aiter", "all", "anext", "any", "ascii",
+    "bin", "bool", "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod",
+    "compile", "complex", "copyright", "credits", "delattr", "dict", "dir", "divmod",
+    "enumerate", "eval", "exec", "exit", "filter", "float", "format", "frozenset", "getattr",
+    "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+    "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview",
+    "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit",
+    "range", "repr", "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
+    "str", "sum", "super", "tuple", "type", "vars", "zip",
+];
 
 /// Is a model name rebound where this access can see it?
 ///
@@ -2715,6 +3070,11 @@ fn model_node(
     Ok(id)
 }
 
+/// What an edge assumes, ready to follow the rest of its evidence.
+fn clause(assumes: Option<&String>) -> String {
+    assumes.map_or_else(String::new, |assumes| format!("; {assumes}"))
+}
+
 /// model → table, one edge per model that resolved a table (slice 6).
 fn add_table_edges(
     graph: &mut ArchitectureGraph,
@@ -2748,10 +3108,11 @@ fn add_table_edges(
             confidence: Provenance::OrmResolution.prior_confidence(),
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(format!(
-                "{} maps to table \"{}\"; {}",
+                "{} maps to table \"{}\"; {}{}",
                 model.name,
                 table,
-                model.table.explain()
+                model.table.explain(),
+                clause(model.assumes.as_ref())
             ))
             .map_err(|_| bad_node())?,
             location: SourceLocation::new(model.file.clone(), model.span.start_line)
@@ -2814,6 +3175,8 @@ fn add_access_edges(
             id
         };
         let target = model_node(graph, nodes, model)?;
+        let assumes = both_assumed(access.assumes.clone(), model.assumes.as_ref());
+        let assumes = clause(assumes.as_ref());
 
         graph.add_edge(EdgeSpec {
             source,
@@ -2823,11 +3186,11 @@ fn add_access_edges(
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(match &access.inherited_from {
                 None => format!(
-                    "{}(...) in {} at {}:{}",
+                    "{}(...) in {} at {}:{}{assumes}",
                     access.expression, handler, access.file, access.span.start_line
                 ),
                 Some(from) => format!(
-                    "{}(...) in {} at {}:{}, inherited by {}",
+                    "{}(...) in {} at {}:{}, inherited by {}{assumes}",
                     access.expression, from.class, from.file, from.line, handler
                 ),
             })

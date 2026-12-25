@@ -93,9 +93,9 @@
 //!   a method on a service or repository object is not followed,
 //!   `session.query(Model)` and `select(Model)` are not recognised, and raw SQL
 //!   is not linked to models.
-//! - **Compose every prefix.** An `include_router` whose child is an attribute
-//!   rather than a name, or a prefix applied by a project-local helper, does not
-//!   compose.
+//! - **Compose every prefix.** An `include_router` or `register_blueprint`
+//!   whose child is not followed to its declaration, or a prefix applied by a
+//!   project-local helper, does not compose.
 //! - **Resolve symbols through a language server.** Resolution is syntactic and
 //!   import-based. Route matching joins observations rather than symbols, so no
 //!   milestone has yet needed LSP-backed resolution.
@@ -107,6 +107,7 @@ pub mod access_cache;
 pub mod axios;
 pub mod canonical;
 pub mod client_trace;
+pub mod clients;
 pub mod dependencies;
 pub mod dynamic;
 pub mod edge;
@@ -114,12 +115,16 @@ pub mod evaluator;
 pub mod handlers;
 pub mod imports;
 pub mod matching;
+mod model_base;
 pub mod normalize;
 pub mod orm;
+pub mod packages;
 pub mod python_calls;
 pub mod routers;
 pub mod symbolic;
 pub mod urlconf;
+
+mod receivers;
 
 pub use access_cache::{
     AccessCache, AccessCacheError, AccessCacheStats, GlobalFingerprints, RecomputeHook,
@@ -130,6 +135,7 @@ pub use canonical::{
     ObservationKind, RouteProvenance, Segment,
 };
 pub use client_trace::{ClientFunction, add_client_call_edges, client_functions};
+pub use clients::ClientBases;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };
@@ -140,7 +146,7 @@ pub use dynamic::{
 pub use edge::{add_edge_for_match, add_edge_for_match_with};
 pub use evaluator::{Scope, evaluate_expression, evaluate_string_fact};
 pub use handlers::{HandlerDeclaration, HandlerIndex};
-pub use imports::{ModuleIndex, Resolution};
+pub use imports::{AmbiguousName, ModuleIndex, PythonModule, Resolution};
 pub use matching::{
     Candidate, MatchReason, MatchResult, MatchStatus, MethodCompatibility, PathCompatibility,
     RouteIndex, UnsupportedReason, match_client, priors,
@@ -151,6 +157,7 @@ pub use orm::{
     OrmFlavor, OrmModel, PerFileAccessAnalysis, TableName, add_orm_edges, canonical_model_set,
     discover_accesses, discover_accesses_tracked, discover_models,
 };
+pub use packages::{Followed, ProjectConfig};
 pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use symbolic::SymbolicValue;

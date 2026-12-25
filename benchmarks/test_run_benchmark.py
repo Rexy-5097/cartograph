@@ -12,6 +12,7 @@ as null where it does not, never guessed.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -206,6 +207,90 @@ class CommandLine(unittest.TestCase):
             rows = json.load(handle)["repositories"]
         self.assertEqual([(r["name"], r["status"]) for r in rows], [("demo", "ANALYSIS_FAILED")])
 
+
+
+def printing(data, stream="stdout", status=0):
+    """A command that writes these exact bytes."""
+    code = f"import sys; sys.{stream}.buffer.write({data!r}); sys.exit({status})"
+    return [sys.executable, "-c", code]
+
+
+class OutputEncoding(unittest.TestCase):
+    """The analyser writes UTF-8, whatever the locale's code page is (#274)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cartograph encoding ")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        os.makedirs(os.path.join(self.tmp, "mirror", "demo", ".git"))
+
+    def analyse(self, match, normalize=None):
+        """`analyse` over real child processes that print the given bytes."""
+        commands = {"match": match, "normalize": normalize}
+        real = subprocess.run
+
+        def fake(argv, **kwargs):
+            if argv[0] == "git":
+                return subprocess.CompletedProcess(argv, 0, stdout="0" * 40, stderr="")
+            return real(commands[argv[1]], **kwargs)
+
+        args = argparse.Namespace(mirror=os.path.join(self.tmp, "mirror"), binary="cartograph",
+                                  raw=os.path.join(self.tmp, "raw"))
+        entry = {"name": "demo", "repository": "x", "commit": "0" * 40, "analysis_root": "."}
+        with mock.patch.object(R.subprocess, "run", fake), \
+                mock.patch.object(R, "PEAK_RSS_TIMERS", {}):
+            return R.analyse(entry, args, {})
+
+    def documents(self, route):
+        totals = dict.fromkeys(
+            ["files", "backend_routes", "client_calls", "exact", "strong", "ambiguous",
+             "no_match", "unsupported", "dynamic_resolved", "dynamic_partial", "orm_models",
+             "orm_tables", "orm_ambiguous", "orm_edges", "route_declarations"], 0)
+        graph = {"edges": [], "node_count": 0, "edge_count": 0}
+        document = {"totals": totals, "graph": graph, "elapsed_ms": 1, "route": route}
+        return json.dumps(document, ensure_ascii=False).encode("utf-8")
+
+    def test_a_non_ascii_route_is_recorded_as_written(self):
+        # `é` was recorded as two characters; `Ł` holds a byte cp1252 does not
+        # define, which lost the output and ended the run in a traceback.
+        for route in ("/api/café", "/api/Łódź", "/api/文档"):
+            with self.subTest(route=route):
+                command = printing(self.documents(route))
+                row = self.analyse(command, command)
+                self.assertEqual((row["status"], row["normalize"]["status"]), ("OK", "OK"))
+                for name in ("demo.json", "demo.normalize.json"):
+                    with open(os.path.join(self.tmp, "raw", name), encoding="utf-8") as handle:
+                        self.assertEqual(json.load(handle)["route"], route)
+
+    def test_output_that_is_not_utf_8_is_a_status(self):
+        bad = printing(b'{"route": "/caf\xe9"}')
+        row = self.analyse(bad)
+        self.assertEqual(row["status"], "BAD_OUTPUT")
+        self.assertIn("not UTF-8: byte 0xe9 at character 15", row["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "raw", "demo.json")))
+
+        row = self.analyse(printing(self.documents("/a")), bad)
+        self.assertEqual(row["normalize"]["status"], "NORMALIZE_BAD_OUTPUT")
+        self.assertIn("not UTF-8", row["normalize"]["error"])
+
+    def test_a_failures_stderr_is_kept_readable(self):
+        row = self.analyse(printing("Łódź ".encode() + b"\xff", stream="stderr", status=3))
+        self.assertEqual(row["status"], "ANALYSIS_FAILED")
+        self.assertEqual(row["stderr_tail"], "Łódź \ufffd")
+
+
+class RecordedPath(unittest.TestCase):
+    """Results may be written to another drive than the checkout's."""
+
+    def test_a_path_in_the_repository_is_relative(self):
+        inside = os.path.join(R.ROOT, "benchmarks", "raw", "demo.json")
+        self.assertEqual(R.recorded_path(inside), os.path.join("benchmarks", "raw", "demo.json"))
+
+    def test_a_path_with_no_relative_form_is_recorded_in_full(self):
+        path = os.path.abspath("demo.json")
+        with mock.patch.object(R.os.path, "relpath", side_effect=ValueError("another mount")):
+            recorded = R.recorded_path(path)
+        self.assertEqual(recorded, path)
+        self.assertEqual(os.path.join(R.ROOT, recorded), path)
 
 
 class MissingBinary(unittest.TestCase):

@@ -527,6 +527,13 @@ fn analysis_round_trips_through_json() {
     // and the `parse --json` shape is versioned, so they are not in the JSON
     // and come back empty. Every serialised field must still round-trip.
     analysis.axios = cartograph_parser::model::AxiosFacts::default();
+    // Nor are the other clients' (#248).
+    analysis.clients = cartograph_parser::clients::ClientFacts::default();
+    // So are the facts a member call is followed by (#252).
+    analysis.receivers = cartograph_parser::model::ReceiverFacts::default();
+    for call in &mut analysis.calls {
+        call.local_binding = None;
+    }
     assert_eq!(analysis, back);
 }
 
@@ -1853,6 +1860,7 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     };
     let created = |base: Option<&str>| AxiosBinding::Created {
         base: base.map(str::to_owned),
+        config: Vec::new(),
     };
     assert_eq!(
         facts.instances,
@@ -1879,13 +1887,13 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     // A write through `shared` reaches its alias `client` too.
     assert_eq!(unsettled, ["api", "client", "passed", "shared"]);
     assert!(facts.library_unsettled);
-    let requests: Vec<(&str, Option<&str>, bool, bool)> = facts
+    let requests: Vec<(&str, String, bool, bool)> = facts
         .requests
         .iter()
         .map(|r| {
             (
                 r.receiver.as_str(),
-                r.member.as_deref(),
+                r.path.join("."),
                 r.library_base,
                 r.config_base,
             )
@@ -1894,11 +1902,11 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
     assert_eq!(
         requests,
         [
-            ("api", None, false, false),
-            ("fixed", None, false, false),
-            ("client", None, false, false),
-            ("axios", None, true, false),
-            ("ns", Some("api"), false, true),
+            ("api", "get".to_owned(), false, false),
+            ("fixed", "get".to_owned(), false, false),
+            ("client", "get".to_owned(), false, false),
+            ("axios", "get".to_owned(), true, false),
+            ("ns", "api.get".to_owned(), false, true),
         ]
     );
     let contexts: Vec<_> = analysis
@@ -1915,5 +1923,89 @@ export const e = () => ns.api.get('/orders', { baseURL: '/x' });
             Some(RequestContext::AxiosBaseUnresolved),
             None,
         ]
+    );
+}
+
+#[test]
+fn a_namespace_re_export_binds_its_name_and_forwards_nothing() {
+    // `export * as api` was recorded as `export *`, which made every export
+    // of `./api` an export of this module too (#252).
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source(
+            "web/index.ts",
+            "export * as api from './api';\nexport * from './b';\nexport { c } from './c';\n",
+        )
+        .expect("fixture parses");
+    let bound: Vec<Option<&str>> = analysis
+        .imports
+        .iter()
+        .map(|import| import.namespace_name.as_deref())
+        .collect();
+    assert_eq!(bound, [Some("api"), Some("*"), None]);
+}
+
+/// What #252 records is for the resolver: the `parse --json` document's shape
+/// is versioned, and its `name_bindings` keep what they kept.
+#[test]
+fn a_python_modules_own_bindings_are_not_serialised() {
+    let analysis = Analyzer::new()
+        .expect("grammars load")
+        .analyze_source(
+            "app/__init__.py",
+            "client, other = make()\n__all__ = ['other']\n",
+        )
+        .expect("fixture parses");
+    let bound: Vec<&str> = analysis
+        .module_facts
+        .bindings
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(bound.len(), 2, "{bound:?}");
+    assert_eq!(analysis.dunder_all, ["other"]);
+    assert!(analysis.module_facts.dunder_all_is_whole);
+    assert!(analysis.name_bindings.is_empty());
+    let json = serde_json::to_string(&analysis).expect("serialises");
+    assert!(!json.contains("client"), "{json}");
+}
+
+// ── Columns are characters (#263) ───────────────────────────────────
+
+/// The columns of the first call in `source` and of the request it is.
+fn call_columns(source: &str) -> [(u32, u32); 2] {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source("web/app.ts", source)
+        .expect("analyses");
+    [analysis.calls[0].span, analysis.http_calls[0].span]
+        .map(|span| (span.start_column, span.end_column))
+}
+
+#[test]
+fn a_column_counts_characters_and_not_bytes() {
+    assert_eq!(
+        call_columns("const label = \"Café ☕ 日本\"; fetch(\"/users\");\n"),
+        [(28, 43); 2],
+        "the column an editor shows"
+    );
+    assert_eq!(
+        call_columns("/* 😀 */ fetch(\"/😀\");\n"),
+        [(9, 20); 2],
+        "a character outside the Basic Multilingual Plane is one column"
+    );
+    assert_eq!(
+        call_columns("// é\nfetch(\"/users\");\n"),
+        [(1, 16); 2],
+        "a line above moves nothing"
+    );
+}
+
+#[test]
+fn a_byte_order_mark_takes_no_column() {
+    assert_eq!(call_columns("\u{feff}fetch(\"/bom\");\n"), [(1, 14); 2]);
+    assert_eq!(
+        call_columns("\u{feff}/* é */ fetch(\"/bom\");\n"),
+        [(9, 22); 2]
     );
 }

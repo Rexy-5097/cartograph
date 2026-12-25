@@ -77,6 +77,28 @@ not mean the helper:
   declares and imports is refused for the same reason.
 - **It is decorated.** The name is bound to what the decorator returns, which
   is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
+- **The package binds the name itself.** `from app import client` takes the
+  attribute `client` of the package if `app/__init__.py` gives it one, and
+  that object is not the submodule `app/client.py`, so `client.load()` is
+  refused (#252). Any binding of the package's own scope counts: an
+  assignment, a tuple, `for`, `with`, `except`, `case` or `:=` target, a
+  `def`, a `global` in a function, or an import of something else
+  (`from .base import client`). A star import counts when the module it names
+  binds the name and its `__all__`, if it is one literal list, holds it. What
+  only a type checker sees binds nothing (`client: Client` without a value, an import under
+  `if TYPE_CHECKING:`), nor does an import inside a function, nor the package
+  importing the submodule itself, `from . import client`. Where several
+  packages of the project match `app` and the importing file's place does not
+  say which is meant ([import resolution](imports.md)), one that binds `client`
+  is enough to refuse. Where it does say, that package alone decides, and if it
+  has no `client` either, a module `app/client.py` in another service's tree is
+  not taken for it.
+
+  A star import from outside the project, in the package or in a module it
+  star-imports, could bind any name, and nothing here shows whether it does.
+  When it is the only thing that could, the submodule is taken and the edge's
+  evidence states it: ``assumes `from decimal import *` in app/__init__.py
+  (outside the project) does not define `client` ``.
 - **A star import** is in the calling or the declaring file: it may rebind
   any name. A star re-export between them, in the package the helper is
   imported from (`services/__init__.py: from .orders import *`), is followed

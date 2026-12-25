@@ -31,7 +31,9 @@
 //!   choosing none;
 //! - the symbol names one thing that nothing depends on → **success with an
 //!   empty result**. "Nothing depends on this" is a true answer, and reporting
-//!   it as a failure would make a correct result look like an error.
+//!   it as a failure would make a correct result look like an error. It is an
+//!   answer only about what was read: when something was not, the output says
+//!   so instead.
 
 use cartograph_core::NodeId;
 use cartograph_graph::blast::{BlastRadius, blast_radius};
@@ -80,6 +82,11 @@ pub struct BlastJson {
     /// reading only JSON would otherwise be entitled to assume the paths are
     /// exhaustive.
     pub routes: &'static str,
+    /// Whether something under the path was not read, so a dependent may be
+    /// missing from `reached`. Each path is in the envelope's `diagnostics`.
+    /// Present, as `true`, only then. Added in 1.5 (#256).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Runs a blast query.
@@ -104,18 +111,11 @@ pub fn run(
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
         render_json(&analysis, target, &radius, complaint.as_ref())?
     } else {
-        trace_cmd::with_skipped(
-            trace_cmd::with_exclusion(render_text(&analysis, symbol, target, &radius), &analysis),
-            &analysis,
-        )
+        trace_cmd::with_notes(render_text(&analysis, symbol, target, &radius), &analysis)
     };
 
     // An empty radius is a successful query. See the module documentation.
@@ -139,6 +139,7 @@ fn payload(analysis: &Analysis, target: NodeId, radius: &BlastRadius) -> BlastJs
             .collect(),
         calibrated: cartograph_core::confidence::CALIBRATED,
         routes: "representative",
+        incomplete: analysis.is_partial(),
     }
 }
 
@@ -149,8 +150,13 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let result = payload(analysis, target, radius);
+    let schema_version = if result.incomplete {
+        json::SCHEMA_VERSION_INCOMPLETE
+    } else {
+        json::schema_version(analysis.test_exclusion.as_ref())
+    };
     let envelope = Envelope {
-        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
+        schema_version,
         command: "blast",
         repository: &analysis.repository,
         languages: &analysis.languages,
@@ -194,6 +200,15 @@ fn render_text(analysis: &Analysis, query: &str, target: NodeId, radius: &BlastR
 
     let _ = writeln!(out, "blast radius of {described}");
 
+    if radius.is_empty() && analysis.is_partial() {
+        // Not an answer: a dependent may be in what was not read.
+        let _ = writeln!(
+            out,
+            "\n  no dependent was found, but the analysis is incomplete"
+        );
+        let _ = writeln!(out, "\n  one may be in what was not read, named below.");
+        return out;
+    }
     if radius.is_empty() {
         let _ = writeln!(out, "\n  nothing depends on it");
         let _ = writeln!(

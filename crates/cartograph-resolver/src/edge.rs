@@ -252,6 +252,12 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
     {
         summary.push_str("; local Axios baseURL composed with request path");
     }
+    if client
+        .notes
+        .contains(&crate::NormalizationNote::ClientBaseComposed)
+    {
+        summary.push_str("; client base URL composed with request path");
+    }
 
     if client
         .notes

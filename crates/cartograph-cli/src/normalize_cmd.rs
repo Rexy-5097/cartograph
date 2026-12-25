@@ -17,7 +17,7 @@ use std::path::Path;
 use std::fmt::Write as _;
 
 use cartograph_parser::Analyzer;
-use cartograph_parser::model::FileAnalysis;
+use cartograph_parser::model::{FileAnalysis, ParseStatus};
 use cartograph_resolver::{
     CanonicalRoute, NormalizationStatus, ObservationKind, normalize_client_call,
     normalize_route_declaration,
@@ -27,6 +27,7 @@ use serde::Serialize;
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::SCHEMA_VERSION;
+use crate::unread::Unread;
 
 /// Aggregate counts across a run.
 #[derive(Debug, Default, Serialize)]
@@ -69,8 +70,14 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         root,
         files,
         unlistable,
+        non_utf8,
         ..
     } = sources;
+    let mut unread = Unread {
+        files: Vec::new(),
+        unlistable,
+        non_utf8,
+    };
     let mut analyzer = Analyzer::new().map_err(|error| {
         CliError::new(
             ErrorCode::AnalysisFailed,
@@ -79,7 +86,6 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         .with_hint(format!("underlying cause: {error}"))
     })?;
 
-    let mut failed = 0;
     let mut canonical = Vec::new();
     let mut totals = Totals::default();
 
@@ -91,7 +97,9 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
             )
             .with_hint(format!("underlying cause: {error}"))
         })?;
-        failed += usize::from(analysis.status == cartograph_parser::model::ParseStatus::Failed);
+        if analysis.status == ParseStatus::Failed {
+            unread.files.push(analysis.path.clone());
+        }
         totals.files += 1;
 
         for route in &analysis.routes {
@@ -120,7 +128,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         }
     }
 
-    let complaint = crate::partial_error(strict, failed, unlistable.len());
+    let complaint = crate::partial_error(strict, &unread);
     let code = crate::analysis_exit(complaint.as_ref(), json);
     if json {
         let report = JsonReport {
@@ -141,11 +149,12 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         text.push('\n');
         Ok((text, code))
     } else {
-        Ok((print_summary(&canonical, &totals), code))
+        let text = print_summary(&canonical, &totals, unread.describe().as_deref());
+        Ok((text, code))
     }
 }
 
-fn print_summary(canonical: &[CanonicalRoute], totals: &Totals) -> String {
+fn print_summary(canonical: &[CanonicalRoute], totals: &Totals, unread: Option<&str>) -> String {
     let mut out = String::with_capacity(1024);
     for route in canonical {
         let side = match route.provenance.kind {
@@ -180,6 +189,9 @@ fn print_summary(canonical: &[CanonicalRoute], totals: &Totals) -> String {
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "Files                {}", totals.files);
+    if let Some(line) = unread {
+        let _ = writeln!(out, "Not read             {line}");
+    }
     let _ = writeln!(out, "Route declarations   {}", totals.route_declarations);
     let _ = writeln!(out, "Client calls         {}", totals.client_calls);
     let _ = writeln!(

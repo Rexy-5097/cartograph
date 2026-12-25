@@ -170,6 +170,10 @@ proves the check happened. A small change may need only a targeted test and a
 self-check. Resolver behaviour needs fixtures, adversarial tests and real
 repository inspection.
 
+QG-009 asks nothing of a milestone that has not started. That is what
+`status: NOT_STARTED` says, and only that: a milestone in progress with no
+registered tests fails the gate.
+
 ## 12a. Measuring your own engine (M07)
 
 Three lessons from the first real benchmark. They apply to M08's calibration

@@ -628,7 +628,7 @@ fn trace_marks_the_break_rather_than_implying_completeness() {
         "an incomplete chain must say so: {stdout}"
     );
     assert!(
-        stdout.contains("does not reach a database table"),
+        stdout.contains("was not found to reach a database table"),
         "the summary line must not imply a full-stack path: {stdout}"
     );
 }

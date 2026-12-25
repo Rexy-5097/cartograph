@@ -201,6 +201,12 @@ struct TraceResult {
     /// The path limit, present only when it cut the walk. Added in 1.5.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_paths: Option<usize>,
+    /// Whether something under the path was not read, so a hop may be missing
+    /// and a `chain-end` is only the end of what was read. Each path is in
+    /// the envelope's `diagnostics`. Present, as `true`, only then. Added in
+    /// 1.5 (#256).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
 }
 
 /// Traces `symbol` through the graph built from `path`.
@@ -244,20 +250,14 @@ pub fn run(
         max_depth: walk.max_depth,
         truncated: walk.truncated,
         max_paths: walk.truncated.then_some(walk.max_paths),
+        incomplete: analysis.is_partial(),
     };
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
         render_json(&analysis, &result, complaint.as_ref())?
     } else {
-        with_skipped(
-            with_exclusion(render_text(&analysis, &result), &analysis),
-            &analysis,
-        )
+        with_notes(render_text(&analysis, &result), &analysis)
     };
 
     Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
@@ -279,13 +279,7 @@ pub(crate) fn resolve_symbol(
 ) -> Result<NodeId, CliError> {
     let graph = &analysis.graph;
     trace::resolve_symbol(graph, query).map_err(|error| match error {
-        SymbolError::NotFound { near } => not_found(
-            graph,
-            query,
-            &near,
-            &analysis.repository.skipped_directories,
-            analysis.test_exclusion.is_some(),
-        ),
+        SymbolError::NotFound { near } => not_found(analysis, query, &near),
         SymbolError::Ambiguous { matches } => CliError::new(
             ErrorCode::AmbiguousSymbol,
             format!("`{query}` matches {} symbols", matches.len()),
@@ -341,19 +335,13 @@ fn describe_all(graph: &ArchitectureGraph, ids: &[NodeId]) -> Vec<String> {
 }
 
 /// The not-found error, with near-misses when there are any, and the
-/// directories discovery skipped when it skipped any: the symbol may be in
-/// one of them (#123).
-fn not_found(
-    graph: &ArchitectureGraph,
-    query: &str,
-    near: &[NodeId],
-    skipped: &[String],
-    tests_excluded: bool,
-) -> CliError {
+/// directories discovery skipped (#123) and whatever could not be read (#256)
+/// when there is any: the symbol may be in one of them.
+fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
     // Sorted, de-duplicated and capped on the *rendered* description: two
     // nodes can describe identically, and the list a person reads is what must
     // not repeat itself.
-    let mut near: Vec<String> = describe_all(graph, near);
+    let mut near: Vec<String> = describe_all(&analysis.graph, near);
     near.sort();
     near.dedup();
     near.truncate(10);
@@ -385,12 +373,18 @@ fn not_found(
             ". Kind tokens are lowercase: `{token}:{name}` qualifies the name by its kind"
         );
     }
-    if let Some(line) = discovery::describe_skipped(skipped) {
+    if let Some(line) = analysis.unread().describe() {
+        let _ = write!(
+            hint,
+            ". Not read, so a symbol in it is not in the graph: {line}"
+        );
+    }
+    if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = write!(hint, ". Skipped: {line}");
     }
     // Said as a possibility, not a finding: whether the symbol was one of the
     // artefacts left out would take the unfiltered analysis to know.
-    if tests_excluded {
+    if analysis.test_exclusion.is_some() {
         let _ = write!(
             hint,
             ". --exclude-tests left out every relationship whose source is in a test path, \
@@ -402,9 +396,32 @@ fn not_found(
     error.with_hint(hint)
 }
 
+/// Text output with everything a reader needs to know was left out of it
+/// stated at the end: what could not be read, what `--exclude-tests` left
+/// out, and the directories discovery skipped.
+pub(crate) fn with_notes(text: String, analysis: &Analysis) -> String {
+    with_skipped(
+        with_exclusion(with_unread(text, analysis), analysis),
+        analysis,
+    )
+}
+
+/// Text output with what was found and not read named at the end, when there
+/// is any (#256).
+fn with_unread(mut text: String, analysis: &Analysis) -> String {
+    if let Some(line) = analysis.unread().describe() {
+        let _ = writeln!(
+            text,
+            "\nIncomplete: {line}. What was not read is not in the graph, so a relationship \
+             may be missing above."
+        );
+    }
+    text
+}
+
 /// Text output with what `--exclude-tests` left out stated at the end, when
 /// it was given, so no answer reads as covering the test code it omits.
-pub(crate) fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
+fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
     if let Some(exclusion) = &analysis.test_exclusion {
         let _ = writeln!(
             text,
@@ -417,7 +434,7 @@ pub(crate) fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
 
 /// Text output with the directories discovery skipped named at the end, when
 /// it skipped any, so no answer implies the whole tree was read (#123).
-pub(crate) fn with_skipped(mut text: String, analysis: &Analysis) -> String {
+fn with_skipped(mut text: String, analysis: &Analysis) -> String {
     if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = writeln!(text, "\nSkipped: {line}.");
     }
@@ -581,6 +598,8 @@ fn render_json(
     // Only a document carrying what 1.5 added declares it, as 1.4 did.
     let schema_version = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
         json::SCHEMA_VERSION_TRACE_CUT
+    } else if result.incomplete {
+        json::SCHEMA_VERSION_INCOMPLETE
     } else {
         json::schema_version(analysis.test_exclusion.as_ref())
     };
@@ -671,23 +690,7 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
         );
         let _ = writeln!(out, "no HTTP-call edge is on it.");
     } else {
-        let _ = writeln!(
-            out,
-            "This path does not reach a database table. Every hop shown is an"
-        );
-        if excluded {
-            // The filter hides hops on purpose, so "not hidden" would be false.
-            let _ = writeln!(
-                out,
-                "edge the resolver produced; a missing hop was refused, or left out by"
-            );
-            let _ = writeln!(out, "--exclude-tests because its source is in a test path.");
-        } else {
-            let _ = writeln!(
-                out,
-                "edge the resolver produced; a missing hop was refused, not hidden."
-            );
-        }
+        render_no_table(&mut out, result.incomplete, excluded);
     }
     let _ = writeln!(
         out,
@@ -701,6 +704,37 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
     );
 
     out
+}
+
+/// The closing sentence for a finished walk that met no table.
+///
+/// "Refused, not hidden" is true only when nothing else can account for a
+/// missing hop. `--exclude-tests` hides hops on purpose, and a hop through a
+/// file or directory that was not read was never looked for.
+fn render_no_table(out: &mut String, incomplete: bool, excluded: bool) {
+    let sentence = match (incomplete, excluded) {
+        (false, false) => {
+            "This path does not reach a database table. Every hop shown is an\n\
+             edge the resolver produced; a missing hop was refused, not hidden."
+        }
+        (false, true) => {
+            "This path does not reach a database table. Every hop shown is an\n\
+             edge the resolver produced; a missing hop was refused, or left out by\n\
+             --exclude-tests because its source is in a test path."
+        }
+        (true, false) => {
+            "This path was not found to reach a database table, but the analysis is\n\
+             incomplete. Every hop shown is an edge the resolver produced; a missing\n\
+             hop was refused, or is in what was not read, named below."
+        }
+        (true, true) => {
+            "This path was not found to reach a database table, but the analysis is\n\
+             incomplete. Every hop shown is an edge the resolver produced; a missing\n\
+             hop was refused, left out by --exclude-tests because its source is in a\n\
+             test path, or is in what was not read, named below."
+        }
+    };
+    let _ = writeln!(out, "{sentence}");
 }
 
 /// Renders the hops below a node.

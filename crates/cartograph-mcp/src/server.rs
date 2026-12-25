@@ -92,14 +92,28 @@ fn required_str(request: &CallToolRequestParams, name: &str) -> Result<String, Q
         .ok_or_else(|| QueryError::Invalid(format!("`{name}` is required and must be a string")))
 }
 
-/// Reads an optional positive integer argument.
-fn optional_usize(request: &CallToolRequestParams, name: &str) -> Option<usize> {
+/// Reads an optional integer argument between 0 and `max`.
+///
+/// `None` only when the argument was not given. A value of any other kind, a
+/// string, a float, a negative number or `null`, is refused rather than read as
+/// absent: the default would answer a question the caller did not ask.
+fn optional_integer(
+    request: &CallToolRequestParams,
+    name: &str,
+    max: usize,
+) -> Result<Option<usize>, QueryError> {
     request
         .arguments
         .as_ref()
         .and_then(|args| args.get(name))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value <= max)
+                .ok_or_else(|| crate::not_an_integer_up_to(name, max))
+        })
+        .transpose()
 }
 
 /// Serialises an answer, or reports that it could not be.
@@ -137,7 +151,11 @@ impl ServerHandler for CartographServer {
                  authorized when this server was launched. Every relationship it reports was \
                  derived by static analysis and carries evidence, provenance and a confidence \
                  that is an uncalibrated prior rather than a probability. A tree this session \
-                 was not granted is refused.",
+                 was not granted is refused. An answer with a `warning` comes from a tree that \
+                 could not be read in full: what it does not show may still exist. `parsing` \
+                 lists the files and directories concerned. A file it lists with a syntax \
+                 error was read only in part, so relationships in it may be missing even \
+                 without a `warning`.",
             )
     }
 
@@ -156,7 +174,9 @@ impl ServerHandler for CartographServer {
                 "map",
                 "What is this system? A compact, deterministic overview of the authorized \
                      repository: its languages, the kinds of artefact it contains, how they \
-                     relate, its parts, where languages meet, and its best-connected artefacts.",
+                     relate, its parts, where languages meet, and its best-connected artefacts. \
+                     A `warning` says that part of the tree could not be read and is missing; \
+                     `parsing` names what.",
                 schema(
                     &serde_json::json!({ "tree": string_arg(TREE_DESCRIPTION) }),
                     &["tree"],
@@ -166,7 +186,9 @@ impl ServerHandler for CartographServer {
                 "trace",
                 "Follow one symbol's relationships outward, hop by hop, reporting the \
                      evidence for each. Qualify an ambiguous name as `file:name`, or as \
-                     `kind:name` (`table:Customer`) for an artefact with no file.",
+                     `kind:name` (`table:Customer`) for an artefact with no file. A `warning` \
+                     says that part of the tree could not be read, so relationships may be \
+                     missing; `parsing` names what.",
                 schema(
                     &serde_json::json!({
                         "tree": string_arg(TREE_DESCRIPTION),
@@ -177,8 +199,8 @@ impl ServerHandler for CartographServer {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": cartograph_graph::trace::MAX_DEPTH_LIMIT,
-                            "description": "How deep to walk. Defaults to 10, at most 500. \
-                                At most 1000 paths are reported; `truncated` says when more exist.",
+                            "description": "How deep to walk, an integer. Defaults to 10 when \
+                                absent, at most 500. At most 1000 paths are reported; `truncated` says when more exist.",
                         },
                     }),
                     &["tree", "symbol"],
@@ -187,7 +209,9 @@ impl ServerHandler for CartographServer {
             tool(
                 "blast",
                 "What breaks if this changes? Reverse reachability from one symbol, with \
-                     each dependent's weakest-link confidence and distance.",
+                     each dependent's weakest-link confidence and distance. A `warning` says \
+                     that part of the tree could not be read, so dependents may be missing \
+                     and an empty list is not evidence that there are none; `parsing` names what.",
                 schema(
                     &serde_json::json!({
                         "tree": string_arg(TREE_DESCRIPTION),
@@ -202,7 +226,9 @@ impl ServerHandler for CartographServer {
                 "diff",
                 "What did a change do to the architecture? Compares two trees of the SAME \
                      authorized repository. Both must have been granted at launch; a pair \
-                     naming an ungranted tree is refused before either is analysed.",
+                     naming an ungranted tree is refused before either is analysed. A \
+                     `warning` says that part of a tree could not be read, so the counts may \
+                     not reflect the code; `parsing.before` and `parsing.after` name what.",
                 schema(
                     &serde_json::json!({
                         "before": string_arg(TREE_DESCRIPTION),
@@ -258,8 +284,12 @@ pub fn dispatch(
         "trace" => {
             let tree = PathBuf::from(required_str(request, "tree")?);
             let symbol = required_str(request, "symbol")?;
-            let max_depth = optional_usize(request, "max_depth")
-                .unwrap_or(cartograph_graph::trace::DEFAULT_MAX_DEPTH);
+            let max_depth = optional_integer(
+                request,
+                "max_depth",
+                cartograph_graph::trace::MAX_DEPTH_LIMIT,
+            )?
+            .unwrap_or(cartograph_graph::trace::DEFAULT_MAX_DEPTH);
             json_result(&session.trace(&tree, &symbol, max_depth)?)
                 .map_err(|error| QueryError::Invalid(error.to_string()))
         }

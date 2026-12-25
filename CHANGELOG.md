@@ -7,6 +7,408 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
+
+`path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
+declared with `@api.get("/users")` were matched with no prefix: `/users`, which
+Django answers with 404, got a strong edge, and `/api/v1/users` had no match
+(#262). The entry is now a mount. Its prefix, and that of each
+`api.add_router("/events", router)`, is composed into the routes, across modules
+and `include(...)`. An API no URL conf is seen to mount, or a prefix that is not
+a literal, makes the route a refused candidate marked
+`mount_prefix_unresolved`. See
+[django-ninja](docs/resolver/routers.md#django-ninja).
+
+### Fixed — an MCP answer says when part of the tree could not be read
+
+`cartograph-mcp` answered from what was parsed and said nothing about the rest.
+With one file that is not UTF-8 in the after tree, `diff` reported its
+relationships as removed, `trace` said its functions are "not in the graph", and
+`blast` gave an empty `dependents` (#257). `map`, `trace`, `blast` and `diff`
+now carry `parsing`, the counts of files that failed and directories that could
+not be listed with a list of at most ten paths and reasons, and a `warning` when
+something was not read at all. `diff` has one block for each tree. A
+symbol-not-found message names the files. An answer over a tree with no parse
+problem is unchanged. See
+[what an MCP answer says about unread files](docs/architecture/json-schema.md#what-an-mcp-answer-says-about-unread-files).
+
+### Fixed — the MCP `trace` tool refuses a `max_depth` that is not an integer
+
+A string, a float, a negative number or `null` was read as if no `max_depth` had
+been given, so `"1"` walked ten hops and `"501"` passed the limit (#268). Each is
+now refused with the range, 0 to 500, as `501` was; only an absent `max_depth`
+takes the default.
+
+### Fixed — a router is taken from what the package's `__init__.py` binds
+
+`include_router(users.router)` after `from app.routers import users` mounted the
+submodule `users.py` even when `app/routers/__init__.py` says `from . import admin
+as users` (#286). The route the application does not serve got a strong edge, and
+the one it serves had no match. The package's own binding now comes first. When
+it cannot be followed, the mount is reported as unresolved.
+
+### Fixed — QG-009 checks a milestone in progress
+
+QG-009 took a milestone with no registered tests for one that had not started,
+so it reported M17 as "not yet started" and passed without checking it, with
+merged work in the tree (#259). Now only `status: NOT_STARTED` in
+`project-state.yaml` ends the gate there. A milestone in progress must have
+registered tests, and they are held to the refusal ratio and the standing
+invariants. What is read from its `CHECKPOINTS.md` entry is printed as due at
+acceptance. The tests of M08 to M17 are registered, and the gate fails when the
+table no longer matches the tree or the accepted milestones. See
+[QG-009](agentos/gates/QG-009-continuous-verification.md).
+
+### Fixed — QG-005 sees capitalised homes, mounted volumes and every drive
+
+A path under `/Users/<name>/` with a capital in the name, under
+`/Volumes/<name>/`, or on a Windows drive other than `C:` or written with
+forward slashes passed the machine-path check (#260). Each is now reported,
+also as a JSON string escapes it. Placeholders, web addresses, relative paths
+and escapes in strings and patterns still pass. Six documents in `experiment/`
+and one source comment named such a path; it is now a placeholder.
+
+### Fixed — QG-007 looks for the active milestone, and QG-008 says what it is
+
+QG-007 looked for the literal `M04` in the changelog, the checkpoints and the
+state file, so an entry missing for the active milestone was not noticed
+(#273). It now looks for `current_milestone`, and a range such as "M00 – M17"
+is not an entry. QG-008 was called "Milestone acceptance (M07)", and is now
+"Frozen M04-M07 deliverables": it never read the active milestone. What it
+checks is unchanged.
+
+### Fixed — the benchmark runner reads the analyser's output as UTF-8
+
+`benchmarks/run_benchmark.py` decoded it with the locale's code page. On
+Windows `/api/café` was recorded as `/api/cafÃ©`, and `/api/Łódź` ended the run
+with a traceback and no result (#274). Output that is not UTF-8 is now recorded
+as that repository's status, `BAD_OUTPUT`. The gates and `evaluate.py` read
+their commands' output the same way. A `--raw` folder on another Windows drive
+than the checkout no longer ends the run either.
+
+### Fixed — a Flask blueprint's routes are matched at the path the application serves
+
+`url_prefix` was read neither on `Blueprint(...)` nor on `register_blueprint`.
+With `app.register_blueprint(bp, url_prefix="/auth")`, a request to
+`/auth/login` had no match, and one to `/login`, which Flask answers with 404,
+got a strong edge (#285).
+
+Blueprints are now composed as FastAPI's routers are, across modules, factory
+functions and nesting, by Flask's rules: the registration's prefix replaces the
+blueprint's own, and nested ones are joined with a single slash. This covers
+Quart, flask-smorest and a project's own `*Blueprint` classes. A prefix that is
+not a literal, or a registration that may be of any blueprint and adds one,
+makes the route a refused candidate marked `mount_prefix_unresolved`. Sanic's
+blueprints, a `bp.url_prefix` assigned later and a registration made through
+`functools.partial` are read as before. See
+[router prefix composition](docs/resolver/routers.md#flask-blueprints).
+
+A router or blueprint named through a submodule, `auth.views.bp` after `from app
+import auth`, is followed when the package's `__init__.py` says `from . import
+views`; before, it refused every router not seen mounted. InvenTree's results
+are unchanged.
+
+### Fixed — `trace` and `blast` say when part of the tree was not read
+
+Over a tree with a file that could not be parsed, `trace` ended with "does not
+reach a database table ... a missing hop was refused, not hidden", and `blast`
+with "nothing depends on it", although the hop could be in that file (#256).
+Both now end with an `Incomplete:` line that names what was not read, and
+neither states a missing relationship as a finding. The not-found hint names it
+too. In `--json`, the result has `"incomplete": true` and the document declares
+schema 1.5; over a tree read in full, both are unchanged.
+
+### Fixed — an empty `diff` over an unlistable directory is called incomplete
+
+`diff` said "the two trees assert the same relationships" when a directory
+could not be listed, although a relationship below it had changed (#270). The
+text and Markdown verdicts now say the comparison is incomplete, as they do for
+an unparsed file, and `--json` has `"incomplete": true` in the result for both.
+
+### Fixed — source under a name that is not valid UTF-8 is reported
+
+A source file or directory with such a name, for example a latin-1 one, was
+skipped without a word: the summary said every file parsed cleanly, `--strict`
+passed, and `diff` said the trees agreed (#271). It still cannot be analysed. It
+is now a warning on stderr and a `NonUtf8Name` diagnostic, `trace`, `blast` and
+`diff` call the result incomplete, and `--strict` exits 7. Such a name on
+something Cartograph never reads, an image or a skipped directory, reports
+nothing. The text of `parse` and `normalize` has a `Not read` line for these
+names and for unlistable directories. See
+[what is analysed](docs/development/cli.md#what-is-analysed).
+
+### Fixed — a subcommand name after an option is a usage error
+
+`cartograph --json version` read `version` as a repository path: it exited 3
+with a JSON document on stdout, or analysed a directory of that name (#269).
+Every subcommand name after an option, `help` included, now exits 2 with a
+message on stderr and nothing on stdout, as the CLI reference said. A directory
+of that name is `./version`.
+
+### Fixed — a URL with no leading `/` is not read as one from the root
+
+`fetch('orders')` got a strong edge to `/orders`, and `axios.get('orders')` an
+exact one, although the browser resolves it against the page: from `/shop/cart`
+it requests `/shop/orders` (#265). It is now refused as `ClientPathNotCanonical`,
+as `./orders` already was, and `match` says why. A client whose base is `/` or
+`/api` keeps its matches, and so do Python's clients, which have no page. A page's
+`<base href>` is not read. See
+[canonical routes](docs/resolver/canonical-routes.md).
+
+### Fixed — a table name is not taken from a class body that may bind it again
+
+`db_table += "_x"` after `db_table = "orders"` was read as `orders`, and
+`db_table` under an `if`, in a tuple target or bound with `:=` as not there, so
+the model got Django's default table (#261). `app_label`, `__tablename__` and
+the `label` and `name` of an `apps.py` were read the same way, and so was a
+`class Meta` under an `if`. The table is now unresolved, with the reason, unless
+one plain assignment gives the name; `del` and an import count as binding it.
+What is under `if TYPE_CHECKING:` does not: a `__tablename__: str` there keeps
+the table. See
+[table names](docs/resolver/orm.md#table-name-resolution).
+
+### Fixed — a column counts characters, and a byte order mark takes none
+
+`start_column` and `end_column` in `parse --json` counted UTF-8 bytes, so what
+follows `é` or `日本` on its line was reported too far right, and a file that
+starts with a byte order mark had its whole first line three columns off (#263).
+They now count characters. Column 1 is also what tells a Python import that
+always runs from a conditional one, so an import on the marked line was read as
+conditional, and a request whose URL uses a constant it brings in had no match.
+
+### Fixed — a lower-case `patch` given to `fetch` is not `PATCH`
+
+The Fetch API upper-cases six method names, and `patch` is not one of them.
+`fetch(url, { method: 'patch' })` got an exact edge to a `PATCH` route that
+answers it with an error (#264). Its method is now unknown. Axios upper-cases
+every name and is unchanged.
+
+### Fixed — a builtin's name is not a model of the same name
+
+`raise Warning("…")` in a file that imports no such name was recorded as an
+access to a Django model called `Warning`, and led to its table (#266). A call to
+a builtin's name that the file binds nowhere is now the builtin, unless a star
+import brings the model in.
+
+### Fixed — a client's base URL is read for httpx, aiohttp, openapi-fetch, ky and their like
+
+`httpx.Client(base_url="https://api.github.com")`, `aiohttp.ClientSession(…)`,
+openapi-fetch's `createClient({ baseUrl })` and ky's `ky.create({ prefixUrl })`
+put their base in front of every request, and Cartograph read none of them:
+`client.get("/user")` on a client for another host got an exact edge at 0.98 to
+a local `/user` (#247, #248). The receiver is now followed to what built it,
+through `with`, `self` and `this`, factories, pytest fixtures, `Depends(…)`
+(also in an `Annotated[…]` that has a name), arguments and imports. A factory
+takes its base from each call. A literal local base is composed with the path, so
+such a call also reaches the route it really addresses; an absolute one makes
+the call refused as `ClientTargetsAbsoluteHost`; one that is not a literal, is
+set later, or belongs to a client whose joining rule is not known makes it
+refused as `ClientPrefixUnresolved`. A client that calls an application object
+in its own process (`TestClient(app)`, an `ASGITransport`) keeps its matches,
+since the host in its base is never contacted, unless that base is a run-time
+value, whose path is not known. A client that cannot be followed is read as
+before. On InvenTree `d96174c` the 42 HTTP edges are unchanged, and
+18 calls on a Playwright client with a `baseURL` set at run time are now
+refused rather than reported as having no matching route.
+
+### Fixed — a request keeps its axios instance's base however the instance is called or imported
+
+An axios instance called as a function, `request({ url: '/user/info' })`, was
+matched at the bare path, as an `exact` edge to a route it never reaches,
+while `request.get('/user/info')` had its base composed or refused (#246). And
+an instance imported through a `tsconfig.json` path (`@services/github`) or
+from a workspace package (`@acme/api-client`) was taken for a third-party
+package, which lost its base for both forms (#249).
+
+The call form now follows the same rules as the methods, for an instance of the
+same file or an imported one. The other ways a request reached an instance
+unseen are refused as `ClientPrefixUnresolved` when the instance has a base or
+it is not known: a wrapper that passes the URL to the instance, what a factory
+returns, an instance held by a local or a class member, one loaded with
+`require` or `import()`, and one called through a type assertion or with a
+config that is not an object literal (`service(Object.assign({ url }, o))`). A
+wrapper may be an object, a class, a module (`import * as http`,
+`export * as http`), an object inside another (`clients.v2.get(url)`) or one
+given its value or a member later (`http.get = url => service.get(url)`). A
+wrapper that sends the URL with `fetch`, in a module that does not import axios,
+keeps its match, whatever else it does with an instance. An instance created under one (`axios.create(…) as Client`)
+is now an instance.
+
+**Requests that lose an edge.** A call-form request on an instance that has an
+interceptor (`service.interceptors.request.use(…)`), or whose base is set at run
+time (`import.meta.env.VITE_API_URL`, `process.env.API`), had an edge at the
+bare path and no longer has one: it is refused as `ClientPrefixUnresolved`, as
+`service.get(…)` on the same instance already was. An interceptor may change the
+URL, and the base is not in the source. Many Vue and React applications set up
+their client in exactly this way, so all their call-form requests are refused.
+
+A wrapper reached through an expression is decided as the wrapper is:
+`Api.getInstance().request({ url })`, `new Api()`, `(options.client ??
+client).get({ url })`, a local, a destructured one, or a class's field
+(`this.api.get(url)`). These were matched at the bare path even when the
+instance behind them has a base. An SDK generated by hey-api with its axios
+client, whose instance takes its config at run time, is refused this way; one
+with its fetch client is not affected.
+
+An instance created from a constant config, `axios.create(config)` or
+`axios.create({ ...common })`, now has the base the constant states, or none if
+it states none, in this file or imported from another. It is refused, as before,
+when an entry cannot be read or any file may write to the constant. An instance
+called with a config that shows no URL, `const request = config =>
+service(config)`, is not recorded as a request.
+
+For an axios receiver, `tsconfig.json` and `jsconfig.json` (`paths`, `baseUrl`,
+`extends`, `references`), `package.json` and `pnpm-workspace.yaml` are now
+read. An import they lead to one source file is followed, and the base composed
+or refused as for a relative import. One that may be the project's own but
+leads to no one file is refused rather than read as having no base: it matches
+an alias or a workspace package, is no name npm accepts (`@/api`), or starts
+with the name of a directory or package of the project (`src/api`). Any other is
+a third-party package, declared or not, as before.
+A workspace package whose fields name only its build, or that no workspace links,
+has the base that every file of its source exporting the name agrees on.
+[Import resolution](docs/resolver/imports.md) lists what is followed and what
+is not. No match on the InvenTree evaluation checkout changes.
+
+### Fixed — a member call is followed through its receiver, not by the member's name
+
+`client.get(url)` on an axios instance got a 0.90 `Call` edge to an unrelated
+function called `get` in the file that declares `client` (#252): the trace
+resolved the receiver's name to a file and then looked the member up there by
+name. It now follows what the receiver holds. A namespace import's member is
+what the module exports, a class's is its static method, and an instance's or
+an object literal's, held by a top-level variable nothing reassigns, is the one
+the class or the literal states, through inheritance, nesting, spreads and other
+names, or the one a single top-level `api.list = list` gives it. A receiver
+with several possible values (`a ?? new Api()`, `on ? new Api() : null`, a
+`let` or a class field assigned later, what the `return`s of a factory or of
+`Api.getInstance()` give) is followed when all of them lead to one function.
+Where a function's declared return type stands in for a value that cannot be
+read, the edge's evidence states that assumption.
+Any other receiver, and a member the file reassigns, gets no edge. A plain or a
+member call whose name a parameter or a local hides no longer reaches the
+module's binding of that name either.
+
+Calls through `import * as api`, through `export * as api from`, which was
+read as `export *`, to an instance whose class is in another file, and to a
+function an object holds under another key (`{ list: fetchOrders }`) are now
+followed. Edges that rested on the name alone are gone even where they
+happened to be right: an object that `Object.assign`, `reactive`, a wrapper or
+a container returns, one kept on a global (`globalThis.api ?? new Api()`), and
+one with an unread spread after the member.
+
+### Fixed — a name a Python package binds is not read as its submodule
+
+`from app import client` was read as the module `app/client.py` even where
+`app/__init__.py` binds `client` itself (`client = Client()`,
+`client, other = make()`, a star import that exports it), so
+`client.load()` got a `Call` edge to a function `load` of that module: the
+Python form of #252. The attribute is what the import takes, so the reference
+is now refused, for the Python call trace, for URL conf handlers
+(`views.list_orders`) and for ORM models named through a module. A package
+that imports the submodule itself, `from . import client`, is unaffected, as is
+one that names it only for a type checker. Where two services each have a
+package `app`, the one the importing file reaches decides, and a submodule only
+the other has is no longer taken. Where only a star import from
+outside the project could bind the name (`from decimal import *` in
+`app/__init__.py`), the submodule is still taken and the edge's evidence
+states what that assumes.
+
+### Fixed — a base named `Model` is read by what it is bound to
+
+Any class with a bare `Model` base was taken for an ORM model, so a Keras
+network (`from tensorflow.keras import Model`) got an `ORM-ACCESS` edge from
+each function constructing it, and one sharing a Django model's name removed
+that model as ambiguous, with its table and edges (#255). `Model` now counts
+only when every module-level binding of it that runs is an ORM's base: an
+import from Django, GeoDjango, Flask-AppBuilder or Flask-SQLAlchemy, the
+`Model` of a `SQLAlchemy()` object under any name, a declarative base, or a
+class with one of these as its base, in the same file or traced through
+project modules, assignments and star imports. `models.Model` and `db.Model`
+are traced too: Keras' `models.Model` is no model, and one whose binding
+cannot be followed is read as before. The binding also names the ORM, so a
+Django model inheriting an imported `Model` gets its default table, and its
+subclasses are found; it was reported before with the ORM and table unknown.
+`Model` renamed on import is followed too. Classes under another library's
+`Model`, Peewee's included, are no longer models. A class whose base is
+neither shown to be an ORM's nor shown to be something else is a model when it
+names its own table (`__tablename__`, `__table__` or `Meta.db_table`), and is
+otherwise reported as an unresolved candidate, not left out silently. So is a
+class that assigns `__tablename__` under a base of another name from outside
+the analysed tree. An ORM's `Model` in one branch of a `try`/`except
+ImportError` is enough when the other branch is not read.
+
+### Fixed — a class whose base import matches several project files is reported
+
+`class Order(Stamped)`, with `Stamped` imported from a module that two
+directories hold, was left out of `match --json` without a word. It is now an
+unresolved candidate when it declares what only a model declares, or when
+`Stamped` is a model in one of those files, and so is what inherits from it.
+The reason names the module that is ambiguous, and no longer calls one bound by
+`import core.base as b` or `from core import base` absent from the analysed
+tree. No table is claimed.
+
+### Fixed — a star import binds the imported names a literal `__all__` lists
+
+`from .orders import *` was refused for a name that `orders.py` lists in
+`__all__` but imports from elsewhere: only names the module declares itself
+were followed, so a model, handler or router re-exported that way was lost. An
+`__all__` in a class body is no longer read as the module's.
+
+### Fixed — a Python import is no longer bound to a same-named file in another directory
+
+A relative import was looked up by path ending, so with a second copy of a
+package under `examples/`, `from . import views` in `shop/urls.py` could bind
+to `examples/shop/views.py`, and `from ..models import Invoice` was refused as
+ambiguous: a trace reached the wrong table and lost the right one (#253). It
+now names the one path counted from the importing file's own directory, or
+nothing. Separately, an absolute import that matched a module in one service
+and a package in another, `svc_a/app/services.py` and
+`svc_b/app/services/__init__.py`, was bound to the module, drawing a `CALL`
+edge at 0.90 between services that share no code (#254). Where several files
+match, the importing file's own place now decides: the directory its own
+topmost package is in, then the one directory further up that holds the module.
+For a file in no package, its own directory counts as one of those. Each
+service reaches its own `app.services`, and a copy under `tests/`, `docs/` or
+`vendor/` unsettles nothing. When the package `app` beside the importing file's
+own, or that package itself, lacks `app.helpers`, the one of a service the file
+is not in is not taken, even when it is the only one, and a router or URL conf
+there is refused, not matched at its own path. One further up still is:
+`tests/app/test_h.py` reaches the application's `app/helpers.py`. When every
+match is in a tree that does not hold the importing file, or two
+directories that do hold one, the import is refused. A module inside the
+package that matches is not a rival: `from plugin import registry` reaches
+`plugin/__init__.py`, where it used to take `plugin/plugin.py`. An import
+refused as ambiguous is no longer read as one from outside the project: a
+router or URL conf that an ambiguous `include_router` or `include` may mount is
+refused, where it used to be matched at its own path as though nothing mounted
+it, and a model whose base is ambiguous gets no default table. `from . models
+import X`, with a space after the dot, is read as `.models`. No node or edge of
+InvenTree `d96174c`'s graph changes.
+
+### Fixed — re-exported routers and routers built in functions keep their mounts
+
+`include_router(items.router, prefix="/api")` lost its prefix when `items` is a
+package whose `__init__.py` re-exports the router (#250), and a router built
+inside `create_app()` lost both its own prefix and its mount (#251). Each route
+got a strong edge at a path the application does not serve, and the served path
+got none, with no diagnostic. A re-export is now followed to the declaration:
+named, renamed, star, assigned, or through several packages. A router built in
+a function, on `self`, or by a helper that returns it composes, and a name is
+read in the function that uses it, so two factories may each have a router `r`.
+A route on a parameter, `def register(router)`, is served where the router each
+call passes is, on one path for each distinct prefix. A function-local router
+with no visible mount, and a route on a router parameter whose calls are not
+all read, are counted in `unresolved_mounts` and get no edge. An
+`include_router` whose child is an expression or `router=` was dropped, and is
+now recorded: a router named in the arguments of an included call, or of
+another router's constructor, is refused, though one that reaches the call
+through a list filled later is still not seen. A prefix that `**options` may
+carry was read as none, and is refused. A router built twice under one name
+with different prefixes is refused too, where the last one won. InvenTree
+`d96174c`, a Django project, is unchanged: 42 HTTP edges and 0 unresolved
+mounts.
+
 ### Fixed — the documented `--exclude-tests` figures for InvenTree are the ones the binary gives
 
 The CLI reference and the `--exclude-tests` entry below gave InvenTree

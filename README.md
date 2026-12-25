@@ -180,7 +180,7 @@ Cartograph works in three steps. None of them uses AI.
 | Layer | Supported |
 |---|---|
 | **Frontend** | TypeScript and TSX: the global `fetch` (also as `window.fetch` / `globalThis.fetch`) and `fetch` imported from `node-fetch`-style libraries, `axios` (under any import name), clients named `client` / `http` / `api`, and generated OpenAPI clients |
-| **Backend** | Python: FastAPI routes (including router prefixes), Flask routes, and Django URL configs (including `include(...)`) |
+| **Backend** | Python: FastAPI routes (including router prefixes), Flask routes (including blueprint prefixes), and Django URL configs (including `include(...)`) |
 | **Database** | SQLAlchemy and Django ORM models, linked to their tables |
 
 **Not supported yet:**
@@ -193,7 +193,9 @@ Cartograph works in three steps. None of them uses AI.
   literal `baseURL` (or none) on an instance created once, which no module
   writes, intercepts or passes on, is composed with the request path, also
   when the instance is imported; any other base is refused rather than
-  guessed;
+  guessed. The same goes for the base of an httpx, aiohttp, openapi-fetch, ky,
+  got or wretch client, wherever Cartograph can follow the client to
+  [what built it](docs/resolver/client-bases.md);
 - queries written as `session.query(Model)` or raw SQL.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).
@@ -206,7 +208,7 @@ See the [complete list of limitations](docs/resolver/README.md#known-limitations
 |---|---|
 | **CLI** | Everything above. Start here. |
 | **Desktop app** | Draws your architecture as an interactive graph; click any edge to see its evidence. Lives in [`desktop/`](desktop/) and must be built from source for now. |
-| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. |
+| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. An answer says when a file could not be read. |
 | **Pull-request review** | Run `cartograph diff --markdown` in CI to comment on each PR with what changed in the architecture. This repo does that for its own PRs ([workflow](.github/workflows/architecture-review.yml)); there is no packaged GitHub Action yet. |
 
 To set up the MCP server:

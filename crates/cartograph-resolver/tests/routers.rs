@@ -19,8 +19,7 @@ fn served(files: &[(&str, &str)], file: &str) -> Option<String> {
     let routers = RouterIndex::build(&parsed, &modules);
     let target = parsed.iter().find(|a| a.path == file)?;
     let route = target.routes.first()?;
-    let receiver = route.receiver.as_ref()?;
-    let resolution = routers.prefix_for(&target.path, receiver)?;
+    let resolution = routers.prefixes_for_route(&target.path, route).next()?;
     let composed = with_composed_prefix(route, resolution)?;
     match composed.path {
         UrlObservation::Literal { value } => Some(value),
@@ -571,13 +570,12 @@ fn an_unidentified_child_refuses_only_routers_mounted_nowhere() {
     assert_eq!(resolution(&files, "main.py", "app").known(), Some(""));
 }
 
-/// A parent named through an object attribute, or a router built inside a
-/// function, is not identified, so what it mounts refuses.
+/// A parent named through an object attribute is not identified, so what it
+/// mounts refuses.
 #[test]
 fn a_child_of_an_unidentified_parent_refuses() {
     for main in [
         "from api.items import router\nclass Server:\n    def setup(self):\n        self.app.include_router(router, prefix='/api')\n",
-        "from fastapi import FastAPI, APIRouter\nfrom api.items import router as items_router\ndef create_app():\n    app = FastAPI()\n    api = APIRouter(prefix='/api')\n    api.include_router(items_router)\n    app.include_router(api)\n    return app\n",
         "from api.items import router\nget_app().include_router(router, prefix='/api')\n",
     ] {
         let r = resolution(
@@ -590,6 +588,39 @@ fn a_child_of_an_unidentified_parent_refuses() {
             "{main}: {r:?}"
         );
     }
+}
+
+/// A router built inside a function mounts what it includes, like one built
+/// at module scope (issue #251).
+#[test]
+fn a_child_of_a_router_built_in_a_function_composes() {
+    let r = resolution(
+        &[
+            ("api/items.py", ITEMS),
+            (
+                "main.py",
+                "from fastapi import FastAPI, APIRouter\nfrom api.items import router as items_router\ndef create_app():\n    app = FastAPI()\n    api = APIRouter(prefix='/api')\n    api.include_router(items_router)\n    app.include_router(api)\n    return app\n",
+            ),
+        ],
+        "api/items.py",
+        "router",
+    );
+    assert_eq!(r.known(), Some("/api/items"), "{r:?}");
+}
+
+/// One module name built twice with different prefixes: which one a route is
+/// on is not decided by the order they are written in.
+#[test]
+fn a_router_built_twice_with_different_prefixes_refuses() {
+    let main = |second: &str| {
+        format!(
+            "if LEGACY:\n    router = APIRouter(prefix='/v1')\nelse:\n    router = APIRouter(prefix='{second}')\n"
+        )
+    };
+    let r = resolution(&[("api/a.py", &main("/v2"))], "api/a.py", "router");
+    assert!(r.known().is_none(), "{r:?}");
+    let same = resolution(&[("api/a.py", &main("/v1"))], "api/a.py", "router");
+    assert_eq!(same.known(), Some("/v1"), "{same:?}");
 }
 
 /// An identified parent and unidentified ones are each a mount: a name bound

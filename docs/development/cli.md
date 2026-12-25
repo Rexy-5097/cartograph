@@ -129,6 +129,18 @@ edge, the depth limit, a cycle, or `--exclude-tests`. Where the chain stops in
 a file that also contains refused observations, those are listed and labelled
 as being in the same file rather than attributed to the symbol.
 
+**A walk over a tree that was not read in full says so.** When a file could not
+be parsed, a directory could not be listed, or a source name is not valid
+UTF-8, a hop may be missing because it was never looked for. The text then ends
+with an `Incomplete:` line that counts them by reason and names up to five of
+each. When no table was reached, it says the analysis is incomplete instead of
+`a missing hop was refused, not hidden` (#256). `--json` adds
+`"incomplete": true` to the result and declares schema `1.5`; each path is in
+`diagnostics`. A `chain-end` in such a document is the end of what was read. A
+file with only a recoverable diagnostic was read, and does not count; see
+[what strict mode keys on](#what-strict-mode-actually-keys-on). When a symbol is
+not found, the hint names what was not read as well.
+
 **The walk is bounded, and says when the bound cut it.** A node reached by two
 routes is shown on both, so the number of paths — routes from the symbol to
 where the walk stopped — grows with every branch: a module of 60 functions
@@ -142,8 +154,9 @@ unchanged. `--max-depth` is capped at `500`: the walk keeps its own stack, but
 every renderer of its tree nests once per hop, and a value past the cap exits
 `2` rather than risking a crash. The MCP `trace` tool uses the same walk and
 the same default path limit, reports a cut walk with the same two keys, and
-refuses a `max_depth` past `500`; the desktop trace uses the same walk and
-limits too.
+refuses a `max_depth` that is not an integer from `0` to `500`, a string or
+`null` included: only an absent one takes the default. The desktop trace uses
+the same walk and limits too.
 
 ### `cartograph blast <symbol>`
 
@@ -168,6 +181,11 @@ A route's confidence is its **weakest step**, not the product of its steps
 ([ADR-0018](../adr/ADR-0018-blast-radius-confidence.md)). Naming, qualification
 and ambiguity work exactly as for `trace`: a symbol not in the graph exits `5`,
 and an ambiguous one lists its candidates and exits `6`.
+
+Over a tree that was not read in full, `blast` ends with the same `Incomplete:`
+line and `"incomplete": true` as `trace`, and an empty result reads `no
+dependent was found, but the analysis is incomplete`, not `nothing depends on
+it`. It still exits `0`.
 
 ### `cartograph diff <before> <after>`
 
@@ -217,7 +235,10 @@ A file either tree could not parse is reported for that tree in every form,
 because whatever it holds is missing from that side of the comparison. The
 text and Markdown forms name each tree's unparsed files, five at most, with
 the rest counted, and when nothing differs they call the comparison
-incomplete rather than saying the trees agree. A file with only a
+incomplete rather than saying the trees agree. The same holds for a directory
+that could not be listed and for source under a name that is not valid UTF-8
+(#270, #271). `--json` marks all three with `"incomplete": true` in the
+result. A file with only a
 recoverable diagnostic was still read, so it is neither named nor counted
 there. The `--json` document's `summary` and `diagnostics` are the
 after tree's; `result.parsing` carries both trees' `files_failed` and
@@ -331,12 +352,32 @@ text and `--json` runs alike; the operating system's reason shows only with
 missing relationship near it is not a finding, so the result says so too:
 the summary, `match`, `trace` and `blast` list the directory in
 `diagnostics`, with severity `warning` and kind `UnlistableDirectory`, and
-count it in `summary.diagnostics`; `diff` names it in its text and Markdown
-notes for either tree, since everything below it looks removed or added; and
-`--strict` exits `7` on it, as on a file that could not be read. `diff
---json` reports the after tree's diagnostics only, as it always has, and
-`parse` and `normalize` only the warning and `--strict`. Only the path given
-fails when it cannot be listed: that is `invalid-path`, exit `3`.
+count it in `summary.diagnostics`; `trace` and `blast` text names it as well;
+`diff` names it in its text and Markdown notes for either tree, since
+everything below it looks removed or added; and `--strict` exits `7` on it, as
+on a file that could not be read.
+
+A file or directory whose name is not valid UTF-8, such as a latin-1 name from
+an old archive, has no repository-relative path to report facts under, so it is
+not analysed. It is reported in all the same places, as a diagnostic of kind
+`NonUtf8Name` whose `file` has U+FFFD in place of what is not UTF-8 (#271).
+Only a loss of source is reported: a file whose extension Cartograph reads, or
+a directory with such a file somewhere below it. An image, a file in another
+language, a hidden directory, or a directory whose only source is in a skipped
+one such as `node_modules` is passed over silently, as it is under any other
+name. The look below a directory stops at the first source file. A directory
+is also reported when that look cannot rule source out: something below it
+cannot be listed, or its first 100,000 entries hold no source and there are
+more.
+
+In `diff --json`, the top-level `summary` and `diagnostics` describe the
+after tree. If either tree has a parse problem, a directory that could
+not be listed or a source name that is not valid UTF-8, `result.parsing.before` and `result.parsing.after` report
+each tree's `files_failed` count and `diagnostics` (schema `1.5`).
+`parse` and `normalize` report such directories and names on a `Not read` line
+in their text, through the warning, and through `--strict`; their `--json`
+documents do not carry them. If the path given on the command line cannot be
+listed, the command fails with `invalid-path` (exit `3`).
 
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
@@ -443,7 +484,7 @@ Not reported:
 | Flag | Meaning |
 |---|---|
 | `--json` | Emit a JSON document instead of a human summary. Valid after the subcommand, or before the path when there is no subcommand: `cartograph --json .`, `cartograph trace --json <symbol>`. |
-| `--strict` | Exit `7` when some files could not be parsed, or a directory below the path could not be listed. Off by default. |
+| `--strict` | Exit `7` when some files could not be parsed, a directory below the path could not be listed, or a source file or directory name is not valid UTF-8. Off by default. |
 | `-v`, `-vv` | Increase log verbosity. Logs always go to stderr. |
 | `-h`, `--help` | Usage. |
 | `-V`, `--version` | Version string. |
@@ -461,12 +502,12 @@ Scripts branch on these. They are a contract; changing one is a breaking change.
 | Code | Name | Meaning |
 |---:|---|---|
 | `0` | success | The analysis completed. Diagnostics may still have been reported. |
-| `2` | usage | Unknown flag, missing argument, bad value. Also `cartograph` with no arguments. |
+| `2` | usage | Unknown flag, missing argument, bad value, an option before a subcommand. Also `cartograph` with no arguments. |
 | `3` | input | The path given is missing, unreadable, or holds no supported source. A directory below it that cannot be listed is skipped with a warning instead. |
 | `4` | analysis | The analyser failed. A defect or an environment problem, not user error. |
 | `5` | not found | `trace` or `blast` was given a symbol the graph does not contain. |
 | `6` | ambiguous | `trace` or `blast` was given a symbol matching more than one node. Nothing was chosen. |
-| `7` | partial | Some files could not be parsed, or a directory could not be listed, and `--strict` asked for that to be a failure. |
+| `7` | partial | Some files could not be parsed, a directory could not be listed, or a source name is not valid UTF-8, and `--strict` asked for that to be a failure. |
 
 `1` is deliberately unused. It is what a panicking process produces, so an
 unexpected `1` is always a bug report rather than an ambiguous signal.
@@ -517,8 +558,9 @@ change to what the analysis finds can move them; update them with it.
 ### What strict mode actually keys on
 
 `--strict` fires on `files_failed` — files that could not be read or parsed
-**at all**, such as one that is not valid UTF-8 — and on any directory below
-the path that could not be listed, whose files were never read. It does **not** fire on syntax
+**at all**, such as one that is not valid UTF-8 — on any directory below
+the path that could not be listed, whose files were never read, and on source
+under a name that is not valid UTF-8, which was not read either. It does **not** fire on syntax
 errors, because tree-sitter is error-tolerant: a file full of unbalanced braces
 still yields symbols, imports and call sites, and those facts are real.
 
@@ -543,7 +585,10 @@ emits `{"schema_version": …, "command": …, "errors": [...]}`.
 **The one exception is a usage error.** A command line that cannot be parsed —
 an unknown flag, a missing argument, `--json` placed before a subcommand — is
 rejected by the argument parser before any output mode exists. It exits `2`,
-reports on stderr, and writes nothing to stdout, `--json` or not.
+reports on stderr, and writes nothing to stdout, `--json` or not. A subcommand
+name after an option is this error even where a path could stand:
+`cartograph --json version` does not analyse a directory called `version`
+(#269). Write `./version`, or put `--` before it, to name the directory.
 
 In text mode a failure writes nothing to stdout, so a pipe receives nothing.
 

@@ -616,19 +616,19 @@ fn documents_with_excluded_tests_conform_to_1_4() {
     for args in [
         vec![
             "trace",
-            "http.ts",
+            "loadOrders",
             "--json",
             "--exclude-tests",
             "--path",
-            "<fixtures>",
+            "<clean>",
         ],
         vec![
             "blast",
-            "http.ts",
+            "loadOrders",
             "--json",
             "--exclude-tests",
             "--path",
-            "<fixtures>",
+            "<clean>",
         ],
         vec!["diff", "<clean>", "<clean>", "--json", "--exclude-tests"],
         vec!["match", "--json", "--exclude-tests", "<fixtures>"],
@@ -651,8 +651,8 @@ fn documents_with_excluded_tests_conform_to_1_4() {
 #[test]
 fn documents_without_the_flag_still_declare_1_3_and_1_4_only_adds() {
     for args in [
-        vec!["trace", "http.ts", "--json", "--path", "<fixtures>"],
-        vec!["blast", "http.ts", "--json", "--path", "<fixtures>"],
+        vec!["trace", "loadOrders", "--json", "--path", "<clean>"],
+        vec!["blast", "loadOrders", "--json", "--path", "<clean>"],
         vec!["diff", "<clean>", "<clean>", "--json"],
     ] {
         let mut document = json_of(&args);
@@ -740,7 +740,7 @@ fn diff_documents_with_parse_problems_conform_to_1_5() {
         assert!(document["result"]["parsing"].is_object(), "{args:?}");
 
         // Read as 1.4 it does not conform, and the only thing wrong is the
-        // field 1.5 adds: without it, it is a 1.4 document.
+        // fields 1.5 adds: without them, it is a 1.4 document.
         let mut as_1_4 = document.clone();
         as_1_4["schema_version"] = Value::String("1.4".to_owned());
         let mut problems = Vec::new();
@@ -751,11 +751,10 @@ fn diff_documents_with_parse_problems_conform_to_1_5() {
             &mut problems,
         );
         assert!(!problems.is_empty(), "{args:?}: 1.5 validated as 1.4");
-        as_1_4["result"]
-            .as_object_mut()
-            .expect("result")
-            .remove("parsing");
-        assert_conforms_to("1.4", &format!("{args:?} without parsing"), &as_1_4);
+        let result = as_1_4["result"].as_object_mut().expect("result");
+        result.remove("parsing");
+        result.remove("incomplete");
+        assert_conforms_to("1.4", &format!("{args:?} without either"), &as_1_4);
     }
 }
 
@@ -799,11 +798,11 @@ fn each_side_of_parsing_has_the_envelope_shapes() {
     }
 }
 
-/// 1.5 is 1.4 with its two additions — the trace result's record of where it
-/// stopped looking (#197, #206) and each diff tree's parse problems (#179) —
-/// and nothing else.
+/// 1.5 is 1.4 with its three additions — the trace result's record of where
+/// it stopped looking (#197, #206), each diff tree's parse problems (#179) and
+/// the `incomplete` flag of all three results (#256, #270) — and nothing else.
 #[test]
-fn schema_1_5_is_1_4_plus_the_trace_cut_and_the_diff_parsing_and_nothing_else() {
+fn schema_1_5_is_1_4_plus_its_three_additions_and_nothing_else() {
     let mut newer = schema_version_file("1.5");
     let mut older = schema_version_file("1.4");
     for document in [&mut newer, &mut older] {
@@ -823,6 +822,14 @@ fn schema_1_5_is_1_4_plus_the_trace_cut_and_the_diff_parsing_and_nothing_else() 
             .remove("description");
     }
 
+    for (branch, name) in ["trace", "blast", "diff"].into_iter().enumerate() {
+        let flag = newer["properties"]["result"]["oneOf"][branch]["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove("incomplete")
+            .unwrap_or_else(|| panic!("1.5 adds the {name} result's incomplete"));
+        assert_eq!(flag["const"], true, "{name}: absent, never false");
+    }
     let trace = &mut newer["properties"]["result"]["oneOf"][0]["properties"];
     for added in ["truncated", "max_paths"] {
         trace
@@ -942,5 +949,44 @@ fn a_trace_cut_short_declares_1_5_and_conforms() {
             problems.iter().any(|p| p.contains("schema_version")),
             "{label}: a 1.5 document validated as 1.4: {problems:?}"
         );
+    }
+}
+
+// ── 1.5: a result over a tree that was not read in full (#256, #270) ────
+
+/// `trace`, `blast` and `diff` over a tree holding a file that cannot be
+/// parsed say so in the result, declare 1.5 and conform to it. Over a tree
+/// that was read in full they carry no such key and declare what they did.
+#[test]
+fn an_incomplete_result_is_flagged_and_conforms_to_1_5() {
+    let cases: [&[&str]; 4] = [
+        &["trace", "http.ts", "--json", "--path", "<fixtures>"],
+        &["blast", "http.ts", "--json", "--path", "<fixtures>"],
+        &[
+            "blast",
+            "http.ts",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            "<fixtures>",
+        ],
+        &["diff", "<fixtures>", "<fixtures>", "--json"],
+    ];
+    for args in cases {
+        let document = json_of(args);
+        assert_eq!(document["result"]["incomplete"], true, "{args:?}");
+        assert_eq!(document["schema_version"], "1.5", "{args:?}");
+        assert_conforms_to("1.5", &format!("{args:?}"), &document);
+    }
+    let cases: [&[&str]; 3] = [
+        &["trace", "loadOrders", "--json", "--path", "<clean>"],
+        &["blast", "loadOrders", "--json", "--path", "<clean>"],
+        &["diff", "<clean>", "<clean>", "--json"],
+    ];
+    for args in cases {
+        let document = json_of(args);
+        assert!(document["result"].is_object(), "{args:?}: {document}");
+        assert!(document["result"].get("incomplete").is_none(), "{args:?}");
+        assert_eq!(document["schema_version"], "1.3", "{args:?}");
     }
 }

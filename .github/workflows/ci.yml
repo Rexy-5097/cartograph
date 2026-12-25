@@ -311,6 +311,9 @@ jobs:
       - name: Test the merge-base lookup
         working-directory: .github/scripts
         run: node merge-base.test.js
+      - name: Test the architecture review inputs
+        working-directory: .github/scripts
+        run: node --test prepare-review.test.js
       # The release's SHA256SUMS, over a simulated release layout (#213). No
       # tag, release or dispatch is involved.
       - name: Test the release checksums

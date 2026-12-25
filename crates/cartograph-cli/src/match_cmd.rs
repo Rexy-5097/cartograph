@@ -199,11 +199,7 @@ pub fn run(
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = tests.analyse(path, pipeline::Options { quiet: json })?;
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if json {
         render_json(&analysis, complaint.as_ref())?
     } else {
@@ -492,8 +488,9 @@ fn one_line(source: &str) -> String {
 
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was
 /// refused: it has no path (`''`, `?page=2`, `#top`), which the issuing page
-/// supplies, or a `.` or `..` segment (`./orders`, `/a/../orders`), which the
-/// client resolves before sending. An expression keeps its own explanation.
+/// supplies; a `.` or `..` segment (`./orders`, `/a/../orders`), which the
+/// client resolves before sending; or no leading `/` (`orders`), which again
+/// leaves it to the page. An expression keeps its own explanation.
 ///
 /// A URL sent on an axios base that is not known for the call prints behind
 /// an unknown `{*}` prefix, whatever its refusal: say whose, as `normalize`
@@ -505,6 +502,13 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
         .contains(&NormalizationNote::AxiosBaseUnresolved)
     {
         return Some("is sent on an axios `baseURL` Cartograph did not resolve");
+    }
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::ClientBaseUnresolved)
+    {
+        return Some("is sent on a client whose base URL Cartograph did not resolve");
     }
     if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
         || result
@@ -519,7 +523,7 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
     } else if result.client.path.has_dot_segment() {
         Some("has a `.` or `..` segment, which Cartograph does not resolve")
     } else {
-        None
+        Some("has no leading `/`: it resolves against the page that issues it")
     }
 }
 
