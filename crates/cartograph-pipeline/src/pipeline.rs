@@ -861,7 +861,7 @@ fn resolve(
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
     // A request described to a function that is not known to send it, until
     // the function's own code shows that it does (#300).
-    let senders = cartograph_resolver::Senders::build(analyses, &modules, &axios);
+    let senders = cartograph_resolver::Senders::build(analyses, &axios);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();

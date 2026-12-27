@@ -46,32 +46,31 @@ impl Tree {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    /// What becomes of the call on each line of `file`: `sent` when it is
+    /// What becomes of the call on each of `lines` of `file`: `sent` when it is
     /// joined to the route, the reason when it is refused, `none` when it is
     /// not taken for a request.
-    fn decisions(&self, file: &str, lines: usize) -> Vec<String> {
+    fn decisions(&self, file: &str, lines: impl Iterator<Item = usize>) -> Vec<String> {
         let report: Value =
             serde_json::from_str(&self.run(&["match", "--json"])).expect("match emits JSON");
         let matches = report["matches"].as_array().expect("matches");
-        (1..=lines)
-            .map(|line| {
-                let mut on_line = matches
-                    .iter()
-                    .filter(|m| m["client_file"] == file && m["client_line"] == line);
-                let Some(decision) = on_line.next() else {
-                    return "none".to_owned();
-                };
-                assert!(on_line.next().is_none(), "two requests on line {line}");
-                match decision["status"].as_str().unwrap_or_default() {
-                    "exact" | "strong" => "sent".to_owned(),
-                    "unsupported" => decision["unsupported_reason"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    other => other.to_owned(),
-                }
-            })
-            .collect()
+        let decide = |line: usize| {
+            let mut on_line = matches
+                .iter()
+                .filter(|m| m["client_file"] == file && m["client_line"] == line);
+            let Some(decision) = on_line.next() else {
+                return "none".to_owned();
+            };
+            assert!(on_line.next().is_none(), "two requests on line {line}");
+            match decision["status"].as_str().unwrap_or_default() {
+                "exact" | "strong" => "sent".to_owned(),
+                "unsupported" => decision["unsupported_reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                other => other.to_owned(),
+            }
+        };
+        lines.map(decide).collect()
     }
 }
 
@@ -94,8 +93,9 @@ fn calls(files: &[(&str, &str)], header: &str, cases: &[(&str, &str)]) {
     let mut files = files.to_vec();
     files.push(("web/a.ts", &source));
     let first = header.lines().count();
-    let found = Tree::new(&files).decisions("web/a.ts", first + cases.len());
-    for ((call, expected), found) in cases.iter().zip(&found[first..]) {
+    let lines = first + 1..=first + cases.len();
+    let found = Tree::new(&files).decisions("web/a.ts", lines);
+    for ((call, expected), found) in cases.iter().zip(&found) {
         assert_eq!(found, expected, "{call}");
     }
 }
@@ -369,7 +369,7 @@ fn the_refusal_says_what_is_in_doubt() {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     // One that fits no route is not in doubt: nothing depends on it.
-    assert_eq!(tree.decisions("web/a.ts", 2), [UNKNOWN, "no-match"]);
+    assert_eq!(tree.decisions("web/a.ts", 1..=2), [UNKNOWN, "no-match"]);
 }
 
 /// A function whose only "request" may be none is not a wrapper of one, so
@@ -399,9 +399,76 @@ fn an_awaited_request_with_type_arguments_is_followed() {
          export async function page() { return await a<O>(); }\n",
     )]);
     assert_eq!(
-        tree.decisions("web/a.ts", 5),
+        tree.decisions("web/a.ts", 1..=5),
         [NONE, SENT, SENT, SENT, NONE]
     );
     let trace = tree.run(&["trace", "page", "--path"]);
     assert!(trace.contains("list_orders"), "{trace}");
+}
+
+/// A case of `request_senders/cases.txt`: its name, what is expected, and its
+/// files.
+type Case = (
+    &'static str,
+    &'static str,
+    Vec<(&'static str, &'static str)>,
+);
+
+fn cases() -> Vec<Case> {
+    let text = include_str!("request_senders/cases.txt");
+    let read = |case: &'static str| {
+        let (title, files) = case.split_once('\n').expect("a case has files");
+        let (name, expected) = title.rsplit_once(": ").expect("a case is titled");
+        let files = files.split("--- ").filter(|file| !file.trim().is_empty());
+        let files = files.map(|file| file.split_once('\n').expect("a file has text"));
+        (name, expected.trim(), files.collect())
+    };
+    text.split("### ").skip(1).map(read).collect()
+}
+
+/// The shapes in which a project reaches the function that sends its requests,
+/// and those that only look like it. Losing one of the first loses a true edge;
+/// taking one of the second for a request claims a false one.
+#[test]
+fn every_way_a_request_is_handed_on_is_decided() {
+    let cases = cases();
+    assert!(cases.len() > 100, "only {} cases were read", cases.len());
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let run = |cases: &[Case]| {
+            let wrong = cases.iter().filter_map(|(name, expected, files)| {
+                let (path, line) = files
+                    .iter()
+                    .find_map(|(path, text)| {
+                        let line = text.lines().position(|line| line.contains("//?"))?;
+                        Some((*path, line + 1))
+                    })
+                    .expect("a case marks a call");
+                let found = &Tree::new(files).decisions(path, std::iter::once(line))[0];
+                (found != expected).then(|| format!("{name}: expected {expected}, found {found}"))
+            });
+            wrong.collect::<Vec<_>>()
+        };
+        let parts = cases.chunks(cases.len().div_ceil(threads));
+        let running: Vec<_> = parts.map(|part| scope.spawn(move || run(part))).collect();
+        let finished = running
+            .into_iter()
+            .map(|part| part.join().expect("no panic"));
+        finished.flatten().collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The names a file calls are looked up, not searched for: each of these calls
+/// once read every statement of the file, and 4,000 took half a minute.
+#[test]
+fn many_calls_of_unknown_functions_are_decided_quickly() {
+    let mut source = String::new();
+    for at in 0..4000 {
+        let _ = writeln!(source, "menu{at}({{ url: '/api/orders' }});");
+    }
+    let tree = Tree::new(&[("web/a.ts", &source)]);
+    let started = std::time::Instant::now();
+    assert_eq!(tree.decisions("web/a.ts", 4000..=4000), [UNKNOWN]);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }

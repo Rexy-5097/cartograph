@@ -171,7 +171,7 @@ impl TypeScriptExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
-            handed_on: Vec::new(),
+            handed_on: crate::model::HandedOn::default(),
             clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
@@ -225,6 +225,7 @@ impl TypeScriptExtractor {
                 .collect(),
             url_shadows: Vec::new(),
             mentions_a_mock: std::cell::OnceCell::new(),
+            module_values: std::cell::OnceCell::new(),
             scopes: ScopeIndex::new(root),
         };
         walker.read(root, &outline);
@@ -327,6 +328,8 @@ struct Walker<'a> {
     url_shadows: Vec<(String, crate::model::Span)>,
     /// Whether the file names a mock library anywhere, once asked.
     mentions_a_mock: std::cell::OnceCell<bool>,
+    /// What the module's declarations give their names, once asked.
+    module_values: std::cell::OnceCell<std::collections::HashMap<String, Node<'a>>>,
 }
 
 /// Where a value goes; see [`Walker::first_argument_of`].
@@ -3747,8 +3750,8 @@ impl<'src> Walker<'src> {
     /// because Node's own `http.get(url, callback)` passes a function and is a
     /// real request. That receiver check, not the argument shape alone, is what
     /// keeps this contextual. In a file that imports a mock library the name
-    /// `http` does not make it one: the mock's may reach the file through a
-    /// module of the project's (#300).
+    /// `http` does not make it one when it is given a function: the mock's may
+    /// reach the file through a module of the project's (#300).
     fn is_given_handlers(
         &self,
         callee: &Callee,
@@ -3758,9 +3761,11 @@ impl<'src> Walker<'src> {
     ) -> bool {
         args.len() > 1
             && args.iter().skip(1).all(is_handler_argument)
-            && !(known_client
-                && (!self.imports_a_mock(&senders::MOCK_PACKAGES)
-                    || self.is_an_instance(callee, call)))
+            && (!known_client
+                || (self.imports_a_mock(&senders::MOCK_PACKAGES)
+                    && !self.is_an_instance(callee, call)
+                    && !self.is_node_http(callee)
+                    && args.iter().skip(1).all(|given| self.is_a_function(*given))))
     }
 
     /// Whether a request's own config may set its base: a `baseURL` in it, or

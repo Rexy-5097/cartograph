@@ -18,10 +18,12 @@
 //! resolver follows the callee to its declaration, and refuses the request in
 //! the open when that does not show it being sent.
 
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
-use super::{StatedMethod, Walker, declaration_of, unwrap_typescript_value};
-use crate::model::{AxiosBinding, Callee, HttpMethodHint, RequestContext};
+use super::{StatedMethod, Walker, collect_identifiers, function_value, unwrap_typescript_value};
+use crate::model::{AxiosBinding, Callee, HttpMethodHint, RequestContext, SymbolKind};
 use crate::syntax::{callee_of, parent_of};
 
 /// Packages that stand in for a server: what is described to them is answered,
@@ -98,9 +100,10 @@ const SENDING_OBJECTS: [&str; 13] = [
 ];
 
 /// Words that, coming first in a name, say the function does something else.
-const DOES_ELSE: [&str; 27] = [
+const DOES_ELSE: [&str; 31] = [
     "analytics",
     "assert",
+    "build",
     "capture",
     "debug",
     "error",
@@ -111,13 +114,16 @@ const DOES_ELSE: [&str; 27] = [
     "intercept",
     "invalidate",
     "is",
+    "link",
     "log",
     "logger",
     "navigate",
     "parse",
     "redirect",
+    "report",
     "set",
     "stringify",
+    "to",
     "trace",
     "track",
     "validate",
@@ -129,20 +135,33 @@ const DOES_ELSE: [&str; 27] = [
 ];
 
 /// Whole names that say so.
-const DOES_ELSE_ALONE: [&str; 16] = [
+const DOES_ELSE_ALONE: [&str; 15] = [
     "add", "emit", "json", "notify", "publish", "push", "reactive", "record", "ref", "register",
-    "replace", "report", "unshift", "useref", "usestate", "write",
+    "replace", "unshift", "useref", "usestate", "write",
 ];
 
 /// Words that say so anywhere in a name.
-const STANDS_FOR: [&str; 9] = [
-    "called", "equal", "equals", "logger", "mock", "mocked", "mocks", "spy", "stub",
+const STANDS_FOR: [&str; 10] = [
+    "breadcrumb",
+    "called",
+    "equal",
+    "equals",
+    "logger",
+    "mock",
+    "mocked",
+    "mocks",
+    "spy",
+    "stub",
 ];
 
 /// Objects of the language whose functions send nothing.
 const BUILT_IN: [&str; 7] = [
     "Array", "JSON", "Math", "Object", "Promise", "Reflect", "console",
 ];
+
+/// Those that give back what they are given, for something else to send:
+/// `Promise.resolve({ url }).then(request)`.
+const GIVES_BACK: [&str; 4] = ["assign", "freeze", "resolve", "seal"];
 
 /// What a call does with the request described to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,13 +193,27 @@ impl<'src> Walker<'src> {
     /// What `call` does with `config`, the request description it is given,
     /// which states `stated`.
     pub(super) fn sender(
+        &mut self,
+        callee: Option<&Callee>,
+        call: Node<'_>,
+        config: Node<'_>,
+        stated: StatedMethod,
+    ) -> Sender {
+        let sender = self.decide(callee, call, config, stated);
+        if sender == Sender::Unknown {
+            self.describe_to_unknown(call, config);
+        }
+        sender
+    }
+
+    fn decide(
         &self,
         callee: Option<&Callee>,
         call: Node<'_>,
         config: Node<'_>,
         stated: StatedMethod,
     ) -> Sender {
-        let Some(function) = callee_of(call) else {
+        let Some((function, _)) = called_function(call, self.source) else {
             return Sender::Unknown;
         };
         if self.stands_in(call) || self.asserts(function) {
@@ -220,9 +253,16 @@ impl<'src> Walker<'src> {
         function: Node<'_>,
         made: impl FnOnce() -> bool,
     ) -> bool {
-        if callee.is_some_and(|callee| self.is_an_instance(callee, call))
-            || self.creates_baseless_instance(function).is_some()
-        {
+        if callee.is_some_and(|callee| self.is_an_instance(callee, call)) {
+            // `axios.getUri(config)` only says where it would be sent.
+            return match callee {
+                Some(Callee::Member { property, .. }) => {
+                    property == "request" || HttpMethodHint::from_name(property).is_some()
+                }
+                _ => true,
+            };
+        }
+        if self.creates_baseless_instance(function).is_some() {
             return true;
         }
         match named(called_name(function, self.source).unwrap_or_default()) {
@@ -332,14 +372,56 @@ impl<'src> Walker<'src> {
     /// apart: `useRequest()` for the `run` of `const { run } = useRequest()`.
     fn value_of(&self, node: Node<'_>) -> Option<Node<'src>> {
         let name = self.slice(node);
-        let binding = self
-            .scopes
-            .shadowing_binding(name, node, self.source)
-            .or_else(|| self.module_binding(name))?;
+        let Some(binding) = self.scopes.shadowing_binding(name, node, self.source) else {
+            let values = self
+                .module_values
+                .get_or_init(|| module_values(self.scopes.root, self.source));
+            return values.get(name).copied();
+        };
         let holder = bound_by(binding)?;
         (holder.kind() == "variable_declarator")
             .then(|| holder.child_by_field_name("value"))
             .flatten()
+    }
+
+    /// Whether an argument is a function: written there, or the name of one
+    /// this file declares.
+    pub(super) fn is_a_function(&self, node: Node<'_>) -> bool {
+        let node = unwrap_typescript_value(node);
+        if node.kind() != "identifier" {
+            return function_value(node).is_some();
+        }
+        let name = self.slice(node);
+        match self.scopes.shadowing_binding(name, node, self.source) {
+            Some(binding) => {
+                parent_of(binding).is_some_and(|holder| holder.kind() == "function_declaration")
+                    || self.value_of(node).and_then(function_value).is_some()
+            }
+            None => {
+                self.value_of(node).and_then(function_value).is_some()
+                    || self.analysis.symbols.iter().any(|symbol| {
+                        symbol.name == name
+                            && symbol.enclosing.is_none()
+                            && symbol.kind == SymbolKind::Function
+                    })
+            }
+        }
+    }
+
+    /// Whether the object a method is called on is Node's own `http`, whose
+    /// `get` takes a function and sends a request.
+    pub(super) fn is_node_http(&self, callee: &Callee) -> bool {
+        let Callee::Member { object, .. } = callee else {
+            return false;
+        };
+        let name = object.first().map(String::as_str);
+        self.analysis.imports.iter().any(|import| {
+            matches!(
+                import.specifier.trim_start_matches("node:"),
+                "http" | "https" | "http2"
+            ) && (import.default_name.as_deref() == name
+                || import.namespace_name.as_deref() == name)
+        })
     }
 
     /// Whether the file imports, or requires, `name` from a mock library.
@@ -363,29 +445,18 @@ impl<'src> Walker<'src> {
             })
     }
 
-    /// Where a declaration of the module's own binds `name`.
-    fn module_binding(&self, name: &str) -> Option<Node<'src>> {
-        let root = self.scopes.root;
-        declaration_of(root, name, self.source).or_else(|| {
-            let mut cursor = root.walk();
-            root.named_children(&mut cursor)
-                .filter(|statement| statement.kind() == "export_statement")
-                .find_map(|statement| declaration_of(statement, name, self.source))
-        })
-    }
-
     /// `expect(sent).toEqual({ url })`, `assert.deepEqual(sent, { url })`.
     fn asserts(&self, function: Node<'_>) -> bool {
         root_name(function).is_some_and(|root| matches!(self.slice(root), "expect" | "assert"))
     }
 
     /// Whether the callee is a function of the language that only handles
-    /// values. `Object.assign` builds a config, for whatever it is passed to.
+    /// values, and keeps those it is given.
     pub(super) fn is_built_in(&self, callee: Option<&Callee>, call: Node<'_>) -> bool {
         matches!(callee, Some(Callee::Member { object, property })
             if object.len() == 1
                 && is_in(&BUILT_IN, &object[0])
-                && (object[0] != "Object" || property != "assign")
+                && !is_in(&GIVES_BACK, property)
                 && !self.module_names.contains(&object[0])
                 && !self.is_shadowed(&object[0], call))
     }
@@ -403,6 +474,64 @@ impl<'src> Walker<'src> {
             key.is_some_and(|key| self.slice(key).trim_matches(['"', '\'']) == name)
         })
     }
+}
+
+/// The values the module's own declarations give their names, whole or taken
+/// apart.
+fn module_values<'t>(root: Node<'t>, source: &str) -> HashMap<String, Node<'t>> {
+    let mut values = HashMap::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        let Some(declaration) = declaration.filter(|declaration| {
+            matches!(
+                declaration.kind(),
+                "lexical_declaration" | "variable_declaration"
+            )
+        }) else {
+            continue;
+        };
+        let mut cursor = declaration.walk();
+        for declarator in declaration.named_children(&mut cursor) {
+            if let (Some(pattern), Some(value)) = (
+                declarator.child_by_field_name("name"),
+                declarator.child_by_field_name("value"),
+            ) {
+                let mut names = Vec::new();
+                collect_identifiers(pattern, source, &mut names);
+                for name in names {
+                    values.entry(name).or_insert(value);
+                }
+            }
+        }
+    }
+    values
+}
+
+/// The function a call calls, and how many of its arguments come before those
+/// the function is given: `send` and one in `send.call(this, options)`, and in
+/// the `call(send, options)` of a saga.
+pub(super) fn called_function<'t>(call: Node<'t>, source: &str) -> Option<(Node<'t>, usize)> {
+    let function = callee_of(call)?;
+    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).unwrap_or_default();
+    let on = unwrap_typescript_value(function);
+    if on.kind() == "identifier" && matches!(text(on), "call" | "fork" | "spawn") {
+        let first = call.child_by_field_name("arguments")?.named_child(0);
+        if let Some(called) = first.filter(|first| root_name(*first).is_some()) {
+            return Some((called, 1));
+        }
+    }
+    let property = on.child_by_field_name("property").map(text);
+    if on.kind() == "member_expression" && matches!(property, Some("call" | "apply")) {
+        let this = call.child_by_field_name("arguments")?.named_child(0);
+        if this.is_some_and(|this| matches!(text(this), "this" | "null" | "undefined")) {
+            return Some((on.child_by_field_name("object")?, 1));
+        }
+    }
+    Some((function, 0))
 }
 
 /// The name of the function called: `post` in `(o.client ?? client).post`, and

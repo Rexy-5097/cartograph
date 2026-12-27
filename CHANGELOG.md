@@ -25,7 +25,8 @@ Any call given an object with a `url` was read as a request, and so was any
 What is described to a mock library, compared by `expect`, or only handled by
 `JSON` or `console` is no longer observed. Otherwise the function has to be one
 that sends requests, by what it is bound to, by its name, by a `method` stated in
-the object, or by its own code when the project declares it. If none of these
+the object, or by its own code when the project declares it, however it is
+reached: a method, a hook, a factory, an injected service. If none of these
 says so, the call is refused in the open with the new reason `SenderUnknown`,
 which keeps the route it fits as evidence. See
 [client tracing](docs/resolver/client-tracing.md#what-is-recorded).

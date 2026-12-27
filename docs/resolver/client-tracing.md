@@ -57,10 +57,21 @@ requests it. What the function does is read from the first of these that says:
 4. Its own code, when the project declares it. It sends when it passes the
    object, or its `url` or `endpoint`, to a function that sends by these same
    rules, directly or through other functions of the project: `useTable({ url })`
-   is a request when `useTable` calls `axios.get(options.url)`. Passing the
-   object as the body of a request to another address is not that. A function
-   declared twice in its file is not followed, nor a method called on an object
-   created in place, `new Table().load({ url })`.
+   is a request when `useTable` calls `axios.get(options.url)`. The URL is
+   followed through names, `new URL(…)`, `new Request(…)`, text built from it and
+   calls that take it, and by the argument it is passed in. Passing the object
+   as the body of a request to another address, or its URL in a query string, is
+   not that.
+
+Which function is called is decided by name, because `this.transport.send({ url
+})` may reach it through a class, a parameter, a hook or a factory. A plain name
+is the declaration or the import that binds it, or any function written in what
+made it, `const send = makeSender()`. A method is one of that name in the module
+its object comes from, or in the caller's own; else in the nearest modules those
+import, up to four imports away; else anywhere in the project, for an interface
+or a plugin that no import links to its caller. Where several have the name at
+that distance, every one must send. An object that a package made, or that the
+browser provides, calls no function of the project but one it was given.
 
 When none of them says that the function sends, the call is still observed, and
 refused as `SenderUnknown` where a route fits it ([matching.md](matching.md)).

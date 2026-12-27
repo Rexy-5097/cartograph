@@ -38,7 +38,7 @@ use std::rc::Rc;
 
 use cartograph_parser::model::{
     AxiosBinding, AxiosConfig, AxiosConfigPart, AxiosPass, AxiosRequest, AxiosValue, ExportStatus,
-    FileAnalysis, HttpCallObservation, Import, RequestContext, Span,
+    FileAnalysis, HttpCallObservation, HttpMethodHint, Import, RequestContext, Span,
 };
 
 use crate::ModuleIndex;
@@ -98,15 +98,6 @@ enum How {
     Given(u32),
     /// All its code: what of it runs is not known.
     Whole,
-}
-
-/// What a call is followed to find.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Goal {
-    /// An instance, or a use of the library, that has a base.
-    Base,
-    /// Any of either: something that sends the request.
-    Library,
 }
 
 /// A declaration, the members it is called through, and how.
@@ -304,7 +295,7 @@ impl<'a> AxiosBases<'a> {
                 _ => None,
             }) {
                 pending.push((file, of));
-            } else if let Some((import, exported)) = binding_import(file, name) {
+            } else if let Some((import, exported)) = binding_import(&file.imports, name) {
                 if let (Some(exported), Followed::Module(module)) =
                     (exported, self.module(file, &import.specifier))
                 {
@@ -356,47 +347,44 @@ impl<'a> AxiosBases<'a> {
         decided
     }
 
-    /// Whether `call`, in `file`, is made on an instance, or on a function
-    /// that passes the config it is given to one or to the library (#300).
+    /// Whether `call`, in `file`, is made on an instance (#300).
     pub(crate) fn sends(&self, file: &'a FileAnalysis, call: &HttpCallObservation) -> bool {
         let requests = self.requests.get(&(file.path.as_str(), call.span));
-        requests.into_iter().flatten().any(|&request| {
+        requests.into_iter().flatten().any(|request| {
             if request.receiver == "this" {
                 return request.library_base;
             }
             let (bound, path) = self.called(file, &request.receiver, &request.path);
-            self.is_sent(bound, path, request.made)
+            !request.made && self.is_a_request_on(bound, path)
         })
     }
 
-    fn is_sent(&self, bound: Bound<'a>, path: &'a [String], made: bool) -> bool {
+    /// Whether `callee`, a property chain in `file`, is an instance, or the
+    /// method of one that sends what it is given first.
+    pub(crate) fn is_request(&self, file: &'a FileAnalysis, callee: &[String]) -> bool {
+        callee.split_first().is_some_and(|(name, path)| {
+            let (bound, path) = self.called(file, name, path);
+            self.is_a_request_on(bound, path)
+        })
+    }
+
+    fn is_a_request_on(&self, bound: Bound<'a>, path: &[String]) -> bool {
         match bound {
-            Bound::Instance { .. } => path.len() <= 1 && takes_url(path, How::Given(1)),
-            Bound::Value { file, name, .. } => {
-                let how = if made { How::Whole } else { How::Given(1) };
-                value(file, &name).is_some_and(|value| {
-                    let start = Step {
-                        file,
-                        name: &value.name,
-                        path,
-                        how,
-                    };
-                    self.walk(start, Goal::Library) == Some(true)
-                })
+            Bound::Instance { .. } => {
+                path.len() <= 1
+                    && path.first().is_none_or(|method| {
+                        method == "request" || HttpMethodHint::from_name(method).is_some()
+                    })
             }
             // Whichever file it is in.
             Bound::Several(all) => {
                 !all.is_empty()
                     && all.into_iter().all(|bound| {
                         let (bound, path) = self.member(bound, path);
-                        self.is_sent(bound, path, made)
+                        self.is_a_request_on(bound, path)
                     })
             }
-            Bound::Unread
-            | Bound::Module(_)
-            | Bound::Source(_)
-            | Bound::NotAxios
-            | Bound::Unknown => false,
+            _ => false,
         }
     }
 
@@ -516,7 +504,7 @@ impl<'a> AxiosBases<'a> {
                 }
             };
         }
-        if let Some((import, exported)) = binding_import(file, name) {
+        if let Some((import, exported)) = binding_import(&file.imports, name) {
             let Some(exported) = exported else {
                 return match self.module(file, &import.specifier) {
                     Followed::Module(module) => Bound::Module(module),
@@ -645,7 +633,7 @@ impl<'a> AxiosBases<'a> {
                     && symbol.enclosing.is_none()
                     && symbol.export != ExportStatus::NotExported
             });
-        if renamed || binding_import(file, name).is_some() {
+        if renamed || binding_import(&file.imports, name).is_some() {
             return Some(self.bound(file, name, 1));
         }
         if instance.is_some() || value(file, name).is_some() {
@@ -728,15 +716,15 @@ impl<'a> AxiosBases<'a> {
         };
         // Once the URL is kept somewhere, anything the code uses may send it.
         let reaches = self
-            .walk(step(how), Goal::Base)
-            .unwrap_or_else(|| self.walk(step(How::Whole), Goal::Base).unwrap_or(true));
+            .walk(step(how))
+            .unwrap_or_else(|| self.walk(step(How::Whole)).unwrap_or(true));
         self.reached.borrow_mut().insert(start, reaches);
         reaches
     }
 
-    /// Follows a call through the code it runs, to what `goal` asks for.
+    /// Follows a call through the code it runs, to an instance with a base.
     /// `None` when the URL is stored where the calls do not lead.
-    fn walk(&self, start: Step<'a>, goal: Goal) -> Option<bool> {
+    fn walk(&self, start: Step<'a>) -> Option<bool> {
         let mut seen: HashSet<(&str, &str, &[String], How)> = HashSet::new();
         let mut pending = vec![start];
         let mut kept = false;
@@ -755,8 +743,7 @@ impl<'a> AxiosBases<'a> {
                     AxiosBinding::Created { base, config } => {
                         let at = (file.path.clone(), name.to_owned());
                         let base = self.creation_base(&at, base.as_ref(), config);
-                        let based = goal == Goal::Library
-                            || base.as_deref() != Some("")
+                        let based = base.as_deref() != Some("")
                             || self.library_unsettled
                             || self.unsettled.contains(&at);
                         if based && takes_url(path, how) {
@@ -788,7 +775,7 @@ impl<'a> AxiosBases<'a> {
                         }
                     }
                 }
-            } else if let Some((import, exported)) = binding_import(file, name) {
+            } else if let Some((import, exported)) = binding_import(&file.imports, name) {
                 for module in self.sources(file, &import.specifier) {
                     match exported {
                         Some(exported) => pending.push(Step {
@@ -800,7 +787,7 @@ impl<'a> AxiosBases<'a> {
                     }
                 }
             } else if let Some(value) = value(file, name) {
-                if self.follow_value(value, &step, goal, &mut pending, &mut kept) {
+                if self.follow_value(value, &step, &mut pending, &mut kept) {
                     return Some(true);
                 }
             } else {
@@ -819,19 +806,16 @@ impl<'a> AxiosBases<'a> {
 
     /// Follows one declaration: into what its function passes the URL to when
     /// the function called is known, else into everything its code uses.
-    /// Returns whether it is itself what `goal` asks for.
+    /// Returns whether it gives the library a base itself.
     fn follow_value(
         &self,
         value: &'a AxiosValue,
         step: &Step<'a>,
-        goal: Goal,
         pending: &mut Vec<Step<'a>>,
         kept: &mut bool,
     ) -> bool {
         let file = step.file;
-        let based = |based: bool, library: bool| {
-            based || (library && (goal == Goal::Library || self.library_unsettled))
-        };
+        let based = |based: bool, library: bool| based || (library && self.library_unsettled);
         if let How::Given(given) = step.how {
             let called = step.path.first().map_or("", String::as_str);
             let member = value.members.iter().find(|member| member.name == called);
@@ -886,12 +870,12 @@ impl<'a> AxiosBases<'a> {
 
     /// What a call on `name` through `path` is made on, and the members of it
     /// that are left: `api` and `["get"]` for `ns.api.get(…)`.
-    fn called(
+    fn called<'p>(
         &self,
         file: &'a FileAnalysis,
         name: &str,
-        path: &'a [String],
-    ) -> (Bound<'a>, &'a [String]) {
+        path: &'p [String],
+    ) -> (Bound<'a>, &'p [String]) {
         let loaded = file.axios.instances.iter().any(|i| {
             i.name == name
                 && matches!(&i.binding, AxiosBinding::Loaded { path, .. } if path.is_empty())
@@ -904,7 +888,11 @@ impl<'a> AxiosBases<'a> {
     }
 
     /// Reads members of a module out of `path`.
-    fn member(&self, mut bound: Bound<'a>, mut path: &'a [String]) -> (Bound<'a>, &'a [String]) {
+    fn member<'p>(
+        &self,
+        mut bound: Bound<'a>,
+        mut path: &'p [String],
+    ) -> (Bound<'a>, &'p [String]) {
         while let Some((member, rest)) = path.split_first() {
             bound = match bound {
                 Bound::Module(module) => self.bound(module, member, 1),
@@ -929,7 +917,7 @@ impl<'a> AxiosBases<'a> {
     }
 
     /// The files an import may reach: one, all of a package's source, or none.
-    fn sources(&self, file: &FileAnalysis, specifier: &str) -> Vec<&'a FileAnalysis> {
+    pub(crate) fn sources(&self, file: &FileAnalysis, specifier: &str) -> Vec<&'a FileAnalysis> {
         match self.module(file, specifier) {
             Followed::Module(module) => vec![module],
             Followed::Source(dir) => self.modules.package_files(dir).collect(),
@@ -1028,10 +1016,13 @@ fn exports<'a>(module: &'a FileAnalysis, path: &'a [String], how: How) -> Vec<St
         .collect()
 }
 
-/// The value import that binds `name` in `file`, with the name it has in the
+/// The value import of `imports` that binds `name`, with the name it has in the
 /// module imported; `None` for the module object itself.
-fn binding_import<'f>(file: &'f FileAnalysis, name: &str) -> Option<(&'f Import, Option<&'f str>)> {
-    file.imports
+pub(crate) fn binding_import<'f>(
+    imports: &'f [Import],
+    name: &str,
+) -> Option<(&'f Import, Option<&'f str>)> {
+    imports
         .iter()
         .filter(|import| !import.type_only)
         .find_map(|import| {
@@ -1057,7 +1048,7 @@ fn value<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f AxiosValue> {
 }
 
 /// The modules `file` forwards whole, `export * from './http'`.
-fn star_exports(file: &FileAnalysis) -> impl Iterator<Item = &Import> {
+pub(crate) fn star_exports(file: &FileAnalysis) -> impl Iterator<Item = &Import> {
     file.imports
         .iter()
         .filter(|import| !import.type_only && import.namespace_name.as_deref() == Some("*"))

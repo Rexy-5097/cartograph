@@ -173,11 +173,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub axios: AxiosFacts,
-    /// TypeScript only: the calls given a URL that the function around them was
-    /// given itself — see [`HandedOn`]. Not serialised, like
+    /// TypeScript only: what its functions do with a request described to them
+    /// — see [`HandedOn`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
-    pub handed_on: Vec<HandedOn>,
+    pub handed_on: HandedOn,
     /// What the file says about the clients its requests go through, for the
     /// base URL each is sent on — see [`crate::clients`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -403,18 +403,76 @@ pub struct ChainedCall {
     pub property: String,
 }
 
-/// A call that hands on the URL, or the whole description of a request, that
-/// the function around it was given: `request` in
-/// `load = ({ url }) => request({ url })`.
+/// What a file's functions do with a request described to them (#300).
 ///
-/// It decides whether `load({ url: '/orders' })` is a request (#300).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `load({ url: '/orders' })` is a request when `load` sends what it is given,
+/// and `load` may be anywhere in the project, reached in many ways. So a file
+/// says what each function of a name hands on, and to what; the resolver
+/// follows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandedOn {
-    /// The call.
+    /// The calls given a request's URL, or its whole description.
+    pub calls: Vec<Handing>,
+    /// The functions, by what they can be called by.
+    pub functions: Vec<NamedFunction>,
+    /// The names that hold something other than a function written there.
+    pub made: Vec<Made>,
+}
+
+/// A call given a request's URL or description: `request` in
+/// `load = ({ url }) => request({ url })`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handing {
+    /// The call; for one that is itself taken for a request, that request's
+    /// [`HttpCallObservation::span`].
     pub span: Span,
+    /// The function that was given what the call hands on, and which of its
+    /// parameters, as bits. `None` when it is written in the call.
+    pub given: Option<(Span, u32)>,
+    /// Which argument of the call it is.
+    pub position: u32,
     /// Whether the function called is known to send it, by what it is bound to
     /// or by its name. Of any other, its own code may say so.
     pub sends: bool,
+    /// What is called, as a property chain. Only its first and last names when
+    /// there is a call between them: `Transport.instance().send(…)`.
+    pub callee: Vec<String>,
+    /// What gives the function called when it has no name, as
+    /// [`Made::from`]: `makeSender('/api')({ url })`.
+    pub made_by: Vec<Vec<String>>,
+}
+
+/// A function and a name it is known by; see [`HandedOn::functions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedFunction {
+    /// Its own name, that of the variable or property that holds it, or
+    /// `default` for the module's default export. A function passed to a call
+    /// whose result a property holds has that name too:
+    /// `{ load: debounce(…) }`.
+    pub name: String,
+    /// The function.
+    pub span: Span,
+    /// Whether the name is a variable's, rather than a property's or a
+    /// method's.
+    pub bound: bool,
+    /// Whether it has a parameter.
+    pub takes: bool,
+}
+
+/// A name for what another expression gives; see [`HandedOn::made`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    /// The variable, or the name it is exported under.
+    pub name: String,
+    /// The property of the value it takes: `const { send } = useSender()`.
+    pub member: Option<String>,
+    /// Whether the value is what a call gives, rather than what a name holds.
+    pub called: bool,
+    /// The names in the value, as property chains: `withAuth` and `raw` for
+    /// `withAuth(raw)`. What is called comes first, empty when it has no name.
+    pub from: Vec<Vec<String>>,
+    /// The value.
+    pub span: Span,
 }
 
 /// What a file says about axios base URLs that another module can depend on
