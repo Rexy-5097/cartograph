@@ -315,6 +315,7 @@ fn unsupported_keywords_are_not_silently_ignored() {
     walk(&schema(), "schema", &mut unsupported);
     walk(&schema_version_file("1.4"), "schema-1.4", &mut unsupported);
     walk(&schema_version_file("1.5"), "schema-1.5", &mut unsupported);
+    walk(&schema_version_file("1.6"), "schema-1.6", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -989,4 +990,164 @@ fn an_incomplete_result_is_flagged_and_conforms_to_1_5() {
         assert!(document["result"].get("incomplete").is_none(), "{args:?}");
         assert_eq!(document["schema_version"], "1.3", "{args:?}");
     }
+}
+
+// ── 1.6: what was passed over, and `symbols` (#302, #303, #305) ─────────
+
+/// A tree with a model name two classes share and a Vue file.
+fn tree_with_gaps() -> throwaway::Dir {
+    let model = "from django.db import models\n\nclass Order(models.Model):\n    \
+                 class Meta:\n        db_table = 'orders'\n";
+    throwaway::Dir::with(&[
+        ("a/models.py", model),
+        ("b/models.py", model),
+        (
+            "app/models.py",
+            &model.replace("Order", "User").replace("orders", "users"),
+        ),
+        ("web/Page.vue", "<template></template>\n"),
+    ])
+}
+
+/// A throwaway directory, removed when dropped.
+mod throwaway {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Dir(pub PathBuf);
+
+    impl Dir {
+        pub fn with(files: &[(&str, &str)]) -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "cartograph-schema-gaps-{}-{}",
+                std::process::id(),
+                MADE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for (relative, contents) in files {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+                std::fs::write(path, contents).expect("write");
+            }
+            Self(root)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The documents that carry a gap declare 1.6 and conform to it, whatever
+/// else they carry. `match` and `diff` never do, and `match`'s is frozen.
+#[test]
+fn documents_that_say_what_was_passed_over_conform_to_1_6() {
+    let tree = tree_with_gaps();
+    let root = tree.0.to_str().expect("UTF-8 temp path");
+    for args in [
+        vec![root, "--json"],
+        vec!["trace", "User", "--json", "--path", root],
+        vec!["blast", "users", "--json", "--path", root],
+        vec![
+            "blast",
+            "users",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            root,
+        ],
+        vec!["symbols", root, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.6", "{args:?}");
+        assert_conforms_to("1.6", &format!("{args:?}"), &document);
+        assert_eq!(document["summary"]["orm_ambiguous"], 1, "{args:?}");
+        assert_eq!(
+            document["summary"]["unsupported_files"],
+            serde_json::json!({ "vue": 1 }),
+            "{args:?}"
+        );
+    }
+    for args in [
+        vec!["match", root, "--json"],
+        vec!["diff", root, root, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.3", "{args:?}");
+        assert!(
+            document["summary"].get("unsupported_files").is_none(),
+            "{args:?}"
+        );
+    }
+}
+
+/// `symbols` is new in 1.6, so every document of it declares 1.6, the error
+/// one included.
+#[test]
+fn every_symbols_document_conforms_to_1_6() {
+    for args in [
+        vec!["symbols", "<clean>", "--json"],
+        vec!["symbols", "<clean>", "--json", "--kind", "table"],
+        vec!["symbols", "<clean>", "--json", "--exclude-tests"],
+        vec!["symbols", "<fixtures>", "--json"],
+        vec!["symbols", "no/such/folder", "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.6", "{args:?}");
+        assert_eq!(document["command"], "symbols", "{args:?}");
+        assert_conforms_to("1.6", &format!("{args:?}"), &document);
+    }
+    let document = json_of(&["symbols", "<clean>", "--json"]);
+    assert_eq!(
+        document["result"]["symbols"].as_array().map(Vec::len),
+        document["nodes"].as_array().map(Vec::len),
+        "every node is a symbol"
+    );
+}
+
+/// 1.6 is 1.5 with two optional counts, one command and its result branch, and
+/// nothing else.
+#[test]
+fn schema_1_6_is_1_5_plus_its_additions_and_nothing_else() {
+    let mut newer = schema_version_file("1.6");
+    let mut older = schema_version_file("1.5");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    let summary = &mut newer["properties"]["summary"];
+    for added in ["orm_ambiguous", "unsupported_files"] {
+        summary["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.6 adds summary.{added}"));
+        assert!(
+            !summary["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|r| r == added),
+            "{added} is optional"
+        );
+    }
+    let commands = newer["properties"]["command"]["enum"]
+        .as_array_mut()
+        .expect("enum");
+    assert_eq!(commands.pop(), Some(Value::from("symbols")));
+    let branches = newer["properties"]["result"]["oneOf"]
+        .as_array_mut()
+        .expect("oneOf");
+    assert_eq!(branches.len(), 4);
+    branches.pop();
+    assert_eq!(newer, older);
 }

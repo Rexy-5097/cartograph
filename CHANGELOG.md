@@ -7,6 +7,57 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — `cartograph symbols` lists the names `trace` and `blast` accept
+
+Both need the exact name of a symbol in the graph, and no command printed them:
+the summary gave counts and the not-found hint sent the reader back to the
+summary (#305). `cartograph symbols [PATH] [--kind table]` lists them by kind,
+with their location, each written as the query that selects it. The summary's
+NEXT section now names real symbols, with `--path` when it is needed. The
+not-found hint points to the list, and says when the source declares the name
+but no relationship touches it. A file's complete path now selects that file:
+with `models.py` and `shop/models.py`, `models.py:Order` was ambiguous and
+nothing selected the first. A folder named `symbols` is analysed as
+`cartograph ./symbols`. See
+[the CLI reference](docs/development/cli.md#cartograph-symbols-path).
+
+### Fixed — an empty `blast` or `trace` is no longer given as a finding
+
+When a handler reads a model in a form Cartograph does not read, there is no
+edge and no refusal. `blast` still said "nothing depends on it, that is an
+answer, not a failure", and `trace` "a missing hop was refused, not hidden"
+(#299). Both now say what was found, and that a use in an unread form is not
+shown. A trace that starts at a table says that `blast` answers the question.
+The desktop says "No other code is proven to depend on this." See
+[what an empty result means](docs/development/cli.md#what-an-empty-result-means).
+
+### Fixed — the summary counts model names that two classes share
+
+Such a name is refused, and both classes leave the graph. Only `match` said so;
+the summary printed `ambiguous 0` (#302). Its REFUSED section now has an
+`ambiguous models` line, `match` names the classes' files, and the not-found
+hint for such a name says that it was refused, why and where the classes are.
+
+### Fixed — source files in an unread language are counted
+
+A front end in JavaScript, Vue or Svelte, or a back end in Go or Java, was
+passed over without a word, and the result looked empty (#303). The summary,
+`match`, `symbols`, `trace`, `blast` and the not-found hint now say, for
+example, `not read: 3 .js, 1 .vue (language not supported)`. Configuration,
+minified, vendored and compiled files are not counted, and `--strict` still
+passes. The same counts are in `summary.unsupported_files`, with the model names
+above in `summary.orm_ambiguous`. A document that has either declares schema
+`1.6`; `match --json` is unchanged.
+
+### Fixed — a tree with no backend routes says so
+
+With an Express or Go back end, or run on the front-end folder alone, every
+client call was reported as having no matching route, as if the routes were
+missing (#304). The output now says once that no backend routes were found,
+which frameworks are read, and to run it on the folder that holds both. The MCP
+`map`, `trace` and `blast` answers carry this, the unread languages and the
+caveat on an empty list of dependents in `notes`.
+
 ### Changed — the README shows the product
 
 The README opens with the logo, for light and dark themes, and with pictures

@@ -163,9 +163,10 @@ fn trace_over_an_unparsed_file_is_not_a_finding_that_no_table_is_reached() {
     let tree = Tree::stack("trace", &latin_1_models());
     let (text, stderr, code) = tree.run(&["trace", "loadOrders"]);
     assert_eq!(code, 0, "{stderr}");
-    assert!(!text.contains("not hidden"), "{text}");
-    assert!(!text.contains("does not reach a database table"), "{text}");
-    assert!(text.contains("the analysis is\nincomplete"), "{text}");
+    assert!(
+        text.contains("No database table was reached, but the analysis is incomplete."),
+        "{text}"
+    );
     assert!(
         text.contains("Incomplete: 1 file could not be parsed (api/models.py)."),
         "{text}"
@@ -173,6 +174,7 @@ fn trace_over_an_unparsed_file_is_not_a_finding_that_no_table_is_reached() {
 
     // With the test filter too, both reasons a hop may be missing are given.
     let (text, _, _) = tree.run(&["trace", "loadOrders", "--exclude-tests"]);
+    let text = text.replace('\n', " ");
     assert!(text.contains("left out by --exclude-tests"), "{text}");
     assert!(text.contains("is in what was not read"), "{text}");
 
@@ -193,14 +195,15 @@ fn a_tree_read_in_full_carries_no_caveat() {
     );
     assert!(!text.to_lowercase().contains("incomplete"), "{text}");
     let (text, _, _) = tree.run(&["blast", "loadOrders"]);
-    assert!(text.contains("nothing depends on it"), "{text}");
+    assert!(text.contains("no dependent was found\n"), "{text}");
     assert!(!text.to_lowercase().contains("incomplete"), "{text}");
 
-    // Cut short by the code alone, the chain's end is stated as a finding.
+    // Cut short by the code alone, the chain's end is what was found. That a
+    // missing hop was refused is only one of the reasons it can be missing.
     tree.write("api/routes.py", ROUTES.replace("Order.objects.all()", "[]"));
     let (text, _, _) = tree.run(&["trace", "loadOrders"]);
-    assert!(text.contains("does not reach a database table"), "{text}");
-    assert!(text.contains("was refused, not hidden"), "{text}");
+    assert!(text.contains("No database table was reached."), "{text}");
+    assert!(text.contains("or is written in a form"), "{text}");
 
     // A recoverable syntax error left its file in the graph.
     tree.write("api/partial.py", "def broken(:\n    pass\n");
@@ -219,9 +222,10 @@ fn blast_over_an_unparsed_file_says_dependents_may_be_missing() {
 
     let (text, _, code) = tree.run(&["blast", "loadOrders"]);
     assert_eq!(code, 0, "an empty radius still succeeds");
-    assert!(!text.contains("nothing depends on it"), "{text}");
-    assert!(!text.contains("that is an answer"), "{text}");
-    assert!(text.contains("no dependent was found"), "{text}");
+    assert!(
+        text.contains("no dependent was found, but the analysis is incomplete"),
+        "{text}"
+    );
     assert!(text.contains(note), "{text}");
 
     let document = tree.json(&["blast", "loadOrders", "--json"]);

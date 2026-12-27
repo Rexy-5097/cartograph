@@ -13,6 +13,11 @@ either tree:**
 [`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
 · **Version:** `1.5`. See [Versioning](#versioning).
 
+**A document whose `summary` says what the analysis passed over, and every
+`symbols` document:**
+[`cartograph-output-1.6.schema.json`](cartograph-output-1.6.schema.json)
+· **Version:** `1.6`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -122,12 +127,36 @@ otherwise, never `false`. A `trace` or `blast` document that carries it
 declares `1.5`; a `diff` that carries it always has `parsing` too. A
 recoverable diagnostic does not set it.
 
+`1.6` says what the analysis passed over, in the `summary` of the `summary`,
+`trace`, `blast` and `symbols` documents:
+
+```jsonc
+"summary": {
+  "ambiguous": 0,                            // client calls, as before
+  "orm_ambiguous": 1,                        // model names two classes share, all refused (#302)
+  "unsupported_files": { "js": 3, "vue": 1 } // source Cartograph does not read, by extension (#303)
+}
+```
+
+Each key is present only when there is something to say, and **only a document
+that carries one declares `1.6`**. With nothing passed over, a document is
+byte-for-byte what it was. `orm_ambiguous` is not part of `ambiguous` or
+`refused`, which count client calls. `unsupported_files` is not a failed read:
+`incomplete` is not set for it and `--strict` passes.
+[The CLI reference](../development/cli.md#what-is-analysed) says which files
+are counted. The `match` payload is frozen and the `diff` summary is unchanged,
+so neither carries these keys; `match` lists the refused names in its own
+`orm_ambiguous`.
+
+`1.6` also adds the [`symbols` command](#the-symbols-result) (#305). No earlier
+version knows its name, so its documents, and its errors, always declare `1.6`.
+
 ## Shape
 
 ```jsonc
 {
   "schema_version": "1.3",
-  "command": "summary",            // summary | trace | blast | diff | parse | normalize | match
+  "command": "summary",            // summary | trace | blast | diff | parse | normalize | match | symbols (1.6)
   "repository": {
     "name": "my-app",              // the repository's own directory name
     "requested": ".",              // as typed; "<absolute>" for any rooted path
@@ -140,7 +169,7 @@ recoverable diagnostic does not set it.
   "edges":  [ /* … */ ],
   "diagnostics": [ /* … */ ],
   "errors": [],                    // present and empty on success
-  "result": { /* trace, blast and diff only */ }
+  "result": { /* trace, blast, diff and symbols only */ }
 }
 ```
 
@@ -270,6 +299,25 @@ whole tree is the start of a longer walk: the paths shown are the first
 `max_paths`, in walk order, and a node may have fewer branches shown than it
 has, so neither `reaches_table: false` nor a short branch is complete.
 
+## The `symbols` `result`
+
+```jsonc
+"result": {
+  "kind": "class",              // present only with --kind
+  "symbols": [
+    {
+      "id": 4, "kind": "class", "name": "Order", "file": "shop/models.py", "line": 3,
+      "query": "shop/models.py:Order"   // what `trace` and `blast` take to select it
+    }
+  ]
+}
+```
+
+One entry for each node, or each node of the kind asked for, by kind, then
+name, file and line. `query` is the shortest form that selects this symbol and
+no other: its name, else `file:name`, else `kind:name`. It is absent when none
+does, which takes two nodes of one kind whose shared name has a colon in it.
+
 ## The `version` document
 
 `cartograph version --json` is the one exception to this contract. It has no
@@ -344,6 +392,16 @@ this one does, when part of a tree could not be read (#257). Each of `map`,
   reason, and up to five of the files read only in part.
 
 An answer over a tree with no parse problem has neither key.
+
+`map`, `trace` and `blast` can also carry `notes`, a list of sentences about
+what the answer cannot show although every file was read:
+
+- source files in a language Cartograph does not read, by extension (#303);
+- client calls were found and no backend route was (#304);
+- in `blast`, that an empty `dependents` does not prove there is none (#299).
+
+A not-found message says the first two as well, and why the name is absent when
+the source has it. The key is absent when there is nothing to say.
 
 ## Stability of the per-stage commands
 
