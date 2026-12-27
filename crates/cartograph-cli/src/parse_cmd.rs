@@ -26,6 +26,7 @@ use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::SCHEMA_VERSION;
 use crate::unread::Unread;
+use cartograph_pipeline::unsupported::UnsupportedFiles;
 use serde::Serialize;
 use tracing::debug;
 
@@ -76,6 +77,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         files,
         unlistable,
         non_utf8,
+        unsupported,
         ..
     } = sources;
     let mut unread = Unread {
@@ -91,6 +93,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         .with_hint(discovery::no_sources_hint(
             &repository.skipped_directories,
             &unread,
+            &UnsupportedFiles::count(&unsupported, &files),
         )));
     }
 

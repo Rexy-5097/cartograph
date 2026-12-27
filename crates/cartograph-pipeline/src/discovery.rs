@@ -48,6 +48,7 @@ use cartograph_resolver::ProjectConfig;
 
 use crate::error::{CliError, ErrorCode};
 use crate::unread::Unread;
+use crate::unsupported::{self, UnsupportedFiles};
 
 /// Directories never worth descending into, whatever they hold.
 const ALWAYS_SKIPPED: [&str; 8] = [
@@ -165,6 +166,11 @@ pub struct Sources {
     /// path; the pipeline reads them to tell a project import from a package
     /// (#249).
     pub module_config: Vec<String>,
+    /// Repository-relative files in a language Cartograph does not read
+    /// ([`unsupported::is_candidate`]), sorted. Never opened.
+    /// [`UnsupportedFiles::count`] counts them, so that a result over a
+    /// front end in JavaScript or Vue says it was passed over (#303).
+    pub unsupported: Vec<String>,
 }
 
 impl Sources {
@@ -178,6 +184,7 @@ impl Sources {
         self.non_utf8.sort();
         self.javascript.sort();
         self.module_config.sort();
+        self.unsupported.sort();
         // The walk collects every manifest in one list; the analysed folder's
         // own are the repository's, never a project inside it.
         let (mut root, mut nested): (Vec<String>, Vec<String>) =
@@ -412,13 +419,21 @@ fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Optio
 /// The hint for an analysis that found nothing to read: what Cartograph
 /// reads, what it skips by design, and — when discovery skipped any — the
 /// build-output directories by name, since they may be where the source was.
-/// So may what discovery could not read, which is named too.
+/// So may what discovery could not read, which is named too, and source in a
+/// language Cartograph does not read, which is counted.
 #[must_use]
-pub fn no_sources_hint(skipped: &[String], unread: &Unread) -> String {
+pub fn no_sources_hint(
+    skipped: &[String],
+    unread: &Unread,
+    unsupported: &UnsupportedFiles,
+) -> String {
     let mut hint = format!(
         "Cartograph analyses {SUPPORTED} files. Vendored and generated trees \
          (node_modules, __pycache__, .venv, migrations) are skipped by design."
     );
+    if let Some(line) = unsupported.describe() {
+        let _ = write!(hint, " Found and not read: {line}.");
+    }
     if let Some(line) = describe_skipped(skipped) {
         let _ = write!(hint, " Also skipped: {line}.");
     }
@@ -489,6 +504,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             non_utf8: Vec::new(),
             javascript: Vec::new(),
             module_config: Vec::new(),
+            unsupported: Vec::new(),
         });
     }
 
@@ -509,6 +525,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         non_utf8: Vec::new(),
         javascript: Vec::new(),
         module_config: Vec::new(),
+        unsupported: Vec::new(),
     };
     walk(path, path, &mut sources)?;
     sources.sort();
@@ -645,6 +662,11 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
                 out.files.push(rel.to_string_lossy().replace('\\', "/"));
             }
             continue;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if unsupported::is_candidate(&rel) {
+                out.unsupported.push(rel);
+            }
         }
         if ProjectConfig::reads(name) {
             if let Ok(rel) = path.strip_prefix(root) {
@@ -1369,10 +1391,14 @@ mod tests {
 
     #[test]
     fn the_no_sources_hint_names_skipped_directories_only_when_there_are_some() {
-        let plain = no_sources_hint(&[], &Unread::default());
+        let plain = no_sources_hint(&[], &Unread::default(), &UnsupportedFiles::default());
         assert!(plain.contains(".pyi"), "{plain}");
         assert!(!plain.contains("Also skipped"), "{plain}");
-        let named = no_sources_hint(&["web/dist".to_owned()], &Unread::default());
+        let named = no_sources_hint(
+            &["web/dist".to_owned()],
+            &Unread::default(),
+            &UnsupportedFiles::default(),
+        );
         assert!(named.starts_with(&plain), "{named}");
         assert!(
             named.ends_with(&format!(
@@ -1478,12 +1504,14 @@ mod tests {
             non_utf8: vec!["web/\u{FFFD}.ts".to_owned(), "api/\u{FFFD}".to_owned()],
             javascript: vec!["web/b.js".to_owned(), "web/a.mjs".to_owned()],
             module_config: vec!["web/tsconfig.json".to_owned(), "package.json".to_owned()],
+            unsupported: vec!["web/b.vue".to_owned(), "a.js".to_owned()],
         };
         sources.sort();
         assert_eq!(sources.unlistable, ["data/postgres", "web/pgdata"]);
         assert_eq!(sources.non_utf8, ["api/\u{FFFD}", "web/\u{FFFD}.ts"]);
         assert_eq!(sources.javascript, ["web/a.mjs", "web/b.js"]);
         assert_eq!(sources.module_config, ["package.json", "web/tsconfig.json"]);
+        assert_eq!(sources.unsupported, ["a.js", "web/b.vue"]);
         // The walk collects every manifest in one list; sorting separates the
         // analysed folder's own from those of projects inside it.
         assert_eq!(sources.manifests.root_manifests, ["package.json"]);
@@ -1718,12 +1746,15 @@ mod tests {
             non_utf8: vec!["caf\u{FFFD}.py".to_owned()],
             ..Unread::default()
         };
-        let hint = no_sources_hint(&[], &unread);
+        let hint = no_sources_hint(&[], &unread, &UnsupportedFiles::default());
         assert!(
             hint.contains("Not read: 1 file or directory name"),
             "{hint}"
         );
         assert!(hint.contains("caf\u{FFFD}.py"), "{hint}");
-        assert!(!no_sources_hint(&[], &Unread::default()).contains("Not read"));
+        assert!(
+            !no_sources_hint(&[], &Unread::default(), &UnsupportedFiles::default())
+                .contains("Not read")
+        );
     }
 }
