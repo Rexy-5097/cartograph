@@ -183,6 +183,70 @@ impl Session {
         self.authorized.tree_count()
     }
 
+    /// The granted trees by a name that can be shown, in the order of the
+    /// grant: a folder name, or `tree-1`. Never a path.
+    #[must_use]
+    pub fn tree_names(&self) -> Vec<String> {
+        self.authorized.tree_names()
+    }
+
+    /// The granted tree a request means, or a refusal before anything is read.
+    /// `None` is a request that names no tree, which is a question about the
+    /// granted tree when there is only one.
+    ///
+    /// The path is the one granted at launch, for the queries below. It must
+    /// not reach a client.
+    ///
+    /// # Errors
+    ///
+    /// Refused when `named` selects no granted tree; invalid when no tree was
+    /// named and several were granted.
+    pub fn resolve(&self, named: Option<&str>) -> Result<PathBuf, QueryError> {
+        let tree = match named {
+            Some(named) => self.authorized.select(named)?,
+            None => self
+                .authorized
+                .only_tree()
+                .ok_or_else(|| self.tree_required("tree"))?,
+        };
+        Ok(tree.to_path_buf())
+    }
+
+    /// The error for a tree argument that is missing or is not a string.
+    pub(crate) fn tree_required(&self, argument: &str) -> QueryError {
+        QueryError::Invalid(format!(
+            "`{argument}` is required and must be a string. {}",
+            self.tree_advice()
+        ))
+    }
+
+    /// Which trees there are to ask about, and how to name them.
+    #[must_use]
+    pub fn tree_advice(&self) -> String {
+        let names = quoted(&self.tree_names(), "and");
+        if self.tree_count() == 1 {
+            format!(
+                "This session was granted one tree, {names}. Leave `tree` out to ask about it. \
+                 A diff needs a second tree, granted at launch."
+            )
+        } else {
+            format!(
+                "This session was granted {} trees, in this order: {names}. Name one of them.",
+                self.tree_count()
+            )
+        }
+    }
+
+    /// The text a client gets for `error`: its message, and after a refusal
+    /// which trees it can ask about instead (#306).
+    #[must_use]
+    pub fn explain(&self, error: &QueryError) -> String {
+        match error {
+            QueryError::Refused(_) => format!("{}. {}", error.message(), self.tree_advice()),
+            _ => error.message(),
+        }
+    }
+
     /// Admits a tree, or refuses before anything is read.
     fn admit(&self, tree: &Path) -> Result<AuthorizedTree, QueryError> {
         Ok(self.authorized.authorize(tree)?)
@@ -339,6 +403,17 @@ impl Session {
             changed: result.changed.len(),
             unchanged: result.unchanged,
         })
+    }
+}
+
+/// `` `a` ``, `` `a` and `b` ``, or `` `a`, `b` and `c` ``.
+pub(crate) fn quoted(names: &[String], last: &str) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [first @ .., end] if !first.is_empty() => {
+            format!("{} {last} {end}", first.join(", "))
+        }
+        _ => quoted.concat(),
     }
 }
 
