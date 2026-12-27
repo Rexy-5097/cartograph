@@ -147,6 +147,8 @@ impl Analyzer {
     /// The single place languages are dispatched; each extractor is handed a
     /// flavor type it can actually parse.
     fn dispatch(&mut self, path: &str, language: SourceLanguage, source: &str) -> FileAnalysis {
+        // A UTF-8 byte order mark is not part of the text it announces.
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         match language {
             SourceLanguage::TypeScript => {
                 self.typescript

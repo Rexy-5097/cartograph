@@ -35,7 +35,13 @@ impl Builder<'_> {
                     (node.kind() != "class", node.child_by_field_name("name"))
                 {
                     let name = self.text(name);
-                    self.bind_name(scope, name, ClientExpr::Scope(inner), scope, span_of(node));
+                    self.bind_name(
+                        scope,
+                        name,
+                        ClientExpr::Scope(inner),
+                        scope,
+                        span_of(node, self.source),
+                    );
                 }
             }
             "public_field_definition" => {
@@ -44,7 +50,7 @@ impl Builder<'_> {
                         Some(value) => self.expr(value, scope, 0),
                         None => ClientExpr::Typed(self.names(node.child_by_field_name("type"))),
                     };
-                    self.bind_name(scope, name, value, scope, span_of(node));
+                    self.bind_name(scope, name, value, scope, span_of(node, self.source));
                 }
             }
             "variable_declaration" | "lexical_declaration" => {
@@ -99,7 +105,13 @@ impl Builder<'_> {
                 // An object literal's method is not a name in scope.
                 let member = node.kind() == "method_definition";
                 if !member || self.facts.scopes[scope].kind == ScopeKind::Class {
-                    self.bind_name(scope, name, ClientExpr::Scope(inner), scope, span_of(node));
+                    self.bind_name(
+                        scope,
+                        name,
+                        ClientExpr::Scope(inner),
+                        scope,
+                        span_of(node, self.source),
+                    );
                 }
             }
             self.facts.scopes[inner].property = has_keyword_child(node, "get");
@@ -155,7 +167,13 @@ impl Builder<'_> {
         let class = self.facts.scopes[inner].parent.filter(|_| field);
         for bound_in in class.into_iter().chain([inner]) {
             let value = ClientExpr::Param(index);
-            self.bind_name(bound_in, name.clone(), value, inner, span_of(parameter));
+            self.bind_name(
+                bound_in,
+                name.clone(),
+                value,
+                inner,
+                span_of(parameter, self.source),
+            );
         }
     }
 
@@ -189,7 +207,7 @@ impl Builder<'_> {
             match pattern.kind() {
                 "identifier" | "shorthand_property_identifier_pattern" => {
                     let name = self.text(pattern);
-                    self.bind_name(bound_in, name, value, scope, span_of(pattern));
+                    self.bind_name(bound_in, name, value, scope, span_of(pattern, self.source));
                 }
                 "object_pattern" => {
                     for entry in children(pattern) {
@@ -244,7 +262,7 @@ impl Builder<'_> {
                     };
                     bound_in = parent;
                 }
-                self.bind_name(bound_in, name, value, scope, span_of(left));
+                self.bind_name(bound_in, name, value, scope, span_of(left, self.source));
             }
             "member_expression" => {
                 let (Some(object), Some(property)) = (
@@ -258,7 +276,7 @@ impl Builder<'_> {
                 }
                 if let Some(class) = self.class_of("this", scope) {
                     let name = self.text(property);
-                    self.bind_name(class, name, value, scope, span_of(left));
+                    self.bind_name(class, name, value, scope, span_of(left, self.source));
                 }
             }
             _ => {}
@@ -295,7 +313,7 @@ impl Builder<'_> {
         for (local, name) in names {
             let module = module.clone();
             let value = ClientExpr::Import { module, name };
-            self.bind_name(0, self.text(local), value, 0, span_of(local));
+            self.bind_name(0, self.text(local), value, 0, span_of(local, self.source));
         }
     }
 
@@ -361,7 +379,7 @@ impl Builder<'_> {
             let binding = ClientBinding {
                 value,
                 scope: 0,
-                at: span_of(node),
+                at: span_of(node, self.source),
                 within: None,
             };
             self.facts.scopes[0]
@@ -385,7 +403,7 @@ impl Builder<'_> {
             return;
         }
         let member = attribute_of(callee);
-        let span = request_location(node);
+        let span = request_location(node, self.source);
         if self.requests.contains(&span) {
             // `request({ url, baseURL })` is made on nothing that is followed,
             // and may still state a base.
@@ -414,7 +432,7 @@ impl Builder<'_> {
             self.facts.changes.push(BaseChange {
                 client,
                 scope,
-                at: span_of(node),
+                at: span_of(node, self.source),
                 sets: false,
             });
         }

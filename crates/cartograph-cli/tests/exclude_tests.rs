@@ -466,8 +466,8 @@ fn trace_with_the_flag_takes_no_step_out_of_a_test_path() {
         &repo,
     );
     assert_eq!(code, 0);
-    // "Not hidden" would be false: the filter hides hops on purpose.
-    assert!(!text.contains("not hidden"), "{text}");
+    // The filter hides hops on purpose, so it is one of the reasons given.
+    assert!(text.contains("was left out by --exclude-tests"), "{text}");
     assert!(
         text.contains("this node is in a test path, and --exclude-tests left out"),
         "{text}"
@@ -642,8 +642,9 @@ fn strict_and_exclude_tests_compose() {
             document["errors"][0]["code"], "partial-analysis",
             "{args:?}"
         );
-        // The trace stops where the filter cut it, which 1.5 records (#206).
-        let version = if args[0] == "trace" { "1.5" } else { "1.4" };
+        // A trace or blast over an unparsed file says it is incomplete, which
+        // 1.5 records (#256).
+        let version = if args[0] == "match" { "1.4" } else { "1.5" };
         assert_eq!(document["schema_version"], version, "{args:?}");
         let excluded = document["totals"]
             .get("excluded_tests")

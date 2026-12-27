@@ -49,7 +49,7 @@ use crate::model::{
     UrlObservation, ValueShape,
 };
 use crate::receivers::{Reading, assigned_value, member_write};
-use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
+use crate::syntax::{Source, has_keyword_child, parent_of, request_span, span_of};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -188,6 +188,7 @@ impl TypeScriptExtractor {
             return analysis;
         };
 
+        let source = &Source::new(source);
         let root = tree.root_node();
         let outline = Outline::new(root, source);
         let (declared_names, module_names, hidden_names) =
@@ -235,7 +236,7 @@ impl TypeScriptExtractor {
             builder.read_typescript(node, scope);
         };
         crate::clients::read_facts(nodes, source, false, &mut analysis, read);
-        collect_error_diagnostics(root, &mut analysis);
+        collect_error_diagnostics(root, source, &mut analysis);
 
         if analysis
             .diagnostics
@@ -293,7 +294,7 @@ struct Walker<'a> {
     /// is: its `defaults` base or `interceptors` are used, or it is passed on.
     /// A local's name, or `this.<member>`.
     unsettled_locals: std::collections::HashSet<String>,
-    source: &'a str,
+    source: &'a Source<'a>,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
     scope: Vec<String>,
@@ -1337,12 +1338,12 @@ fn passes_through(kind: &str) -> bool {
 /// Every location recorded for a request goes through this, the URL-builder
 /// fact's included: the resolver joins that fact to its request by span, so
 /// the two must agree.
-pub(crate) fn request_location(call: Node<'_>) -> crate::model::Span {
+pub(crate) fn request_location(call: Node<'_>, source: &Source<'_>) -> crate::model::Span {
     let method = call
         .child_by_field_name("function")
         .filter(|callee| callee.kind() == "member_expression")
         .and_then(|callee| callee.child_by_field_name("property"));
-    request_span(call, method)
+    request_span(call, method, source)
 }
 
 impl<'a> Walker<'a> {
@@ -1585,7 +1586,7 @@ impl<'src> Walker<'src> {
                 if self.concat_depth == 0 {
                     let fact = StringFact::Literal {
                         value: string_content(node, self.source),
-                        span: span_of(node),
+                        span: span_of(node, self.source),
                     };
                     self.analysis.strings.push(fact);
                 }
@@ -1594,7 +1595,7 @@ impl<'src> Walker<'src> {
                 if self.concat_depth == 0 {
                     let fact = StringFact::Template {
                         parts: template_parts(node, self.source),
-                        span: span_of(node),
+                        span: span_of(node, self.source),
                     };
                     self.analysis.strings.push(fact);
                 }
@@ -1620,7 +1621,7 @@ impl<'src> Walker<'src> {
         let kind = node.kind();
         self.this = match (kind, self.this) {
             ("class_declaration" | "abstract_class_declaration" | "class", _) => {
-                This::Members(span_of(node))
+                This::Members(span_of(node, self.source))
             }
             (
                 "method_definition" | "public_field_definition" | "class_static_block",
@@ -2999,7 +3000,7 @@ impl<'src> Walker<'src> {
             namespace_name: None,
             named: Vec::new(),
             type_only: has_keyword_child(node, "type"),
-            span: span_of(node),
+            span: span_of(node, self.source),
         };
 
         let mut cursor = node.walk();
@@ -3101,7 +3102,7 @@ impl<'src> Walker<'src> {
                 namespace_name: namespace.or_else(|| wildcard.then(|| "*".to_owned())),
                 named,
                 type_only: has_keyword_child(node, "type"),
-                span: span_of(node),
+                span: span_of(node, self.source),
             });
             return;
         }
@@ -3315,7 +3316,8 @@ impl<'src> Walker<'src> {
                         declarator.child_by_field_name("value"),
                         is_top_level_declarator(declarator),
                     ) {
-                        symbol.value_span = Some(span_of(unwrap_typescript_value(value)));
+                        symbol.value_span =
+                            Some(span_of(unwrap_typescript_value(value), self.source));
                     }
                 }
                 // Destructuring patterns are skipped in M01 (documented).
@@ -3343,7 +3345,7 @@ impl<'src> Walker<'src> {
             // TypeScript class heritage is not extracted yet; the field is
             // shared and TS fills it when a milestone needs it.
             bases: Vec::new(),
-            span: span_of(node),
+            span: span_of(node, self.source),
             value_span: None,
             // Read only from Python `Meta` options so far (issue #161).
             value_bool: None,
@@ -3390,7 +3392,7 @@ impl<'src> Walker<'src> {
             callee: callee.clone(),
             is_new,
             argument_count,
-            span: span_of(node),
+            span: span_of(node, self.source),
             enclosing: self.scope.last().cloned(),
         };
         self.analysis.calls.push(call);
@@ -3521,7 +3523,7 @@ impl<'src> Walker<'src> {
         }
         self.scopes
             .shadowing_binding(name, node, self.source)
-            .map(span_of)
+            .map(|binding| span_of(binding, self.source))
     }
 
     /// A plain identifier or unbroken property chain, or `None`.
@@ -3600,7 +3602,7 @@ impl<'src> Walker<'src> {
                 method_hint: method,
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: request_location(call_node),
+                span: request_location(call_node, self.source),
             });
             return;
         }
@@ -3699,7 +3701,7 @@ impl<'src> Walker<'src> {
             method_hint,
             url,
             enclosing: self.scope.last().cloned(),
-            span: request_location(call_node),
+            span: request_location(call_node, self.source),
         });
     }
 
@@ -3793,7 +3795,7 @@ impl<'src> Walker<'src> {
             || (call.has_error() && self.axios_pending.contains_key(&target.receiver))
             || self.config_sets_base(property, args);
         self.analysis.axios.requests.push(AxiosRequest {
-            span: request_location(call),
+            span: request_location(call, self.source),
             receiver: target.receiver,
             path: target.path,
             library_base,
@@ -3910,7 +3912,7 @@ impl<'src> Walker<'src> {
             }
             for target in self.request_targets(&callee, outer) {
                 self.analysis.axios.requests.push(AxiosRequest {
-                    span: request_location(call),
+                    span: request_location(call, self.source),
                     receiver: target.receiver,
                     path: target.path,
                     library_base: false,
@@ -3939,7 +3941,7 @@ impl<'src> Walker<'src> {
     /// without a base: it takes the library's, which any module may set.
     fn record_baseless_request(&mut self, call: Node<'_>) {
         self.analysis.axios.requests.push(AxiosRequest {
-            span: request_location(call),
+            span: request_location(call, self.source),
             // Never a module-scope binding, so nothing else is followed.
             receiver: "this".to_owned(),
             path: Vec::new(),
@@ -3964,7 +3966,7 @@ impl<'src> Walker<'src> {
             if node.kind() == "identifier" {
                 let name = self.text(node);
                 if let Some(binding) = self.scopes.shadowing_binding(&name, node, self.source) {
-                    self.url_shadows.push((name, span_of(binding)));
+                    self.url_shadows.push((name, span_of(binding, self.source)));
                 }
                 continue;
             }
@@ -4026,7 +4028,7 @@ impl<'src> Walker<'src> {
             self.analysis.module_aliases.push(ModuleAlias {
                 alias,
                 target: string_content(value, self.source),
-                span: span_of(entry),
+                span: span_of(entry, self.source),
             });
         }
     }
@@ -4066,7 +4068,7 @@ impl<'src> Walker<'src> {
             let property = path.pop();
             let target = self.loaded_target(specifier, path, property.into_iter().collect());
             self.analysis.axios.requests.push(AxiosRequest {
-                span: request_location(call_node),
+                span: request_location(call_node, self.source),
                 receiver: target.receiver,
                 path: target.path,
                 library_base: false,
@@ -4099,7 +4101,7 @@ impl<'src> Walker<'src> {
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
-            span: request_location(call_node),
+            span: request_location(call_node, self.source),
         });
         self.record_passed_on(through.as_ref(), call_node);
     }
@@ -4522,7 +4524,7 @@ impl<'src> Walker<'src> {
         }
         self.analysis.strings.push(StringFact::Concatenation {
             parts,
-            span: span_of(node),
+            span: span_of(node, self.source),
         });
         true
     }
@@ -4601,7 +4603,7 @@ pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
 }
 
 /// The parts of a `template_string` node, in source order.
-pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
+pub(crate) fn template_parts(node: Node<'_>, source: &Source<'_>) -> Vec<TemplatePart> {
     let mut parts = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -4625,7 +4627,7 @@ pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> 
                             .utf8_text(source.as_bytes())
                             .unwrap_or_default()
                             .to_owned(),
-                        span: span_of(expr),
+                        span: span_of(expr, source),
                     });
                 }
             }
@@ -4792,7 +4794,7 @@ fn apply_deferred_exports(analysis: &mut FileAnalysis, deferred: &[DeferredExpor
 }
 
 /// Error/missing nodes become diagnostics; extraction of the rest continues.
-fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
+fn collect_error_diagnostics(root: Node<'_>, source: &Source<'_>, analysis: &mut FileAnalysis) {
     if !root.has_error() {
         return;
     }
@@ -4808,7 +4810,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 severity: Severity::Error,
                 kind: DiagnosticKind::SyntaxError,
                 message: "unparseable region".to_owned(),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             // Do not descend into an error region's internals.
             continue;
@@ -4819,7 +4821,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 kind: DiagnosticKind::MissingToken,
                 // node.kind() is a grammar token name, never source text.
                 message: format!("missing `{}`", node.kind()),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             continue;
         }
@@ -4962,7 +4964,7 @@ impl Walker<'_> {
             return None;
         }
         Some(UrlFact::EnumArgument {
-            span: request_location(call),
+            span: request_location(call, self.source),
             helper,
             enumeration: enumeration.clone(),
             key: property,

@@ -1,37 +1,80 @@
 <div align="center">
 
-# Cartograph
+<a href="https://cartograph.co.in">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg">
+    <img alt="Cartograph" src=".github/assets/logo-light.svg" width="420">
+  </picture>
+</a>
 
-**See how your frontend, backend and database really connect, with proof for every link.**
+### Map your codebase. Prove every link.
+
+See how your frontend, backend and database connect, with the line of code behind every connection.
 
 [![CI](https://github.com/Rexy-5097/cartograph/actions/workflows/ci.yml/badge.svg)](https://github.com/Rexy-5097/cartograph/actions/workflows/ci.yml)
-[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
-![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-orange.svg)
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-8a4a79.svg)](LICENSE)
+![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-8a4a79.svg)
+![Reads TypeScript and Python](https://img.shields.io/badge/reads-TypeScript%20%2B%20Python-8a4a79.svg)
 
-[Website](https://cartograph.co.in) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Docs](docs/)
+**[Website](https://cartograph.co.in)** · **[Live walkthrough](https://cartograph.co.in/visualizer.html)** · **[Quick start](#quick-start)** · **[Docs](docs/)**
+
+<br>
+
+<a href="https://cartograph.co.in">
+  <img alt="The Cartograph website: a globe made of code characters, with the words Map your codebase, prove every link" src=".github/assets/home.webp" width="900">
+</a>
 
 </div>
 
+## What it does
+
+You click **Place order** in a web app. A TypeScript function sends `POST /api/orders`, a Python handler receives it, and an `Order` model writes to the `orders` table. Those pieces live in different files and different languages, and no single tool shows you the whole chain. So when you ask *"what breaks if I change this table?"*, you end up grepping and guessing.
+
+Cartograph reads your source code and draws that chain for you, from the button to the database table.
+
+- **It crosses languages.** It follows a request from TypeScript, through Python, to the table it uses.
+- **It shows its proof.** Every link has the file, the line and the rule that matched it.
+- **It refuses to guess.** If two routes could match, it draws neither and tells you so.
+- **It stays on your machine.** Your code never leaves it. No account, no API key, no AI in the map.
+
+## See it on a real project
+
+<a href="https://cartograph.co.in">
+  <img alt="Cartograph's map of Flagsmith: screens, API endpoints, server code and database tables stacked in floors, with the proven links between them" src=".github/assets/map.webp">
+</a>
+
+This is Cartograph's map of [Flagsmith](https://github.com/Flagsmith/flagsmith), an open-source project: 2,755 files read, 1,092 links proved, and 695 possible links it saw but could not prove, so it left them out. The picture hides the project's test code. You can turn, search and click through the same map [on the website](https://cartograph.co.in).
+
 ---
 
-## The problem
+## Quick start
 
-You click **Place order** in a web app. Behind that button:
+You need [Rust](https://rustup.rs).
 
-1. a TypeScript function sends `POST /api/orders`,
-2. a Python handler receives it,
-3. the handler creates an `Order` model,
-4. and the model writes to the `orders` table.
+```bash
+cargo install --git https://github.com/Rexy-5097/cartograph cartograph-cli
+```
 
-Those four pieces live in different files, in different languages, often maintained by different people. No single tool sees the whole chain. So when you need to know *"what does this button actually touch?"* or *"what breaks if I change this table?"*, you end up grepping and guessing.
+Then, from inside any project:
 
-## What Cartograph does
+```bash
+cartograph .
+```
 
-Cartograph reads your source code and draws that chain for you, from the button all the way to the database table.
+That prints a summary of what was found: routes, HTTP calls, database models, and the links between them. It also counts what Cartograph *refused* to link; `cartograph match .` gives the reason for each one.
 
-Every link it draws comes with **evidence**: the file and line it was found at, the rule that matched it, and how confident that rule is. When it isn't sure, it **draws nothing** rather than guessing.
+> Prebuilt binaries and an npm package are not published yet, so installing from source is currently the only way. (Packages named `cartograph` on npm belong to other projects.)
 
-It runs entirely on your machine. Your code never leaves it.
+### The four questions it answers
+
+| You want to know… | Run |
+|---|---|
+| What's in this codebase and how is it wired? | `cartograph .` |
+| How does this function reach the database? | `cartograph trace <symbol>` |
+| What breaks if I change this? | `cartograph blast <symbol>` |
+| What did my branch change in the architecture? | `cartograph diff ../main-checkout .` |
+
+Add `--json` to any command for machine-readable output. The [full command reference](docs/development/cli.md) covers every flag and exit code.
 
 ---
 
@@ -119,40 +162,15 @@ Both outputs are real: copy the three files, run the commands, and you get the s
 
 ---
 
-## Quick start
-
-You need [Rust](https://rustup.rs). The exact version is pinned in the repo, and `rustup` picks it up automatically.
-
-```bash
-cargo install --git https://github.com/Rexy-5097/cartograph cartograph-cli
-```
-
-Then, from inside any project:
-
-```bash
-cartograph .
-```
-
-That prints a summary of what was found: routes, HTTP calls, database models, and the links between them. It also shows what Cartograph *refused* to link, and why.
-
-> Prebuilt binaries and an npm package are not published yet, so installing from source is currently the only way. (Packages named `cartograph` on npm belong to other projects.)
-
-### The four questions it answers
-
-| You want to know… | Run |
-|---|---|
-| What's in this codebase and how is it wired? | `cartograph .` |
-| How does this function reach the database? | `cartograph trace <symbol>` |
-| What breaks if I change this? | `cartograph blast <symbol>` |
-| What did my branch change in the architecture? | `cartograph diff ../main-checkout .` |
-
-Add `--json` to any command for machine-readable output. The [full command reference](docs/development/cli.md) covers every flag and exit code.
-
----
-
 ## How it works
 
 Cartograph works in three steps. None of them uses AI.
+
+<a href="https://cartograph.co.in/visualizer.html">
+  <img alt="Three source files side by side. Lines join the fetch call to the Flask route, the route to the Order model, and the model to the orders table" src=".github/assets/connect.webp">
+</a>
+
+<sub>From the [live walkthrough](https://cartograph.co.in/visualizer.html), which goes through each step on a three-file example.</sub>
 
 **1. Read.** It parses your TypeScript, TSX and Python files and records what they *say*: functions, imports, `fetch(...)` calls, `@app.post(...)` route decorators, ORM model classes.
 
@@ -184,7 +202,7 @@ Cartograph works in three steps. None of them uses AI.
 | **Database** | SQLAlchemy and Django ORM models, linked to their tables |
 
 **Not supported yet:**
-- other languages;
+- other languages, including plain JavaScript, JSX, Vue and Svelte files;
 - JavaScript backends such as Express;
 - Django REST Framework routers (`router.register`, view sets, `@action`);
 - the methods of a class-based view: a request is followed to the view class,
@@ -196,7 +214,9 @@ Cartograph works in three steps. None of them uses AI.
   guessed. The same goes for the base of an httpx, aiohttp, openapi-fetch, ky,
   got or wretch client, wherever Cartograph can follow the client to
   [what built it](docs/resolver/client-bases.md);
-- queries written as `session.query(Model)` or raw SQL.
+- SQLAlchemy reads such as `select(Model)` and `session.query(Model)`, many
+  Django queryset methods, and raw SQL;
+- SQLModel models.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).
 
@@ -208,7 +228,7 @@ See the [complete list of limitations](docs/resolver/README.md#known-limitations
 |---|---|
 | **CLI** | Everything above. Start here. |
 | **Desktop app** | Draws your architecture as an interactive graph; click any edge to see its evidence. Lives in [`desktop/`](desktop/) and must be built from source for now. |
-| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. |
+| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. An answer says when a file could not be read. |
 | **Pull-request review** | Run `cartograph diff --markdown` in CI to comment on each PR with what changed in the architecture. This repo does that for its own PRs ([workflow](.github/workflows/architecture-review.yml)); there is no packaged GitHub Action yet. |
 
 To set up the MCP server:
@@ -217,6 +237,8 @@ To set up the MCP server:
 cargo install --git https://github.com/Rexy-5097/cartograph cartograph-mcp
 cartograph-mcp --repository /path/to/your/repo --repository-identity my-repo
 ```
+
+The assistant asks about that repository without naming it. To let it compare two checkouts with `diff`, give `--repository` twice; it is then told their folder names, or `tree-1` and `tree-2` when those are the same. It is never told where they are.
 
 ---
 

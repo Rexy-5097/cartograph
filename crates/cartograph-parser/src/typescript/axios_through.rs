@@ -264,7 +264,7 @@ impl Walker<'_> {
             };
             let targets = self.targets_behind(value, &[]);
             if !targets.is_empty() {
-                let key = (span_of(outline.nodes[class]), self.text(name));
+                let key = (span_of(outline.nodes[class], self.source), self.text(name));
                 // Every request on the field is one on each of them.
                 let known = fields.entry(key).or_default();
                 for target in targets {
