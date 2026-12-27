@@ -39,12 +39,14 @@ use std::fmt::Write as _;
 use cartograph_core::{EdgeKind, NodeId, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::trace::{self, Stop, SymbolError, TraceStep};
+use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_resolver::MatchStatus;
 use serde::{Serialize, Serializer};
 
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, JsonEdge, JsonNode, Summary};
+use crate::output;
 use crate::pipeline::{self, Analysis};
 
 /// How deep a trace walks before stopping.
@@ -334,9 +336,10 @@ fn describe_all(graph: &ArchitectureGraph, ids: &[NodeId]) -> Vec<String> {
         .collect()
 }
 
-/// The not-found error, with near-misses when there are any, and the
-/// directories discovery skipped (#123) and whatever could not be read (#256)
-/// when there is any: the symbol may be in one of them.
+/// The not-found error, with near-misses when there are any, why the symbol is
+/// absent when the source has it (#302, #305), and what was passed over, where
+/// it may be: what could not be read (#256), files in an unread language
+/// (#303) and the directories discovery skipped (#123).
 fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
     // Sorted, de-duplicated and capped on the *rendered* description: two
     // nodes can describe identically, and the list a person reads is what must
@@ -351,19 +354,21 @@ fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
         format!("no symbol named `{query}` is in the graph"),
     );
 
-    let (error, mut hint) = if near.is_empty() {
-        (
-            error,
-            "the graph contains only symbols that participate in a resolved relationship; \
-             run `cartograph .` to see what was found, and note that an observation the \
-             resolver refused produces no node"
-                .to_owned(),
-        )
+    let listed = format!(
+        "`cartograph symbols {}` lists every symbol in it",
+        crate::symbols_cmd::path_argument(analysis)
+    );
+    let mut hint = match (near.is_empty(), analysis.why_absent(query)) {
+        (_, Some(why)) => format!("{why}. {listed}"),
+        (false, None) => format!("one of the above may be the symbol you meant; {listed}"),
+        (true, None) => format!(
+            "the graph contains only symbols that participate in a resolved relationship; {listed}"
+        ),
+    };
+    let error = if near.is_empty() {
+        error
     } else {
-        (
-            error.with_candidates(near),
-            "one of the above may be the symbol you meant".to_owned(),
-        )
+        error.with_candidates(near)
     };
     // `Table:Customer` was read as a file qualifier and matched no file.
     if let Some(token) = trace::miscased_kind(query) {
@@ -378,6 +383,12 @@ fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
             hint,
             ". Not read, so a symbol in it is not in the graph: {line}"
         );
+    }
+    if let Some(line) = analysis.unsupported.describe() {
+        let _ = write!(hint, ". Not read: {line}");
+    }
+    if analysis.no_backend_routes() {
+        let _ = write!(hint, ". {}", NO_BACKEND_ROUTES.trim_end_matches('.'));
     }
     if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = write!(hint, ". Skipped: {line}");
@@ -397,13 +408,27 @@ fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
 }
 
 /// Text output with everything a reader needs to know was left out of it
-/// stated at the end: what could not be read, what `--exclude-tests` left
-/// out, and the directories discovery skipped.
+/// stated at the end: what could not be read, that no back end was found,
+/// files in a language that is not read, what `--exclude-tests` left out, and
+/// the directories discovery skipped.
 pub(crate) fn with_notes(text: String, analysis: &Analysis) -> String {
     with_skipped(
-        with_exclusion(with_unread(text, analysis), analysis),
+        with_exclusion(with_gaps(with_unread(text, analysis), analysis), analysis),
         analysis,
     )
+}
+
+/// Text output with the two reasons a whole side of the stack can be missing
+/// from it: no backend route was found (#304), and source files in a language
+/// that is not read (#303).
+fn with_gaps(mut text: String, analysis: &Analysis) -> String {
+    if analysis.no_backend_routes() {
+        let _ = writeln!(text, "\n{}", output::wrapped(NO_BACKEND_ROUTES));
+    }
+    if let Some(line) = analysis.unsupported.describe() {
+        let _ = writeln!(text, "\nNot read: {line}.");
+    }
+    text
 }
 
 /// Text output with what was found and not read named at the end, when there
@@ -596,7 +621,7 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     // Only a document carrying what 1.5 added declares it, as 1.4 did.
-    let schema_version = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
+    let otherwise = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
         json::SCHEMA_VERSION_TRACE_CUT
     } else if result.incomplete {
         json::SCHEMA_VERSION_INCOMPLETE
@@ -604,11 +629,11 @@ fn render_json(
         json::schema_version(analysis.test_exclusion.as_ref())
     };
     let envelope = Envelope {
-        schema_version,
+        schema_version: json::schema_version_with_gaps(analysis, otherwise),
         command: "trace",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::of(analysis),
+        summary: Summary::with_gaps(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
@@ -673,8 +698,9 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             let _ = writeln!(out, "walk stopped at --max-paths: a path not shown may.");
         }
     } else if stopped_at_depth(result.stop, &result.steps) {
-        // The walk was cut short, so "a missing hop was refused" would be
-        // untrue: the table may be one hop past the limit (review R-14).
+        // The walk was cut short, so the closing sentence for a finished one
+        // would be untrue: the table may be one hop past the limit (review
+        // R-14).
         let _ = writeln!(
             out,
             "No path within --max-depth was found to cross the HTTP boundary and reach a"
@@ -689,6 +715,12 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             "This path reaches a database table without crossing the HTTP boundary:"
         );
         let _ = writeln!(out, "no HTTP-call edge is on it.");
+    } else if result.steps.is_empty() && matches!(result.from.kind, NodeKind::Table) {
+        let _ = writeln!(
+            out,
+            "A trace follows what a symbol uses, and a table uses nothing. To see what\n\
+             reaches it, run `cartograph blast` on it."
+        );
     } else {
         render_no_table(&mut out, result.incomplete, excluded);
     }
@@ -708,33 +740,30 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 
 /// The closing sentence for a finished walk that met no table.
 ///
-/// "Refused, not hidden" is true only when nothing else can account for a
-/// missing hop. `--exclude-tests` hides hops on purpose, and a hop through a
-/// file or directory that was not read was never looked for.
+/// It says what was established: none was reached. Why a hop is missing is not
+/// known here. A use in a form no extractor reads leaves neither an edge nor a
+/// refusal, so "refused, not hidden" was false for it (#299), and it is always
+/// one of the reasons given. `--exclude-tests`, and a file or directory that
+/// was not read, are the others when they apply.
 fn render_no_table(out: &mut String, incomplete: bool, excluded: bool) {
-    let sentence = match (incomplete, excluded) {
-        (false, false) => {
-            "This path does not reach a database table. Every hop shown is an\n\
-             edge the resolver produced; a missing hop was refused, not hidden."
-        }
-        (false, true) => {
-            "This path does not reach a database table. Every hop shown is an\n\
-             edge the resolver produced; a missing hop was refused, or left out by\n\
-             --exclude-tests because its source is in a test path."
-        }
-        (true, false) => {
-            "This path was not found to reach a database table, but the analysis is\n\
-             incomplete. Every hop shown is an edge the resolver produced; a missing\n\
-             hop was refused, or is in what was not read, named below."
-        }
-        (true, true) => {
-            "This path was not found to reach a database table, but the analysis is\n\
-             incomplete. Every hop shown is an edge the resolver produced; a missing\n\
-             hop was refused, left out by --exclude-tests because its source is in a\n\
-             test path, or is in what was not read, named below."
-        }
-    };
-    let _ = writeln!(out, "{sentence}");
+    let mut reasons = vec!["was refused"];
+    if excluded {
+        reasons.push("was left out by --exclude-tests because its source is in a test path");
+    }
+    if incomplete {
+        reasons.push("is in what was not read (named below)");
+    }
+    let sentence = format!(
+        "No database table was reached{}. Every hop shown is an edge the resolver produced. A \
+         hop that is missing {}, or is written in a form Cartograph does not read.",
+        if incomplete {
+            ", but the analysis is incomplete"
+        } else {
+            ""
+        },
+        reasons.join(", ")
+    );
+    let _ = writeln!(out, "{}", output::wrapped(&sentence));
 }
 
 /// Renders the hops below a node.

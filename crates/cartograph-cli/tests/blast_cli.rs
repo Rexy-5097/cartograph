@@ -128,7 +128,7 @@ fn the_text_and_json_forms_report_the_same_count() {
     assert_eq!(code, 0);
 
     if count == 0 {
-        assert!(text.contains("nothing depends on it"));
+        assert!(text.contains("no dependent was found"));
     } else {
         assert!(
             text.contains(&format!("{count} artefact")),

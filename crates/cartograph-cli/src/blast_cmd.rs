@@ -29,11 +29,11 @@
 //! - the symbol names nothing → [`ExitCode::NotFound`];
 //! - the symbol names several things → [`ExitCode::Ambiguous`], listing them,
 //!   choosing none;
-//! - the symbol names one thing that nothing depends on → **success with an
-//!   empty result**. "Nothing depends on this" is a true answer, and reporting
-//!   it as a failure would make a correct result look like an error. It is an
-//!   answer only about what was read: when something was not, the output says
-//!   so instead.
+//! - the symbol names one thing that no relationship reaches → **success with
+//!   an empty result**. Reporting it as a failure would make a correct result
+//!   look like an error. It is worded as what was found, not as "nothing
+//!   depends on this": a use in a form no extractor reads leaves neither a
+//!   relationship nor a refusal (#299).
 
 use cartograph_core::NodeId;
 use cartograph_graph::blast::{BlastRadius, blast_radius};
@@ -150,17 +150,17 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let result = payload(analysis, target, radius);
-    let schema_version = if result.incomplete {
+    let otherwise = if result.incomplete {
         json::SCHEMA_VERSION_INCOMPLETE
     } else {
         json::schema_version(analysis.test_exclusion.as_ref())
     };
     let envelope = Envelope {
-        schema_version,
+        schema_version: json::schema_version_with_gaps(analysis, otherwise),
         command: "blast",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::of(analysis),
+        summary: Summary::with_gaps(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
@@ -210,11 +210,13 @@ fn render_text(analysis: &Analysis, query: &str, target: NodeId, radius: &BlastR
         return out;
     }
     if radius.is_empty() {
-        let _ = writeln!(out, "\n  nothing depends on it");
+        let _ = writeln!(out, "\n  no dependent was found");
         let _ = writeln!(
             out,
-            "\n  that is an answer, not a failure: no relationship in this analysis\n  \
-             reaches it."
+            "\n  no relationship in this analysis reaches it. That does not prove it is\n  \
+             unused: a use written in a form Cartograph does not read is neither shown\n  \
+             nor counted as refused. See \"What an empty result means\" in\n  \
+             docs/development/cli.md."
         );
         return out;
     }

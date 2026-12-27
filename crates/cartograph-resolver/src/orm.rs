@@ -24,7 +24,7 @@
 //! contradictory or not a literal, or when the model is abstract or a proxy.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
@@ -321,6 +321,11 @@ pub struct OrmAnalysis {
     pub models: HashMap<String, OrmModel>,
     /// Model names that more than one class claimed.
     pub ambiguous: Vec<String>,
+    /// The classes behind [`ambiguous`](Self::ambiguous): every model whose
+    /// name another shares, sorted by name, file and line. Kept so that the
+    /// refusal can say which classes it is about (#302); nothing resolves to
+    /// one, and they get no node or edge.
+    pub rivals: Vec<OrmModel>,
     /// Classes that may be models, but whose base is outside the analysed
     /// tree, so whether they are cannot be read (issue #162).
     ///
@@ -383,7 +388,7 @@ impl OrmAnalysis {
         cache: Option<(&mut AccessCache, &HashMap<String, u64, S>)>,
     ) -> Result<Self, AccessCacheError> {
         let mut analysis = Self::default();
-        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut by_name: BTreeMap<String, Vec<OrmModel>> = BTreeMap::new();
 
         // A Python ORM model cannot be declared in, or used from, a
         // TypeScript file. Before this filter `new Theme({...})` in a Superset
@@ -417,17 +422,24 @@ impl OrmAnalysis {
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         for mut model in discovered {
             derive_django_default_table(&mut model, &python, &index);
-            *seen.entry(model.name.clone()).or_insert(0) += 1;
-            analysis.models.insert(model.name.clone(), model);
+            by_name.entry(model.name.clone()).or_default().push(model);
         }
-        // A class name claimed twice cannot identify one table.
-        for (name, count) in seen {
-            if count > 1 {
-                analysis.models.remove(&name);
-                analysis.ambiguous.push(name);
+        for (name, mut classes) in by_name {
+            match classes.pop() {
+                Some(only) if classes.is_empty() => {
+                    analysis.models.insert(name, only);
+                }
+                last => {
+                    // A class name claimed twice cannot identify one table.
+                    classes.extend(last);
+                    classes.sort_by(|a, b| {
+                        (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line))
+                    });
+                    analysis.rivals.extend(classes);
+                    analysis.ambiguous.push(name);
+                }
             }
         }
-        analysis.ambiguous.sort();
 
         analysis.model_fingerprint = ModelSetFingerprint::of(&analysis.models);
 

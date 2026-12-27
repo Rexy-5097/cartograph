@@ -9,6 +9,7 @@
 //! # The command surface at M09
 //!
 //! `cartograph <path>` — analyse a repository and summarise what was found.
+//! `cartograph symbols` — list the names the graph holds.
 //! `cartograph trace <symbol>` — follow one relationship across the stack.
 //! `cartograph parse` — extracted syntactic facts and diagnostics.
 //! `cartograph normalize` — each observation's raw form beside its canonical one.
@@ -38,6 +39,7 @@ mod normalize_cmd;
 mod output;
 mod parse_cmd;
 mod summary_cmd;
+mod symbols_cmd;
 mod trace_cmd;
 mod version;
 
@@ -103,6 +105,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List the symbols in the graph: the names `trace` and `blast` accept.
+    ///
+    /// Grouped by kind, with each one's location. A name several symbols
+    /// share is written in the qualified form that selects just one of them.
+    /// A symbol no relationship touches is not in the graph, and not listed.
+    Symbols {
+        /// Repository to analyse.
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+        /// List one kind only.
+        #[arg(
+            long,
+            value_name = "KIND",
+            value_parser = clap::builder::PossibleValuesParser::new(
+                cartograph_core::identity::NODE_KINDS.map(cartograph_core::identity::kind_token),
+            ),
+        )]
+        kind: Option<String>,
+        /// Leave out every relationship whose source is in a test path.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The output says how
+        /// many relationships were left out.
+        #[arg(long)]
+        exclude_tests: bool,
+    },
     /// Follow one symbol's relationships across the stack.
     ///
     /// Walks the graph outward from the named symbol, reporting each hop with
@@ -237,6 +265,7 @@ impl Command {
     /// The name used in `--json` documents and error envelopes.
     fn name(&self) -> &'static str {
         match self {
+            Self::Symbols { .. } => symbols_cmd::COMMAND,
             Self::Trace { .. } => "trace",
             Self::Blast { .. } => "blast",
             Self::Diff { .. } => "diff",
@@ -396,6 +425,18 @@ fn analysis_exit(complaint: Option<&CliError>, json: bool) -> ExitCode {
 /// Runs the requested command, returning what to print and how to exit.
 fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
     match &cli.command {
+        Some(Command::Symbols {
+            path,
+            kind,
+            exclude_tests,
+        }) => symbols_cmd::run(
+            path,
+            kind.as_deref()
+                .and_then(cartograph_core::identity::kind_from_token),
+            cli.json,
+            cli.strict,
+            Tests::from_flag(*exclude_tests),
+        ),
         Some(Command::Trace {
             symbol,
             path,
@@ -556,8 +597,10 @@ mod tests {
         // exists so widening it cannot happen by accident. `trace`, `parse`,
         // `normalize`, `match`, `version` and the default summary are M09's;
         // `blast` is M12's and `diff` is M13's, each added when the milestone
-        // that owns it was built. If this test fails, the scope moved --
-        // decide whether it should have, then change this list on purpose.
+        // that owns it was built. `symbols` is #305: `trace` and `blast` need
+        // a name, and nothing else printed them. If this test fails, the scope
+        // moved -- decide whether it should have, then change this list on
+        // purpose.
         let command = Cli::command();
         let names: Vec<_> = command
             .get_subcommands()
@@ -566,6 +609,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "symbols",
                 "trace",
                 "blast",
                 "diff",

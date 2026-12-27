@@ -27,11 +27,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use cartograph_core::{EdgeKind, Provenance};
+use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, Summary};
+use crate::output;
 use crate::pipeline::{self, Analysis};
+use crate::symbols_cmd;
 use crate::unread;
 use crate::version::VersionInfo;
 
@@ -66,11 +69,11 @@ pub fn run(
 
 fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<String, CliError> {
     let envelope = Envelope::<()> {
-        schema_version: json::SCHEMA_VERSION,
+        schema_version: json::schema_version_with_gaps(analysis, json::SCHEMA_VERSION),
         command: "summary",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::from_totals(&analysis.totals, analysis.elapsed),
+        summary: Summary::with_gaps(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
@@ -116,6 +119,11 @@ fn render_text(analysis: &Analysis) -> String {
     let _ = writeln!(out, "  path            {}", analysis.repository.requested);
     let _ = writeln!(out, "  languages       {languages}");
     let _ = writeln!(out, "  files analysed  {}", totals.files);
+    // Counted so an empty result over a JavaScript or Vue front end has its
+    // reason beside it (#303).
+    if let Some(unsupported) = analysis.unsupported.describe() {
+        let _ = writeln!(out, "  not read        {unsupported}");
+    }
     // Named so the summary never implies the whole tree was read (#123).
     if let Some(skipped) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = writeln!(out, "  skipped         {skipped}");
@@ -222,7 +230,16 @@ fn render_text(analysis: &Analysis) -> String {
         "  unsupported           {:>7}   could not be linked safely",
         totals.unsupported
     );
+    // Its own line: `ambiguous` above counts client calls (#302).
+    let _ = writeln!(
+        out,
+        "  ambiguous models      {:>7}   names claimed by more than one class, no table or edge",
+        totals.orm_ambiguous
+    );
     let _ = writeln!(out);
+    if analysis.no_backend_routes() {
+        let _ = writeln!(out, "{}\n", output::wrapped(NO_BACKEND_ROUTES));
+    }
 
     // ── Diagnostics ─────────────────────────────────────────────────
     render_diagnostics(&mut out, analysis);
@@ -241,29 +258,64 @@ fn render_text(analysis: &Analysis) -> String {
         "see docs/benchmarks/m08-confidence-policy.md. Refusals are by design."
     );
     let _ = writeln!(out);
-    let _ = writeln!(out, "NEXT");
+    render_next(&mut out, analysis);
+
+    out
+}
+
+/// The commands to run next, with real names in them (#305): `trace` needs the
+/// exact name of a symbol in the graph, and a count is no help in finding one.
+fn render_next(out: &mut String, analysis: &Analysis) {
+    let totals = &analysis.totals;
+    let path = symbols_cmd::path_argument(analysis);
+    let mut rows: Vec<(String, String)> = Vec::new();
     if totals.edges > 0 {
-        let _ = writeln!(
-            out,
-            "  cartograph trace <symbol>     follow one relationship, hop by hop"
-        );
+        // `trace` and `blast` read the current directory unless told.
+        let at = if path == "." {
+            String::new()
+        } else {
+            format!(" --path {path}")
+        };
+        let examples = symbols_cmd::examples(analysis);
+        let or_any = |name: Option<String>| name.unwrap_or_else(|| "<symbol>".to_owned());
+        rows.push((
+            format!("cartograph trace {}{at}", or_any(examples.trace)),
+            "follow one relationship, hop by hop".to_owned(),
+        ));
+        rows.push((
+            format!("cartograph blast {}{at}", or_any(examples.blast)),
+            "what depends on it".to_owned(),
+        ));
+        rows.push((
+            format!("cartograph symbols {path}"),
+            "every name these two accept".to_owned(),
+        ));
     }
     // The question a first run actually provokes is "why was so much refused?",
     // and until M09 the summary reported the count without saying where the
     // answer lives. `match` prints the reason for every single one.
-    if totals.refused() > 0 {
-        let _ = writeln!(
-            out,
-            "  cartograph match <path>       why each of the {} refusals happened",
-            totals.refused()
-        );
+    let refused = totals.refused() + totals.orm_ambiguous;
+    if refused > 0 {
+        rows.push((
+            format!("cartograph match {path}"),
+            if refused == 1 {
+                "why the refusal happened".to_owned()
+            } else {
+                format!("why each of the {refused} refusals happened")
+            },
+        ));
     }
-    let _ = writeln!(
-        out,
-        "  --json                        the machine-readable graph"
-    );
+    rows.push(("--json".to_owned(), "the machine-readable graph".to_owned()));
 
-    out
+    let width = rows
+        .iter()
+        .map(|(command, _)| command.chars().count())
+        .max()
+        .unwrap_or(0);
+    let _ = writeln!(out, "NEXT");
+    for (command, what) in rows {
+        let _ = writeln!(out, "  {command:<width$}   {what}");
+    }
 }
 
 fn count_by_kind(analysis: &Analysis) -> Vec<(EdgeKind, usize)> {

@@ -43,9 +43,40 @@ pub fn emit_error(text: &str) {
     let _ = writeln!(handle, "{text}");
 }
 
+/// `text` broken into lines of at most 78 characters.
+#[must_use]
+pub fn wrapped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut column = 0;
+    for word in text.split(' ') {
+        let width = word.chars().count();
+        if column > 0 && column + 1 + width > 78 {
+            out.push('\n');
+            column = 0;
+        } else if column > 0 {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(word);
+        column += width;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_changes_only_where_lines_break() {
+        let text = "a hop that is missing was refused, or is written in a form ".repeat(4);
+        let lines = wrapped(text.trim());
+        assert!(lines.lines().count() > 1);
+        assert!(lines.lines().all(|line| line.chars().count() <= 78));
+        assert_eq!(lines.replace('\n', " "), text.trim());
+        // A word longer than a line stays whole.
+        assert_eq!(wrapped(&"x".repeat(100)), "x".repeat(100));
+    }
 
     #[test]
     fn writing_to_a_live_stdout_succeeds() {
