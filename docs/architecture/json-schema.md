@@ -7,10 +7,16 @@
 [`cartograph-output-1.4.schema.json`](cartograph-output-1.4.schema.json)
 · **Version:** `1.4`. See [Versioning](#versioning).
 
-**A `trace` cut short by `--max-paths` or `--exclude-tests`, or a `diff` with a
-parse problem in either tree:**
+**A `trace` cut short by `--max-paths` or `--exclude-tests`, a `trace` or `blast`
+over a tree that was not read in full, or a `diff` with a parse problem in
+either tree:**
 [`cartograph-output-1.5.schema.json`](cartograph-output-1.5.schema.json)
 · **Version:** `1.5`. See [Versioning](#versioning).
+
+**A document whose `summary` says what the analysis passed over, and every
+`symbols` document:**
+[`cartograph-output-1.6.schema.json`](cartograph-output-1.6.schema.json)
+· **Version:** `1.6`. See [Versioning](#versioning).
 
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
@@ -110,12 +116,47 @@ declares `1.3`, or `1.4` with `--exclude-tests`. `1.5` keeps `1.4`'s optional
 A file a tree could not parse is missing from that side of the comparison,
 so an empty diff is not evidence that nothing changed in it.
 
+`1.5` also adds `"incomplete": true` to the `trace`, `blast` and `diff` results
+when something under a path given was found and not read: a file that could not
+be parsed at all, a directory that could not be listed, or source under a name
+that is not valid UTF-8 (#256, #270, #271). What it holds is not in the graph,
+so nothing the result leaves out is a finding: not `reaches_table: false`, not
+a `chain-end`, not an empty `reached`, not an empty diff. Each path is in
+`diagnostics`, or in `result.parsing` for the before tree. The key is absent
+otherwise, never `false`. A `trace` or `blast` document that carries it
+declares `1.5`; a `diff` that carries it always has `parsing` too. A
+recoverable diagnostic does not set it.
+
+`1.6` says what the analysis passed over, in the `summary` of the `summary`,
+`trace`, `blast` and `symbols` documents:
+
+```jsonc
+"summary": {
+  "ambiguous": 0,                            // client calls, as before
+  "orm_ambiguous": 1,                        // model names two classes share, all refused (#302)
+  "unsupported_files": { "js": 3, "vue": 1 } // source Cartograph does not read, by extension (#303)
+}
+```
+
+Each key is present only when there is something to say, and **only a document
+that carries one declares `1.6`**. With nothing passed over, a document is
+byte-for-byte what it was. `orm_ambiguous` is not part of `ambiguous` or
+`refused`, which count client calls. `unsupported_files` is not a failed read:
+`incomplete` is not set for it and `--strict` passes.
+[The CLI reference](../development/cli.md#what-is-analysed) says which files
+are counted. The `match` payload is frozen and the `diff` summary is unchanged,
+so neither carries these keys; `match` lists the refused names in its own
+`orm_ambiguous`.
+
+`1.6` also adds the [`symbols` command](#the-symbols-result) (#305). No earlier
+version knows its name, so its documents, and its errors, always declare `1.6`.
+
 ## Shape
 
 ```jsonc
 {
   "schema_version": "1.3",
-  "command": "summary",            // summary | trace | blast | diff | parse | normalize | match
+  "command": "summary",            // summary | trace | blast | diff | parse | normalize | match | symbols (1.6)
   "repository": {
     "name": "my-app",              // the repository's own directory name
     "requested": ".",              // as typed; "<absolute>" for any rooted path
@@ -128,7 +169,7 @@ so an empty diff is not evidence that nothing changed in it.
   "edges":  [ /* … */ ],
   "diagnostics": [ /* … */ ],
   "errors": [],                    // present and empty on success
-  "result": { /* trace, blast and diff only */ }
+  "result": { /* trace, blast, diff and symbols only */ }
 }
 ```
 
@@ -243,18 +284,39 @@ serialised output is meant to be shareable.
   "reaches_table": true,
   "max_depth": 10,
   "truncated": true,            // 1.5; present only when --max-paths cut the walk
-  "max_paths": 1000             // 1.5; present exactly when truncated is
+  "max_paths": 1000,            // 1.5; present exactly when truncated is
+  "incomplete": true            // 1.5; present only when something was not read
 }
 ```
 
 `steps` is a **tree**, not a list: a node with two outgoing edges has two steps
 at the same level. `stop` is how a consumer distinguishes "the chain genuinely
 ends here" from "we stopped looking" — never infer completeness from an empty
-`next`. Only `chain-end` means the chain ends; `max-depth`, `cycle` and
+`next`. Only `chain-end` means the chain ends, and only as far as the tree was
+read when the result has `incomplete`; `max-depth`, `cycle` and
 `excluded-tests` each mean the walk stopped looking. `truncated` says the
 whole tree is the start of a longer walk: the paths shown are the first
 `max_paths`, in walk order, and a node may have fewer branches shown than it
 has, so neither `reaches_table: false` nor a short branch is complete.
+
+## The `symbols` `result`
+
+```jsonc
+"result": {
+  "kind": "class",              // present only with --kind
+  "symbols": [
+    {
+      "id": 4, "kind": "class", "name": "Order", "file": "shop/models.py", "line": 3,
+      "query": "shop/models.py:Order"   // what `trace` and `blast` take to select it
+    }
+  ]
+}
+```
+
+One entry for each node, or each node of the kind asked for, by kind, then
+name, file and line. `query` is the shortest form that selects this symbol and
+no other: its name, else `file:name`, else `kind:name`. It is absent when none
+does, which takes two nodes of one kind whose shared name has a colon in it.
 
 ## The `version` document
 
@@ -289,6 +351,57 @@ A consumer that validates every `--json` document against a schema file, or
 dispatches on `schema_version`, should treat `version` as its own shape.
 `version --json` cannot fail in practice; if it did, the error would be
 reported in the standard error envelope, with `command: "version"`.
+
+## What an MCP answer says about unread files
+
+The answers of `cartograph-mcp` are not this document: they are short, carry no
+`schema_version`, and none of the schema files describe them. They do say, as
+this one does, when part of a tree could not be read (#257). Each of `map`,
+`trace`, `blast` and `diff` then has two keys, in front of the answer's own:
+
+```jsonc
+{
+  "warning": "1 file or directory in this tree could not be read, so …",
+  "parsing": {
+    "files_failed": 1,             // as summary.files_failed
+    "directories_not_listed": 0,   // nothing in them was analysed
+    "diagnostics": [               // the shape above: one a path, at most ten
+      { "file": "api/routes.py", "severity": "error", "kind": "NotUtf8",
+        "message": "file is not valid UTF-8" }
+    ],
+    "diagnostics_omitted": 0       // the tree's other diagnostics
+  }
+}
+```
+
+- `parsing` is present when the tree has any parse problem. Paths that were
+  not read come first in its list, before files that were read but hold a
+  syntax error.
+- `warning` is present only when something was not read at all. An empty
+  `dependents`, or a relationship that is not shown, is then not evidence that
+  there is none.
+- A file with a syntax error is in `parsing` without a `warning`: it was read,
+  as in the CLI, but a route or a call in the part the parser could not follow
+  may be missing.
+- In a `diff`, `parsing` holds one such block for each tree, `before` and
+  `after`, whenever either has a problem, and `warning` names the tree. A
+  `removed` count over a file the after tree could not parse is not a clean
+  comparison.
+- A symbol that is not found, or is ambiguous, is a tool error, which is text
+  alone. The message names up to five of the paths that were not read, with the
+  reason, and up to five of the files read only in part.
+
+An answer over a tree with no parse problem has neither key.
+
+`map`, `trace` and `blast` can also carry `notes`, a list of sentences about
+what the answer cannot show although every file was read:
+
+- source files in a language Cartograph does not read, by extension (#303);
+- client calls were found and no backend route was (#304);
+- in `blast`, that an empty `dependents` does not prove there is none (#299).
+
+A not-found message says the first two as well, and why the name is absent when
+the source has it. The key is absent when there is nothing to say.
 
 ## Stability of the per-stage commands
 

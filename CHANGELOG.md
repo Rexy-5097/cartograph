@@ -37,6 +37,77 @@ syntax, which Cargo reads and `tomllib` does not on every Python. QG-006 now
 needs Python 3.11 or newer; the other gates do not. No manifest in the
 repository was in breach.
 
+### Fixed — an MCP client is told which tree to ask about
+
+Every tool required `tree`, only the path exactly as granted was accepted, and
+nothing said what it was: an assistant's first calls were refused with no way to
+find the value (#306). With one granted tree, `tree` is now optional. With
+several, the server's instructions, the tool schemas and a refusal give a name
+for each: its folder name, or `tree-1` and `tree-2` when two share one. The path
+and the identity are never shown. An error about a missing or empty tree no
+longer repeats a path that was granted as a relative one. The same path written
+another way, `.` or absolute, is accepted, compared without reading the disk;
+any other is refused before it is touched. `diff` still needs both trees named.
+
+### Added — `cartograph symbols` lists the names `trace` and `blast` accept
+
+Both need the exact name of a symbol in the graph, and no command printed them:
+the summary gave counts and the not-found hint sent the reader back to the
+summary (#305). `cartograph symbols [PATH] [--kind table]` lists them by kind,
+with their location, each written as the query that selects it. The summary's
+NEXT section now names real symbols, with `--path` when it is needed. The
+not-found hint points to the list, and says when the source declares the name
+but no relationship touches it. A file's complete path now selects that file:
+with `models.py` and `shop/models.py`, `models.py:Order` was ambiguous and
+nothing selected the first. A folder named `symbols` is analysed as
+`cartograph ./symbols`. See
+[the CLI reference](docs/development/cli.md#cartograph-symbols-path).
+
+### Fixed — an empty `blast` or `trace` is no longer given as a finding
+
+When a handler reads a model in a form Cartograph does not read, there is no
+edge and no refusal. `blast` still said "nothing depends on it, that is an
+answer, not a failure", and `trace` "a missing hop was refused, not hidden"
+(#299). Both now say what was found, and that a use in an unread form is not
+shown. A trace that starts at a table says that `blast` answers the question.
+The desktop says "No other code is proven to depend on this." See
+[what an empty result means](docs/development/cli.md#what-an-empty-result-means).
+
+### Fixed — the summary counts model names that two classes share
+
+Such a name is refused, and both classes leave the graph. Only `match` said so;
+the summary printed `ambiguous 0` (#302). Its REFUSED section now has an
+`ambiguous models` line, `match` names the classes' files, and the not-found
+hint for such a name says that it was refused, why and where the classes are.
+
+### Fixed — source files in an unread language are counted
+
+A front end in JavaScript, Vue or Svelte, or a back end in Go or Java, was
+passed over without a word, and the result looked empty (#303). The summary,
+`match`, `symbols`, `trace`, `blast` and the not-found hint now say, for
+example, `not read: 3 .js, 1 .vue (language not supported)`. Configuration,
+minified, vendored and compiled files are not counted, and `--strict` still
+passes. The same counts are in `summary.unsupported_files`, with the model names
+above in `summary.orm_ambiguous`. A document that has either declares schema
+`1.6`; the payload of `match --json` is unchanged.
+
+### Fixed — a tree with no backend routes says so
+
+With an Express or Go back end, or run on the front-end folder alone, every
+client call was reported as having no matching route, as if the routes were
+missing (#304). The output now says once that no backend routes were found,
+what is read and what is not, and to run it on the folder that holds both. The MCP
+`map`, `trace` and `blast` answers carry this, the unread languages and the
+caveat on an empty list of dependents in `notes`.
+
+### Changed — the README shows the product
+
+The README opens with the logo, for light and dark themes, and with pictures
+from the website: the home page, the walkthrough and the map of Flagsmith.
+Installing comes before the worked example. It also names more of what is not
+read: plain JavaScript, Vue and Svelte files, SQLModel, and SQLAlchemy reads
+written with `select(Model)`. The images are in `.github/assets/`.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
@@ -49,6 +120,26 @@ a literal, makes the route a refused candidate marked
 `mount_prefix_unresolved`. See
 [django-ninja](docs/resolver/routers.md#django-ninja).
 
+### Fixed — an MCP answer says when part of the tree could not be read
+
+`cartograph-mcp` answered from what was parsed and said nothing about the rest.
+With one file that is not UTF-8 in the after tree, `diff` reported its
+relationships as removed, `trace` said its functions are "not in the graph", and
+`blast` gave an empty `dependents` (#257). `map`, `trace`, `blast` and `diff`
+now carry `parsing`, the counts of files that failed and directories that could
+not be listed with a list of at most ten paths and reasons, and a `warning` when
+something was not read at all. `diff` has one block for each tree. A
+symbol-not-found message names the files. An answer over a tree with no parse
+problem is unchanged. See
+[what an MCP answer says about unread files](docs/architecture/json-schema.md#what-an-mcp-answer-says-about-unread-files).
+
+### Fixed — the MCP `trace` tool refuses a `max_depth` that is not an integer
+
+A string, a float, a negative number or `null` was read as if no `max_depth` had
+been given, so `"1"` walked ten hops and `"501"` passed the limit (#268). Each is
+now refused with the range, 0 to 500, as `501` was; only an absent `max_depth`
+takes the default.
+
 ### Fixed — a router is taken from what the package's `__init__.py` binds
 
 `include_router(users.router)` after `from app.routers import users` mounted the
@@ -56,6 +147,45 @@ submodule `users.py` even when `app/routers/__init__.py` says `from . import adm
 as users` (#286). The route the application does not serve got a strong edge, and
 the one it serves had no match. The package's own binding now comes first. When
 it cannot be followed, the mount is reported as unresolved.
+
+### Fixed — QG-009 checks a milestone in progress
+
+QG-009 took a milestone with no registered tests for one that had not started,
+so it reported M17 as "not yet started" and passed without checking it, with
+merged work in the tree (#259). Now only `status: NOT_STARTED` in
+`project-state.yaml` ends the gate there. A milestone in progress must have
+registered tests, and they are held to the refusal ratio and the standing
+invariants. What is read from its `CHECKPOINTS.md` entry is printed as due at
+acceptance. The tests of M08 to M17 are registered, and the gate fails when the
+table no longer matches the tree or the accepted milestones. See
+[QG-009](agentos/gates/QG-009-continuous-verification.md).
+
+### Fixed — QG-005 sees capitalised homes, mounted volumes and every drive
+
+A path under `/Users/<name>/` with a capital in the name, under
+`/Volumes/<name>/`, or on a Windows drive other than `C:` or written with
+forward slashes passed the machine-path check (#260). Each is now reported,
+also as a JSON string escapes it. Placeholders, web addresses, relative paths
+and escapes in strings and patterns still pass. Six documents in `experiment/`
+and one source comment named such a path; it is now a placeholder.
+
+### Fixed — QG-007 looks for the active milestone, and QG-008 says what it is
+
+QG-007 looked for the literal `M04` in the changelog, the checkpoints and the
+state file, so an entry missing for the active milestone was not noticed
+(#273). It now looks for `current_milestone`, and a range such as "M00 – M17"
+is not an entry. QG-008 was called "Milestone acceptance (M07)", and is now
+"Frozen M04-M07 deliverables": it never read the active milestone. What it
+checks is unchanged.
+
+### Fixed — the benchmark runner reads the analyser's output as UTF-8
+
+`benchmarks/run_benchmark.py` decoded it with the locale's code page. On
+Windows `/api/café` was recorded as `/api/cafÃ©`, and `/api/Łódź` ended the run
+with a traceback and no result (#274). Output that is not UTF-8 is now recorded
+as that repository's status, `BAD_OUTPUT`. The gates and `evaluate.py` read
+their commands' output the same way. A `--raw` folder on another Windows drive
+than the checkout no longer ends the run either.
 
 ### Fixed — a Flask blueprint's routes are matched at the path the application serves
 
@@ -79,6 +209,43 @@ import auth`, is followed when the package's `__init__.py` says `from . import
 views`; before, it refused every router not seen mounted. InvenTree's results
 are unchanged.
 
+### Fixed — `trace` and `blast` say when part of the tree was not read
+
+Over a tree with a file that could not be parsed, `trace` ended with "does not
+reach a database table ... a missing hop was refused, not hidden", and `blast`
+with "nothing depends on it", although the hop could be in that file (#256).
+Both now end with an `Incomplete:` line that names what was not read, and
+neither states a missing relationship as a finding. The not-found hint names it
+too. In `--json`, the result has `"incomplete": true` and the document declares
+schema 1.5; over a tree read in full, both are unchanged.
+
+### Fixed — an empty `diff` over an unlistable directory is called incomplete
+
+`diff` said "the two trees assert the same relationships" when a directory
+could not be listed, although a relationship below it had changed (#270). The
+text and Markdown verdicts now say the comparison is incomplete, as they do for
+an unparsed file, and `--json` has `"incomplete": true` in the result for both.
+
+### Fixed — source under a name that is not valid UTF-8 is reported
+
+A source file or directory with such a name, for example a latin-1 one, was
+skipped without a word: the summary said every file parsed cleanly, `--strict`
+passed, and `diff` said the trees agreed (#271). It still cannot be analysed. It
+is now a warning on stderr and a `NonUtf8Name` diagnostic, `trace`, `blast` and
+`diff` call the result incomplete, and `--strict` exits 7. Such a name on
+something Cartograph never reads, an image or a skipped directory, reports
+nothing. The text of `parse` and `normalize` has a `Not read` line for these
+names and for unlistable directories. See
+[what is analysed](docs/development/cli.md#what-is-analysed).
+
+### Fixed — a subcommand name after an option is a usage error
+
+`cartograph --json version` read `version` as a repository path: it exited 3
+with a JSON document on stdout, or analysed a directory of that name (#269).
+Every subcommand name after an option, `help` included, now exits 2 with a
+message on stderr and nothing on stdout, as the CLI reference said. A directory
+of that name is `./version`.
+
 ### Fixed — a URL with no leading `/` is not read as one from the root
 
 `fetch('orders')` got a strong edge to `/orders`, and `axios.get('orders')` an
@@ -88,6 +255,27 @@ as `./orders` already was, and `match` says why. A client whose base is `/` or
 `/api` keeps its matches, and so do Python's clients, which have no page. A page's
 `<base href>` is not read. See
 [canonical routes](docs/resolver/canonical-routes.md).
+
+### Fixed — a table name is not taken from a class body that may bind it again
+
+`db_table += "_x"` after `db_table = "orders"` was read as `orders`, and
+`db_table` under an `if`, in a tuple target or bound with `:=` as not there, so
+the model got Django's default table (#261). `app_label`, `__tablename__` and
+the `label` and `name` of an `apps.py` were read the same way, and so was a
+`class Meta` under an `if`. The table is now unresolved, with the reason, unless
+one plain assignment gives the name; `del` and an import count as binding it.
+What is under `if TYPE_CHECKING:` does not: a `__tablename__: str` there keeps
+the table. See
+[table names](docs/resolver/orm.md#table-name-resolution).
+
+### Fixed — a column counts characters, and a byte order mark takes none
+
+`start_column` and `end_column` in `parse --json` counted UTF-8 bytes, so what
+follows `é` or `日本` on its line was reported too far right, and a file that
+starts with a byte order mark had its whole first line three columns off (#263).
+They now count characters. Column 1 is also what tells a Python import that
+always runs from a conditional one, so an import on the marked line was read as
+conditional, and a request whose URL uses a constant it brings in had no match.
 
 ### Fixed — a lower-case `patch` given to `fetch` is not `PATCH`
 

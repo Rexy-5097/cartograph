@@ -24,7 +24,7 @@ use tree_sitter::{Language, Node};
 
 use crate::model::{FileAnalysis, Span, UrlObservation};
 use crate::python::{is_plus_operator, url_observation};
-use crate::syntax::{span_of, text_of};
+use crate::syntax::{Source, span_of, text_of};
 use crate::typescript::{string_content, template_parts};
 
 /// The keys by which a client, or one request, is configured with a base URL.
@@ -301,7 +301,7 @@ fn is_read(kind: &str) -> bool {
 /// client](mentions_client), only what may [hand one on](hands_on) is read.
 pub(crate) fn read_facts<'t>(
     nodes: impl IntoIterator<Item = Node<'t>>,
-    source: &str,
+    source: &Source<'_>,
     python: bool,
     analysis: &mut FileAnalysis,
     read: fn(&mut Builder<'_>, Node<'_>, usize),
@@ -496,7 +496,7 @@ fn hands_over(call: Node<'_>) -> bool {
 
 /// What both languages' readers build the facts with.
 pub(crate) struct Builder<'a> {
-    pub(crate) source: &'a str,
+    pub(crate) source: &'a Source<'a>,
     pub(crate) facts: ClientFacts,
     /// The spans of the HTTP calls the extractor observed.
     pub(crate) requests: HashSet<Span>,
@@ -581,7 +581,13 @@ impl Builder<'_> {
             _ => None,
         };
         if let Some(value) = this {
-            self.bind_name(inner, "this".to_owned(), value, inner, span_of(node));
+            self.bind_name(
+                inner,
+                "this".to_owned(),
+                value,
+                inner,
+                span_of(node, self.source),
+            );
         }
         inner
     }
@@ -629,7 +635,7 @@ impl Builder<'_> {
         let binding = ClientBinding {
             value: self.expr(value, scope, 0),
             scope,
-            at: span_of(value),
+            at: span_of(value, self.source),
             within: None,
         };
         self.facts.scopes[function].returns.push(binding);
@@ -823,7 +829,7 @@ impl Builder<'_> {
         }
         let call = Arc::new(ClientCall {
             callee: self.expr(callee, scope, depth),
-            span: span_of(node),
+            span: span_of(node, self.source),
             args,
             open,
         });

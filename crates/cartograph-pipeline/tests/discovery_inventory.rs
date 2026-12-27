@@ -19,6 +19,7 @@ use cartograph_parser::model::{ParseStatus, SourceLanguage};
 use cartograph_pipeline::discovery::{
     self, MANIFEST_RULE, ManifestInventory, PROJECT_MANIFESTS, discover,
 };
+use cartograph_pipeline::incremental::IncrementalState;
 use cartograph_pipeline::map::language_family;
 use cartograph_pipeline::pipeline::{self, Analysis, Options};
 
@@ -619,4 +620,55 @@ fn the_cartograph_repository_reconciles_and_records_its_manifests() {
         "the desktop front end's manifest must be found: {:?}",
         analysis.manifests
     );
+}
+
+/// A re-analysis that reuses its cache walks the tree again, so source under a
+/// name that is not valid UTF-8 (#271) is reported when it appears and no
+/// longer once it is gone.
+#[test]
+fn a_cached_run_reports_a_name_that_is_not_utf_8_like_a_clean_one() {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"caf\xE9.py").to_owned()
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        let units: Vec<u16> = "caf"
+            .encode_utf16()
+            .chain([0xDCE9])
+            .chain(".py".encode_utf16())
+            .collect();
+        std::ffi::OsString::from_wide(&units)
+    };
+
+    let tree = Tree::new("non-utf8-cached");
+    tree.write("app.py", "x = 1\n");
+    let mut state = IncrementalState::new();
+    let mut run = || {
+        pipeline::run_with_cache(&tree.root, Options { quiet: true }, &mut state)
+            .expect("the tree analyses")
+    };
+    assert!(!run().is_partial());
+
+    let path = tree.root.join(name);
+    if std::fs::write(&path, "y = 2\n").is_err() {
+        eprintln!("skipped: this file system takes only UTF-8 names");
+        return;
+    }
+    let cached = run();
+    let clean = tree.analyse();
+    for analysis in [&cached, &clean] {
+        assert!(analysis.is_partial());
+        assert_eq!(analysis.non_utf8_names, ["caf\u{FFFD}.py"]);
+        assert_eq!(analysis.totals.diagnostics, analysis.diagnostics.len());
+        assert_eq!(analysis.diagnostics[0].kind, pipeline::NON_UTF8_NAME);
+        // Never opened, so counted with no file that was.
+        assert_eq!(analysis.totals.files, 1);
+        assert_eq!(analysis.totals.files_failed, 0);
+    }
+
+    std::fs::remove_file(&path).expect("remove");
+    assert!(!run().is_partial());
 }

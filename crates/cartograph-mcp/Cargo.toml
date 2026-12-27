@@ -20,6 +20,8 @@ path = "src/main.rs"
 [dependencies]
 cartograph-core.workspace = true
 cartograph-graph.workspace = true
+# For `ParseStatus` alone: whether a file the pipeline lists was read.
+cartograph-parser.workspace = true
 cartograph-pipeline.workspace = true
 serde.workspace = true
 serde_json.workspace = true

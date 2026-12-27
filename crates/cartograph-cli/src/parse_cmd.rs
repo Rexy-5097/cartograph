@@ -25,6 +25,8 @@ use cartograph_parser::model::{FileAnalysis, ParseStatus};
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::SCHEMA_VERSION;
+use crate::unread::Unread;
+use cartograph_pipeline::unsupported::UnsupportedFiles;
 use serde::Serialize;
 use tracing::debug;
 
@@ -74,14 +76,25 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         root,
         files,
         unlistable,
+        non_utf8,
+        unsupported,
         ..
     } = sources;
+    let mut unread = Unread {
+        files: Vec::new(),
+        unlistable,
+        non_utf8,
+    };
     if files.is_empty() {
         return Err(CliError::new(
             ErrorCode::NoSupportedSources,
             "no TypeScript, TSX or Python source files were found under that path",
         )
-        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
+        .with_hint(discovery::no_sources_hint(
+            &repository.skipped_directories,
+            &unread,
+            &UnsupportedFiles::count(&unsupported, &files),
+        )));
     }
 
     let mut analyzer = Analyzer::new().map_err(|error| {
@@ -111,7 +124,14 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
     let totals = tally(&results);
     debug!(files = totals.files, ?elapsed, "extraction finished");
 
-    let complaint = crate::partial_error(strict, totals.failed, unlistable.len());
+    // Every failed file has its own line in the text, marked so.
+    let passed_over = unread.describe();
+    unread.files = results
+        .iter()
+        .filter(|file| file.status == ParseStatus::Failed)
+        .map(|file| file.path.clone())
+        .collect();
+    let complaint = crate::partial_error(strict, &unread);
     let code = crate::analysis_exit(complaint.as_ref(), json);
     if json {
         let report = JsonReport {
@@ -132,7 +152,8 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         text.push('\n');
         Ok((text, code))
     } else {
-        Ok((print_summary(&results, &totals, elapsed), code))
+        let text = print_summary(&results, &totals, passed_over.as_deref(), elapsed);
+        Ok((text, code))
     }
 }
 
@@ -159,6 +180,7 @@ fn tally(analyses: &[FileAnalysis]) -> Totals {
 fn print_summary(
     analyses: &[FileAnalysis],
     totals: &Totals,
+    passed_over: Option<&str>,
     elapsed: std::time::Duration,
 ) -> String {
     let mut out = String::with_capacity(1024);
@@ -201,6 +223,9 @@ fn print_summary(
         "Files          {} ({} clean, {} with errors, {} failed)",
         totals.files, totals.parsed_clean, totals.parsed_with_errors, totals.failed
     );
+    if let Some(line) = passed_over {
+        let _ = writeln!(out, "Not read       {line}");
+    }
     let _ = writeln!(out, "Symbols        {}", totals.symbols);
     let _ = writeln!(out, "Imports        {}", totals.imports);
     let _ = writeln!(out, "Call sites     {}", totals.calls);

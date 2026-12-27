@@ -227,9 +227,9 @@ class Broken(models.Model):
 #[test]
 fn a_conditionally_declared_table_name_is_not_read() {
     // `if DEBUG: __tablename__ = "..."` is not statically determined — the
-    // attribute only exists on one branch. The parser records class-body
-    // assignments, not assignments nested inside control flow, so this
-    // resolves to Unresolved rather than picking a branch.
+    // attribute only exists on one branch. The parser records such a binding
+    // with no value, so this resolves to Unresolved rather than picking a
+    // branch.
     let a = orm(&[(
         "api/models.py",
         r#"
@@ -2226,6 +2226,9 @@ class Guarded(B):
     except Exception:
         pass
 
+class Pair(B):
+    queryset, other = Contact.objects.all(), 1
+
 class Method(B):
     def queryset(self):
         return Contact.objects.all()
@@ -2750,6 +2753,158 @@ fn an_abstract_or_proxy_option_bound_in_a_form_not_read_is_refused_as_unknown() 
         ),
     ]);
     assert_eq!(a.models["Order"].table.name(), Some("shop_order"));
+}
+
+/// The ways a class body binds a name other than by one plain assignment.
+/// `NAME` stands for the name.
+const UNREAD_BINDINGS: [(&str, &str); 18] = [
+    ("augmented", "NAME = 'a'\n    NAME += '_x'"),
+    ("tuple", "NAME, other = 'a', 1"),
+    ("list", "[NAME, other] = 'a', 1"),
+    ("starred", "other, *NAME = 'a', 'b'"),
+    ("tuple after", "NAME = 'a'\n    NAME, other = 'b', 1"),
+    ("walrus", "(NAME := 'a')"),
+    ("chained", "other = NAME = 'a'"),
+    ("if", "if DEBUG:\n        NAME = 'a'"),
+    ("if after", "NAME = 'a'\n    if DEBUG:\n        NAME = 'b'"),
+    (
+        "try",
+        "try:\n        NAME = 'a'\n    except E:\n        pass",
+    ),
+    ("with", "with ctx():\n        NAME = 'a'"),
+    ("with target", "with ctx() as NAME:\n        pass"),
+    ("for target", "for NAME in ('a', 'b'):\n        pass"),
+    ("del", "NAME = 'a'\n    del NAME"),
+    ("del of two", "NAME = other = 'a'\n    del (other, NAME)"),
+    ("import", "from names import TABLE as NAME"),
+    ("annotation alone", "NAME: str"),
+    ("def after", "NAME = 'a'\n    def NAME(self): ..."),
+];
+
+#[test]
+fn a_table_option_not_given_by_one_plain_assignment_is_refused() {
+    let indented = |body: &str| body.replace('\n', "\n    ");
+    for (label, binding) in UNREAD_BINDINGS {
+        for option in ["db_table", "app_label"] {
+            let body = indented(&binding.replace("NAME", option));
+            let source = format!(
+                "from django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        {body}\n"
+            );
+            let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+            let reason = unresolved_reason(&a, "Order");
+            assert!(reason.contains(option), "{option}, {label}: {reason}");
+        }
+        let body = binding.replace("NAME", "__tablename__");
+        let source = format!(
+            "from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Order(Base):\n    {body}\n"
+        );
+        let a = orm(&[("shop/models.py", &source)]);
+        let reason = unresolved_reason(&a, "Order");
+        assert!(reason.contains("__tablename__ is"), "{label}: {reason}");
+    }
+}
+
+#[test]
+fn an_app_label_not_given_by_one_plain_assignment_is_refused() {
+    let models = "from django.db import models\n\n\nclass Order(models.Model):\n    pass\n";
+    for (label, binding) in UNREAD_BINDINGS {
+        for option in ["label", "name"] {
+            let body = binding.replace("NAME", option).replace("'a'", "'shop'");
+            let apps = format!(
+                "from django.apps import AppConfig\n\n\nclass ShopConfig(AppConfig):\n    {body}\n"
+            );
+            let a = orm(&[("shop/apps.py", &apps), ("shop/models.py", models)]);
+            let reason = unresolved_reason(&a, "Order");
+            assert!(reason.contains("apps.py"), "{option}, {label}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn what_does_not_bind_a_table_option_in_its_class_body_leaves_the_table() {
+    // Functions, nested classes, lambdas and comprehensions have scopes of
+    // their own, `del x.db_table` deletes no name, and a block for the type
+    // checker does not run.
+    let body = "def save(self, NAME='x', *args):
+        NAME, other = 'y', 1
+        for NAME in (): pass
+        del NAME
+    class Inner:
+        NAME = 'inner'
+        if DEBUG: NAME = 'z'
+    pick = lambda: (NAME := 1)
+    names = [NAME for NAME in range(3)]
+    del pick.NAME, names[NAME]
+    if TYPE_CHECKING:
+        NAME: str
+    if typing.TYPE_CHECKING:
+        NAME = 'checker'";
+    let head = "import typing\nfrom typing import TYPE_CHECKING\n";
+    let meta = body.replace("NAME", "db_table").replace('\n', "\n    ");
+    let django = format!(
+        "{head}from django.db import models\n\n\nclass Order(models.Model):\n    {}\n    class Meta:\n        db_table = 'orders'\n        {meta}\n\n\nclass Line(models.Model):\n    class Meta:\n        {meta}\n",
+        body.replace("NAME", "db_table"),
+    );
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &django)]);
+    assert_eq!(a.models["Order"].table.name(), Some("orders"));
+    assert_eq!(a.models["Line"].table.name(), Some("shop_line"));
+
+    let sqlalchemy = format!(
+        "{head}from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Order(Base):\n    __tablename__ = 'orders'\n    {}\n",
+        body.replace("NAME", "__tablename__"),
+    );
+    let a = orm(&[("shop/models.py", &sqlalchemy)]);
+    assert_eq!(a.models["Order"].table.name(), Some("orders"));
+}
+
+#[test]
+fn a_block_guarded_by_a_name_that_is_not_typings_may_run() {
+    let source = "from settings import TYPE_CHECKING\nfrom django.db import models\n\n\nclass Order(models.Model):\n    class Meta:\n        db_table = 'orders'\n        if TYPE_CHECKING:\n            db_table = 'other'\n";
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", source)]);
+    let reason = unresolved_reason(&a, "Order");
+    assert!(reason.contains("assigned more than once"), "{reason}");
+}
+
+#[test]
+fn a_conditional_option_in_an_abstract_base_refuses_the_subclass() {
+    let source = "from django.db import models\n\n\nclass Root(models.Model):\n    class Meta:\n        abstract = True\n        if BILLING:\n            app_label = 'billing'\n\n\nclass Order(Root):\n    pass\n";
+    let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", source)]);
+    let reason = unresolved_reason(&a, "Order");
+    assert!(reason.contains("inherited"), "{reason}");
+}
+
+#[test]
+fn a_table_option_in_a_meta_that_may_not_be_the_models_is_refused() {
+    let table = |body: &str| {
+        let source = format!(
+            "from typing import TYPE_CHECKING\nfrom django.db import models\n\n\nclass Order(models.Model):\n{body}"
+        );
+        let a = orm(&[("shop/apps.py", SHOP_APPS), ("shop/models.py", &source)]);
+        a.models["Order"].table.clone()
+    };
+    for body in [
+        "    if DEBUG:\n        class Meta:\n            db_table = 'debug'\n",
+        "    if DEBUG:\n        class Meta:\n            app_label = 'debug'\n",
+        "    if DEBUG:\n        Meta = Other\n",
+        "    class Meta:\n        db_table = 'a'\n    class Meta:\n        ordering = ['id']\n",
+        "    class Meta:\n        db_table = 'a'\n    Meta = Other\n",
+        "    if TYPE_CHECKING:\n        pass\n    elif DEBUG:\n        pass\n    else:\n        class Meta:\n            db_table = 'a'\n",
+    ] {
+        assert_eq!(table(body).name(), None, "{body}");
+    }
+    // Neither says anything of the table, and the last always runs.
+    for (body, name) in [
+        (
+            "    if DEBUG:\n        class Meta:\n            ordering = ['id']\n",
+            "shop_order",
+        ),
+        (
+            "    if TYPE_CHECKING:\n        class Meta: ...\n    else:\n        class Meta:\n            db_table = 'orders'\n",
+            "orders",
+        ),
+    ] {
+        assert_eq!(table(body).name(), Some(name), "{body}");
+    }
 }
 
 #[test]

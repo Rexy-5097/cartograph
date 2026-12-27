@@ -9,6 +9,7 @@
 //! # The command surface at M09
 //!
 //! `cartograph <path>` — analyse a repository and summarise what was found.
+//! `cartograph symbols` — list the names the graph holds.
 //! `cartograph trace <symbol>` — follow one relationship across the stack.
 //! `cartograph parse` — extracted syntactic facts and diagnostics.
 //! `cartograph normalize` — each observation's raw form beside its canonical one.
@@ -38,6 +39,7 @@ mod normalize_cmd;
 mod output;
 mod parse_cmd;
 mod summary_cmd;
+mod symbols_cmd;
 mod trace_cmd;
 mod version;
 
@@ -45,9 +47,10 @@ mod version;
 // that sequence rather than its own. Re-exported at the crate root so the
 // command modules keep addressing them as `crate::pipeline` and friends: the
 // move changed where the code lives, not what the CLI does with it.
-pub(crate) use cartograph_pipeline::{discovery, error, pipeline};
+pub(crate) use cartograph_pipeline::{discovery, error, pipeline, unread};
 
 use error::{CliError, ExitCode};
+use unread::Unread;
 
 /// Compute the architecture. Prove the relationships.
 #[derive(Debug, Parser)]
@@ -81,8 +84,9 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Exit non-zero when some files could not be parsed, or a directory
-    /// below the path could not be listed.
+    /// Exit non-zero when some files could not be parsed, a directory below
+    /// the path could not be listed, or a source file or directory name is
+    /// not valid UTF-8.
     ///
     /// Off by default: real repositories contain files no parser handles, and
     /// a partial analysis is a normal, reported outcome rather than a failure.
@@ -101,6 +105,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List the symbols in the graph: the names `trace` and `blast` accept.
+    ///
+    /// Grouped by kind, with each one's location. A name several symbols
+    /// share is written in the qualified form that selects just one of them.
+    /// A symbol no relationship touches is not in the graph, and not listed.
+    Symbols {
+        /// Repository to analyse.
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+        /// List one kind only.
+        #[arg(
+            long,
+            value_name = "KIND",
+            value_parser = clap::builder::PossibleValuesParser::new(
+                cartograph_core::identity::NODE_KINDS.map(cartograph_core::identity::kind_token),
+            ),
+        )]
+        kind: Option<String>,
+        /// Leave out every relationship whose source is in a test path.
+        ///
+        /// Test paths are recognised by name alone (the rule `path-test/1`),
+        /// so a test named otherwise is still counted. The output says how
+        /// many relationships were left out.
+        #[arg(long)]
+        exclude_tests: bool,
+    },
     /// Follow one symbol's relationships across the stack.
     ///
     /// Walks the graph outward from the named symbol, reporting each hop with
@@ -235,6 +265,7 @@ impl Command {
     /// The name used in `--json` documents and error envelopes.
     fn name(&self) -> &'static str {
         match self {
+            Self::Symbols { .. } => symbols_cmd::COMMAND,
             Self::Trace { .. } => "trace",
             Self::Blast { .. } => "blast",
             Self::Diff { .. } => "diff",
@@ -248,6 +279,9 @@ impl Command {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    if let Some(error) = misplaced_subcommand(&cli, std::env::args_os()) {
+        error.exit();
+    }
     init_tracing(cli.verbose);
 
     let command_name = cli.command.as_ref().map_or("summary", Command::name);
@@ -270,6 +304,41 @@ fn main() -> std::process::ExitCode {
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     std::process::ExitCode::from(code.code() as u8)
+}
+
+/// The usage error for a subcommand name the parser took for `[PATH]`.
+///
+/// Once an option is seen, the parser fills `[PATH]` with the next word, and
+/// says so only when a further word is left over. `cartograph --json version`
+/// has none, so it asked to analyse a directory called `version` (#269). A
+/// directory of that name is still reached as `./version`, or after `--`.
+fn misplaced_subcommand(
+    cli: &Cli,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<clap::Error> {
+    use clap::CommandFactory;
+
+    if cli.command.is_some() {
+        return None;
+    }
+    // As typed: a `PathBuf` compares `version/` equal to `version`.
+    let path = cli.path.as_ref()?.as_os_str();
+    args.into_iter()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .find(|arg| arg == path)?;
+
+    let mut command = Cli::command();
+    // `help` is not in the list until the command is built.
+    command.build();
+    let name = command.find_subcommand(path)?.get_name().to_owned();
+    Some(command.error(
+        clap::error::ErrorKind::ArgumentConflict,
+        format!(
+            "the subcommand '{name}' must come before any option\n\n  tip: to analyse a \
+             directory of that name, write './{name}'"
+        ),
+    ))
 }
 
 /// Whether test code stays in the analysis: `--exclude-tests` (#164).
@@ -306,27 +375,38 @@ impl Tests {
 
 /// Keep successful partial results available even when CI asks for exit 7.
 ///
-/// A directory below the root that could not be listed (#198) counts like a
-/// file that could not be read: whatever it holds is missing from the result,
-/// so a `no-match` there is not a finding, and `--strict` must not pass it.
-fn partial_error(strict: bool, failed: usize, unlistable: usize) -> Option<CliError> {
-    if !strict || failed + unlistable == 0 {
+/// Whatever was found and not read counts: a file that could not be parsed, a
+/// directory that could not be listed (#198), source under a name that is not
+/// valid UTF-8 (#271). What it holds is missing from the result, so a
+/// `no-match` there is not a finding, and `--strict` must not pass it.
+fn partial_error(strict: bool, unread: &Unread) -> Option<CliError> {
+    if !strict || unread.is_empty() {
         return None;
     }
-    let dirs = if unlistable == 1 {
-        "1 directory".to_owned()
-    } else {
-        format!("{unlistable} directories")
-    };
-    let message = match (failed, unlistable) {
-        (_, 0) => format!("{failed} file(s) could not be parsed"),
-        (0, _) => format!("{dirs} could not be listed"),
-        _ => format!("{failed} file(s) could not be parsed and {dirs} could not be listed"),
-    } + ", and --strict treats that as a failure";
-    let hint = if unlistable == 0 {
-        "run `cartograph parse` on the repository to see which files, or drop --strict"
-    } else {
+    let mut reasons = Vec::new();
+    if !unread.files.is_empty() {
+        reasons.push(format!(
+            "{} file(s) could not be parsed",
+            unread.files.len()
+        ));
+    }
+    if !unread.unlistable.is_empty() {
+        reasons.push(unread::count_unlistable(unread.unlistable.len()));
+    }
+    if !unread.non_utf8.is_empty() {
+        reasons.push(unread::count_non_utf8(unread.non_utf8.len()));
+    }
+    let message = format!(
+        "{}, and --strict treats that as a failure",
+        reasons.join(" and ")
+    );
+    let hint = if !unread.non_utf8.is_empty() {
+        "the warnings on stderr name each path; rename it or grant read access to it, or drop \
+         --strict"
+    } else if !unread.unlistable.is_empty() {
         "the warnings on stderr name each directory; grant read access to them, or drop --strict"
+    } else {
+        "run `cartograph parse` on the repository to see which files, or drop --strict"
     };
     Some(CliError::new(error::ErrorCode::PartialAnalysis, message).with_hint(hint))
 }
@@ -345,6 +425,18 @@ fn analysis_exit(complaint: Option<&CliError>, json: bool) -> ExitCode {
 /// Runs the requested command, returning what to print and how to exit.
 fn dispatch(cli: &Cli) -> Result<(String, ExitCode), CliError> {
     match &cli.command {
+        Some(Command::Symbols {
+            path,
+            kind,
+            exclude_tests,
+        }) => symbols_cmd::run(
+            path,
+            kind.as_deref()
+                .and_then(cartograph_core::identity::kind_from_token),
+            cli.json,
+            cli.strict,
+            Tests::from_flag(*exclude_tests),
+        ),
         Some(Command::Trace {
             symbol,
             path,
@@ -505,8 +597,10 @@ mod tests {
         // exists so widening it cannot happen by accident. `trace`, `parse`,
         // `normalize`, `match`, `version` and the default summary are M09's;
         // `blast` is M12's and `diff` is M13's, each added when the milestone
-        // that owns it was built. If this test fails, the scope moved --
-        // decide whether it should have, then change this list on purpose.
+        // that owns it was built. `symbols` is #305: `trace` and `blast` need
+        // a name, and nothing else printed them. If this test fails, the scope
+        // moved -- decide whether it should have, then change this list on
+        // purpose.
         let command = Cli::command();
         let names: Vec<_> = command
             .get_subcommands()
@@ -515,6 +609,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "symbols",
                 "trace",
                 "blast",
                 "diff",
@@ -563,6 +658,90 @@ mod tests {
         let cli = Cli::try_parse_from(["cartograph", "--json", "."]).expect("parses");
         assert!(cli.json);
         assert_eq!(cli.path, Some(PathBuf::from(".")));
+    }
+
+    fn misplaced(args: &[&str]) -> Option<clap::Error> {
+        let args: Vec<_> = std::iter::once(&"cartograph")
+            .chain(args)
+            .map(std::ffi::OsString::from)
+            .collect();
+        let cli = Cli::try_parse_from(&args).expect("the parser itself accepts it");
+        misplaced_subcommand(&cli, args)
+    }
+
+    /// Issue #269, for every subcommand the parser has and every global
+    /// option, so one added later is covered.
+    #[test]
+    fn a_subcommand_name_after_an_option_is_not_a_path() {
+        let mut command = Cli::command();
+        command.build();
+        let names: Vec<String> = command
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "help"), "{names:?}");
+        for name in &names {
+            for options in [
+                &["--json"][..],
+                &["--strict"],
+                &["-v"],
+                &["-vv"],
+                &["--verbose"],
+                &["--json", "--strict"],
+            ] {
+                let args: Vec<&str> = options.iter().copied().chain([name.as_str()]).collect();
+                let error = misplaced(&args).unwrap_or_else(|| panic!("{args:?} is accepted"));
+                assert_eq!(error.exit_code(), 2, "{args:?}");
+                assert!(error.use_stderr(), "{args:?}");
+                assert!(error.to_string().contains(name), "{error}");
+            }
+        }
+        // An option after it as well.
+        assert!(misplaced(&["--json", "version", "--strict"]).is_some());
+    }
+
+    #[test]
+    fn a_path_that_only_resembles_a_subcommand_is_a_path() {
+        for args in [
+            &["--json", "./version"][..],
+            &["--json", "version/"],
+            &["--json", "src/version"],
+            &["--json", "Version"],
+            &["--json", "versions"],
+            // What follows `--` is an argument whatever it says.
+            &["--json", "--", "version"],
+            &["--", "version"],
+            &["--json", "."],
+            &["."],
+            &["--json"],
+            // The subcommand itself.
+            &["version"],
+            &["version", "--json"],
+            &["trace", "version", "--json"],
+        ] {
+            assert!(misplaced(args).is_none(), "{args:?}");
+        }
+    }
+
+    /// Two reasons keep the wording they had; a third joins them.
+    #[test]
+    fn the_strict_error_counts_every_kind_of_unread_path() {
+        let one = |path: &str| vec![path.to_owned()];
+        let mut unread = Unread::default();
+        assert!(partial_error(true, &unread).is_none());
+        unread.non_utf8 = one("caf\u{FFFD}");
+        assert!(partial_error(false, &unread).is_none(), "off by default");
+        assert_eq!(
+            partial_error(true, &unread).expect("partial").message,
+            "1 file or directory name is not valid UTF-8, and --strict treats that as a failure"
+        );
+        unread.files = one("a.py");
+        unread.unlistable = one("data");
+        assert_eq!(
+            partial_error(true, &unread).expect("partial").message,
+            "1 file(s) could not be parsed and 1 directory could not be listed and 1 file or \
+             directory name is not valid UTF-8, and --strict treats that as a failure"
+        );
     }
 
     #[test]

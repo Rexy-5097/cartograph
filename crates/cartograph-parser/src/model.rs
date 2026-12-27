@@ -68,8 +68,9 @@ impl std::fmt::Display for SourceLanguage {
 
 /// A region of source text.
 ///
-/// Lines and columns are 1-based, matching editors, language servers and the
-/// `file.tsx:34` rendering the product promises. `end_column` is exclusive:
+/// Lines and columns are 1-based, matching editors and the `file.tsx:34`
+/// rendering the product promises. A column counts characters (Unicode scalar
+/// values), and a UTF-8 byte order mark takes none. `end_column` is exclusive:
 /// a span covering the single character at line 1 column 1 has
 /// `start_column = 1, end_column = 2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
