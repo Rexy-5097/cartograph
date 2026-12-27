@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — the README shows the product
+
+The README opens with the logo, for light and dark themes, and with pictures
+from the website: the home page, the walkthrough and the map of Flagsmith.
+Installing comes before the worked example. It also names more of what is not
+read: plain JavaScript, Vue and Svelte files, SQLModel, and SQLAlchemy reads
+written with `select(Model)`. The images are in `.github/assets/`.
+
 ### Fixed — a django-ninja API's routes are matched where the URL conf mounts them
 
 `path("api/v1/", api.urls)` was recorded as a route of its own, and the routes
