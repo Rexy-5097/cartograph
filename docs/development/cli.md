@@ -20,6 +20,7 @@ developer actually asks.
 |---|---|
 | Can I analyse this repository? | `cartograph .` |
 | What did Cartograph find? | `cartograph .` |
+| Which names can I ask about? | `cartograph symbols` |
 | Why does Cartograph believe a relationship exists? | `cartograph trace <symbol>` |
 | What depends on this, across the stack? | `cartograph blast <symbol>` |
 | What did a change do to the architecture? | `cartograph diff <before> <after>` |
@@ -51,7 +52,9 @@ are used precisely:
   that resolved to a table; a call that matched a route.
 - **refused** — the resolver declined to claim a relationship, because the
   candidates were ambiguous or absent, or the call could not be linked safely
-  (not comparable, or its route not known to be served there).
+  (not comparable, or its route not known to be served there). `ambiguous
+  models` counts the ORM model names that more than one class has; none of those
+  classes is in the graph, and `cartograph match` names their files (#302).
 
 Refusals are printed at the same weight as results. A tool that shows its
 successes prominently and its refusals in small type is misrepresenting its own
@@ -60,6 +63,44 @@ reliability.
 The summary never uses the word *verified*. Confidence values are the
 specification's uncalibrated priors, not measured probabilities — see
 [the confidence policy](../benchmarks/m08-confidence-policy.md).
+
+It ends with the commands to run next, with names from this graph in them, so
+the first `trace` and `blast` can be copied (#305). A name a shell would not
+pass on unchanged is left as `<symbol>`, and an absolute path as `<path>`.
+
+### `cartograph symbols [PATH]`
+
+Lists the symbols in the graph: the names `trace` and `blast` accept (#305).
+
+```bash
+cartograph symbols
+cartograph symbols ../repo --kind table
+cartograph symbols --json
+```
+
+```text
+CLASS (1)
+  Order  models.py:3
+
+FUNCTION (2)
+  listOrders   web.ts:1
+  list_orders  main.py:5
+
+TABLE (1)
+  orders
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `[PATH]` | `.` | Repository to analyse. |
+| `--kind <KIND>` | every kind | List one kind: a kind token such as `table`, `class`, `function` or `file`. |
+| `--exclude-tests` | off | List the graph without what test paths assert. See [Leaving test code out](#leaving-test-code-out). |
+
+Each name is written the way that selects it and nothing else, so it can be
+used as it stands: `Order` when one symbol has the name, and
+`shop/models.py:Order` or `table:Order` when several do. A symbol that no
+relationship touches cannot be traced, so it is not listed. `--json` puts the
+list in `result.symbols` and declares schema `1.6`.
 
 ### `cartograph trace <symbol>`
 
@@ -87,7 +128,9 @@ cartograph trace CheckoutButton --exclude-tests
 **Only symbols in the graph can be traced.** The graph holds the symbols that
 take part in a resolved relationship. A function the parser saw but the
 resolver connected to nothing is not in it, and naming one exits `5`; run
-`cartograph .` to see what was found.
+`cartograph symbols` to list the names that are. The error's hint says when it
+knows why a name is missing: two model classes have it, so it was refused, or
+the source declares it and no relationship touches it, each with the files.
 
 **Ambiguity is not resolved by choosing.** If two symbols share a name, both are
 listed and the command exits `6`. Qualify the name with its file to pick one —
@@ -96,7 +139,9 @@ listed and the command exits `6`. Qualify the name with its file to pick one —
 selects nothing. It may be written with `/` or `\` and with a leading `./` or
 `.\` — `.\api\orders.py:create_order`, as PowerShell and `cmd` complete
 it, selects the same file as `api/orders.py:create_order` on every platform
-(#207).
+(#207). A file's complete path selects that file, even where another's path ends
+with it: with `models.py` and `shop/models.py`, `models.py:Order` is the first
+(#305).
 
 Some symbols have no file: a table found through an ORM model is named by its
 model, not by a line of SQL. Qualify those with their kind instead —
@@ -133,8 +178,8 @@ as being in the same file rather than attributed to the symbol.
 be parsed, a directory could not be listed, or a source name is not valid
 UTF-8, a hop may be missing because it was never looked for. The text then ends
 with an `Incomplete:` line that counts them by reason and names up to five of
-each. When no table was reached, it says the analysis is incomplete instead of
-`a missing hop was refused, not hidden` (#256). `--json` adds
+each, and the sentence about a table not being reached says the analysis is
+incomplete (#256). `--json` adds
 `"incomplete": true` to the result and declares schema `1.5`; each path is in
 `diagnostics`. A `chain-end` in such a document is the end of what was read. A
 file with only a recoverable diagnostic was read, and does not count; see
@@ -184,8 +229,29 @@ and an ambiguous one lists its candidates and exits `6`.
 
 Over a tree that was not read in full, `blast` ends with the same `Incomplete:`
 line and `"incomplete": true` as `trace`, and an empty result reads `no
-dependent was found, but the analysis is incomplete`, not `nothing depends on
-it`. It still exits `0`.
+dependent was found, but the analysis is incomplete`. It still exits `0`.
+
+### What an empty result means
+
+`blast` that finds no dependent, and `trace` that reaches no table, report what
+was found. Neither proves that there is nothing to find (#299).
+
+Cartograph records a relationship when it can prove one, and a refusal when it
+sees a request it cannot link. A use written in a form it does not read leaves
+neither, so the output has nothing to show for it: a model passed to a
+dependency-injection helper, a table named in a raw SQL string, a function
+called through a variable. Before removing code because nothing was found to
+use it, search for its name.
+
+When the output knows of something that may hold the missing use, it says so
+after the result:
+
+- `Incomplete:` a file or directory could not be read (#256);
+- `Not read:` source files in a language Cartograph does not read (#303);
+- `No backend routes were found`: there were client calls and nothing to match
+  them with (#304);
+- `Tests excluded:` relationships `--exclude-tests` left out;
+- `Skipped:` a build-output directory was not analysed.
 
 ### `cartograph diff <before> <after>`
 
@@ -342,6 +408,32 @@ Every command reads the same files, found the same way
 - never inside a hidden directory, `node_modules`, `__pycache__`,
   `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
   assembly, which holds a copy of each Lambda function), whatever it holds.
+
+Source in another language is not read, and the output says how much of it
+there is, because a front end in plain JavaScript or Vue otherwise gives an
+empty result with no reason (#303):
+
+```text
+  not read        3 .js, 1 .vue (language not supported)
+```
+
+Counted, by extension, are `.js`, `.jsx`, `.mjs`, `.cjs`, `.vue`, `.svelte` and
+`.astro`, and the languages a web back end is often written in: `.cs`, `.go`,
+`.java`, `.kt`, `.php`, `.rb` and `.rs`. Left out are files that are evidently
+not the project's own source: configuration and build scripts
+(`vite.config.js`, `karma.conf.js`, `gulpfile.js`), minified and bundled output
+(`*.min.js`), JavaScript beside a TypeScript file of the same name, everything
+under a folder named `vendor`, `vendored`, `vendors`, `third_party`,
+`third-party`, `bower_components`, `jspm_packages` or `staticfiles`, and
+everything in a directory that is never entered. The line is in the summary, in
+`match`, `symbols`, `trace` and `blast` text, and in the not-found hint; the
+summary, `symbols`, `trace` and `blast` documents carry
+`summary.unsupported_files` (schema `1.6`). `match --json` does not, because its
+payload is frozen, and neither does `diff`. An unread language is not a failed
+read, so `--strict` passes.
+
+When client calls were found and no backend route was, the text says so, once:
+every call is then a `no-match`, and the reason is not the calls (#304).
 
 A directory below the path given that cannot be listed, such as a database
 volume a container created as another user, is skipped and named in a

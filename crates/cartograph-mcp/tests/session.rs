@@ -944,6 +944,84 @@ fn an_answer_over_a_tree_read_in_full_carries_no_parsing_block() {
     assert_eq!(message, "no symbol named `nowhere` is in the graph");
 }
 
+// ── what an answer cannot show (#299, #302, #303, #304) ─────────────
+
+fn notes(value: &serde_json::Value) -> Vec<&str> {
+    value["notes"]
+        .as_array()
+        .map(|notes| notes.iter().map(|n| n.as_str().expect("text")).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_empty_list_of_dependents_is_not_offered_as_proof() {
+    let fixture = Fixture::new("notes-empty");
+    let (tree, _) = read_and_unread(&fixture);
+    let session = session(vec![tree.clone()]);
+    let ask = |symbol: &str| {
+        answer(
+            &session,
+            "blast",
+            &serde_json::json!({ "tree": tree.to_str().expect("UTF-8"), "symbol": symbol }),
+        )
+    };
+    let empty = ask("loadOrders");
+    assert_eq!(empty["dependents"], serde_json::json!([]));
+    assert!(
+        notes(&empty)[0].contains("does not prove there is none"),
+        "{empty:#}"
+    );
+    assert!(notes(&ask("Order")).is_empty());
+}
+
+#[test]
+fn an_answer_says_what_it_could_not_read_and_that_no_back_end_was_found() {
+    let fixture = Fixture::new("notes-front");
+    let tree = fixture.root.join("front");
+    std::fs::create_dir_all(&tree).expect("create");
+    for (name, text) in [
+        (
+            "web.ts",
+            "export const load = () => fetch('/api/orders');\n",
+        ),
+        ("Page.vue", "<template></template>\n"),
+        ("server.js", "module.exports = 1;\n"),
+    ] {
+        std::fs::write(tree.join(name), text).expect("write");
+    }
+    let session = session(vec![tree.clone()]);
+    let value = answer(
+        &session,
+        "map",
+        &serde_json::json!({ "tree": tree.to_str().expect("UTF-8") }),
+    );
+    let said = notes(&value);
+    assert_eq!(said.len(), 2, "{value:#}");
+    assert!(
+        said[0].contains("1 .js, 1 .vue (language not supported)"),
+        "{value:#}"
+    );
+    assert!(
+        said[1].contains("No backend routes were found"),
+        "{value:#}"
+    );
+
+    // An error is text alone, so the text says it, and why the name is absent.
+    for error in [
+        session.trace(&tree, "load", 10).expect_err("not a node"),
+        session.blast(&tree, "load").expect_err("not a node"),
+    ] {
+        let message = refusal(&error);
+        for expected in [
+            "`load` is declared in the source (web.ts:1)",
+            "1 .js, 1 .vue (language not supported)",
+            "No backend routes were found",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+}
+
 // ── an argument of the wrong kind (#268) ────────────────────────────
 
 /// Only an absent `max_depth` takes the default. Anything else that is not an

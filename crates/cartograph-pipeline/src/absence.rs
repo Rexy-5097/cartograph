@@ -1,0 +1,277 @@
+//! What an analysis can say about something it does not show.
+//!
+//! The graph holds the symbols that take part in a proved relationship. A
+//! name that is missing from it, or a list of calls none of which found a
+//! route, has a reason the analysis often knows, and a user who is not told it
+//! takes the gap for a finding. The clients that say so, the CLI and the MCP
+//! server, take the words from here, so neither says more than the other.
+
+use cartograph_core::NodeKind;
+use cartograph_graph::trace;
+use cartograph_parser::model::{FileAnalysis, SymbolKind};
+
+use crate::pipeline::Analysis;
+use crate::unread::name_some;
+
+/// Said when client calls were found and no backend route was (#304): every
+/// call is then a `no-match`, which reads as "this route does not exist" when
+/// the back end was never seen.
+pub const NO_BACKEND_ROUTES: &str = "No backend routes were found. Cartograph reads FastAPI, \
+     Flask and Django routes, but not Django REST Framework routers. If the back end is in \
+     another folder, run it on the folder that holds both.";
+
+/// The names the source declares, with where: what tells a symbol the graph
+/// left out from one that does not exist.
+#[derive(Debug, Clone, Default)]
+pub struct Declarations(Vec<Declaration>);
+
+#[derive(Debug, Clone)]
+struct Declaration {
+    name: Box<str>,
+    /// Index into [`Analysis::files`].
+    file: usize,
+    line: u32,
+    is_class: bool,
+}
+
+impl Declarations {
+    /// Every declared name in `analyses`, which are in the order of
+    /// [`Analysis::files`].
+    pub(crate) fn of(analyses: &[FileAnalysis]) -> Self {
+        Self(
+            analyses
+                .iter()
+                .enumerate()
+                .flat_map(|(file, analysis)| {
+                    analysis.symbols.iter().map(move |symbol| Declaration {
+                        name: symbol.name.as_str().into(),
+                        file,
+                        line: symbol.span.start_line,
+                        is_class: symbol.kind == SymbolKind::Class,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Analysis {
+    /// Whether [`NO_BACKEND_ROUTES`] is to be said: a client call was found and
+    /// no route was.
+    #[must_use]
+    pub fn no_backend_routes(&self) -> bool {
+        self.totals.http_observations > 0 && self.totals.routes == 0
+    }
+
+    /// Why the symbol `query` names is not in the graph, when the source has
+    /// it: a model whose name two classes share, a class that may be a model,
+    /// or a declaration no proved relationship touches. `None` when nothing
+    /// read declares it.
+    ///
+    /// `query` is read as [`trace::resolve_symbol`] reads it, and a file
+    /// qualifier narrows the answer as it narrows the lookup. Meant for a
+    /// query that lookup did not find.
+    #[must_use]
+    pub fn why_absent(&self, query: &str) -> Option<String> {
+        let (qualifier, name) = trace::split_query(query);
+        let kind = qualifier.and_then(cartograph_core::identity::kind_from_token);
+        let file_hint = qualifier.filter(|_| kind.is_none());
+        // `function:Category` does not ask about a model of that name.
+        let of_a_class = kind.is_none_or(|kind| matches!(kind, NodeKind::Class | NodeKind::Table));
+        let not_a_class = kind.is_some_and(|kind| kind != NodeKind::Class);
+        let named_in = |file: &str| file_hint.is_none_or(|hint| trace::path_matches(file, hint));
+
+        // The rivals are listed whole, whichever of them was named: the
+        // others are the reason.
+        let rivals: Vec<_> = self.orm.rivals.iter().filter(|m| m.name == name).collect();
+        if of_a_class && rivals.iter().any(|model| named_in(&model.file)) {
+            let places: Vec<String> = rivals
+                .iter()
+                .map(|model| format!("{}:{}", model.file, model.span.start_line))
+                .collect();
+            return Some(format!(
+                "`{name}` was refused: {} model classes have this name, so none of them is in \
+                 the graph ({})",
+                rivals.len(),
+                name_some(&places, str::to_owned)
+            ));
+        }
+        if let Some(model) = self
+            .orm
+            .unresolved_candidates
+            .iter()
+            .find(|model| of_a_class && model.name == name && named_in(&model.file))
+        {
+            return Some(format!(
+                "`{name}` at {}:{} may be a model, but was refused: {}",
+                model.file,
+                model.span.start_line,
+                model.table.explain()
+            ));
+        }
+
+        // A `kind:name` query, or a wrong file, can miss a symbol that is in
+        // the graph all the same. That one is a near miss, not an absence.
+        let in_graph: Vec<&str> = self
+            .graph
+            .nodes()
+            .filter(|node| node.name() == name)
+            .filter_map(|node| node.location().map(cartograph_core::SourceLocation::file))
+            .collect();
+        let places: Vec<String> = self
+            .declarations
+            .0
+            .iter()
+            .filter(|declaration| &*declaration.name == name)
+            .filter(|declaration| !(not_a_class && declaration.is_class))
+            .filter_map(|declaration| Some((self.files.get(declaration.file)?, declaration.line)))
+            .filter(|(file, _)| named_in(file) && !in_graph.contains(&file.as_str()))
+            .map(|(file, line)| format!("{file}:{line}"))
+            .collect();
+        (!places.is_empty()).then(|| {
+            format!(
+                "`{name}` is declared in the source ({}), but no relationship in this analysis \
+                 touches it",
+                name_some(&places, str::to_owned)
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::pipeline::{self, Analysis, Options};
+
+    /// A throwaway tree, removed when the test finishes.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("cartograph-absence-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for (path, text) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().expect("a parent")).expect("create");
+                std::fs::write(path, text).expect("write");
+            }
+            Self(root)
+        }
+
+        fn analyse(&self) -> Analysis {
+            pipeline::run(&self.0, Options { quiet: true }).expect("the tree analyses")
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MODEL: &str = "from django.db import models\n\nclass Category(models.Model):\n    pass\n";
+
+    #[test]
+    fn a_name_two_models_share_was_refused_and_both_are_named() {
+        let tree = Tree::new(
+            "rivals",
+            &[("blog/models.py", MODEL), ("shop/models.py", MODEL)],
+        );
+        let analysis = tree.analyse();
+        let expected = "`Category` was refused: 2 model classes have this name, so none of them \
+                        is in the graph (blog/models.py:3, shop/models.py:3)";
+        for query in ["Category", "shop/models.py:Category", "class:Category"] {
+            assert_eq!(analysis.why_absent(query).as_deref(), Some(expected));
+        }
+        assert_eq!(analysis.why_absent("other.py:Category"), None);
+    }
+
+    /// A kind asks about one of the things a name stands for, so the reason
+    /// another is missing is not an answer.
+    #[test]
+    fn a_function_is_not_explained_by_a_refused_model_of_its_name() {
+        let tree = Tree::new(
+            "kinds",
+            &[
+                ("blog/models.py", MODEL),
+                ("shop/models.py", MODEL),
+                (
+                    "web/Category.ts",
+                    "export const Category = () => fetch('/api/c');\n",
+                ),
+            ],
+        );
+        let analysis = tree.analyse();
+        let why = analysis.why_absent("function:Category").expect("a reason");
+        assert!(
+            why.contains("is declared in the source (web/Category.ts:1)"),
+            "{why}"
+        );
+        for query in ["Category", "class:Category", "table:Category"] {
+            let why = analysis.why_absent(query).expect("a reason");
+            assert!(why.contains("was refused: 2 model classes"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_class_whose_base_was_not_read_may_be_a_model() {
+        let tree = Tree::new(
+            "candidate",
+            &[(
+                "app/models.py",
+                "from company.db import Base\n\nclass Invoice(Base):\n    __tablename__ = 'invoices'\n",
+            )],
+        );
+        let why = tree.analyse().why_absent("Invoice").expect("a reason");
+        assert!(
+            why.contains("`Invoice` at app/models.py:3 may be a model"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_declared_name_without_a_relationship_is_told_from_an_unknown_one() {
+        let tree = Tree::new(
+            "declared",
+            &[(
+                "web.ts",
+                "\nexport const listOrders = () => fetch('/api/orders');\n",
+            )],
+        );
+        let analysis = tree.analyse();
+        assert_eq!(
+            analysis.why_absent("listOrders").as_deref(),
+            Some(
+                "`listOrders` is declared in the source (web.ts:2), but no relationship in this \
+                 analysis touches it"
+            )
+        );
+        assert_eq!(analysis.why_absent("listOrder"), None);
+    }
+
+    #[test]
+    fn a_symbol_that_is_in_the_graph_is_never_called_absent() {
+        let model = MODEL.replace("pass", "class Meta:\n        db_table = 'categories'");
+        let tree = Tree::new("present", &[("shop/models.py", &model)]);
+        let analysis = tree.analyse();
+        // The class and its table are nodes; only the qualifier is wrong.
+        assert_eq!(analysis.why_absent("function:Category"), None);
+        assert_eq!(analysis.why_absent("Category"), None);
+    }
+
+    #[test]
+    fn no_backend_routes_is_said_only_when_a_client_call_was_found() {
+        let client = "export const f = () => fetch('/api/orders');\n";
+        let server = "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/x')\ndef x():\n    return []\n";
+        for (tag, files, said) in [
+            ("client", vec![("web.ts", client)], true),
+            ("neither", vec![("web.ts", "export const a = 1;\n")], false),
+            ("both", vec![("web.ts", client), ("app.py", server)], false),
+        ] {
+            let analysis = Tree::new(tag, &files).analyse();
+            assert_eq!(analysis.no_backend_routes(), said, "{tag}");
+        }
+    }
+}

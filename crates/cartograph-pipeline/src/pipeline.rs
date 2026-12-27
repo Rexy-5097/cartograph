@@ -34,12 +34,14 @@ use cartograph_resolver::{
 };
 use serde::Serialize;
 
+use crate::absence::Declarations;
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::test_path::{self, TestClass};
 use crate::unread::Unread;
+use crate::unsupported::UnsupportedFiles;
 
 /// Progress is reported once every this many files.
 ///
@@ -339,6 +341,12 @@ pub struct Analysis {
     /// each is also a [`NON_UTF8_NAME`] diagnostic, and `--strict` fails on
     /// them.
     pub non_utf8_names: Vec<String>,
+    /// How many files in a language Cartograph does not read were found, by
+    /// extension (#303). Not a partial analysis: `--strict` passes them.
+    pub unsupported: UnsupportedFiles,
+    /// The names the source declares, in the graph or not. Read through
+    /// [`Analysis::why_absent`].
+    pub declarations: Declarations,
 }
 
 impl Analysis {
@@ -426,6 +434,16 @@ pub fn run_with_cache(
     analyse(path, options, state, false)
 }
 
+fn load_grammars() -> Result<Analyzer, CliError> {
+    Analyzer::new().map_err(|error| {
+        CliError::new(
+            ErrorCode::AnalysisFailed,
+            "the TypeScript, TSX and Python grammars could not be loaded",
+        )
+        .with_hint(format!("underlying cause: {error}"))
+    })
+}
+
 fn analyse(
     path: &Path,
     options: Options,
@@ -442,8 +460,10 @@ fn analyse(
         non_utf8,
         javascript,
         module_config,
+        unsupported,
         ..
     } = sources;
+    let unsupported = UnsupportedFiles::count(&unsupported, &files);
 
     // The files that fail to parse are known only once they are read.
     let passed_over = Unread {
@@ -452,16 +472,10 @@ fn analyse(
         non_utf8,
     };
     if files.is_empty() {
-        return Err(no_sources(&repository, &passed_over));
+        return Err(no_sources(&repository, &passed_over, &unsupported));
     }
 
-    let mut analyzer = Analyzer::new().map_err(|error| {
-        CliError::new(
-            ErrorCode::AnalysisFailed,
-            "the TypeScript, TSX and Python grammars could not be loaded",
-        )
-        .with_hint(format!("underlying cause: {error}"))
-    })?;
+    let mut analyzer = load_grammars()?;
 
     let started = std::time::Instant::now();
     let progress =
@@ -535,6 +549,7 @@ fn analyse(
     });
     finish_totals(&mut totals, &graph, &analyses);
     let read = read_files(&analyses);
+    let declarations = Declarations::of(&analyses);
 
     Ok(Analysis {
         repository,
@@ -551,11 +566,17 @@ fn analyse(
         test_exclusion,
         unlistable_directories: passed_over.unlistable,
         non_utf8_names: passed_over.non_utf8,
+        unsupported,
+        declarations,
     })
 }
 
 /// The error for a path that holds nothing to analyse.
-fn no_sources(repository: &Repository, passed_over: &Unread) -> CliError {
+fn no_sources(
+    repository: &Repository,
+    passed_over: &Unread,
+    unsupported: &UnsupportedFiles,
+) -> CliError {
     CliError::new(
         ErrorCode::NoSupportedSources,
         format!(
@@ -566,6 +587,7 @@ fn no_sources(repository: &Repository, passed_over: &Unread) -> CliError {
     .with_hint(discovery::no_sources_hint(
         &repository.skipped_directories,
         passed_over,
+        unsupported,
     ))
 }
 

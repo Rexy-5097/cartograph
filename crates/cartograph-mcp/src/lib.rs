@@ -50,6 +50,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cartograph_core::NodeId;
 use cartograph_pipeline::authorization::{
     AuthorizationError, AuthorizedRepository, AuthorizedTree, RepositoryIdentity, SessionCache,
 };
@@ -58,6 +59,7 @@ use cartograph_pipeline::incremental::CacheStats;
 use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
 
+mod notes;
 pub mod parsing;
 pub mod server;
 
@@ -205,6 +207,7 @@ impl Session {
         Ok(MapAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
+            notes: notes::notes(&analysis),
             map: map::system_map(&analysis.graph),
         })
     }
@@ -237,26 +240,13 @@ impl Session {
         let analysis = self.analyse(tree)?;
         let graph = &analysis.graph;
 
-        let start = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
-            trace::SymbolError::NotFound { near } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}{}{}",
-                describe_candidates(graph, &near, "; near matches: "),
-                miscased_kind_note(symbol),
-                parsing::error_note(&analysis)
-            )),
-            trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}{}",
-                matches.len(),
-                describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches),
-                parsing::error_note(&analysis)
-            )),
-        })?;
+        let start = select(&analysis, symbol)?;
 
         let walk = trace::trace(graph, start, max_depth);
         Ok(TraceAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
+            notes: notes::notes(&analysis),
             from: describe_node(graph, walk.from),
             max_depth: walk.max_depth,
             reaches_table: reaches_table(graph, &walk.steps),
@@ -273,30 +263,22 @@ impl Session {
     ///
     /// Refused, not found, or an analysis failure.
     pub fn blast(&self, tree: &Path, symbol: &str) -> Result<BlastAnswer, QueryError> {
-        use cartograph_graph::{blast, trace};
+        use cartograph_graph::blast;
 
         let analysis = self.analyse(tree)?;
         let graph = &analysis.graph;
 
-        let target = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
-            trace::SymbolError::NotFound { .. } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}{}",
-                miscased_kind_note(symbol),
-                parsing::error_note(&analysis)
-            )),
-            trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}{}",
-                matches.len(),
-                describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches),
-                parsing::error_note(&analysis)
-            )),
-        })?;
+        let target = select(&analysis, symbol)?;
 
         let radius = blast::blast_radius(graph, target);
+        let mut notes = notes::notes(&analysis);
+        if radius.is_empty() {
+            notes.insert(0, notes::NO_DEPENDENT.to_owned());
+        }
         Ok(BlastAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
+            notes,
             target: describe_node(graph, target),
             dependents: radius
                 .reached
@@ -340,6 +322,32 @@ impl Session {
             unchanged: result.unchanged,
         })
     }
+}
+
+/// The one node `symbol` names, or why there is none, for `trace` and `blast`.
+fn select(analysis: &Analysis, symbol: &str) -> Result<NodeId, QueryError> {
+    use cartograph_graph::trace::{self, SymbolError};
+
+    let graph = &analysis.graph;
+    trace::resolve_symbol(graph, symbol).map_err(|error| match error {
+        SymbolError::NotFound { near } => QueryError::NotFound(format!(
+            "no symbol named `{symbol}` is in the graph{}{}{}{}{}",
+            describe_candidates(graph, &near, "; near matches: "),
+            miscased_kind_note(symbol),
+            analysis
+                .why_absent(symbol)
+                .map_or_else(String::new, |why| format!(". {why}")),
+            parsing::error_note(analysis),
+            notes::error_note(analysis),
+        )),
+        SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
+            "`{symbol}` matches {} symbols{}{}{}",
+            matches.len(),
+            describe_candidates(graph, &matches, ": "),
+            qualifier_advice(graph, &matches),
+            parsing::error_note(analysis)
+        )),
+    })
 }
 
 // ── answer shapes ───────────────────────────────────────────────────
@@ -394,6 +402,10 @@ pub struct MapAnswer {
     /// The tree's parse problems. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The map itself. Its fields are the answer's own.
     #[serde(flatten)]
     pub map: map::SystemMap,
@@ -409,6 +421,10 @@ pub struct TraceAnswer {
     /// The tree's parse problems. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Where the walk began.
     pub from: NodeRef,
     /// The hops.
@@ -451,6 +467,10 @@ pub struct BlastAnswer {
     /// The tree's parse problems. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The artefact asked about.
     pub target: NodeRef,
     /// What depends on it, most-affected first.

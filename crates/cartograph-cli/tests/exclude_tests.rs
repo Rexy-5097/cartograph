@@ -466,8 +466,8 @@ fn trace_with_the_flag_takes_no_step_out_of_a_test_path() {
         &repo,
     );
     assert_eq!(code, 0);
-    // "Not hidden" would be false: the filter hides hops on purpose.
-    assert!(!text.contains("not hidden"), "{text}");
+    // The filter hides hops on purpose, so it is one of the reasons given.
+    assert!(text.contains("was left out by --exclude-tests"), "{text}");
     assert!(
         text.contains("this node is in a test path, and --exclude-tests left out"),
         "{text}"

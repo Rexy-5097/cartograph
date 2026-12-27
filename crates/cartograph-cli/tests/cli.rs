@@ -628,7 +628,7 @@ fn trace_marks_the_break_rather_than_implying_completeness() {
         "an incomplete chain must say so: {stdout}"
     );
     assert!(
-        stdout.contains("was not found to reach a database table"),
+        stdout.contains("No database table was reached, but the analysis is incomplete."),
         "the summary line must not imply a full-stack path: {stdout}"
     );
 }
@@ -1415,7 +1415,7 @@ fn trace_and_blast_name_the_skipped_directories() {
         assert!(!output.status.success(), "{command}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains(&format!("produces no node. {line}")),
+            stderr.contains(&format!("lists every symbol in it. {line}")),
             "{command}: {stderr}"
         );
 
