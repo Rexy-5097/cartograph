@@ -32,12 +32,10 @@ You click **Place order** in a web app. A TypeScript function sends `POST /api/o
 
 Cartograph reads your source code and draws that chain for you, from the button to the database table.
 
-| | |
-|---|---|
-| **Crosses languages** | Follows a request from TypeScript, through Python, to the table it uses. |
-| **Shows its proof** | Every link has the file, the line and the rule that matched it. |
-| **Refuses to guess** | If two routes could match, it draws neither and tells you so. |
-| **Stays on your machine** | Your code never leaves it. No account, no API key, no AI in the map. |
+- **It crosses languages.** It follows a request from TypeScript, through Python, to the table it uses.
+- **It shows its proof.** Every link has the file, the line and the rule that matched it.
+- **It refuses to guess.** If two routes could match, it draws neither and tells you so.
+- **It stays on your machine.** Your code never leaves it. No account, no API key, no AI in the map.
 
 ## See it on a real project
 
