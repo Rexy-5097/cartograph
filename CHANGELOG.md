@@ -14,9 +14,10 @@ nothing said what it was: an assistant's first calls were refused with no way to
 find the value (#306). With one granted tree, `tree` is now optional. With
 several, the server's instructions, the tool schemas and a refusal give a name
 for each: its folder name, or `tree-1` and `tree-2` when two share one. The path
-and the identity are still never shown. The same path written another way, `.`
-or absolute, is accepted, compared without reading the disk; any other is
-refused before it is touched. `diff` still needs both trees named.
+and the identity are never shown. An error about a missing or empty tree no
+longer repeats a path that was granted as a relative one. The same path written
+another way, `.` or absolute, is accepted, compared without reading the disk;
+any other is refused before it is touched. `diff` still needs both trees named.
 
 ### Changed — the README shows the product
 

@@ -317,7 +317,10 @@ fn a_malformed_request_is_refused_without_analysing_anything() {
         )
         .expect_err("bad");
         assert!(matches!(error, QueryError::Invalid(_)));
-        assert!(refusal(&error).contains("Leave `tree` out"), "{error:?}");
+        assert!(
+            refusal(&error).starts_with("`tree` must be a string, or left out."),
+            "{error:?}"
+        );
     }
 
     // `symbol` missing.
@@ -1052,7 +1055,10 @@ fn a_diff_never_guesses_a_tree() {
         let error = dispatch(&session, "diff", &call("diff", &args)).expect_err("refused");
         assert!(matches!(error, QueryError::Invalid(_)), "{error:?}");
         let message = refusal(&error);
-        assert!(message.contains("a second tree"), "{message}");
+        assert!(
+            message.contains("compares two trees, and this session was granted one"),
+            "{message}"
+        );
     }
 }
 
@@ -1098,7 +1104,7 @@ fn a_client_is_told_what_to_pass_and_never_the_path_or_the_identity() {
         )
     };
     for (names, shown) in [
-        (vec!["shop"], vec!["`shop`"]),
+        (vec!["shop"], vec![]),
         (vec!["base", "head"], vec!["`base`", "`head`"]),
         (vec!["base/shop", "head/shop"], vec!["`tree-1`", "`tree-2`"]),
     ] {
@@ -1117,6 +1123,9 @@ fn a_client_is_told_what_to_pass_and_never_the_path_or_the_identity() {
             for name in &shown {
                 assert!(text.contains(name), "{names:?}: {text}");
             }
+            // One tree is not named: nothing needs its name.
+            assert!(!shown.is_empty() || !text.contains("shop"), "{text}");
+            assert!(!shown.is_empty() || text.contains("one"), "{text}");
             for leak in [
                 "acme-secret",
                 "clients",
@@ -1175,5 +1184,34 @@ fn the_working_directory_is_one_tree_however_it_is_written() {
         assert_eq!(tree.as_os_str(), granted);
         assert!(session.resolve(Some("..")).is_err());
         assert!(session.resolve(Some("src")).is_err());
+    }
+}
+
+/// The pipeline repeats a relative path to the person who typed it. Here the
+/// launcher typed it, so an error about a missing or empty tree must not.
+#[test]
+fn an_error_about_a_granted_tree_does_not_say_where_it_is() {
+    let empty = Path::new("target").join(format!("cartograph-mcp-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).expect("create");
+    let empty_name = empty.file_name().unwrap().to_str().unwrap().to_owned();
+    let missing = PathBuf::from("../acme-client/secret/app");
+
+    let alone = [&missing, &empty].map(|tree| {
+        let session = session(vec![tree.clone()]);
+        (text_of(&session, "map", &serde_json::json!({})), None)
+    });
+    let two = session(vec![missing.clone(), empty.clone()]);
+    let named = [("app", empty_name.as_str()), (empty_name.as_str(), "app")].map(|(a, b)| {
+        let args = serde_json::json!({ "before": a, "after": b });
+        (text_of(&two, "diff", &args), Some(format!("`{a}`")))
+    });
+    std::fs::remove_dir_all(&empty).expect("remove");
+
+    for (text, name) in alone.into_iter().chain(named) {
+        assert!(text.contains("the granted tree"), "{text}");
+        assert!(name.is_none_or(|name| text.contains(&name)), "{text}");
+        for leak in ["acme", "secret", "../", "target/", r"target\"] {
+            assert!(!text.contains(leak), "{leak:?} in {text}");
+        }
     }
 }

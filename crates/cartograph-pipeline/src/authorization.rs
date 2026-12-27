@@ -297,7 +297,9 @@ impl AuthorizedRepository {
     /// The name is the tree's own folder name, which says nothing of where the
     /// folder is. When two trees share one, or one has none that can be shown,
     /// every tree is `tree-1`, `tree-2` and so on instead: telling them apart
-    /// by their parents would show part of the path.
+    /// by their parents would show part of the path. No name is ever the path
+    /// of another granted tree, so a folder really called `tree-1` changes the
+    /// numbered names to `granted-tree-1` and so on.
     #[must_use]
     pub fn tree_names(&self) -> Vec<String> {
         let names: Vec<String> = self.trees.iter().filter_map(|t| folder_name(t)).collect();
@@ -305,10 +307,25 @@ impl AuthorizedRepository {
         if distinct == self.trees.len() {
             names
         } else {
+            let mut prefix = "tree-".to_owned();
+            while self.trees.iter().any(|tree| {
+                tree.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            }) {
+                prefix.insert_str(0, "granted-");
+            }
             (1..=self.trees.len())
-                .map(|n| format!("tree-{n}"))
+                .map(|n| format!("{prefix}{n}"))
                 .collect()
         }
+    }
+
+    /// The name of `tree` in [`AuthorizedRepository::tree_names`], for a
+    /// message about it.
+    #[must_use]
+    pub fn name_of(&self, tree: &Path) -> Option<String> {
+        let index = self.trees.iter().position(|granted| granted == tree)?;
+        self.tree_names().into_iter().nth(index)
     }
 
     /// The granted tree a client means by `named`, or a refusal.
@@ -802,6 +819,9 @@ mod tests {
             let session = session(&trees);
             for (name, tree) in session.tree_names().iter().zip(&trees) {
                 assert_eq!(session.select(name).expect("granted"), Path::new(tree));
+                assert_eq!(session.name_of(Path::new(tree)).as_ref(), Some(name));
+                // The granted path itself still means what it always did.
+                assert_eq!(session.select(tree).expect("granted"), Path::new(tree));
             }
         }
     }

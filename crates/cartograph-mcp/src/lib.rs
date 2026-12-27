@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use cartograph_pipeline::authorization::{
     AuthorizationError, AuthorizedRepository, AuthorizedTree, RepositoryIdentity, SessionCache,
 };
-use cartograph_pipeline::error::CliError;
+use cartograph_pipeline::error::{CliError, ErrorCode};
 use cartograph_pipeline::incremental::CacheStats;
 use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
@@ -214,25 +214,39 @@ impl Session {
 
     /// The error for a tree argument that is missing or is not a string.
     pub(crate) fn tree_required(&self, argument: &str) -> QueryError {
-        QueryError::Invalid(format!(
-            "`{argument}` is required and must be a string. {}",
-            self.tree_advice()
-        ))
+        QueryError::Invalid(match (self.tree_count(), argument) {
+            (1, "tree") => {
+                format!(
+                    "`tree` must be a string, or left out. {}",
+                    self.tree_advice()
+                )
+            }
+            (1, _) => format!(
+                "`{argument}` is required: a diff compares two trees, and this session was \
+                 granted one. A second is granted at launch."
+            ),
+            _ => format!(
+                "`{argument}` is required and must be a string. {}",
+                self.tree_advice()
+            ),
+        })
     }
 
     /// Which trees there are to ask about, and how to name them.
+    ///
+    /// One tree needs no name, so none is shown: a folder's name can say more
+    /// than its owner means to, and the client has no use for it.
     #[must_use]
     pub fn tree_advice(&self) -> String {
-        let names = quoted(&self.tree_names(), "and");
         if self.tree_count() == 1 {
-            format!(
-                "This session was granted one tree, {names}. Leave `tree` out to ask about it. \
-                 A diff needs a second tree, granted at launch."
-            )
+            "This session was granted one tree: leave `tree` out to ask about it. `diff` needs a \
+             second tree, granted at launch."
+                .to_owned()
         } else {
             format!(
-                "This session was granted {} trees, in this order: {names}. Name one of them.",
-                self.tree_count()
+                "This session was granted {} trees, in this order: {}. Name one of them.",
+                self.tree_count(),
+                quoted(&self.tree_names(), "and")
             )
         }
     }
@@ -255,7 +269,49 @@ impl Session {
     /// Analyses an admitted tree.
     fn analyse(&self, tree: &Path) -> Result<Analysis, QueryError> {
         let admitted = self.admit(tree)?;
-        Ok(self.cache.analyze(&admitted, Options { quiet: true })?)
+        self.analyse_admitted(&admitted, tree)
+    }
+
+    fn analyse_admitted(
+        &self,
+        admitted: &AuthorizedTree,
+        tree: &Path,
+    ) -> Result<Analysis, QueryError> {
+        self.cache
+            .analyze(admitted, Options { quiet: true })
+            .map_err(|error| self.without_path(error, tree).into())
+    }
+
+    /// The pipeline's error, without the granted path.
+    ///
+    /// The pipeline names the path it was given back to the person who typed
+    /// it, a relative one in full. Here the launcher gave it and a client
+    /// reads the error, and a granted path is never an MCP response
+    /// (ADR-0020, Amendment 2).
+    fn without_path(&self, error: CliError, tree: &Path) -> CliError {
+        let which = if self.tree_count() == 1 {
+            "the granted tree".to_owned()
+        } else {
+            self.authorized.name_of(tree).map_or_else(
+                || "a granted tree".to_owned(),
+                |name| format!("the granted tree `{name}`"),
+            )
+        };
+        match error.code {
+            ErrorCode::InvalidPath => CliError::new(
+                error.code,
+                format!(
+                    "{which} cannot be analysed: it does not exist, cannot be read, or is \
+                     neither a folder nor a source file"
+                ),
+            )
+            .with_hint("the path is fixed when this server is launched, so it is put right there"),
+            ErrorCode::NoSupportedSources => CliError {
+                message: format!("no TypeScript, TSX or Python source files were found in {which}"),
+                ..error
+            },
+            _ => error,
+        }
     }
 
     /// **map** — what is this system?
@@ -392,7 +448,8 @@ impl Session {
 
         // Both, first. This ordering is the diff rule.
         let pair = self.authorized.authorize_pair(before, after)?;
-        let (left, right) = self.cache.analyze_pair(&pair, Options { quiet: true })?;
+        let left = self.analyse_admitted(&pair.0, before)?;
+        let right = self.analyse_admitted(&pair.1, after)?;
 
         let result = diff::diff(&left.graph, &right.graph);
         Ok(DiffAnswer {

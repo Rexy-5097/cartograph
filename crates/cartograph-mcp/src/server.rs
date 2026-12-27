@@ -75,15 +75,14 @@ fn tool(name: &'static str, description: &'static str, input_schema: Arc<JsonObj
 
 /// What a tree argument may be, for this session: the client was never told
 /// the granted paths, so the schema has to say what it can pass (#306).
-fn tree_description(session: &Session) -> String {
+/// `alone` is what to say when one tree was granted.
+fn tree_description(session: &Session, alone: &str) -> String {
+    if session.tree_count() == 1 {
+        return alone.to_owned();
+    }
     format!(
-        "{} this session was granted at launch, by name: {}. Any other is refused before any \
-         analysis runs.",
-        if session.tree_count() == 1 {
-            "The repository tree"
-        } else {
-            "One of the repository trees"
-        },
+        "One of the repository trees this session was granted at launch, by name: {}. Any other \
+         is refused before any analysis runs.",
         quoted(&session.tree_names(), "or"),
     )
 }
@@ -244,13 +243,17 @@ impl ServerHandler for CartographServer {
 /// Each tool says which trees *this* session has, so it is built for it.
 #[must_use]
 pub fn tools(session: &Session) -> Vec<Tool> {
-    let named = tree_description(session);
     // One granted tree needs no naming, so the argument is optional then.
-    let tree = if session.tree_count() == 1 {
-        format!("Leave this out. {named}")
-    } else {
-        named.clone()
-    };
+    let tree = tree_description(
+        session,
+        "Leave this out: this session was granted one repository tree, and the question is about \
+         it. Any other is refused before any analysis runs.",
+    );
+    let compared = tree_description(
+        session,
+        "This session was granted one repository tree, so there is nothing to compare: `diff` \
+         needs a second, granted at launch.",
+    );
     let require = |others: &[&'static str]| -> Vec<&'static str> {
         let tree = (session.tree_count() != 1).then_some("tree");
         tree.into_iter().chain(others.iter().copied()).collect()
@@ -317,8 +320,8 @@ pub fn tools(session: &Session) -> Vec<Tool> {
                      not reflect the code; `parsing.before` and `parsing.after` name what.",
             schema(
                 &serde_json::json!({
-                    "before": string_arg(&named),
-                    "after": string_arg(&named),
+                    "before": string_arg(&compared),
+                    "after": string_arg(&compared),
                 }),
                 &["before", "after"],
             ),
