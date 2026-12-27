@@ -155,7 +155,9 @@ impl ServerHandler for CartographServer {
                  could not be read in full: what it does not show may still exist. `parsing` \
                  lists the files and directories concerned. A file it lists with a syntax \
                  error was read only in part, so relationships in it may be missing even \
-                 without a `warning`.",
+                 without a `warning`. `notes` say what an answer cannot show although \
+                 everything was read: files in a language that is not supported, a tree \
+                 with no backend routes, or an empty list that proves nothing.",
             )
     }
 
