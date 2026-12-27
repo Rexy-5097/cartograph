@@ -6,7 +6,7 @@ use cartograph_core::EdgeKind;
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
-use cartograph_resolver::{ModuleIndex, Resolution, add_client_call_edges};
+use cartograph_resolver::{ModuleIndex, Resolution, Senders, add_client_call_edges};
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
     let mut a = Analyzer::new().expect("grammars load");
@@ -21,7 +21,8 @@ fn call_edges(files: &[(&str, &str)]) -> Vec<(String, String)> {
     let parsed = analyze(files);
     let modules = ModuleIndex::build(&parsed);
     let mut graph = ArchitectureGraph::new();
-    add_client_call_edges(&mut graph, &parsed, &modules, None).expect("endpoints exist");
+    add_client_call_edges(&mut graph, &parsed, &modules, &Senders::default(), None)
+        .expect("endpoints exist");
     let mut out: Vec<(String, String)> = graph
         .edges()
         .filter(|e| e.kind() == EdgeKind::Call)
@@ -290,7 +291,8 @@ fn every_call_edge_says_why_it_exists() {
     ]);
     let modules = ModuleIndex::build(&parsed);
     let mut graph = ArchitectureGraph::new();
-    add_client_call_edges(&mut graph, &parsed, &modules, None).expect("endpoints exist");
+    add_client_call_edges(&mut graph, &parsed, &modules, &Senders::default(), None)
+        .expect("endpoints exist");
     for edge in graph.edges().filter(|e| e.kind() == EdgeKind::Call) {
         let evidence = edge.evidence().as_str();
         assert!(evidence.contains("issues an HTTP request"), "{evidence}");
@@ -507,7 +509,8 @@ fn a_call_past_a_nested_namesake_cites_the_declaration_it_reaches() {
     ]);
     let modules = ModuleIndex::build(&parsed);
     let mut graph = ArchitectureGraph::new();
-    add_client_call_edges(&mut graph, &parsed, &modules, None).expect("endpoints exist");
+    add_client_call_edges(&mut graph, &parsed, &modules, &Senders::default(), None)
+        .expect("endpoints exist");
     let evidence: Vec<&str> = graph
         .edges()
         .filter(|e| e.kind() == EdgeKind::Call)
@@ -1412,8 +1415,14 @@ fn evidence_of(declaration: &str, usage: &str) -> String {
     let source = format!("{SERVICE}{declaration}\n");
     let files = analyze(&[("web/api.ts", source.as_str()), ("web/use.ts", usage)]);
     let mut graph = ArchitectureGraph::new();
-    add_client_call_edges(&mut graph, &files, &ModuleIndex::build(&files), None)
-        .expect("endpoints exist");
+    add_client_call_edges(
+        &mut graph,
+        &files,
+        &ModuleIndex::build(&files),
+        &Senders::default(),
+        None,
+    )
+    .expect("endpoints exist");
     let edges: Vec<String> = graph
         .edges()
         .filter(|e| e.kind() == EdgeKind::Call)

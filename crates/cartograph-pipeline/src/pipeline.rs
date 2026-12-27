@@ -709,9 +709,10 @@ fn collect_routes(
 fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
-    (axios, bases): (
+    (axios, bases, senders): (
         &cartograph_resolver::AxiosBases<'a>,
         &cartograph_resolver::ClientBases<'_>,
+        &cartograph_resolver::Senders,
     ),
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
@@ -740,6 +741,12 @@ fn collect_clients<'a>(
         // one some module may change (#175). What that says of a request, that
         // it has no base included, is final. What nothing axios says may be
         // on any other client's base (#247, #248).
+        if effective.request_context
+            == Some(cartograph_parser::model::RequestContext::SenderUnknown)
+            && !senders.is_unknown(&analysis.path, call)
+        {
+            effective.request_context = None;
+        }
         if let Some(context) = axios.context(analysis, call) {
             effective.request_context = context;
         } else if effective.request_context.is_none() {
@@ -852,6 +859,9 @@ fn resolve(
     // And so may any other client's: `httpx.Client(base_url=…)` in a factory
     // or a fixture, `createClient({ baseUrl })` in a shared module.
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
+    // A request described to a function that is not known to send it, until
+    // the function's own code shows that it does (#300).
+    let senders = cartograph_resolver::Senders::build(analyses, &modules, &axios);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -864,7 +874,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            (&axios, &bases),
+            (&axios, &bases, &senders),
             &scope,
             &mut clients,
             &mut url_evaluations,
@@ -900,8 +910,9 @@ fn resolve(
     // The client wrapper stays on the path: a component calls a generated
     // client function, and that function issues the request (ADR-0012).
     let before: HashSet<EdgeId> = graph.edges().map(cartograph_core::Edge::id).collect();
-    totals.client_call_edges = add_client_call_edges(&mut graph, analyses, &modules, None)
-        .map_err(|e| graph_failure(&e))?;
+    totals.client_call_edges =
+        add_client_call_edges(&mut graph, analyses, &modules, &senders, None)
+            .map_err(|e| graph_failure(&e))?;
     let client_call_edges: HashSet<EdgeId> = graph
         .edges()
         .map(cartograph_core::Edge::id)

@@ -100,6 +100,15 @@ enum How {
     Whole,
 }
 
+/// What a call is followed to find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goal {
+    /// An instance, or a use of the library, that has a base.
+    Base,
+    /// Any of either: something that sends the request.
+    Library,
+}
+
 /// A declaration, the members it is called through, and how.
 type Called = (Instance, Vec<String>, How);
 
@@ -345,6 +354,50 @@ impl<'a> AxiosBases<'a> {
             }
         }
         decided
+    }
+
+    /// Whether `call`, in `file`, is made on an instance, or on a function
+    /// that passes the config it is given to one or to the library (#300).
+    pub(crate) fn sends(&self, file: &'a FileAnalysis, call: &HttpCallObservation) -> bool {
+        let requests = self.requests.get(&(file.path.as_str(), call.span));
+        requests.into_iter().flatten().any(|&request| {
+            if request.receiver == "this" {
+                return request.library_base;
+            }
+            let (bound, path) = self.called(file, &request.receiver, &request.path);
+            self.is_sent(bound, path, request.made)
+        })
+    }
+
+    fn is_sent(&self, bound: Bound<'a>, path: &'a [String], made: bool) -> bool {
+        match bound {
+            Bound::Instance { .. } => path.len() <= 1 && takes_url(path, How::Given(1)),
+            Bound::Value { file, name, .. } => {
+                let how = if made { How::Whole } else { How::Given(1) };
+                value(file, &name).is_some_and(|value| {
+                    let start = Step {
+                        file,
+                        name: &value.name,
+                        path,
+                        how,
+                    };
+                    self.walk(start, Goal::Library) == Some(true)
+                })
+            }
+            // Whichever file it is in.
+            Bound::Several(all) => {
+                !all.is_empty()
+                    && all.into_iter().all(|bound| {
+                        let (bound, path) = self.member(bound, path);
+                        self.is_sent(bound, path, made)
+                    })
+            }
+            Bound::Unread
+            | Bound::Module(_)
+            | Bound::Source(_)
+            | Bound::NotAxios
+            | Bound::Unknown => false,
+        }
     }
 
     /// The same for one binding the call goes through.
@@ -675,15 +728,15 @@ impl<'a> AxiosBases<'a> {
         };
         // Once the URL is kept somewhere, anything the code uses may send it.
         let reaches = self
-            .walk(step(how))
-            .unwrap_or_else(|| self.walk(step(How::Whole)).unwrap_or(true));
+            .walk(step(how), Goal::Base)
+            .unwrap_or_else(|| self.walk(step(How::Whole), Goal::Base).unwrap_or(true));
         self.reached.borrow_mut().insert(start, reaches);
         reaches
     }
 
-    /// Follows a call through the code it runs, to an instance with a base.
+    /// Follows a call through the code it runs, to what `goal` asks for.
     /// `None` when the URL is stored where the calls do not lead.
-    fn walk(&self, start: Step<'a>) -> Option<bool> {
+    fn walk(&self, start: Step<'a>, goal: Goal) -> Option<bool> {
         let mut seen: HashSet<(&str, &str, &[String], How)> = HashSet::new();
         let mut pending = vec![start];
         let mut kept = false;
@@ -702,7 +755,8 @@ impl<'a> AxiosBases<'a> {
                     AxiosBinding::Created { base, config } => {
                         let at = (file.path.clone(), name.to_owned());
                         let base = self.creation_base(&at, base.as_ref(), config);
-                        let based = base.as_deref() != Some("")
+                        let based = goal == Goal::Library
+                            || base.as_deref() != Some("")
                             || self.library_unsettled
                             || self.unsettled.contains(&at);
                         if based && takes_url(path, how) {
@@ -746,7 +800,7 @@ impl<'a> AxiosBases<'a> {
                     }
                 }
             } else if let Some(value) = value(file, name) {
-                if self.follow_value(value, &step, &mut pending, &mut kept) {
+                if self.follow_value(value, &step, goal, &mut pending, &mut kept) {
                     return Some(true);
                 }
             } else {
@@ -765,16 +819,19 @@ impl<'a> AxiosBases<'a> {
 
     /// Follows one declaration: into what its function passes the URL to when
     /// the function called is known, else into everything its code uses.
-    /// Returns whether it gives the library a base itself.
+    /// Returns whether it is itself what `goal` asks for.
     fn follow_value(
         &self,
         value: &'a AxiosValue,
         step: &Step<'a>,
+        goal: Goal,
         pending: &mut Vec<Step<'a>>,
         kept: &mut bool,
     ) -> bool {
         let file = step.file;
-        let based = |based: bool, library: bool| based || (library && self.library_unsettled);
+        let based = |based: bool, library: bool| {
+            based || (library && (goal == Goal::Library || self.library_unsettled))
+        };
         if let How::Given(given) = step.how {
             let called = step.path.first().map_or("", String::as_str);
             let member = value.members.iter().find(|member| member.name == called);

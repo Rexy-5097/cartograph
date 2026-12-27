@@ -31,10 +31,13 @@ use std::collections::HashMap;
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
 use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
-use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind};
+use cartograph_parser::model::{
+    CallSite, Callee, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind,
+};
 
 use crate::imports::{ModuleIndex, Resolution};
 use crate::receivers::{Function, Receivers};
+use crate::senders::Senders;
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -50,15 +53,22 @@ pub struct ClientFunction {
 
 /// Every function in the project whose body issues an HTTP request.
 ///
-/// These are the wrapper functions a component imports and calls.
+/// These are the wrapper functions a component imports and calls. A call that
+/// `senders` does not know to send its request makes none of its function.
 #[must_use]
-pub fn client_functions(files: &[FileAnalysis]) -> HashMap<(String, String), ClientFunction> {
+pub fn client_functions(
+    files: &[FileAnalysis],
+    senders: &Senders,
+) -> HashMap<(String, String), ClientFunction> {
     let mut out = HashMap::new();
     for file in files {
         if file.language == SourceLanguage::Python {
             continue; // a Python request is not a frontend client wrapper
         }
         for call in &file.http_calls {
+            if senders.is_unknown(&file.path, call) {
+                continue;
+            }
             let Some(name) = &call.enclosing else {
                 continue; // a request at module scope wraps nothing
             };
@@ -102,7 +112,7 @@ fn enclosing_declaration<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f S
 pub(crate) const MAX_CALL_HOPS: usize = 4;
 
 /// A callable, identified by where it is declared.
-type FunctionId = (String, String);
+pub(crate) type FunctionId = (String, String);
 
 /// One call this analysis resolved to a declaration, with both ends named.
 struct ResolvedCall {
@@ -114,13 +124,79 @@ struct ResolvedCall {
     assumes: Option<String>,
 }
 
-/// Resolves every `TypeScript` call whose callee reaches a declaration.
+/// The declarations that `TypeScript` calls reach.
 ///
 /// Resolution is memoised per (file, name): a large frontend re-imports the
 /// same handful of modules thousands of times.
+pub(crate) struct Callees<'i, 'a> {
+    modules: &'i ModuleIndex<'a>,
+    memo: HashMap<(String, String), Option<Function>>,
+    receivers: Receivers<'i, 'a>,
+}
+
+impl<'i, 'a> Callees<'i, 'a> {
+    pub(crate) fn new(modules: &'i ModuleIndex<'a>) -> Self {
+        Self {
+            modules,
+            memo: HashMap::new(),
+            receivers: Receivers::new(modules),
+        }
+    }
+
+    /// The declaration `call`, in `file`, reaches.
+    pub(crate) fn declared(&mut self, file: &FileAnalysis, call: &CallSite) -> Option<Function> {
+        let Self {
+            modules,
+            memo,
+            receivers,
+        } = self;
+        let certain = |id: FunctionId| Function { id, assumes: None };
+        match (&call.callee, call.local_binding) {
+            // A plain call reaches the declaration the name resolves to,
+            // under that declaration's own name. `import { loadItems as
+            // fetchItems }` and `export { loadItems as fetchItems }` both
+            // call `loadItems` (#193).
+            (Callee::Identifier { name }, None) => memo
+                .entry((file.path.clone(), name.clone()))
+                .or_insert_with(|| match modules.resolve_typescript(file, name) {
+                    Resolution::Declared { file: at, name, .. } => Some(certain((at, name))),
+                    Resolution::Local { .. } => Some(certain((file.path.clone(), name.clone()))),
+                    // Unresolved, ambiguous, unbound or a module: none of
+                    // those names a declaration, and guessing which was
+                    // meant is the defect this module exists to avoid.
+                    _ => None,
+                })
+                .clone(),
+            // A parameter or a local hides the module's binding of the
+            // name. A function declared in a module-level callback is one
+            // the file records; a parameter is nothing that can be named.
+            (Callee::Identifier { name }, Some(binding)) => file
+                .symbols
+                .iter()
+                .any(|s| {
+                    &s.name == name
+                        && s.enclosing.is_none()
+                        && matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
+                        && contains(s.span, binding)
+                })
+                .then(|| certain((file.path.clone(), name.clone()))),
+            // `api.get()` reaches the member `get` of what `api` holds,
+            // and not a function that happens to be called `get` (#252).
+            (Callee::Member { object, property }, None) => {
+                let mut path = object.clone();
+                path.push(property.clone());
+                memo.entry((file.path.clone(), path.join(".")))
+                    .or_insert_with(|| receivers.member_function(file, &path))
+                    .clone()
+            }
+            (Callee::Member { .. }, Some(_)) => None,
+        }
+    }
+}
+
+/// Resolves every `TypeScript` call whose callee reaches a declaration.
 fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<ResolvedCall> {
-    let mut memo: HashMap<(String, String), Option<Function>> = HashMap::new();
-    let mut receivers = Receivers::new(modules);
+    let mut callees = Callees::new(modules);
     let mut resolved = Vec::new();
 
     for file in files {
@@ -128,7 +204,6 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             continue;
         }
         let callables = callable_spans(file);
-        let certain = |id: FunctionId| Function { id, assumes: None };
         for call in &file.calls {
             // The parser's scope, the one a request written here would get.
             // Which recorded symbol spans the line is not the same question:
@@ -147,48 +222,7 @@ fn resolve_calls(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Vec<Resol
             if !made_by_origin {
                 continue;
             }
-            let to = match (&call.callee, call.local_binding) {
-                // A plain call reaches the declaration the name resolves to,
-                // under that declaration's own name. `import { loadItems as
-                // fetchItems }` and `export { loadItems as fetchItems }` both
-                // call `loadItems` (#193).
-                (Callee::Identifier { name }, None) => memo
-                    .entry((file.path.clone(), name.clone()))
-                    .or_insert_with(|| match modules.resolve_typescript(file, name) {
-                        Resolution::Declared { file: at, name, .. } => Some(certain((at, name))),
-                        Resolution::Local { .. } => {
-                            Some(certain((file.path.clone(), name.clone())))
-                        }
-                        // Unresolved, ambiguous, unbound or a module: none of
-                        // those names a declaration, and guessing which was
-                        // meant is the defect this module exists to avoid.
-                        _ => None,
-                    })
-                    .clone(),
-                // A parameter or a local hides the module's binding of the
-                // name. A function declared in a module-level callback is one
-                // the file records; a parameter is nothing that can be named.
-                (Callee::Identifier { name }, Some(binding)) => file
-                    .symbols
-                    .iter()
-                    .any(|s| {
-                        &s.name == name
-                            && s.enclosing.is_none()
-                            && matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
-                            && contains(s.span, binding)
-                    })
-                    .then(|| certain((file.path.clone(), name.clone()))),
-                // `api.get()` reaches the member `get` of what `api` holds,
-                // and not a function that happens to be called `get` (#252).
-                (Callee::Member { object, property }, None) => {
-                    let mut path = object.clone();
-                    path.push(property.clone());
-                    memo.entry((file.path.clone(), path.join(".")))
-                        .or_insert_with(|| receivers.member_function(file, &path))
-                        .clone()
-                }
-                (Callee::Member { .. }, Some(_)) => None,
-            };
+            let to = callees.declared(file, call);
             let Some(Function { id: to, assumes }) = to else {
                 continue;
             };
@@ -373,9 +407,10 @@ pub fn add_client_call_edges(
     graph: &mut ArchitectureGraph,
     files: &[FileAnalysis],
     modules: &ModuleIndex<'_>,
+    senders: &Senders,
     commit: Option<&CommitId>,
 ) -> Result<usize, GraphError> {
-    let clients = client_functions(files);
+    let clients = client_functions(files, senders);
     if clients.is_empty() {
         return Ok(0);
     }

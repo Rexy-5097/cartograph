@@ -173,6 +173,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub axios: AxiosFacts,
+    /// TypeScript only: the calls given a URL that the function around them was
+    /// given itself — see [`HandedOn`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub handed_on: Vec<HandedOn>,
     /// What the file says about the clients its requests go through, for the
     /// base URL each is sent on — see [`crate::clients`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -396,6 +401,20 @@ pub struct ChainedCall {
     pub receiver: Span,
     /// The attribute called: `generate_base`.
     pub property: String,
+}
+
+/// A call that hands on the URL, or the whole description of a request, that
+/// the function around it was given: `request` in
+/// `load = ({ url }) => request({ url })`.
+///
+/// It decides whether `load({ url: '/orders' })` is a request (#300).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandedOn {
+    /// The call.
+    pub span: Span,
+    /// Whether the function called is known to send it, by what it is bound to
+    /// or by its name. Of any other, its own code may say so.
+    pub sends: bool,
 }
 
 /// What a file says about axios base URLs that another module can depend on
@@ -1157,6 +1176,10 @@ pub enum RequestContext {
     ClientBase(String),
     /// Such a client is built with a base that is not known here.
     ClientBaseUnresolved,
+    /// The call is given an object with a URL, `analytics.track({ url })`, and
+    /// nothing in the file says that the function sends it (#300). The
+    /// resolver may find that it does.
+    SenderUnknown,
 }
 
 /// A syntactically HTTP-looking call site.

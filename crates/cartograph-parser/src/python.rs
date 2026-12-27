@@ -120,6 +120,7 @@ impl PythonExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            handed_on: Vec::new(),
             clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),

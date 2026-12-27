@@ -38,6 +38,34 @@ The value must be a literal or template whose text begins a URL path. A method
 comes from a literal `method` property, or failing that from a callee named for
 a verb; `.get({url})` is a GET because that is what it says.
 
+**The function given the object has to send it** (#300). `analytics.track({ url
+})` counts an address and `menu.push({ url })` keeps one for a link; neither
+requests it. What the function does is read from the first of these that says:
+
+1. What it is bound to. An axios instance sends. A mock library (`msw`, `nock`,
+   `fetch-mock`, `axios-mock-adapter` and the like), or a Cypress command not
+   named for sending one as `cy.request` is, answers requests and sends none, and the same
+   holds for its positional form, `http.get('/orders', resolver)`. Such a call is
+   not observed. Nor is one of `expect`, `assert`, `JSON` or `console`, nor one
+   whose object has a `handler`, which declares a route.
+2. What it is called: a verb, or a name with a word such as `request`, `fetch`,
+   `ajax`, `api`, `client` or `query`, unless the name says something else first
+   (`logRequest`, `trackApi`). A name that says nothing is read by what it holds:
+   `run` in `const { run } = useRequest()`, or an import of `request` under
+   another name.
+3. Whether the object states a `method`, unless the name says something else.
+4. Its own code, when the project declares it. It sends when it passes the
+   object, or its `url` or `endpoint`, to a function that sends by these same
+   rules, directly or through other functions of the project: `useTable({ url })`
+   is a request when `useTable` calls `axios.get(options.url)`. Passing the
+   object as the body of a request to another address is not that. A function
+   declared twice in its file is not followed, nor a method called on an object
+   created in place, `new Table().load({ url })`.
+
+When none of them says that the function sends, the call is still observed, and
+refused as `SenderUnknown` where a route fits it ([matching.md](matching.md)).
+Its function is not taken for a client wrapper.
+
 A request body is not a configuration object. In `axios.post('/orders', data)`
 the URL and method are the call's own, even when `data` has `url` or `method`
 keys (#173). A URL passed positionally is the request's URL whatever it is, a

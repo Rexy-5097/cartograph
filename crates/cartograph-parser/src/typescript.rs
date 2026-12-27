@@ -22,9 +22,9 @@
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
 //!   `http://` or `https://`. `map.get("key")` is therefore not observed unless its
-//!   argument looks like a path — and a stray observation is harmless because
-//!   observations only become edges after the resolver matches them against
-//!   real backend routes (M04).
+//!   argument looks like a path. A call given a request's description instead,
+//!   `request({ url: '/orders' })`, is one when the function is known to send
+//!   it ([`senders`]), and what a mock library is told to answer never is (#300).
 //! - **Variables** are extracted at module scope only (what M05's constant
 //!   propagation needs).
 //! - **Strings inside concatenation chains** are represented by the chain's
@@ -32,10 +32,13 @@
 
 mod axios_flow;
 mod axios_through;
+mod handed_on;
 mod outline;
+mod senders;
 
 use axios_through::Target;
 use outline::Outline;
+use senders::Sender;
 use tree_sitter::{Node, Parser};
 
 use crate::clients::KindsRead;
@@ -168,6 +171,7 @@ impl TypeScriptExtractor {
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            handed_on: Vec::new(),
             clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
@@ -220,14 +224,10 @@ impl TypeScriptExtractor {
                 .filter(|name| module_binds(root, name, source))
                 .collect(),
             url_shadows: Vec::new(),
+            mentions_a_mock: std::cell::OnceCell::new(),
             scopes: ScopeIndex::new(root),
         };
-        walker.index_clients(root, &outline);
-        walker.index_unsettled(&outline);
-        walker.index_axios_values(root, &outline);
-        walker.index_field_targets(&outline);
-        walker.walk(root);
-        walker.read_receivers(root);
+        walker.read(root, &outline);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
@@ -325,6 +325,8 @@ struct Walker<'a> {
     /// Names a request's URL reads that a local binding shadows, with the
     /// binding's span; see [`record_url_shadows`].
     url_shadows: Vec<(String, crate::model::Span)>,
+    /// Whether the file names a mock library anywhere, once asked.
+    mentions_a_mock: std::cell::OnceCell<bool>,
 }
 
 /// Where a value goes; see [`Walker::first_argument_of`].
@@ -1452,6 +1454,17 @@ impl<'src> Walker<'src> {
         }
         .read(root, &mut receivers);
         self.analysis.receivers = receivers;
+    }
+
+    /// Reads the file: what its names hold first, then what its code does.
+    fn read(&mut self, root: Node<'_>, outline: &Outline<'_, 'src>) {
+        self.index_clients(root, outline);
+        self.index_unsettled(outline);
+        self.index_axios_values(root, outline);
+        self.index_field_targets(outline);
+        self.walk(root);
+        self.index_handed_on(outline);
+        self.read_receivers(root);
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
@@ -3602,8 +3615,9 @@ impl<'src> Walker<'src> {
         //     (options.client ?? client).post({ url: '/api/v1/items/' })
         //     SupersetClient.get({ endpoint: '/api/v1/chart/' })
         //
-        // The evidence is the literal URL itself, so this does not depend on
-        // recognising a generator, a client library or a callee name.
+        // The evidence is the literal URL and that the function it is given to
+        // sends requests, which `sender` decides: no generator or client
+        // library has to be recognised.
         let axios_context = self.axios_context(callee, &arg_nodes, call_node);
         let property = match callee {
             Callee::Member { property, .. } => Some(property.as_str()),
@@ -3614,11 +3628,15 @@ impl<'src> Walker<'src> {
         let positional_client =
             global_fetch || library_fetch || self.is_axios_function(callee, call_node);
         let configs = self.config_arguments(property, positional_client, &arg_nodes);
-        if let Some((url, stated, url_node)) = self.request_config(configs) {
+        if let Some((url, stated, url_node, config)) = self.request_config(configs) {
+            let sender = self.sender(Some(callee), call_node, config, stated);
+            if sender == Sender::Not {
+                return;
+            }
             self.note_url_shadows(url_node);
             let method = config_method(stated, property);
             self.analysis.http_calls.push(HttpCallObservation {
-                request_context: axios_context,
+                request_context: axios_context.or(sender.context()),
                 callee: callee.to_string(),
                 method_hint: method,
                 url,
@@ -3660,33 +3678,15 @@ impl<'src> Walker<'src> {
                         || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
                         || (self.bound_to_http_client(&object[0])
                             && !self.is_shadowed(&object[0], call_node)));
-                // Express and Hono register a route by passing handlers,
-                // and the syntax is identical to a client call:
-                //
-                //     app.get('/_health', (c) => c.json({ok: true}))
-                //     app.get('/_metrics', getMetrics)
-                //     app.get('/_health', buildGetHealth(services))
-                //     app.get('/x', requireAuth, handleX)
-                //
-                // Every argument after the path is a handler; none is a
-                // request option. A request passes options — an object, a
-                // string, a number — or nothing at all.
-                //
-                // The rule applies only to a receiver that is *not* a known
-                // HTTP client, because Node's own `http.get(url, callback)`
-                // passes a function and is a real request. That receiver
-                // check, not the argument shape alone, is what keeps this
-                // contextual.
-                let all_handlers =
-                    arg_nodes.len() > 1 && arg_nodes.iter().skip(1).all(is_handler_argument);
-                if !known_client && all_handlers {
+                if self.is_given_handlers(callee, &arg_nodes, known_client, call_node) {
                     return;
                 }
-                if known_client || self.looks_like_path(first) {
-                    (true, Some(verb))
-                } else {
+                // `http.get('/api/orders', resolver)` of a mock library answers
+                // requests, whatever its object is named (#300).
+                if !(known_client || self.looks_like_path(first)) || self.stands_in(call_node) {
                     return;
                 }
+                (true, Some(verb))
             }
             Callee::Identifier { .. } => return,
         };
@@ -3724,6 +3724,43 @@ impl<'src> Walker<'src> {
             enclosing: self.scope.last().cloned(),
             span: request_location(call_node, self.source),
         });
+    }
+
+    /// Whether a call written like a request, `app.get('/path', …)`, hands over
+    /// functions that answer one.
+    ///
+    /// Express and Hono register a route by passing handlers, and the syntax is
+    /// identical to a client call:
+    ///
+    /// ```text
+    /// app.get('/_health', (c) => c.json({ok: true}))
+    /// app.get('/_metrics', getMetrics)
+    /// app.get('/_health', buildGetHealth(services))
+    /// app.get('/x', requireAuth, handleX)
+    /// ```
+    ///
+    /// Every argument after the path is a handler; none is a request option. A
+    /// request passes options — an object, a string, a number — or nothing at
+    /// all.
+    ///
+    /// The rule applies only to a receiver that is *not* a known HTTP client,
+    /// because Node's own `http.get(url, callback)` passes a function and is a
+    /// real request. That receiver check, not the argument shape alone, is what
+    /// keeps this contextual. In a file that imports a mock library the name
+    /// `http` does not make it one: the mock's may reach the file through a
+    /// module of the project's (#300).
+    fn is_given_handlers(
+        &self,
+        callee: &Callee,
+        args: &[Node<'_>],
+        known_client: bool,
+        call: Node<'_>,
+    ) -> bool {
+        args.len() > 1
+            && args.iter().skip(1).all(is_handler_argument)
+            && !(known_client
+                && (!self.imports_a_mock(&senders::MOCK_PACKAGES)
+                    || self.is_an_instance(callee, call)))
     }
 
     /// Whether a request's own config may set its base: a `baseURL` in it, or
@@ -4068,15 +4105,19 @@ impl<'src> Walker<'src> {
             .child_by_field_name("property")
             .map(|p| self.text(p));
         let configs = self.config_arguments(property.as_deref(), false, &arg_nodes);
-        let Some((url, stated, url_node)) = self.request_config(configs) else {
+        let Some((url, stated, url_node, config)) = self.request_config(configs) else {
             return;
         };
-        self.note_url_shadows(url_node);
-        let method = config_method(stated, property.as_deref());
-        let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         // `(service as any)({ url })` is still a request on `service`, and
         // `axios.create(…)({ url })` one on the instance just made (#246).
         let through = self.asserted_callee(callee_node);
+        let sender = self.sender(through.as_ref(), call_node, config, stated);
+        if sender == Sender::Not {
+            return;
+        }
+        self.note_url_shadows(url_node);
+        let method = config_method(stated, property.as_deref());
+        let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         let mut request_context = None;
         if let Some(through) = &through {
             request_context = self.axios_context(through, &arg_nodes, call_node);
@@ -4114,7 +4155,7 @@ impl<'src> Walker<'src> {
             }
         }
         self.analysis.http_calls.push(HttpCallObservation {
-            request_context,
+            request_context: request_context.or(sender.context()),
             callee,
             method_hint: method,
             url,
@@ -4168,7 +4209,8 @@ impl<'src> Walker<'src> {
 
     /// A request configuration object among a call's arguments.
     ///
-    /// Returns the URL and, when the object states one literally, the method.
+    /// Returns the URL and, when the object states one literally, the method,
+    /// with the nodes of the URL and of the object.
     ///
     /// # What this deliberately will not read
     ///
@@ -4186,7 +4228,7 @@ impl<'src> Walker<'src> {
     fn request_config<'t>(
         &self,
         arguments: &[Node<'t>],
-    ) -> Option<(UrlObservation, StatedMethod, Node<'t>)> {
+    ) -> Option<(UrlObservation, StatedMethod, Node<'t>, Node<'t>)> {
         for argument in arguments {
             if argument.kind() != "object" {
                 continue;
@@ -4207,6 +4249,7 @@ impl<'src> Walker<'src> {
                 url,
                 self.effective_method(*argument, HttpMethodHint::from_name),
                 url_node,
+                *argument,
             ));
         }
         None
