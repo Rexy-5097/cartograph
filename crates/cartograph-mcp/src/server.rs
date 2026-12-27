@@ -27,7 +27,7 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 
-use crate::{QueryError, Session};
+use crate::{QueryError, Session, quoted};
 
 /// The MCP server. Holds the session and nothing else.
 #[derive(Debug)]
@@ -73,9 +73,19 @@ fn tool(name: &'static str, description: &'static str, input_schema: Arc<JsonObj
     )
 }
 
-/// The `tree` argument every tool takes.
-const TREE_DESCRIPTION: &str = "A repository tree this session was granted at launch. A tree the session \
-     was not granted is refused before any analysis runs.";
+/// What a tree argument may be, for this session: the client was never told
+/// the granted paths, so the schema has to say what it can pass (#306).
+/// `alone` is what to say when one tree was granted.
+fn tree_description(session: &Session, alone: &str) -> String {
+    if session.tree_count() == 1 {
+        return alone.to_owned();
+    }
+    format!(
+        "One of the repository trees this session was granted at launch, by name: {}. Any other \
+         is refused before any analysis runs.",
+        quoted(&session.tree_names(), "or"),
+    )
+}
 
 fn string_arg(description: &str) -> serde_json::Value {
     serde_json::json!({ "type": "string", "description": description })
@@ -90,6 +100,31 @@ fn required_str(request: &CallToolRequestParams, name: &str) -> Result<String, Q
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
         .ok_or_else(|| QueryError::Invalid(format!("`{name}` is required and must be a string")))
+}
+
+/// Reads the tree a question is about. It may be left out when one tree was
+/// granted. `null` or a number is a mistake, not a tree left out.
+fn tree_arg(session: &Session, request: &CallToolRequestParams) -> Result<PathBuf, QueryError> {
+    if request
+        .arguments
+        .as_ref()
+        .is_some_and(|args| args.contains_key("tree"))
+    {
+        named_tree(session, request, "tree")
+    } else {
+        session.resolve(None)
+    }
+}
+
+/// Reads an argument that has to name a tree: `diff` over a tree left out would
+/// compare the granted tree with itself and report that nothing changed.
+fn named_tree(
+    session: &Session,
+    request: &CallToolRequestParams,
+    name: &str,
+) -> Result<PathBuf, QueryError> {
+    let named = required_str(request, name).map_err(|_| session.tree_required(name))?;
+    session.resolve(Some(&named))
 }
 
 /// Reads an optional integer argument between 0 and `max`.
@@ -134,9 +169,29 @@ fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpErro
 /// A refusal is an ordinary tool error rather than a protocol error: the
 /// request was well formed and the server declined it. The message carries no
 /// path, no parent directory and no identity — [`crate::QueryError::message`]
-/// is built from fixed strings and already-redacted pipeline messages.
-fn failed(error: &QueryError) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(error.message())])
+/// is built from fixed strings and already-redacted pipeline messages, and
+/// [`Session::explain`] adds the names of the granted trees to a refusal.
+fn failed(session: &Session, error: &QueryError) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(session.explain(error))])
+}
+
+/// What the server tells a client about itself.
+#[must_use]
+pub fn instructions(session: &Session) -> String {
+    format!(
+        "Cartograph answers questions about the architecture of ONE repository, \
+         authorized when this server was launched. {} Every relationship it reports was \
+         derived by static analysis and carries evidence, provenance and a confidence \
+         that is an uncalibrated prior rather than a probability. A tree this session \
+         was not granted is refused. An answer with a `warning` comes from a tree that \
+         could not be read in full: what it does not show may still exist. `parsing` \
+         lists the files and directories concerned. A file it lists with a syntax \
+         error was read only in part, so relationships in it may be missing even \
+         without a `warning`. `notes` say what an answer cannot show although \
+         everything was read: files in a language that is not supported, a tree \
+         with no backend routes, or an empty list that proves nothing.",
+        session.tree_advice()
+    )
 }
 
 impl ServerHandler for CartographServer {
@@ -146,100 +201,15 @@ impl ServerHandler for CartographServer {
         // stop compiling the first time the protocol gains a field.
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("cartograph", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Cartograph answers questions about the architecture of ONE repository, \
-                 authorized when this server was launched. Every relationship it reports was \
-                 derived by static analysis and carries evidence, provenance and a confidence \
-                 that is an uncalibrated prior rather than a probability. A tree this session \
-                 was not granted is refused. An answer with a `warning` comes from a tree that \
-                 could not be read in full: what it does not show may still exist. `parsing` \
-                 lists the files and directories concerned. A file it lists with a syntax \
-                 error was read only in part, so relationships in it may be missing even \
-                 without a `warning`. `notes` say what an answer cannot show although \
-                 everything was read: files in a language that is not supported, a tree \
-                 with no backend routes, or an empty list that proves nothing.",
-            )
+            .with_instructions(instructions(&self.session))
     }
 
-    /// The whole tool surface, in one place.
-    ///
-    /// Note what is absent: nothing here authorizes, sets, switches or adds a
-    /// repository. The session's authorization arrived in argv before this
-    /// server existed and cannot be changed by anything a client sends.
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![
-            tool(
-                "map",
-                "What is this system? A compact, deterministic overview of the authorized \
-                     repository: its languages, the kinds of artefact it contains, how they \
-                     relate, its parts, where languages meet, and its best-connected artefacts. \
-                     A `warning` says that part of the tree could not be read and is missing; \
-                     `parsing` names what.",
-                schema(
-                    &serde_json::json!({ "tree": string_arg(TREE_DESCRIPTION) }),
-                    &["tree"],
-                ),
-            ),
-            tool(
-                "trace",
-                "Follow one symbol's relationships outward, hop by hop, reporting the \
-                     evidence for each. Qualify an ambiguous name as `file:name`, or as \
-                     `kind:name` (`table:Customer`) for an artefact with no file. A `warning` \
-                     says that part of the tree could not be read, so relationships may be \
-                     missing; `parsing` names what.",
-                schema(
-                    &serde_json::json!({
-                        "tree": string_arg(TREE_DESCRIPTION),
-                        "symbol": string_arg(
-                            "The symbol to trace, optionally `file:name` or `kind:name`.",
-                        ),
-                        "max_depth": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": cartograph_graph::trace::MAX_DEPTH_LIMIT,
-                            "description": "How deep to walk, an integer. Defaults to 10 when \
-                                absent, at most 500. At most 1000 paths are reported; `truncated` says when more exist.",
-                        },
-                    }),
-                    &["tree", "symbol"],
-                ),
-            ),
-            tool(
-                "blast",
-                "What breaks if this changes? Reverse reachability from one symbol, with \
-                     each dependent's weakest-link confidence and distance. A `warning` says \
-                     that part of the tree could not be read, so dependents may be missing \
-                     and an empty list is not evidence that there are none; `parsing` names what.",
-                schema(
-                    &serde_json::json!({
-                        "tree": string_arg(TREE_DESCRIPTION),
-                        "symbol": string_arg(
-                            "The symbol that would change, optionally `file:name` or `kind:name`.",
-                        ),
-                    }),
-                    &["tree", "symbol"],
-                ),
-            ),
-            tool(
-                "diff",
-                "What did a change do to the architecture? Compares two trees of the SAME \
-                     authorized repository. Both must have been granted at launch; a pair \
-                     naming an ungranted tree is refused before either is analysed. A \
-                     `warning` says that part of a tree could not be read, so the counts may \
-                     not reflect the code; `parsing.before` and `parsing.after` name what.",
-                schema(
-                    &serde_json::json!({
-                        "before": string_arg(TREE_DESCRIPTION),
-                        "after": string_arg(TREE_DESCRIPTION),
-                    }),
-                    &["before", "after"],
-                ),
-            ),
-        ]))
+        Ok(ListToolsResult::with_all_items(tools(&self.session)))
     }
 
     async fn call_tool(
@@ -261,9 +231,104 @@ impl ServerHandler for CartographServer {
 
         match answer {
             Ok(result) => Ok(result.into()),
-            Err(error) => Ok(failed(&error).into()),
+            Err(error) => Ok(failed(&self.session, &error).into()),
         }
     }
+}
+
+/// The whole tool surface, in one place.
+///
+/// Note what is absent: nothing here authorizes, sets, switches or adds a
+/// repository. The session's authorization arrived in argv before this
+/// server existed and cannot be changed by anything a client sends.
+///
+/// Each tool says which trees *this* session has, so it is built for it.
+#[must_use]
+pub fn tools(session: &Session) -> Vec<Tool> {
+    // One granted tree needs no naming, so the argument is optional then.
+    let tree = tree_description(
+        session,
+        "Leave this out: this session was granted one repository tree, and the question is about \
+         it. Any other is refused before any analysis runs.",
+    );
+    let compared = tree_description(
+        session,
+        "This session was granted one repository tree, so there is nothing to compare: `diff` \
+         needs a second, granted at launch.",
+    );
+    let require = |others: &[&'static str]| -> Vec<&'static str> {
+        let tree = (session.tree_count() != 1).then_some("tree");
+        tree.into_iter().chain(others.iter().copied()).collect()
+    };
+    vec![
+        tool(
+            "map",
+            "What is this system? A compact, deterministic overview of the authorized \
+                     repository: its languages, the kinds of artefact it contains, how they \
+                     relate, its parts, where languages meet, and its best-connected artefacts. \
+                     A `warning` says that part of the tree could not be read and is missing; \
+                     `parsing` names what.",
+            schema(
+                &serde_json::json!({ "tree": string_arg(&tree) }),
+                &require(&[]),
+            ),
+        ),
+        tool(
+            "trace",
+            "Follow one symbol's relationships outward, hop by hop, reporting the \
+                     evidence for each. Qualify an ambiguous name as `file:name`, or as \
+                     `kind:name` (`table:Customer`) for an artefact with no file. A `warning` \
+                     says that part of the tree could not be read, so relationships may be \
+                     missing; `parsing` names what.",
+            schema(
+                &serde_json::json!({
+                    "tree": string_arg(&tree),
+                    "symbol": string_arg(
+                        "The symbol to trace, optionally `file:name` or `kind:name`.",
+                    ),
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": cartograph_graph::trace::MAX_DEPTH_LIMIT,
+                        "description": "How deep to walk, an integer. Defaults to 10 when \
+                            absent, at most 500. At most 1000 paths are reported; `truncated` says when more exist.",
+                    },
+                }),
+                &require(&["symbol"]),
+            ),
+        ),
+        tool(
+            "blast",
+            "What breaks if this changes? Reverse reachability from one symbol, with \
+                     each dependent's weakest-link confidence and distance. A `warning` says \
+                     that part of the tree could not be read, so dependents may be missing \
+                     and an empty list is not evidence that there are none; `parsing` names what.",
+            schema(
+                &serde_json::json!({
+                    "tree": string_arg(&tree),
+                    "symbol": string_arg(
+                        "The symbol that would change, optionally `file:name` or `kind:name`.",
+                    ),
+                }),
+                &require(&["symbol"]),
+            ),
+        ),
+        tool(
+            "diff",
+            "What did a change do to the architecture? Compares two trees of the SAME \
+                     authorized repository. Both must have been granted at launch, which takes \
+                     two; a pair naming an ungranted tree is refused before either is \
+                     analysed. A `warning` says that part of a tree could not be read, so the counts may \
+                     not reflect the code; `parsing.before` and `parsing.after` name what.",
+            schema(
+                &serde_json::json!({
+                    "before": string_arg(&compared),
+                    "after": string_arg(&compared),
+                }),
+                &["before", "after"],
+            ),
+        ),
+    ]
 }
 
 /// Routes one tool call. Separated from the trait so it can be tested without
@@ -279,12 +344,12 @@ pub fn dispatch(
 ) -> Result<CallToolResult, QueryError> {
     match name {
         "map" => {
-            let tree = PathBuf::from(required_str(request, "tree")?);
+            let tree = tree_arg(session, request)?;
             json_result(&session.map(&tree)?)
                 .map_err(|error| QueryError::Invalid(error.to_string()))
         }
         "trace" => {
-            let tree = PathBuf::from(required_str(request, "tree")?);
+            let tree = tree_arg(session, request)?;
             let symbol = required_str(request, "symbol")?;
             let max_depth = optional_integer(
                 request,
@@ -296,14 +361,14 @@ pub fn dispatch(
                 .map_err(|error| QueryError::Invalid(error.to_string()))
         }
         "blast" => {
-            let tree = PathBuf::from(required_str(request, "tree")?);
+            let tree = tree_arg(session, request)?;
             let symbol = required_str(request, "symbol")?;
             json_result(&session.blast(&tree, &symbol)?)
                 .map_err(|error| QueryError::Invalid(error.to_string()))
         }
         "diff" => {
-            let before = PathBuf::from(required_str(request, "before")?);
-            let after = PathBuf::from(required_str(request, "after")?);
+            let before = named_tree(session, request, "before")?;
+            let after = named_tree(session, request, "after")?;
             json_result(&session.diff(&before, &after)?)
                 .map_err(|error| QueryError::Invalid(error.to_string()))
         }

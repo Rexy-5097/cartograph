@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cartograph_mcp::server::dispatch;
+use cartograph_mcp::server::{dispatch, instructions, tools};
 use cartograph_mcp::{Grant, QueryError, Session};
 use rmcp::model::CallToolRequestParams;
 
@@ -298,20 +298,30 @@ fn an_unknown_tool_is_refused_and_names_what_is_offered() {
 
 #[test]
 fn a_malformed_request_is_refused_without_analysing_anything() {
+    // `tree` missing, with two it could mean.
+    let two = session(vec![PathBuf::from("before"), PathBuf::from("after")]);
+    let error = dispatch(&two, "map", &call("map", &serde_json::json!({}))).expect_err("bad");
+    assert!(matches!(error, QueryError::Invalid(_)));
+    assert!(
+        refusal(&error).contains("`before` and `after`"),
+        "{error:?}"
+    );
+
+    // `tree` present but the wrong type: never read as left out.
     let session = session(vec![PathBuf::from("granted")]);
-
-    // `tree` missing entirely.
-    let error = dispatch(&session, "map", &call("map", &serde_json::json!({}))).expect_err("bad");
-    assert!(matches!(error, QueryError::Invalid(_)));
-
-    // `tree` present but the wrong type.
-    let error = dispatch(
-        &session,
-        "map",
-        &call("map", &serde_json::json!({ "tree": 42 })),
-    )
-    .expect_err("bad");
-    assert!(matches!(error, QueryError::Invalid(_)));
+    for wrong in [serde_json::json!(42), serde_json::Value::Null] {
+        let error = dispatch(
+            &session,
+            "map",
+            &call("map", &serde_json::json!({ "tree": wrong })),
+        )
+        .expect_err("bad");
+        assert!(matches!(error, QueryError::Invalid(_)));
+        assert!(
+            refusal(&error).starts_with("`tree` must be a string, or left out."),
+            "{error:?}"
+        );
+    }
 
     // `symbol` missing.
     let error = dispatch(
@@ -1069,4 +1079,217 @@ fn a_depth_that_is_not_an_integer_in_range_is_refused() {
         answer(&session, "trace", &args)["max_depth"],
         cartograph_graph::trace::DEFAULT_MAX_DEPTH
     );
+}
+
+// ── which tree to ask about (#306) ──────────────────────────────────
+
+fn text_of(session: &Session, tool: &str, args: &serde_json::Value) -> String {
+    dispatch(session, tool, &call(tool, args)).map_or_else(
+        |error| session.explain(&error),
+        |result| {
+            let value = serde_json::to_value(&result).expect("serialises");
+            value["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .to_owned()
+        },
+    )
+}
+
+/// With one granted tree a client that knows nothing gets an answer: leaving
+/// `tree` out, naming it as the server does, and its path all ask the same.
+#[test]
+fn one_granted_tree_need_not_be_named() {
+    let fixture = Fixture::new("optional");
+    let repo = fixture.repo("granted");
+    let session = session(vec![repo.clone()]);
+    let path = repo.to_str().expect("UTF-8");
+
+    for (tool, mut args) in [
+        ("map", serde_json::json!({})),
+        ("trace", serde_json::json!({ "symbol": "list_orders" })),
+        ("blast", serde_json::json!({ "symbol": "orders" })),
+    ] {
+        let answer = text_of(&session, tool, &args);
+        assert!(answer.starts_with('{'), "{tool}: {answer}");
+        for tree in [path, "granted"] {
+            args["tree"] = tree.into();
+            assert_eq!(text_of(&session, tool, &args), answer, "{tool}");
+        }
+    }
+}
+
+/// A diff compares two trees, so neither may be left out: the granted tree
+/// against itself would report that nothing changed.
+#[test]
+fn a_diff_never_guesses_a_tree() {
+    let fixture = Fixture::new("diff-named");
+    let session = session(vec![fixture.repo("granted")]);
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({ "before": "granted" }),
+        serde_json::json!({ "before": "granted", "after": null }),
+    ] {
+        let error = dispatch(&session, "diff", &call("diff", &args)).expect_err("refused");
+        assert!(matches!(error, QueryError::Invalid(_)), "{error:?}");
+        let message = refusal(&error);
+        assert!(
+            message.contains("compares two trees, and this session was granted one"),
+            "{message}"
+        );
+    }
+}
+
+/// Two checkouts are asked about by folder name, in either position.
+#[test]
+fn several_granted_trees_are_told_apart_by_name() {
+    let fixture = Fixture::new("named");
+    let (before, after) = (fixture.repo("base"), fixture.repo("head"));
+    std::fs::remove_file(after.join("api/routes.py")).expect("remove");
+    let session = session(vec![before, after]);
+
+    let one = text_of(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": "base", "after": "head" }),
+    );
+    let other = text_of(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": "head", "after": "base" }),
+    );
+    assert!(one.starts_with('{') && other.starts_with('{'), "{one}");
+    assert_ne!(one, other);
+    let refused = text_of(&session, "map", &serde_json::json!({ "tree": "elsewhere" }));
+    assert!(refused.contains("`base` and `head`"), "{refused}");
+}
+
+/// The instructions, every schema and the refusal say what to pass, and none
+/// of them says where the tree is or whose it is.
+#[test]
+fn a_client_is_told_what_to_pass_and_never_the_path_or_the_identity() {
+    let place = if cfg!(windows) {
+        r"C:\workspace\clients\acme-secret"
+    } else {
+        "/srv/clients/acme-secret"
+    };
+    let open = |names: &[&str]| {
+        let trees = names.iter().map(|name| Path::new(place).join(name));
+        Session::new(
+            Grant::new("s3cr3t-identity-value", trees.collect())
+                .authorize()
+                .expect("grant"),
+        )
+    };
+    for (names, shown) in [
+        (vec!["shop"], vec![]),
+        (vec!["base", "head"], vec!["`base`", "`head`"]),
+        (vec!["base/shop", "head/shop"], vec!["`tree-1`", "`tree-2`"]),
+    ] {
+        let session = open(&names);
+        let refused = [place, "s3cr3t-identity-value", "..", "no/such/tree"]
+            .map(|tree| text_of(&session, "map", &serde_json::json!({ "tree": tree })));
+        let offered = tools(&session);
+        let schemas = offered
+            .iter()
+            .map(|tool| serde_json::to_string(&tool.input_schema).expect("JSON"));
+        for text in refused
+            .into_iter()
+            .chain(schemas)
+            .chain([instructions(&session)])
+        {
+            for name in &shown {
+                assert!(text.contains(name), "{names:?}: {text}");
+            }
+            // One tree is not named: nothing needs its name.
+            assert!(!shown.is_empty() || !text.contains("shop"), "{text}");
+            assert!(!shown.is_empty() || text.contains("one"), "{text}");
+            for leak in [
+                "acme-secret",
+                "clients",
+                "workspace",
+                "base/shop",
+                "s3cr3t",
+                "no/such",
+            ] {
+                assert!(!text.contains(leak), "{leak:?} in {text}");
+            }
+        }
+    }
+}
+
+/// `tree` is required only when there is more than one it could mean; a diff
+/// always needs both of its trees.
+#[test]
+fn the_schemas_require_a_tree_only_when_there_is_a_choice() {
+    let required = |names: &[&str]| -> Vec<serde_json::Value> {
+        tools(&session(names.iter().map(PathBuf::from).collect()))
+            .iter()
+            .map(|tool| tool.input_schema["required"].clone())
+            .collect()
+    };
+    let json = |value: serde_json::Value| value.as_array().expect("a list").clone();
+    assert_eq!(
+        required(&["one"]),
+        json(serde_json::json!([
+            [],
+            ["symbol"],
+            ["symbol"],
+            ["before", "after"]
+        ]))
+    );
+    assert_eq!(
+        required(&["one", "two"]),
+        json(serde_json::json!([
+            ["tree"],
+            ["tree", "symbol"],
+            ["tree", "symbol"],
+            ["before", "after"]
+        ]))
+    );
+}
+
+/// The issue's table: the server started inside the folder with `.`, or with
+/// its absolute path, and asked with the other.
+#[test]
+fn the_working_directory_is_one_tree_however_it_is_written() {
+    let here = std::env::current_dir().expect("a working directory");
+    let absolute = here.to_str().expect("UTF-8").to_owned();
+    for (granted, asked) in [(".", absolute.as_str()), (absolute.as_str(), ".")] {
+        let session = session(vec![PathBuf::from(granted)]);
+        let tree = session.resolve(Some(asked)).expect("the same folder");
+        // The grant's own spelling is what gets analysed.
+        assert_eq!(tree.as_os_str(), granted);
+        assert!(session.resolve(Some("..")).is_err());
+        assert!(session.resolve(Some("src")).is_err());
+    }
+}
+
+/// The pipeline repeats a relative path to the person who typed it. Here the
+/// launcher typed it, so an error about a missing or empty tree must not.
+#[test]
+fn an_error_about_a_granted_tree_does_not_say_where_it_is() {
+    let empty = Path::new("target").join(format!("cartograph-mcp-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).expect("create");
+    let empty_name = empty.file_name().unwrap().to_str().unwrap().to_owned();
+    let missing = PathBuf::from("../acme-client/secret/app");
+
+    let alone = [&missing, &empty].map(|tree| {
+        let session = session(vec![tree.clone()]);
+        (text_of(&session, "map", &serde_json::json!({})), None)
+    });
+    let two = session(vec![missing.clone(), empty.clone()]);
+    let named = [("app", empty_name.as_str()), (empty_name.as_str(), "app")].map(|(a, b)| {
+        let args = serde_json::json!({ "before": a, "after": b });
+        (text_of(&two, "diff", &args), Some(format!("`{a}`")))
+    });
+    std::fs::remove_dir_all(&empty).expect("remove");
+
+    for (text, name) in alone.into_iter().chain(named) {
+        assert!(text.contains("the granted tree"), "{text}");
+        assert!(name.is_none_or(|name| text.contains(&name)), "{text}");
+        for leak in ["acme", "secret", "../", "target/", r"target\"] {
+            assert!(!text.contains(leak), "{leak:?} in {text}");
+        }
+    }
 }

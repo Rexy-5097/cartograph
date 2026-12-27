@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — an MCP client is told which tree to ask about
+
+Every tool required `tree`, only the path exactly as granted was accepted, and
+nothing said what it was: an assistant's first calls were refused with no way to
+find the value (#306). With one granted tree, `tree` is now optional. With
+several, the server's instructions, the tool schemas and a refusal give a name
+for each: its folder name, or `tree-1` and `tree-2` when two share one. The path
+and the identity are never shown. An error about a missing or empty tree no
+longer repeats a path that was granted as a relative one. The same path written
+another way, `.` or absolute, is accepted, compared without reading the disk;
+any other is refused before it is touched. `diff` still needs both trees named.
+
 ### Added — `cartograph symbols` lists the names `trace` and `blast` accept
 
 Both need the exact name of a symbol in the graph, and no command printed them:

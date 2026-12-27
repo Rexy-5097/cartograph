@@ -238,6 +238,8 @@ cargo install --git https://github.com/Rexy-5097/cartograph cartograph-mcp
 cartograph-mcp --repository /path/to/your/repo --repository-identity my-repo
 ```
 
+The assistant asks about that repository without naming it. To let it compare two checkouts with `diff`, give `--repository` twice; it is then told their folder names, or `tree-1` and `tree-2` when those are the same. It is never told where they are.
+
 ---
 
 ## How accurate is it?
