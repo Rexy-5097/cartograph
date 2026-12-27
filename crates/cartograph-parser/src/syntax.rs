@@ -119,6 +119,38 @@ pub(crate) fn request_span(
     span
 }
 
+/// What a call of the `TypeScript` grammar calls.
+///
+/// With type arguments, the grammar gives the call an operator that applies to
+/// what it returns: `await f<T>(x)` is read as a call of `await f`, and so are
+/// `void f<T>(x)`, `!f<T>(x)` and `a + f<T>(x)` (#307). An operator is called
+/// only in parentheses, `(await f)(x)`, so one that is not is never the callee.
+pub(crate) fn callee_of(call: Node<'_>) -> Option<Node<'_>> {
+    call.child_by_field_name("function").map(operand)
+}
+
+/// The operand a call with type arguments is of; see [`callee_of`].
+pub(crate) fn operand(mut callee: Node<'_>) -> Node<'_> {
+    while is_operator(callee.kind()) {
+        let mut cursor = callee.walk();
+        let last = callee
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() != "comment")
+            .last();
+        let Some(last) = last else { break };
+        callee = last;
+    }
+    callee
+}
+
+/// Whether a node of this kind applies an operator, to its last operand.
+pub(crate) fn is_operator(kind: &str) -> bool {
+    matches!(
+        kind,
+        "await_expression" | "unary_expression" | "binary_expression"
+    )
+}
+
 /// The node's source text, or empty when it is not valid UTF-8.
 pub(crate) fn text_of(node: Node<'_>, source: &str) -> String {
     node.utf8_text(source.as_bytes())

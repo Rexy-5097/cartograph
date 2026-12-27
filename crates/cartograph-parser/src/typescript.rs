@@ -49,7 +49,9 @@ use crate::model::{
     UrlObservation, ValueShape,
 };
 use crate::receivers::{Reading, assigned_value, member_write};
-use crate::syntax::{Source, has_keyword_child, parent_of, request_span, span_of};
+use crate::syntax::{
+    Source, callee_of, has_keyword_child, is_operator, parent_of, request_span, span_of,
+};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -1117,6 +1119,7 @@ fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
     match parent.kind() {
         "member_expression" => !field_is("object"),
         "call_expression" => !field_is("function"),
+        kind if is_operator(kind) => !is_called(at, outline),
         "variable_declarator" => {
             field_is("value")
                 && parent
@@ -1129,6 +1132,17 @@ fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether the node is what a call under an operator calls: `service` in
+/// `await service<T>({ url })`; see [`callee_of`].
+fn is_called(at: usize, outline: &Outline<'_, '_>) -> bool {
+    let mut holder = outline.parent(at);
+    while is_operator(outline.kinds[holder]) {
+        holder = outline.parent(holder);
+    }
+    outline.kinds[holder] == "call_expression"
+        && callee_of(outline.nodes[holder]) == Some(outline.nodes[at])
 }
 
 /// The base a config's entries give, `Some("")` for none; `None` when one of
@@ -1339,10 +1353,12 @@ fn passes_through(kind: &str) -> bool {
 /// fact's included: the resolver joins that fact to its request by span, so
 /// the two must agree.
 pub(crate) fn request_location(call: Node<'_>, source: &Source<'_>) -> crate::model::Span {
-    let method = call
-        .child_by_field_name("function")
-        .filter(|callee| callee.kind() == "member_expression")
-        .and_then(|callee| callee.child_by_field_name("property"));
+    let method = callee_of(call).map(|callee| {
+        callee
+            .child_by_field_name("property")
+            .filter(|_| callee.kind() == "member_expression")
+            .unwrap_or(callee)
+    });
     request_span(call, method, source)
 }
 
@@ -1823,7 +1839,7 @@ impl<'src> Walker<'src> {
         if value.kind() != "call_expression" {
             return None;
         }
-        let callee = self.callee_shape(value.child_by_field_name("function")?)?;
+        let callee = self.callee_shape(callee_of(value)?)?;
         let Callee::Member { object, property } = &callee else {
             return None;
         };
@@ -2854,9 +2870,10 @@ impl<'src> Walker<'src> {
                                 | "augmented_assignment_expression"
                                 | "assignment_pattern"
                                 | "object_assignment_pattern" => !written("left"),
-                                "unary_expression" => !is_delete(user),
+                                "unary_expression" if is_delete(user) => false,
                                 // A method of it may write to `this`.
                                 "call_expression" => !written("function"),
+                                kind if is_operator(kind) => !is_called(member, outline),
                                 "update_expression" | "array_pattern" | "pair_pattern"
                                 | "rest_pattern" | "for_in_statement" => false,
                                 _ => true,
@@ -2875,7 +2892,7 @@ impl<'src> Walker<'src> {
         outline.kinds[arguments] == "arguments"
             && outline
                 .parent_node(arguments)
-                .and_then(|call| call.child_by_field_name("function"))
+                .and_then(callee_of)
                 .and_then(|callee| self.callee_shape(callee))
                 .is_some_and(|callee| {
                     matches!(&callee, Callee::Member { object, property }
@@ -3357,8 +3374,12 @@ impl<'src> Walker<'src> {
     // ── Calls ────────────────────────────────────────────────────────
 
     fn extract_call(&mut self, node: Node<'_>, is_new: bool) {
-        let callee_field = if is_new { "constructor" } else { "function" };
-        let Some(callee_node) = node.child_by_field_name(callee_field) else {
+        let callee_node = if is_new {
+            node.child_by_field_name("constructor")
+        } else {
+            callee_of(node)
+        };
+        let Some(callee_node) = callee_node else {
             return;
         };
         let Some(callee) = self.callee_shape(callee_node) else {
@@ -3392,7 +3413,7 @@ impl<'src> Walker<'src> {
             callee: callee.clone(),
             is_new,
             argument_count,
-            span: span_of(node, self.source),
+            span: request_span(node, (!is_new).then_some(callee_node), self.source),
             enclosing: self.scope.last().cloned(),
         };
         self.analysis.calls.push(call);
@@ -3847,8 +3868,7 @@ impl<'src> Walker<'src> {
 
     /// The bindings behind the callee of `call`, whatever its shape.
     fn behind_callee(&self, call: Node<'_>, called: &[String]) -> Vec<Target> {
-        call.child_by_field_name("function")
-            .map_or_else(Vec::new, |function| self.targets_behind(function, called))
+        callee_of(call).map_or_else(Vec::new, |function| self.targets_behind(function, called))
     }
 
     /// Whether `name` is all of a module, and not the library's own.
@@ -3897,9 +3917,7 @@ impl<'src> Walker<'src> {
             return;
         }
         for outer in self.passed_to(call) {
-            let Some(callee) = outer
-                .child_by_field_name("function")
-                .and_then(|function| self.asserted_callee(function))
+            let Some(callee) = callee_of(outer).and_then(|function| self.asserted_callee(function))
             else {
                 continue;
             };
@@ -3931,7 +3949,7 @@ impl<'src> Walker<'src> {
         if made.kind() != "call_expression" {
             return None;
         }
-        match self.callee_shape(made.child_by_field_name("function")?)? {
+        match self.callee_shape(callee_of(made)?)? {
             Callee::Identifier { name } if !self.is_shadowed(&name, made) => Some(name),
             _ => None,
         }
@@ -4263,8 +4281,7 @@ impl<'src> Walker<'src> {
             // `withParams('/orders', page)`, `'/orders/'.concat(id)`.
             "call_expression" | "new_expression" => {
                 let shows = |node: Node<'_>| matches!(node.kind(), "string" | "template_string");
-                let on_text = node
-                    .child_by_field_name("function")
+                let on_text = callee_of(node)
                     .and_then(|function| function.child_by_field_name("object"))
                     .is_some_and(shows);
                 on_text

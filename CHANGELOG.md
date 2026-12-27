@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request awaited with type arguments is no longer dropped
+
+`await axios.get<Order[]>('/api/orders')`, the usual form in a typed front end,
+was not seen as a request, nor as a call: no edge, no refusal, no count (#307).
+With type arguments the grammar gives the operator to what is called, and a call
+of `await axios.get` had no name. The same held for `void`, `!`, `typeof` and
+the arithmetic operators. Every call now states the same facts with type
+arguments as without them. An axios instance called this way also keeps its
+base: one `await api<T>({ url })` had left all its requests refused.
+
 ### Fixed — an MCP client is told which tree to ask about
 
 Every tool required `tree`, only the path exactly as granted was accepted, and

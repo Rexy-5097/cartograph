@@ -26,6 +26,7 @@ use super::{
     unwrap_typescript_value,
 };
 use crate::model::{AxiosBinding, AxiosMember, AxiosPass};
+use crate::syntax::is_operator;
 
 /// Parameters, or argument positions, as a set of bits. A position past the
 /// last bit shares it.
@@ -666,9 +667,16 @@ impl<'w, 's, 't> Function<'w, 's, 't> {
 
     fn call(&mut self, at: usize) -> Option<Call> {
         let node = self.node(at);
-        let callee = self
+        let mut callee = self
             .field(at, "function")
             .or_else(|| self.field(at, "constructor"))?;
+        // As `callee_of` finds it.
+        while is_operator(self.kind(callee)) {
+            callee = self
+                .children(callee)
+                .filter(|child| self.kind(*child) != "comment")
+                .last()?;
+        }
         if node.kind() == "call_expression"
             && self
                 .walker

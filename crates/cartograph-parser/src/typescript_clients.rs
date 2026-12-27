@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use crate::clients::{
     BaseChange, Builder, ClientBinding, ClientExpr, ClientParam, ClientRequest, ScopeKind,
-    attribute_of, children, ends,
+    attribute_of, call_of, children,
 };
 use crate::syntax::{has_keyword_child, span_of};
 use crate::typescript::{request_location, string_content};
@@ -394,7 +394,7 @@ impl Builder<'_> {
     }
 
     fn read_ts_call(&mut self, node: Node<'_>, scope: usize) {
-        let Some((callee, _)) = ends(node) else {
+        let Some((callee, _)) = call_of(node) else {
             return;
         };
         // `super({ … })` configures the class around it.
