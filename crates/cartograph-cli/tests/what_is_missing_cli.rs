@@ -296,10 +296,31 @@ fn a_tree_with_nothing_cartograph_reads_says_what_it_holds() {
     );
 }
 
+/// `--exclude-tests` can empty the list. That is not "nothing was proved".
+#[test]
+fn an_emptied_list_says_what_emptied_it() {
+    let tree = Tree::new(
+        "only-tests",
+        &[
+            (
+                "tests/app.py",
+                "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/api/orders')\ndef x():\n    return []\n",
+            ),
+            ("tests/web.test.ts", CLIENT),
+        ],
+    );
+    assert!(tree.text(&["symbols"]).contains("FUNCTION (2)"));
+    let text = tree.text(&["symbols", "--exclude-tests"]);
+    assert!(text.contains("without what test paths assert"), "{text}");
+    assert!(!text.contains("proved no relationship"), "{text}");
+    assert!(text.contains("Tests excluded: left out 1"), "{text}");
+}
+
 // ── no back end was found (#304) ────────────────────────────────────────
 
 const NO_ROUTES: &str = "No backend routes were found. Cartograph reads FastAPI, Flask and Django \
-     routes. If the back end is in another folder, run it on the folder that holds both.";
+     routes, but not Django REST Framework routers. If the back end is in another folder, run it on \
+     the folder that holds both.";
 
 #[test]
 fn client_calls_without_any_backend_route_are_explained_once() {

@@ -71,7 +71,10 @@ pub fn run(
     let text = if as_json {
         render_json(&analysis, &result, complaint.as_ref())?
     } else {
-        trace_cmd::with_notes(render_text(&result), &analysis)
+        trace_cmd::with_notes(
+            render_text(&result, analysis.test_exclusion.is_some()),
+            &analysis,
+        )
     };
     Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
 }
@@ -129,12 +132,16 @@ fn render_json(
     Ok(text)
 }
 
-fn render_text(result: &SymbolsResult) -> String {
+fn render_text(result: &SymbolsResult, tests_excluded: bool) -> String {
     let mut out = String::new();
     if result.symbols.is_empty() {
         match result.kind {
             Some(kind) => {
                 let _ = writeln!(out, "No {kind} is in the graph.");
+            }
+            // What was left out is counted in the note that follows.
+            None if tests_excluded => {
+                out.push_str("No symbol is in the graph without what test paths assert.\n");
             }
             None => out.push_str(
                 "No symbol is in the graph: Cartograph proved no relationship in what it read.\n",

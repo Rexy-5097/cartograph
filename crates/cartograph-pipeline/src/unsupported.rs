@@ -2,8 +2,8 @@
 //!
 //! The analysis covers TypeScript, TSX and Python. A front end in plain
 //! JavaScript or Vue, or a back end in Go, leaves no trace in the graph, so a
-//! result over such a tree that finds nothing says nothing about them. Each
-//! client says how many files of which kind were passed over.
+//! result over such a tree that finds nothing says nothing about them. The CLI and
+//! the MCP server say how many files of which kind were passed over.
 //!
 //! This is not [`crate::unread::Unread`]. A file there is one Cartograph reads
 //! and could not; a file here is one it never reads, so `--strict` passes.
@@ -36,6 +36,9 @@ pub const EXTENSIONS: [&str; 14] = [
 /// The extensions a TypeScript compiler writes beside its source.
 const COMPILED: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
 
+/// The extensions of that source.
+const TYPESCRIPT: [&str; 4] = ["ts", "tsx", "mts", "cts"];
+
 /// The folder names that hold other people's code.
 const VENDORED: [&str; 8] = [
     "bower_components",
@@ -55,12 +58,15 @@ pub struct UnsupportedFiles(BTreeMap<String, usize>);
 
 impl UnsupportedFiles {
     /// Counts `candidates`, the paths [`is_candidate`] kept, leaving out each
-    /// that is compiled from one of `sources` beside it.
+    /// that is compiled from a TypeScript file among `sources` beside it. An
+    /// `app.js` beside `app.py` is a program of its own.
     #[must_use]
     pub fn count(candidates: &[String], sources: &[String]) -> Self {
         let compiled_from: HashSet<&str> = sources
             .iter()
-            .filter_map(|path| path.rsplit_once('.').map(|(stem, _)| stem))
+            .filter_map(|path| path.rsplit_once('.'))
+            .filter(|(_, extension)| TYPESCRIPT.contains(extension))
+            .map(|(stem, _)| stem)
             .collect();
         let mut counts = BTreeMap::new();
         for path in candidates {
@@ -175,13 +181,14 @@ mod tests {
     #[test]
     fn output_beside_its_typescript_source_is_not_counted() {
         let found = UnsupportedFiles::count(
-            &paths(&["src/a.js", "src/b.js", "src/c.vue", "lib/a.js"]),
-            &paths(&["src/a.ts", "src/b.d.ts", "src/c.ts"]),
+            &paths(&["src/a.js", "src/b.js", "src/c.vue", "lib/a.js", "app.js"]),
+            &paths(&["src/a.ts", "src/b.d.ts", "src/c.ts", "app.py"]),
         );
-        // `b.d.ts` only declares the types of a `b.js` written by hand.
+        // `b.d.ts` only declares the types of a `b.js` written by hand, and
+        // nothing compiles `app.py` to `app.js`.
         assert_eq!(
             found.describe().as_deref(),
-            Some("2 .js, 1 .vue (language not supported)")
+            Some("3 .js, 1 .vue (language not supported)")
         );
     }
 

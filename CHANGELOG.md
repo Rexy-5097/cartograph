@@ -47,14 +47,14 @@ example, `not read: 3 .js, 1 .vue (language not supported)`. Configuration,
 minified, vendored and compiled files are not counted, and `--strict` still
 passes. The same counts are in `summary.unsupported_files`, with the model names
 above in `summary.orm_ambiguous`. A document that has either declares schema
-`1.6`; `match --json` is unchanged.
+`1.6`; the payload of `match --json` is unchanged.
 
 ### Fixed — a tree with no backend routes says so
 
 With an Express or Go back end, or run on the front-end folder alone, every
 client call was reported as having no matching route, as if the routes were
 missing (#304). The output now says once that no backend routes were found,
-which frameworks are read, and to run it on the folder that holds both. The MCP
+what is read and what is not, and to run it on the folder that holds both. The MCP
 `map`, `trace` and `blast` answers carry this, the unread languages and the
 caveat on an empty list of dependents in `notes`.
 
