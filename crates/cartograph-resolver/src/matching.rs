@@ -314,6 +314,11 @@ pub enum UnsupportedReason {
     /// where it is placed (`NormalizationNote::MountPrefixUnknown`). The
     /// candidates are kept as the evidence.
     RoutePrefixUnknown,
+    /// The URL is in an object given to a function that nothing shows to send
+    /// requests: `analytics.track({ url })`, `items.push({ url })`
+    /// (`NormalizationNote::SenderUnknown`, #300). The candidates are kept as
+    /// the evidence: were it a request, it could reach them.
+    SenderUnknown,
 }
 
 /// Uncalibrated starting priors for M04.
@@ -502,6 +507,18 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             status: MatchStatus::Ambiguous,
             candidates,
             unsupported_reason: None,
+        };
+    }
+    // The URL is one a route serves, in a call that may only log it or link to
+    // it (#300). Refused here rather than before the comparison, so one that
+    // fits no route stays a plain `NoMatch`: whether it is sent matters to
+    // nothing then.
+    if status != MatchStatus::NoMatch && client.notes.contains(&NormalizationNote::SenderUnknown) {
+        return MatchResult {
+            client: client.clone(),
+            status: MatchStatus::Unsupported,
+            candidates,
+            unsupported_reason: Some(UnsupportedReason::SenderUnknown),
         };
     }
     // A route not known to be served where it is placed (issue #122). It

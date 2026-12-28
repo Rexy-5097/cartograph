@@ -144,6 +144,9 @@ pub fn normalize_client_call(
     ) {
         route.notes.push(NormalizationNote::ClientBaseComposed);
     }
+    if observation.request_context == Some(RequestContext::SenderUnknown) {
+        route.notes.push(NormalizationNote::SenderUnknown);
+    }
     route
 }
 

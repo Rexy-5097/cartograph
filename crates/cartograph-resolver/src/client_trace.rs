@@ -35,6 +35,7 @@ use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, Span, Symbo
 
 use crate::imports::{ModuleIndex, Resolution};
 use crate::receivers::{Function, Receivers};
+use crate::senders::Senders;
 use crate::urlconf::contains;
 
 /// A function that issues an HTTP request, keyed by where it is declared.
@@ -50,15 +51,22 @@ pub struct ClientFunction {
 
 /// Every function in the project whose body issues an HTTP request.
 ///
-/// These are the wrapper functions a component imports and calls.
+/// These are the wrapper functions a component imports and calls. A call that
+/// `senders` does not know to send its request makes none of its function.
 #[must_use]
-pub fn client_functions(files: &[FileAnalysis]) -> HashMap<(String, String), ClientFunction> {
+pub fn client_functions(
+    files: &[FileAnalysis],
+    senders: &Senders,
+) -> HashMap<(String, String), ClientFunction> {
     let mut out = HashMap::new();
     for file in files {
         if file.language == SourceLanguage::Python {
             continue; // a Python request is not a frontend client wrapper
         }
         for call in &file.http_calls {
+            if senders.is_unknown(&file.path, call) {
+                continue;
+            }
             let Some(name) = &call.enclosing else {
                 continue; // a request at module scope wraps nothing
             };
@@ -373,9 +381,10 @@ pub fn add_client_call_edges(
     graph: &mut ArchitectureGraph,
     files: &[FileAnalysis],
     modules: &ModuleIndex<'_>,
+    senders: &Senders,
     commit: Option<&CommitId>,
 ) -> Result<usize, GraphError> {
-    let clients = client_functions(files);
+    let clients = client_functions(files, senders);
     if clients.is_empty() {
         return Ok(0);
     }

@@ -15,7 +15,7 @@ use super::{
     Outline, This, Walker, collect_identifiers, parent_of, string_content, unwrap_typescript_value,
 };
 use crate::model::Span;
-use crate::syntax::span_of;
+use crate::syntax::{callee_of, span_of};
 
 /// How many expressions are read for one request, and values kept for one
 /// field. Locals may name each other.
@@ -103,7 +103,7 @@ impl Walker<'_> {
                 }
                 "call_expression" => {
                     self.given_targets(node, &mut found);
-                    pending.extend(field("function").map(|function| (function, None)));
+                    pending.extend(callee_of(node).map(|function| (function, None)));
                 }
                 // An instance of a class has its members.
                 "new_expression" => {

@@ -23,6 +23,30 @@ syntax, which Cargo reads and `tomllib` does not on every Python. QG-006 now
 needs Python 3.11 or newer; the other gates do not. No manifest in the
 repository was in breach.
 
+### Fixed — a request awaited with type arguments is no longer dropped
+
+`await axios.get<Order[]>('/api/orders')`, the usual form in a typed front end,
+was not seen as a request, nor as a call: no edge, no refusal, no count (#307).
+With type arguments the grammar gives the operator to what is called, and a call
+of `await axios.get` had no name. The same held for `void`, `!`, `typeof` and
+the arithmetic operators. Every call now states the same facts with type
+arguments as without them. An axios instance called this way also keeps its
+base: one `await api<T>({ url })` had left all its requests refused.
+
+### Fixed — a mock, a log line or a menu entry is no longer shown as a request
+
+Any call given an object with a `url` was read as a request, and so was any
+`.get('/path', …)`: MSW and nock handlers, `cy.intercept`, `analytics.track({ url
+})` and `logger.info({ url })` were joined to real routes, some at 0.98 (#300).
+What is described to a mock library, compared by `expect`, or only handled by
+`JSON` or `console` is no longer observed. Otherwise the function has to be one
+that sends requests, by what it is bound to, by its name, by a `method` stated in
+the object, or by its own code when the project declares it, however it is
+reached: a method, a hook, a factory, an injected service. If none of these
+says so, the call is refused in the open with the new reason `SenderUnknown`,
+which keeps the route it fits as evidence. See
+[client tracing](docs/resolver/client-tracing.md#what-is-recorded).
+
 ### Fixed — an MCP client is told which tree to ask about
 
 Every tool required `tree`, only the path exactly as granted was accepted, and

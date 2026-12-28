@@ -531,6 +531,8 @@ fn analysis_round_trips_through_json() {
     analysis.clients = cartograph_parser::clients::ClientFacts::default();
     // So are the facts a member call is followed by (#252).
     analysis.receivers = cartograph_parser::model::ReceiverFacts::default();
+    // And those a described request is followed by (#300).
+    analysis.handed_on = cartograph_parser::model::HandedOn::default();
     for call in &mut analysis.calls {
         call.local_binding = None;
     }
