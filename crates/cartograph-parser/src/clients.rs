@@ -24,7 +24,7 @@ use tree_sitter::{Language, Node};
 
 use crate::model::{FileAnalysis, Span, UrlObservation};
 use crate::python::{is_plus_operator, url_observation};
-use crate::syntax::{Source, span_of, text_of};
+use crate::syntax::{Source, is_operator, operand, request_span, span_of, text_of};
 use crate::typescript::{string_content, template_parts};
 
 /// The keys by which a client, or one request, is configured with a base URL.
@@ -444,13 +444,20 @@ pub(crate) fn attribute_of(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
         .flatten()
 }
 
+/// Whether an operator other than `await` applies to what a call with type
+/// arguments returns.
+fn is_operated_on(call: Node<'_>) -> bool {
+    call.child_by_field_name("function")
+        .is_some_and(|callee| is_operator(callee.kind()) && callee.kind() != "await_expression")
+}
+
 /// The callee and arguments of a call.
-fn call_of(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
+pub(crate) fn call_of(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
     let (first, last) = ends(node)?;
     let callee = if node.kind() == "new_expression" {
         node.child_by_field_name("constructor")?
     } else {
-        first
+        operand(first)
     };
     let arguments = matches!(last.kind(), "argument_list" | "arguments").then_some(last);
     Some((callee, arguments))
@@ -723,6 +730,8 @@ impl Builder<'_> {
                     other => ClientExpr::Attr(Box::new(other), self.text(name)),
                 };
             }
+            // `!f<T>(x)` is what the operator makes of the call; see `callee_of`.
+            "call_expression" if is_operated_on(node) => return ClientExpr::Opaque,
             "call" | "call_expression" | "new_expression" => {
                 return self
                     .call(node, scope, depth)
@@ -829,7 +838,11 @@ impl Builder<'_> {
         }
         let call = Arc::new(ClientCall {
             callee: self.expr(callee, scope, depth),
-            span: span_of(node, self.source),
+            span: request_span(
+                node,
+                (node.kind() != "new_expression").then_some(callee),
+                self.source,
+            ),
             args,
             open,
         });

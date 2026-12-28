@@ -454,13 +454,11 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
-                // The client was compared; the route it fits is what is in
-                // doubt, so name it.
-                if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
+                if let Some(doubt) = route_doubt(result) {
                     if let Some(best) = result.candidates.first() {
                         let _ = writeln!(
                             out,
-                            "      route {}:{}  {}{}  (not known to be served at this path)",
+                            "      route {}:{}  {}{}  ({doubt})",
                             best.route.provenance.file,
                             best.route.provenance.span.start_line,
                             best.route,
@@ -486,6 +484,16 @@ fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What is in doubt about the route a refused client was compared with and
+/// fits: whether it is served there, or whether the call is a request.
+fn route_doubt(result: &MatchResult) -> Option<&'static str> {
+    match result.unsupported_reason? {
+        UnsupportedReason::RoutePrefixUnknown => Some("not known to be served at this path"),
+        UnsupportedReason::SenderUnknown => Some("fits, if it is a request"),
+        _ => None,
+    }
+}
+
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was
 /// refused: it has no path (`''`, `?page=2`, `#top`), which the issuing page
 /// supplies; a `.` or `..` segment (`./orders`, `/a/../orders`), which the
@@ -496,6 +504,9 @@ fn one_line(source: &str) -> String {
 /// an unknown `{*}` prefix, whatever its refusal: say whose, as `normalize`
 /// does with its note (#218).
 fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
+    if result.unsupported_reason == Some(UnsupportedReason::SenderUnknown) {
+        return Some("is given to a function that is not known to send requests");
+    }
     if result
         .client
         .notes

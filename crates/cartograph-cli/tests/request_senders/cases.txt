@@ -1,0 +1,922 @@
+# Calls given a request's description, and whether they send it (#300).
+#
+# A case is a heading, `name: expected`, and its files. The call asked about is on
+# the line marked `//?`; `expected` is `sent`, `none` (no request observed) or
+# the reason it is refused for.
+
+### this method: sent
+--- web/a.ts
+export class Svc {
+ private send(o: any) { return fetch(o.url); }
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+
+### this arrow field: sent
+--- web/a.ts
+export class Svc {
+ private send = (o: any) => fetch(o.url);
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+
+### inherited: sent
+--- web/a.ts
+import { Base } from './b';
+export class Orders extends Base {
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+--- web/b.ts
+export class Base { protected send(o: any) { return fetch(o.url); } }
+
+### inherited same file: sent
+--- web/a.ts
+class Base { protected send(o: any) { return fetch(o.url); } }
+export class Orders extends Base {
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+
+### injected: sent
+--- web/a.ts
+import { Transport } from './b';
+export class S { constructor(private t: Transport) {}
+ list() { return this.t.send({ url: '/api/orders' }); } //?
+}
+--- web/b.ts
+export class Transport { send(o: any) { return fetch(o.url); } }
+
+### field new: sent
+--- web/a.ts
+import { Transport } from './b';
+export class S { private t = new Transport();
+ list() { return this.t.send({ url: '/api/orders' }); } //?
+}
+--- web/b.ts
+export class Transport { send(o: any) { return fetch(o.url); } }
+
+### parameter: sent
+--- web/a.ts
+import { Transport } from './b';
+export const list = (transport: Transport) => transport.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export class Transport { send(o: any) { return fetch(o.url); } }
+
+### hook: sent
+--- web/a.ts
+import { useSender } from './b';
+export function C() { const send = useSender();
+ return send({ url: '/api/orders' }); } //?
+--- web/b.ts
+export function useSender() { return (o: any) => fetch(o.url); }
+
+### hook destructured: sent
+--- web/a.ts
+import { useSender } from './b';
+export function C() { const { send } = useSender();
+ return send({ url: '/api/orders' }); } //?
+--- web/b.ts
+export function useSender() { const send = useCallback((o: any) => fetch(o.url), []); return { send }; }
+
+### factory: sent
+--- web/a.ts
+import { makeSender } from './b';
+const send = makeSender('/x');
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export const makeSender = (base: string) => (o: any) => fetch(base + o.url);
+
+### local: sent
+--- web/a.ts
+export function C() { const send = (o: any) => fetch(o.url);
+ return send({ url: '/api/orders' }); } //?
+
+### local function: sent
+--- web/a.ts
+export function C() { function send(o: any) { return fetch(o.url); }
+ return send({ url: '/api/orders' }); } //?
+
+### hof: sent
+--- web/a.ts
+import { raw, withAuth } from './b';
+const send = withAuth(raw);
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export const raw = (o: any) => fetch(o.url);
+export const withAuth = (fn: any) => (o: any) => fn({ ...o, auth: 1 });
+
+### .call: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send.call(null, { url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### object default: sent
+--- web/a.ts
+import transport from './b';
+export const f = () => transport.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export default { send(o: any) { return fetch(o.url); } };
+
+### object named: sent
+--- web/a.ts
+import { transport } from './b';
+export const f = () => transport.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export const transport = { send: (o: any) => fetch(o.url) };
+
+### object of names: sent
+--- web/a.ts
+import { transport } from './b';
+export const f = () => transport.send({ url: '/api/orders' }); //?
+--- web/b.ts
+const send = (o: any) => fetch(o.url);
+export const transport = { send };
+
+### default const: sent
+--- web/a.ts
+import transport from './b';
+export const f = () => transport({ url: '/api/orders' }); //?
+--- web/b.ts
+const transport = (o: any) => fetch(o.url);
+export default transport;
+
+### default renamed: sent
+--- web/a.ts
+import send from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export default function doIt(o: any) { return fetch(o.url); }
+
+### default anonymous: sent
+--- web/a.ts
+import send from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export default (o: any) => fetch(o.url);
+
+### alias: sent
+--- tsconfig.json
+{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}
+--- src/lib.ts
+export function send(o: any) { return fetch(o.url); }
+--- src/a.ts
+import { send } from '@/lib';
+export const f = () => send({ url: '/api/orders' }); //?
+
+### barrel: sent
+--- web/api/index.ts
+export * from './send';
+--- web/api/send.ts
+export function send(o: any) { return fetch(o.url); }
+--- web/a.ts
+import { send } from './api';
+export const f = () => send({ url: '/api/orders' }); //?
+
+### barrel ns: sent
+--- web/api/index.ts
+export * as t from './send';
+--- web/api/send.ts
+export function send(o: any) { return fetch(o.url); }
+--- web/a.ts
+import { t } from './api';
+export const f = () => t.send({ url: '/api/orders' }); //?
+
+### ns: sent
+--- web/a.ts
+import * as t from './b';
+export const f = () => t.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### zustand: sent
+--- web/a.ts
+import { useStore } from './b';
+export function C() { const load = useStore((s: any) => s.load);
+ load({ url: '/api/orders' }); } //?
+--- web/b.ts
+export const useStore = create((set: any) => ({ load: async (o: any) => { const r = await fetch(o.url); set({ r }); } }));
+
+### thunk: sent
+--- web/a.ts
+import { load } from './b';
+export const f = () => load({ url: '/api/orders' }); //?
+--- web/b.ts
+export const load = createAsyncThunk('x', async (o: any) => (await fetch(o.url)).json());
+
+### singleton: sent
+--- web/a.ts
+import { Transport } from './b';
+export const f = () => Transport.getInstance().send({ url: '/api/orders' }); //?
+--- web/b.ts
+export class Transport { static getInstance() { return new Transport(); } send(o: any) { return fetch(o.url); } }
+
+### new inline: sent
+--- web/a.ts
+import { Transport } from './b';
+export const f = () => new Transport().send({ url: '/api/orders' }); //?
+--- web/b.ts
+export class Transport { send(o: any) { return fetch(o.url); } }
+
+### generic method: sent
+--- web/a.ts
+export class Svc {
+ private send<T>(o: any): Promise<T> { return fetch(o.url) as any; }
+ async list() { return await this.send<number>({ url: '/api/orders' }); } //?
+}
+
+### new URL: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(new URL(o.url, BASE)); }
+
+### replace: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url.replace(':id', '1')); }
+
+### assigned: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { let t; t = o.url; return fetch(t); }
+
+### reassigned: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { let t = o.url; if (o.q) { t += '?' + o.q; } return fetch(t); }
+
+### new Request: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { const r = new Request(o.url); return fetch(r); }
+
+### xhr: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(c: any) { const x = new XMLHttpRequest(); x.open(c.method, c.url, true); x.send(); }
+
+### typed hop: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+function go(url: string) { return fetch(url); }
+export function send(o: any) { return go(o.url); }
+
+### typed two hops: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+function go(url: string, i?: RequestInit) { return fetch(url, i); }
+const mid = (u: string) => go(u);
+export function send({ url }: Opts) { return mid(url); }
+
+### build: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const build = (u: string) => BASE + u;
+export function send(o: any) { return fetch(build(o.url)); }
+
+### config local: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { const cfg = Object.assign({}, D, o); return request(cfg); }
+
+### merge local: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { const cfg = merge(D, o); return request(cfg); }
+
+### this options: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return new Promise((ok, no) => { uni.request({ ...o, success: ok, fail: no }); }); }
+
+### default param: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o = {} as any) { return fetch(o.url); }
+
+### sendBeacon: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { navigator.sendBeacon(o.url); }
+
+### EventSource: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return new EventSource(o.url); }
+
+### try catch: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export async function send(o: any) { try { const { url, ...r } = o; return await fetch(url, r); } catch (e) { throw e; } }
+
+### axios body: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export function send(e: any) { return axios.post('/events', e); }
+
+### axios body entry: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export function send(e: any) { axios.post('/collect', { entry: e }); }
+
+### axios body url: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export function send(e: any) { axios.post('/collect', { url: e.url, at: 1 }); }
+
+### axios instance body: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+const http = axios.create();
+export function send(e: any) { http.post('/collect', e); }
+
+### axios instance call other: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+const http = axios.create();
+export function send(e: any) { http({ url: '/collect', method: 'POST', data: e }); }
+
+### axios getUri: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export function send(o: any) { return axios.getUri(o); }
+
+### axios cfg: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export function send(o: any) { return axios(o); }
+
+### axios inst cfg: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+const http = axios.create();
+export const send = (o: any) => http.request({ ...o });
+
+### axios get: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export const send = (o: any) => axios.get(o.url, o);
+
+### axios class: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+class H { i = axios.create(); request(o: any) { return this.i.request(o); } }
+const h = new H();
+export const send = (o: any) => h.request(o);
+
+### fetch body: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(e: any) { fetch('/log', { method: 'POST', body: JSON.stringify(e) }); }
+
+### msw http client: sent
+--- web/a.ts
+import { setupWorker } from 'msw/browser';
+import { http } from './b';
+setupWorker().start();
+export const load = (options: any) => http.get('/api/orders', options); //?
+--- web/b.ts
+export class HttpClient { get(u: string, o: any) { return fetch(u, o); } }
+export const http = new HttpClient();
+
+### msw handler via module: none
+--- web/a.ts
+import { setupServer } from 'msw/node';
+import { http } from './b';
+setupServer(http.get('/api/orders', () => new Response())); //?
+--- web/b.ts
+export { http } from 'msw';
+
+### nock node http: sent
+--- web/a.ts
+import nock from 'nock';
+import http from 'http';
+http.get('/api/orders', onResponse); //?
+
+### promise resolve: SenderUnknown
+--- web/a.ts
+import axios from 'axios';
+export const f = () => Promise.resolve({ url: '/api/orders' }).then(axios); //?
+
+### promise resolve m: sent
+--- web/a.ts
+import axios from 'axios';
+export const f = () => Promise.resolve({ url: '/api/orders', method: 'GET' }) //?
+  .then((c) => axios(c));
+
+### object freeze: SenderUnknown
+--- web/a.ts
+const C = Object.freeze({ url: '/api/orders' }); //?
+fetch(C.url);
+
+### json: none
+--- web/a.ts
+const C = JSON.stringify({ url: '/api/orders' }); //?
+
+### other arg: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(info: any, conf: any) { return fetch(conf.url); }
+
+### event param: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(config: any) { bus.on('x', (event: any) => fetch(event.url)); }
+
+### items: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(menu: any) { return menu.items.map((i: any) => fetch(i.url)); }
+
+### breadcrumb: SenderUnknown
+--- web/a.ts
+Sentry.addBreadcrumb({ url: '/api/orders', method: 'GET' }); //?
+
+### buildApiUrl: SenderUnknown
+--- web/a.ts
+buildApiUrl({ url: '/api/orders' }); //?
+
+### toQueryString: SenderUnknown
+--- web/a.ts
+toQueryString({ url: '/api/orders' }); //?
+
+### reportApiError: SenderUnknown
+--- web/a.ts
+reportApiError({ url: '/api/orders' }); //?
+
+### linkTo: SenderUnknown
+--- web/a.ts
+linkTo({ url: '/api/orders', method: 'GET' }); //?
+
+### external send: SenderUnknown
+--- web/a.ts
+import { send } from 'elsewhere';
+send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function other(o: any) { return o; }
+
+### external send, own one: SenderUnknown
+--- web/a.ts
+import { send } from 'elsewhere';
+send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### two of a name: SenderUnknown
+--- web/a.ts
+export const f = (x: any) => x.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+--- web/d.ts
+export class Bus { send(e: any) { this.q.push(e); } }
+
+### delegates same name: sent
+--- web/a.ts
+import { Transport } from './b';
+export class S { constructor(private t: Transport) {}
+ send(o: any) { return this.t.send(o); }
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+--- web/b.ts
+export class Transport { send(o: any) { return fetch(o.url); } }
+
+### delegates to a logger: SenderUnknown
+--- web/a.ts
+import { Transport } from './b';
+export class S { constructor(private t: Transport) {}
+ send(o: any) { return this.t.send(o); }
+ list() { return this.send({ url: '/api/orders' }); } //?
+}
+--- web/b.ts
+export class Transport { send(o: any) { this.q.push(o); } }
+
+### interface: sent
+--- web/a.ts
+import type { T } from './t';
+export const f = (t: T) => t.send({ url: '/api/orders' }); //?
+--- web/t.ts
+export interface T { send(o: any): any }
+--- web/b.ts
+import type { T } from './t';
+export class H implements T { send(o: any) { return fetch(o.url); } }
+
+### vue plugin: sent
+--- web/a.ts
+export default { methods: { go(this: any) { this.$send({ url: '/api/orders' }); } } }; //?
+--- web/b.ts
+Vue.prototype.$send = (o: any) => fetch(o.url);
+
+### mitt: SenderUnknown
+--- web/a.ts
+import mitt from 'mitt';
+const bus = mitt();
+export const f = () => bus.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### new external: SenderUnknown
+--- web/a.ts
+import { Grid } from 'grid';
+const g = new Grid();
+export const f = () => g.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### external object: SenderUnknown
+--- web/a.ts
+import { bus } from 'bus';
+export const f = () => bus.send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### store getState: sent
+--- web/a.ts
+import { useStore } from './b';
+export const f = () => useStore.getState().load({ url: '/api/orders' }); //?
+--- web/b.ts
+export const useStore = create((set: any) => ({ load: async (o: any) => { set(await fetch(o.url)); } }));
+
+### store local: sent
+--- web/a.ts
+const store = create((set: any) => ({ load: async (o: any) => { set(await fetch(o.url)); } }));
+export const f = () => store.load({ url: '/api/orders' }); //?
+
+### store other action: SenderUnknown
+--- web/a.ts
+import { useStore } from './b';
+export function C() { const note = useStore((s: any) => s.note);
+ note({ url: '/api/orders' }); } //?
+--- web/b.ts
+export const useStore = create((set: any) => ({ load: async (o: any) => { set(await fetch(o.url)); }, note: (o: any) => { set({ o }); } }));
+
+### saga call request: sent
+--- web/a.ts
+import { call } from 'redux-saga/effects';
+export function* f() { yield call(request, { url: '/api/orders' }); } //?
+
+### saga call own: sent
+--- web/a.ts
+import { call } from 'redux-saga/effects';
+import { send } from './b';
+export function* f() { yield call(send, { url: '/api/orders' }); } //?
+--- web/b.ts
+export function send(o: any) { return fetch(o.url); }
+
+### saga call log: SenderUnknown
+--- web/a.ts
+import { call } from 'redux-saga/effects';
+import { send } from './b';
+export function* f() { yield call(send, { url: '/api/orders' }); } //?
+--- web/b.ts
+export function send(o: any) { console.log(o.url); }
+
+### rest args: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export const send = (...args: any[]) => request(...args);
+
+### query param: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch('/log?u=' + o.url); }
+
+### query template: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch(`/log?u=${o.url}`); }
+
+### encoded: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return fetch('/log/' + encodeURIComponent(o.url)); }
+
+### own url wins: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return request({ ...o, url: '/log' }); }
+
+### nullish: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { const c = o ?? {}; return fetch(c.url); }
+
+### second param: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any, p: any) { return request(p); }
+
+### two params: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any, p: any) { return request({ ...p, url: o.url }); }
+
+### useCallback: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export const send = debounce((o: any) => fetch(o.url), 100);
+
+### wrapped name: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const raw = (o: any) => fetch(o.url);
+export const send = debounce(raw, 100);
+
+### wrapped logger: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const raw = (o: any) => console.log(o.url);
+export const send = debounce(raw, 100);
+
+### export alias: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const raw = (o: any) => fetch(o.url);
+export { raw as send };
+
+### reexport alias: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export { raw as send } from './e';
+--- web/e.ts
+export const raw = (o: any) => fetch(o.url);
+
+### bind: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const t = { send(o: any) { return fetch(o.url); } };
+export const send = t.send.bind(t);
+
+### assigned prop: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const api: any = {};
+api.go = (o: any) => fetch(o.url);
+export const send = api.go;
+
+### object renamed: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+const fetchOrders = (o: any) => fetch(o.url);
+export const send = fetchOrders;
+
+### object holds other name: sent
+--- web/a.ts
+import { api } from './b';
+export const f = () => api.load({ url: '/api/orders' }); //?
+--- web/b.ts
+const go = (o: any) => fetch(o.url);
+export const api = { load: go };
+
+### recursion: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export async function send(o: any): Promise<any> { try { return await fetch(o.url); } catch { return send(o); } }
+
+### endless: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any): any { return again(o); }
+function again(o: any): any { return send(o); }
+
+### window.open: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { window.open(o.url); }
+
+### router: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { router.push(o.url); }
+
+### set href: SenderUnknown
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { window.location.href = o.url; }
+
+### nested fn: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { const go = async () => { const r = await fetch(o.url); return r.json(); }; return go(); }
+
+### promise xhr: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return new Promise((ok) => { const x = new XMLHttpRequest(); x.open('GET', o.url); x.onload = ok; x.send(); }); }
+
+### jquery: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send(o: any) { return $.ajax({ ...o, dataType: 'json' }); }
+
+### fetch init: sent
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+export function send({ url, ...init }: any) { return fetch(`${BASE}${url}`, init); }
+
+### interceptor: ClientPrefixUnresolved
+--- web/a.ts
+import { send } from './b';
+export const f = () => send({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+const instance = axios.create({});
+instance.interceptors.request.use((c) => c);
+export const send = (o: any) => instance(o);
+
+### axios default instance: sent
+--- web/a.ts
+import run from './b';
+export const f = () => run({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+const instance = axios.create({});
+export default instance;
+
+### axios class field: sent
+--- web/a.ts
+import axios from 'axios';
+export class S { private i = axios.create();
+ run(o: any) { return this.i(o); }
+ list() { return this.run({ url: '/api/orders' }); } //?
+}
+
+### axios ctor field: sent
+--- web/a.ts
+import axios, { AxiosInstance } from 'axios';
+export class S { i: AxiosInstance; constructor() { this.i = axios.create(); }
+ list() { return this.i({ url: '/api/orders' }); } //?
+}
+
+### track own: SenderUnknown
+--- web/a.ts
+import { track } from './b';
+export const f = () => track({ url: '/api/orders' }); //?
+--- web/b.ts
+import axios from 'axios';
+export const track = (e: any) => axios.post('/events', e);
+
+### hook load: sent
+--- web/a.ts
+import { useOrders } from './b';
+export function C() { const { load: go } = useOrders();
+ go({ url: '/api/orders' }); } //?
+--- web/b.ts
+export const useOrders = () => { const load = async (o: any) => fetch(o.url); const save = (o: any) => {}; return { load, save }; };
+
+### hook array: sent
+--- web/a.ts
+import { useLoad } from './b';
+export function C() { const [go] = useLoad();
+ go({ url: '/api/orders' }); } //?
+--- web/b.ts
+export const useLoad = () => { const load = async (o: any) => fetch(o.url); return [load]; };
+
+### prop callback: SenderUnknown
+--- web/a.ts
+export function C({ onPick }: any) { onPick({ url: '/api/orders' }); } //?
+
+### config stmt: none
+--- web/a.ts
+export const route = { url: '/api/orders' }; //?
+
+### window beside: SenderUnknown
+--- web/a.ts
+export function open(o: any) { return fetch(o.url); }
+export const f = () => window.open({ url: '/api/orders' }); //?
+
+### param beside: SenderUnknown
+--- web/a.ts
+export function send(o: any) { return fetch(o.url); }
+export const f = (bus: any) => bus.send({ url: '/api/orders' }); //?
+
+### object beside: sent
+--- web/a.ts
+function send(o: any) { return fetch(o.url); }
+const api = { send };
+export const f = () => api.send({ url: '/api/orders' }); //?
+
+### object default beside: sent
+--- web/a.ts
+import api from './b';
+export const f = () => api.send({ url: '/api/orders' }); //?
+--- web/b.ts
+function send(o: any) { return fetch(o.url); }
+export default { send };
