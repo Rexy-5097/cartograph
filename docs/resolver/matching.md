@@ -128,7 +128,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable, or the one route it would be joined to is not known to be served where it is placed | no |
+| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -186,6 +186,13 @@ route is joined as before. Refusing after classification can only ever remove
 an edge. The candidates are kept, as the evidence for the refusal.
 
 The same refusal applies to unresolved [router mounts](routers.md).
+
+A call whose URL is in an object given to a function that nothing shows to send
+requests is refused after ranking too, with `SenderUnknown`, whenever a route
+fits it, an ambiguous one included (#300): `analytics.track({ url:
+'/api/orders' })` may name the address without calling it
+([client-tracing.md](client-tracing.md#what-is-recorded)). The candidates are
+kept. A URL that fits no route stays `NoMatch`.
 
 ## Confidence
 

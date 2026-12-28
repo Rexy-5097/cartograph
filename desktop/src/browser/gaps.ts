@@ -50,6 +50,10 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
     title: "Route not known to be served there",
     text: "The best route for this request is a Django URL entry that Cartograph cannot confirm is served at the address it matched: its list is mounted by something Cartograph could not follow, under a pattern it cannot read, or only under other prefixes. Joining them would assume it is served there, so no link is drawn.",
   },
+  SenderUnknown: {
+    title: "May not be a request",
+    text: "The address is in an object given to a function that nothing in the code shows to send requests: it may log the address, or link to it. The route it fits is kept as evidence, and no link is drawn.",
+  },
 };
 
 /** `MethodCompatibility`: how a request's method relates to a route's. */

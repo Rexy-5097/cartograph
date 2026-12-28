@@ -2987,10 +2987,10 @@ mod profile {
     use super::*;
     use cartograph_graph::ArchitectureGraph;
     use cartograph_resolver::{
-        ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges,
-        add_edge_for_match, add_orm_edges, collect_exported_constants, match_client,
-        normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file,
-        with_composed_prefix, with_resolved_url,
+        ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex, Senders, UrlConfIndex,
+        add_client_call_edges, add_edge_for_match, add_orm_edges, collect_exported_constants,
+        match_client, normalize_client_call, normalize_route_declaration, resolve_url,
+        scope_for_file, with_composed_prefix, with_resolved_url,
     };
     use std::time::Instant;
 
@@ -3115,7 +3115,8 @@ mod profile {
             }
         }
         let client_edges =
-            add_client_call_edges(&mut graph, analyses, &modules, None).expect("endpoints exist");
+            add_client_call_edges(&mut graph, analyses, &modules, &Senders::default(), None)
+                .expect("endpoints exist");
         stages.push(Stage {
             name: "HTTP + client-call edges",
             ms: ms(t),
