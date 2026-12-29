@@ -10,10 +10,15 @@ use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_pipeline::pipeline::Analysis;
 use cartograph_pipeline::unproved::Unproved;
 
-/// Said beside an empty list of dependents.
-pub(crate) const NO_DEPENDENT: &str = "No dependent was found. That does not prove there is \
-     none: a use written in a form Cartograph does not read leaves no relationship and no \
-     refusal.";
+/// Said beside an empty list of dependents, with how many requests were
+/// `refused` that are not known to fit it.
+pub(crate) fn no_dependent(refused: Option<&str>) -> String {
+    let refused = refused.map_or_else(String::new, |refused| format!(" {refused}."));
+    format!(
+        "No dependent was found. That does not prove there is none: a use written in a form \
+         Cartograph does not read leaves no relationship and no refusal.{refused}"
+    )
+}
 
 /// Said beside refused requests in the files where a trace ended.
 pub(crate) const REFUSED_BESIDE: &str = "`refused` lists requests in the files where the walk \

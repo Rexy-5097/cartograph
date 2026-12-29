@@ -403,7 +403,8 @@ impl Session {
         if !refused.is_empty() {
             notes.insert(0, notes::may_be_reached(refused.len()));
         } else if radius.is_empty() {
-            notes.insert(0, notes::NO_DEPENDENT.to_owned());
+            let refused = analysis.refused_elsewhere(target);
+            notes.insert(0, notes::no_dependent(refused.as_deref()));
         }
         Ok(BlastAnswer {
             warning: parsing::warning(&analysis),

@@ -13,7 +13,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 own `get` sends it to `BASE + path`, and could be linked to another route with
 confidence 0.98 (#316). The function is now followed: when anything that is not
 known to be empty is put before the path, the request is refused as
-`ClientPrefixUnresolved`. One that hands the path on as it is stays linked.
+`ClientPrefixUnresolved`. One that hands the path on as it is stays linked, also
+through helpers of its own such as `this.buildUrl(path)`, in any file.
 
 A request on such a client whose prefix is only a host was right before and is
 refused now, as it already was on an axios instance: which host it is, Cartograph
@@ -30,7 +31,8 @@ cannot tell.
   when the project has other routes (the first step of #320).
 - `diff` sets apart, as **no longer proved**, a relationship the later tree may
   still have: its request is there and was refused, its model's name is now two
-  classes', or its file has a new syntax error (#322).
+  classes', or its file has a new syntax error (#322). A refused request, or a query, has to be in the
+  later code for that.
 
 The JSON documents that carry one of these declare schema
 [`1.7`](docs/architecture/json-schema.md#versioning).

@@ -249,6 +249,9 @@ fn render_text(
              nor counted as refused. See \"What an empty result means\" in\n  \
              docs/development/cli.md."
         );
+        if let Some(refused) = analysis.refused_elsewhere(target) {
+            let _ = writeln!(out, "\n  {refused}:\n  `cartograph match` lists them.");
+        }
         return out;
     }
 

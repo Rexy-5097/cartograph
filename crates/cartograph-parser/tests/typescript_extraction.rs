@@ -534,7 +534,7 @@ fn analysis_round_trips_through_json() {
     // And those a described request is followed by (#300).
     analysis.handed_on = cartograph_parser::model::HandedOn::default();
     // And what a function does with a path it is given (#316).
-    analysis.path_uses = Vec::new();
+    analysis.path_facts = cartograph_parser::model::PathFacts::default();
     for call in &mut analysis.calls {
         call.local_binding = None;
     }

@@ -6,10 +6,13 @@
 //! takes the gap for a finding. The clients that say so, the CLI and the MCP
 //! server, take the words from here, so neither says more than the other.
 
+use std::collections::HashSet;
+
 use cartograph_core::NodeKind;
 use cartograph_graph::trace;
-use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, SymbolKind};
+use cartograph_parser::model::{Callee, FileAnalysis, Import, SourceLanguage, SymbolKind};
 
+use crate::exclude_tests::is_test;
 use crate::pipeline::Analysis;
 use crate::unread::name_some;
 
@@ -26,44 +29,66 @@ pub const NO_BACKEND_ROUTES: &str = "No backend routes were found. Cartograph re
 pub struct UnreadRouters(Vec<String>);
 
 impl UnreadRouters {
-    /// `router.register(…)` on a name that is such a router's: the file imports
-    /// the framework's routers, or the name says so in a project that uses the
-    /// framework.
-    pub(crate) fn of(analyses: &[FileAnalysis]) -> Self {
-        let imports = |file: &FileAnalysis, what: fn(&str) -> bool| {
-            file.imports.iter().any(|import| what(&import.specifier))
-        };
-        let python = || {
-            let files = analyses.iter();
-            files.filter(|file| file.language == SourceLanguage::Python)
-        };
-        let is_used = python().any(|file| {
-            imports(file, |module| {
-                module.split('.').next() == Some("rest_framework")
-            })
-        });
-        if !is_used {
+    /// `router.register(…)` on a router of the framework: one the file makes,
+    /// or imports from a file that makes routers. Those in test files are left
+    /// out with `without_tests`.
+    pub(crate) fn of(analyses: &[FileAnalysis], without_tests: bool) -> Self {
+        let python: Vec<&FileAnalysis> = analyses
+            .iter()
+            .filter(|file| file.language == SourceLanguage::Python)
+            .collect();
+        let makers = files_with_routers(&python);
+        if makers.is_empty() {
             return Self::default();
         }
         let mut places = Vec::new();
-        for file in python() {
-            let imports_routers = imports(file, |module| {
-                module == "rest_framework.routers" || module.starts_with("rest_framework_nested")
-            }) || file.imports.iter().any(|import| {
-                let mut named = import.named.iter();
-                import.specifier == "rest_framework" && named.any(|n| n.imported == "routers")
-            });
+        for (index, file) in python.iter().enumerate() {
+            if without_tests && is_test(&file.path) {
+                continue;
+            }
+            let declares = |file: &FileAnalysis, name: &str| {
+                let mut symbols = file.symbols.iter();
+                symbols.any(|s| s.kind == SymbolKind::Variable && s.name == name)
+            };
+            let is_router = |name: &str| {
+                // A local of a function is no symbol; its name has to say it.
+                let own = makers.contains(&index)
+                    && (declares(file, name) || name.to_lowercase().contains("router"))
+                    && !file.imports.iter().any(|import| binds(import, name));
+                own || file.imports.iter().any(|import| {
+                    let mut named = import.named.iter();
+                    let named = named.find(|n| n.local.as_ref().unwrap_or(&n.imported) == name);
+                    named.is_some_and(|named| {
+                        makers.iter().any(|maker| {
+                            is_module(&python[*maker].path, &import.specifier)
+                                && declares(python[*maker], &named.imported)
+                        })
+                    })
+                })
+            };
             for call in &file.calls {
-                let Callee::Member { object, property } = &call.callee else {
-                    continue;
-                };
-                // `admin.site.register(Order)` is another registry.
-                let [name] = object.as_slice() else { continue };
-                if property == "register"
-                    && name != "admin"
-                    && name != "register"
-                    && (imports_routers || name.to_lowercase().contains("router"))
+                if let Callee::Member { object, property } = &call.callee
+                    && let [name] = object.as_slice()
+                    && property == "register"
+                    && is_router(name)
                 {
+                    places.push(format!("{}:{}", file.path, call.span.start_line));
+                }
+            }
+            // `DefaultRouter().register(…)`.
+            for call in file
+                .chained_calls
+                .iter()
+                .filter(|c| c.property == "register")
+            {
+                let mut made = file.calls.iter();
+                let made = made.find(|made| made.span == call.receiver);
+                let made_a_router = made.is_some_and(|made| match &made.callee {
+                    Callee::Identifier { name } | Callee::Member { property: name, .. } => {
+                        name.ends_with("Router")
+                    }
+                });
+                if makers.contains(&index) && made_a_router {
                     places.push(format!("{}:{}", file.path, call.span.start_line));
                 }
             }
@@ -102,10 +127,63 @@ impl UnreadRouters {
     }
 }
 
+/// The files, by index, that import the framework's router classes, or a class
+/// of the project named as a router from one that does.
+fn files_with_routers(python: &[&FileAnalysis]) -> HashSet<usize> {
+    let imports_theirs = |file: &FileAnalysis| {
+        file.imports.iter().any(|import| {
+            let module = import.specifier.as_str();
+            let mut named = import.named.iter();
+            module == "rest_framework.routers"
+                || module.starts_with("rest_framework_nested")
+                || (module == "rest_framework" && named.any(|n| n.imported == "routers"))
+        })
+    };
+    let mut makers: HashSet<usize> = (0..python.len())
+        .filter(|index| imports_theirs(python[*index]))
+        .collect();
+    // A router class of the project's own, however many modules away.
+    loop {
+        let more: Vec<usize> = (0..python.len())
+            .filter(|index| !makers.contains(index))
+            .filter(|index| {
+                python[*index].imports.iter().any(|import| {
+                    let mut named = import.named.iter();
+                    named.any(|n| n.imported.ends_with("Router"))
+                        && makers
+                            .iter()
+                            .any(|maker| is_module(&python[*maker].path, &import.specifier))
+                })
+            })
+            .collect();
+        if more.is_empty() {
+            return makers;
+        }
+        makers.extend(more);
+    }
+}
+
+/// Whether the file at `path` may be the module `specifier` names, by its last
+/// name.
+fn is_module(path: &str, specifier: &str) -> bool {
+    let module = path.strip_suffix(".py").unwrap_or(path);
+    let module = module.strip_suffix("/__init__").unwrap_or(module);
+    let last = specifier.rsplit('.').next().unwrap_or_default();
+    !last.is_empty() && module.rsplit('/').next() == Some(last)
+}
+
+/// Whether an import gives a file the name.
+fn binds(import: &Import, name: &str) -> bool {
+    let mut named = import.named.iter();
+    named.any(|n| n.local.as_ref().unwrap_or(&n.imported) == name)
+        || import.namespace_name.as_deref() == Some(name)
+        || (import.named.is_empty() && import.specifier.split('.').next() == Some(name))
+}
+
 /// The names the source declares, with where: what tells a symbol the graph
 /// left out from one that does not exist.
 #[derive(Debug, Clone, Default)]
-pub struct Declarations(Vec<Declaration>);
+pub struct Declarations(Vec<Declaration>, Vec<Box<str>>);
 
 #[derive(Debug, Clone)]
 struct Declaration {
@@ -114,6 +192,8 @@ struct Declaration {
     file: usize,
     line: u32,
     is_class: bool,
+    /// The class or function it is declared in.
+    holder: Option<Box<str>>,
 }
 
 impl Declarations {
@@ -130,10 +210,37 @@ impl Declarations {
                         file,
                         line: symbol.span.start_line,
                         is_class: symbol.kind == SymbolKind::Class,
+                        holder: symbol.enclosing.as_deref().map(Into::into),
                     })
                 })
                 .collect(),
+            analyses.iter().map(|a| a.path.as_str().into()).collect(),
         )
+    }
+
+    /// Whether `file` declares `name`.
+    pub(crate) fn has(&self, name: &str, file: &str) -> bool {
+        self.in_file(name, file).next().is_some()
+    }
+
+    /// The classes and functions of `file` that something called `name` is
+    /// declared in.
+    pub(crate) fn holders<'d>(
+        &'d self,
+        name: &'d str,
+        file: &'d str,
+    ) -> impl Iterator<Item = &'d str> + 'd {
+        self.in_file(name, file)
+            .filter_map(|declaration| declaration.holder.as_deref())
+    }
+
+    fn in_file<'d>(
+        &'d self,
+        name: &'d str,
+        file: &'d str,
+    ) -> impl Iterator<Item = &'d Declaration> + 'd {
+        let named = self.0.iter().filter(move |d| &*d.name == name);
+        named.filter(move |d| self.1.get(d.file).is_some_and(|path| &**path == file))
     }
 }
 

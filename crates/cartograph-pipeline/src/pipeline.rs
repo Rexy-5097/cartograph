@@ -42,6 +42,7 @@ use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::refused::Endpoint;
 use crate::test_path::{self, TestClass};
+use crate::unproved::ClassUses;
 use crate::unread::Unread;
 use crate::unsupported::UnsupportedFiles;
 
@@ -355,6 +356,9 @@ pub struct Analysis {
     /// Where a Django REST Framework router is given views (#320). Its routes
     /// are not read, so a request to one is a `no-match`.
     pub unread_routers: UnreadRouters,
+    /// Which functions name a class no access resolves to. Read through
+    /// [`Analysis::why_unproved`].
+    pub class_uses: ClassUses,
 }
 
 impl Analysis {
@@ -564,7 +568,8 @@ fn analyse(
     finish_totals(&mut totals, &graph, &analyses);
     let read = read_files(&analyses);
     let declarations = Declarations::of(&analyses);
-    let unread_routers = UnreadRouters::of(&analyses);
+    let unread_routers = UnreadRouters::of(&analyses, exclude_tests);
+    let class_uses = ClassUses::of(&analyses, &orm);
 
     Ok(Analysis {
         repository,
@@ -585,6 +590,7 @@ fn analyse(
         unsupported,
         declarations,
         unread_routers,
+        class_uses,
     })
 }
 

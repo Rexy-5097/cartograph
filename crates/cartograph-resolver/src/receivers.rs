@@ -334,12 +334,14 @@ impl<'i, 'a> Receivers<'i, 'a> {
         self.method_of(class, member)
     }
 
-    /// Where the method that `this.name()` calls at `at` is written.
+    /// Where the method that `this.name()` calls at `at` is written, or with
+    /// `inherited` the one `super.name()` does.
     pub(crate) fn own_method(
         &mut self,
         file: &FileAnalysis,
         at: Span,
         name: &str,
+        inherited: bool,
     ) -> Option<(&'a FileAnalysis, Span)> {
         let file = self.modules.file(&file.path)?;
         self.steps = MAX_STEPS;
@@ -347,8 +349,11 @@ impl<'i, 'a> Receivers<'i, 'a> {
         let class = file.receivers.held.iter().find(
             |held| matches!(&held.value, ValueShape::Class(class) if contains(class.span, at)),
         )?;
-        let class = Held::new(file, Vec::new(), What::Value(&class.value));
-        self.method_of(class, name)
+        let mut value = &class.value;
+        if let (true, ValueShape::Class(class)) = (inherited, value) {
+            value = class.base.as_deref()?;
+        }
+        self.method_of(Held::new(file, Vec::new(), What::Value(value)), name)
     }
 
     /// The class, of `class` and those it extends, that has a function called

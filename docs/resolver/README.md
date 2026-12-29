@@ -235,13 +235,19 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **The project's own client is followed to see whether it changes the path**
   (#316). `api.get('/orders')` on an object or a class of the project is refused
   when its `get`, or a function that one calls, puts anything before the path
-  that is not known to be empty: `fetch(BASE + path)`, `new URL(path, BASE)`, or
-  what a function that is not read makes of it, `fetch(join(BASE, path))`. The
-  prefix is not composed, not even a literal one. `fetch(path)`, what follows the
-  path, `''`, `/` and the page's own origin change nothing. A client whose
-  function cannot be found keeps its match. Reached are an object literal, an
-  instance, a class's own method through `this`, one it inherits, a default
-  export, and what a function of the same file returns.
+  that is not known to be nothing: `fetch(BASE + path)`, `new URL(path, BASE)`,
+  `$fetch(path, { baseURL })`. The prefix is not composed, not even a literal
+  one. Nothing are `''`, `/` and the page's own origin, also by way of a
+  constant, imported or not, a field of the class, or a parameter whose default
+  is one of them and that no call gives. What follows the path, its parameters
+  and its slashes change nothing (`path.replace(':id', id)`,
+  `path.replace(/\/?$/, '/')`).
+  A function the path goes through is read, in any file: `fetch(this.buildUrl(path))`
+  is sent to the path when `buildUrl` gives it back with nothing before it. One
+  that cannot be read, a package's, counts as changing it, but for `String`,
+  `encodeURI`, `withQuery`, `generatePath` and `stringifyUrl`. A client whose own
+  function cannot be found keeps its match: a parameter, a hook's result, or a
+  function that a call makes, `{ get: make('/v2') }`.
 - **Other clients' bases are read where the client can be followed.** The base
   of an httpx, aiohttp, openapi-fetch, ky, got or wretch client is composed
   when it is a literal, and the request refused when it is not. A client that

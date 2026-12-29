@@ -55,9 +55,6 @@ pub struct Refused {
     pub file: String,
     /// One-based line.
     pub line: u32,
-    /// The function it is written in, `None` at module scope.
-    #[serde(skip)]
-    pub sent_by: Option<String>,
     /// The request, as far as it is known: `GET /{*}/api/orders`.
     pub observation: String,
     /// `ambiguous`, `no-match` or `unsupported`.
@@ -76,7 +73,6 @@ impl Refused {
         Self {
             file: provenance.file.clone(),
             line: provenance.span.start_line,
-            sent_by: provenance.enclosing.clone(),
             observation: result.client.to_string(),
             status,
             reason: result
@@ -122,12 +118,39 @@ impl Analysis {
             .filter_map(|id| self.graph.node(id))
             .filter_map(|node| Some((node.kind(), node.name(), node.location()?.file())))
             .collect();
+        // A request to a class-based view is one to its methods.
+        let holders: HashSet<(&str, &str)> = named
+            .iter()
+            .filter(|(kind, ..)| *kind == NodeKind::Function)
+            .flat_map(|(_, name, file)| {
+                let holders = self.declarations.holders(name, file);
+                holders.map(move |holder| (holder, *file))
+            })
+            .collect();
         self.refused_where(|endpoint| {
-            named.contains(&(
-                endpoint.kind,
-                endpoint.name.as_str(),
-                endpoint.file.as_str(),
-            ))
+            let (name, file) = (endpoint.name.as_str(), endpoint.file.as_str());
+            named.contains(&(endpoint.kind, name, file))
+                || (endpoint.kind == NodeKind::Class && holders.contains(&(name, file)))
+        })
+    }
+
+    /// Said beside an empty blast radius when requests were refused and none of
+    /// them is known to fit: how many there are. `None` for a target no request
+    /// goes to.
+    #[must_use]
+    pub fn refused_elsewhere(&self, target: NodeId) -> Option<String> {
+        let file = self.graph.node(target)?.location()?.file();
+        let mut read = self.read_files.iter();
+        let read = read.find(|read| read.path == file)?;
+        let refused = self.totals.refused();
+        (refused > 0 && read.family() == "py").then(|| {
+            if refused == 1 {
+                "1 request in this project was refused, and is not known to fit it".to_owned()
+            } else {
+                format!(
+                    "{refused} requests in this project were refused, and none is known to fit it"
+                )
+            }
         })
     }
 
@@ -153,6 +176,23 @@ impl Analysis {
     /// order of the decisions.
     #[must_use]
     pub fn refused_where(&self, asked: impl Fn(&Endpoint) -> bool) -> Vec<Refused> {
+        self.refused_among(|_| true, asked)
+    }
+
+    /// [`Self::refused_where`], of the requests `written` accepts.
+    pub(crate) fn refused_among(
+        &self,
+        written: impl Fn(&MatchResult) -> bool,
+        asked: impl Fn(&Endpoint) -> bool,
+    ) -> Vec<Refused> {
+        let mut requests = self
+            .results
+            .iter()
+            .filter(|result| written(result))
+            .peekable();
+        if requests.peek().is_none() {
+            return Vec::new();
+        }
         let excluded = self.test_exclusion.is_some();
         let endpoints: Vec<&Endpoint> = self
             .endpoints
@@ -163,7 +203,7 @@ impl Analysis {
         if endpoints.is_empty() {
             return Vec::new();
         }
-        let refused = self.results.iter().filter_map(|result| {
+        let refused = requests.filter_map(|result| {
             let status = status_of(result)?;
             let mut may_reach: Vec<String> = Vec::new();
             for endpoint in &endpoints {
@@ -192,29 +232,81 @@ fn may_reach_route(result: &MatchResult, route: &CanonicalRoute) -> bool {
         return false;
     }
     let segments = client.path.segments.as_slice();
-    let known = match result.unsupported_reason {
+    let behind_a_prefix = route.notes.contains(&NormalizationNote::MountPrefixUnknown);
+    // What is known of the path, and whether that is all of it.
+    let (known, whole) = match result.unsupported_reason {
         // Nothing is known before the first segment that is written.
         Some(UnsupportedReason::ClientPrefixUnresolved) => {
             let start = segments.iter().position(Segment::is_static);
-            start.map_or(&[][..], |start| &segments[start..])
+            (start.map_or(&[][..], |start| &segments[start..]), false)
         }
-        Some(UnsupportedReason::ClientTargetsAbsoluteHost) => segments,
+        Some(UnsupportedReason::ClientTargetsAbsoluteHost) => {
+            let host = client.path.authority.as_deref();
+            if !host.is_some_and(is_near) {
+                return false;
+            }
+            (segments, true)
+        }
+        // `fetch('api/orders')`, below the page that sends it.
+        Some(UnsupportedReason::ClientPathNotCanonical) => (below_the_page(client), false),
         // The route is served behind a prefix that is not known.
-        None if route.notes.contains(&NormalizationNote::MountPrefixUnknown) => segments,
+        None if behind_a_prefix => (segments, false),
         _ => return false,
     };
-    let served = route.path.segments.as_slice();
-    let behind_a_prefix = route.notes.contains(&NormalizationNote::MountPrefixUnknown);
-    let whole = result.unsupported_reason == Some(UnsupportedReason::ClientTargetsAbsoluteHost);
-    if (known.len() > served.len() && !behind_a_prefix) || (whole && known.len() < served.len()) {
-        return false;
+    fits(known, &route.path.segments, whole, behind_a_prefix)
+}
+
+/// The segments of a path that is relative to the page, without the dots it
+/// starts with; none for a path that is not, or that goes up further on.
+fn below_the_page(client: &CanonicalRoute) -> &[Segment] {
+    let raw = &client.provenance.raw_path;
+    if raw.is_empty()
+        || raw.starts_with(['/', '?', '#'])
+        || client
+            .notes
+            .contains(&NormalizationNote::DynamicPathNotInterpreted)
+    {
+        return &[];
     }
-    let mut shared = false;
-    let fits = known
-        .iter()
-        .rev()
-        .zip(served.iter().rev())
-        .all(|pair| match pair {
+    let is_dots = |segment: &Segment| matches!(segment, Segment::Static { value } if value == "." || value == "..");
+    let segments = client.path.segments.as_slice();
+    let start = segments.iter().position(|segment| !is_dots(segment));
+    let written = start.map_or(&[][..], |start| &segments[start..]);
+    if written.iter().any(is_dots) {
+        return &[];
+    }
+    written
+}
+
+/// Whether a host may be this repository's own service: the machine itself, a
+/// private address, or a name no public server has. A request to any other is
+/// more likely to a third party's, and none of the user's own routes.
+fn is_near(authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.starts_with('[') {
+        return host.starts_with("[::1]");
+    }
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let numbers: Vec<u8> = host
+        .split('.')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if let [a, b, _, _] = numbers.as_slice() {
+        return matches!((a, b), (0 | 10 | 127, _) | (192, 168) | (172, 16..=31));
+    }
+    let end = host.rsplit('.').next().unwrap_or_default();
+    // `backend:8000`, a container's name; `api.localhost`, `shop.test`.
+    !host.contains('.') || matches!(end, "localhost" | "local" | "test" | "internal" | "lan")
+}
+
+/// Whether what is known of a request's path fits the end of a route's, or all
+/// of it when `whole`, with a segment written in both. A route `behind` a
+/// prefix that is not known may be served at a longer path than its own.
+fn fits(known: &[Segment], served: &[Segment], whole: bool, behind: bool) -> bool {
+    // Each pair agrees, and one is the same text.
+    let agree = |known: &[Segment], served: &[Segment]| {
+        let mut shared = false;
+        let agrees = known.iter().zip(served).all(|pair| match pair {
             (Segment::Static { value: one }, Segment::Static { value: other }) => {
                 shared |= one == other;
                 one == other
@@ -222,5 +314,22 @@ fn may_reach_route(result: &MatchResult, route: &CanonicalRoute) -> bool {
             (_, Segment::Wildcard { .. }) | (Segment::Wildcard { .. }, _) => false,
             _ => true,
         });
-    fits && shared
+        agrees && shared
+    };
+    if let Some((Segment::Wildcard { .. }, fixed)) = served.split_last() {
+        // `/files/{path...}` takes any segments after `files`, at least one.
+        let starts = if whole { 0..1 } else { 0..fixed.len() };
+        return starts.into_iter().any(|start| {
+            let fixed = fixed.get(start..).unwrap_or_default();
+            known.len() > fixed.len() && agree(&known[..fixed.len()], fixed)
+        });
+    }
+    let shorter = known.len().min(served.len());
+    if (known.len() > served.len() && !behind) || (whole && known.len() < served.len()) {
+        return false;
+    }
+    agree(
+        &known[known.len() - shorter..],
+        &served[served.len() - shorter..],
+    )
 }

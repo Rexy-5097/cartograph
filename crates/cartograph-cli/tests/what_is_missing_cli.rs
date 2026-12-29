@@ -579,7 +579,16 @@ fn only_a_request_whose_known_path_fits_may_reach_a_route() {
         ("fetch(`${BASE}/api/orders/${id}`)", false),
         ("fetch(`${BASE}/${id}`)", false),
         ("fetch('http://localhost:8000/api/orders')", true),
-        ("fetch('https://example.com/orders')", false),
+        ("fetch('http://10.0.0.5/api/orders')", true),
+        ("fetch('http://backend:8000/api/orders')", true),
+        ("fetch('http://localhost:8000/v2/api/orders')", false),
+        // Another company's server is not the project's own.
+        ("fetch('https://example.com/api/orders')", false),
+        // Relative to the page that sends it.
+        ("fetch('api/orders')", true),
+        ("fetch('../api/orders')", true),
+        ("fetch('orders')", true),
+        ("fetch('customers')", false),
         ("fetch(build(id))", false),
         ("analytics.track({ url: '/api/orders' })", true),
     ] {
@@ -677,7 +686,7 @@ fn diff_sets_apart_what_the_later_tree_may_still_have() {
             "half",
             change(0, half),
             "syntax-errors",
-            "main.py has syntax errors",
+            "main.py has a new syntax error",
             0,
         ),
     ] {
@@ -732,4 +741,239 @@ fn diff_calls_removed_what_the_later_tree_does_not_have() {
     );
     let document = root.json(&["diff", "before", "after", "--json"]);
     assert!(document["result"]["removed"][0].get("unproved").is_none());
+}
+
+/// What may stand in for a relationship has to be new, and what asked for it
+/// has to be there still: anything else was removed.
+#[test]
+fn diff_excuses_no_removal_without_a_sign_that_the_code_is_there() {
+    const PARTNER: &str = "fetch('http://localhost:9000/api/orders')";
+    const TRACK: &str = "analytics.track({ url: '/api/orders' })";
+    let caller = |calls: &str| format!("export const load = () => {{ {calls}; }};\n");
+    let with = |index: usize, text: String| {
+        let mut files = a_client(LITERAL);
+        files[index].1 = text;
+        files
+    };
+    let sends = |calls: &str| with(3, caller(calls));
+    let deleted = HANDLERS.replace("return session.query(Order).all()", "return []");
+    let broken = |text: &str| format!("{text}\ndef unfinished(:\n");
+    let rival = |mut files: Vec<(&'static str, String)>| {
+        files.push(("old/models.py", ORDERS.to_owned()));
+        files
+    };
+    let call = "fetch('/api/orders')";
+    for (label, before, after, gone, kept) in [
+        // The refused request was there before, beside the one deleted.
+        (
+            "beside",
+            sends(&format!("{call}; {TRACK}")),
+            sends(TRACK),
+            "load",
+            None,
+        ),
+        (
+            "partner",
+            sends(&format!("{call}; {PARTNER}")),
+            sends(PARTNER),
+            "load",
+            None,
+        ),
+        // Another company's request in place of the project's own.
+        (
+            "vendor",
+            sends(call),
+            sends("fetch('https://api.stripe.com/api/orders')"),
+            "load",
+            None,
+        ),
+        // The query is gone, whatever became of the model.
+        (
+            "query",
+            a_client(LITERAL),
+            rival(with(0, deleted.clone())),
+            "list_orders",
+            Some("create_order"),
+        ),
+        // The file has a syntax error, and what is not in it is gone.
+        (
+            "caller",
+            sends(call),
+            {
+                let mut files = sends("null");
+                files[0].1 = broken(HANDLERS);
+                files
+            },
+            "load",
+            None,
+        ),
+    ] {
+        let root = Tree::new(label, &[]);
+        for (side, files) in [("before", &before), ("after", &after)] {
+            for (path, text) in files {
+                root.write(format!("{side}/{path}"), text);
+            }
+        }
+        let document = root.json(&["diff", "before", "after", "--json"]);
+        let removed = document["result"]["removed"].as_array().expect("removed");
+        let of = |name: &str| {
+            removed
+                .iter()
+                .filter(|entry| {
+                    let source = entry["source"].as_str().expect("a source");
+                    source.starts_with(&format!("function|{name}|"))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!of(gone).is_empty(), "{label}: {removed:#?}");
+        for entry in of(gone) {
+            assert!(entry.get("unproved").is_none(), "{label}: {entry:#}");
+        }
+        if let Some(kept) = kept {
+            assert!(!of(kept).is_empty(), "{label}: {removed:#?}");
+            for entry in of(kept) {
+                assert_eq!(entry["unproved"]["reason"], "refused-model", "{label}");
+            }
+        }
+    }
+}
+
+/// A file that had a syntax error can have another.
+#[test]
+fn diff_sees_a_new_syntax_error_beside_an_old_one() {
+    let old = format!("x = = 1\n{HANDLERS}");
+    let root = Tree::new("twice", &[]);
+    for (side, main) in [
+        ("before", old.clone()),
+        (
+            "after",
+            old.replace("list_orders(session):", "list_orders(session:"),
+        ),
+    ] {
+        for (path, text) in a_client(LITERAL) {
+            root.write(format!("{side}/{path}"), &text);
+        }
+        root.write(format!("{side}/main.py"), &main);
+    }
+    let text = root.text(&["diff", "before", "after"]);
+    assert!(text.contains("main.py has a new syntax error"), "{text}");
+    assert!(!text.contains("REMOVED"), "{text}");
+}
+
+#[test]
+fn blast_finds_requests_to_wildcard_routes_and_class_based_views() {
+    let wildcard = "from fastapi import FastAPI\nfrom models import Order\napp = FastAPI()\n\n\
+                    @app.get('/files/{name:path}')\ndef serve(session):\n    \
+                    return session.query(Order).all()\n";
+    for (request, reaches) in [
+        ("fetch(`${BASE}/files/a/b.png`)", true),
+        ("fetch(`${BASE}/v2/files/a.png`)", false),
+        ("fetch(`${BASE}/files`)", false),
+        ("fetch('http://localhost/files/a.png')", true),
+        ("fetch('http://localhost/other/a.png')", false),
+    ] {
+        let mut files = a_client(LITERAL);
+        files[0].1 = wildcard.to_owned();
+        files[3].1 =
+            format!("import {{ BASE }} from './env';\nexport const load = () => {request};\n");
+        let document = tree_of("wildcard", &files).json(&["blast", "serve", "--json"]);
+        let refused = document["result"]["refused"].as_array().map_or(0, Vec::len);
+        assert_eq!(refused, usize::from(reaches), "{request}: {document:#}");
+    }
+
+    let tree = Tree::new(
+        "view",
+        &[
+            (
+                "urls.py",
+                "from django.urls import path\nfrom views import OrderView\n\n\
+                 urlpatterns = [path('api/orders/', OrderView.as_view())]\n",
+            ),
+            (
+                "views.py",
+                "from django.views import View\nfrom models import Order\n\n\
+                 class OrderView(View):\n    def get(self, request):\n        \
+                 return Order.objects.all()\n",
+            ),
+            (
+                "models.py",
+                "from django.db import models\n\nclass Order(models.Model):\n    \
+                 class Meta:\n        db_table = 'orders'\n",
+            ),
+            (
+                "web.ts",
+                "export const load = () => fetch(`${process.env.API}/api/orders/`);\n",
+            ),
+        ],
+    );
+    let text = tree.text(&["blast", "get"]);
+    assert!(
+        text.contains("1 request was refused, and may reach OrderView: web.ts:1"),
+        "{text}"
+    );
+}
+
+/// An empty answer says when other requests were refused, and where they are.
+#[test]
+fn an_empty_blast_says_how_many_requests_were_refused() {
+    let mut files = a_client(LITERAL);
+    files[3].1 = "export const load = (url: string) => fetch(url);\n".to_owned();
+    let tree = tree_of("elsewhere", &files);
+    let text = tree.text(&["blast", "list_orders"]);
+    assert!(
+        text.contains(
+            "1 request in this project was refused, and is not known to fit it: \
+             `cartograph match` lists them."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_router_is_found_where_it_is_made() {
+    let views = ("views.py", "class OrderViewSet: pass\n");
+    let made = "from rest_framework.routers import DefaultRouter\napi = DefaultRouter()\n";
+    let urls = "from config.api import api\nfrom views import OrderViewSet\n\
+                api.register('orders', OrderViewSet)\nurlpatterns = api.urls\n";
+    let own = "from rest_framework.routers import SimpleRouter\n\
+               class OwnRouter(SimpleRouter): pass\n";
+    let of_own = "from config.own import OwnRouter\nfrom views import OrderViewSet\n\
+                  api = OwnRouter()\napi.register('orders', OrderViewSet)\n";
+    let at_once = "from rest_framework import routers\nfrom views import OrderViewSet\n\
+                   routers.DefaultRouter().register('orders', OrderViewSet)\n";
+    let others = "import atexit\nfrom django.contrib.admin import site\n\
+                  from rest_framework import routers\nfrom models import Order\n\
+                  site.register(Order)\natexit.register(print)\n";
+    let bus = "from rest_framework import serializers\nfrom bus import message_router\n\
+               message_router.register('orders', print)\n";
+    let nested = "from rest_framework_nested.routers import NestedDefaultRouter\n\
+                  from views import OrderViewSet\n\ndef build():\n    \
+                  items_router = NestedDefaultRouter()\n    \
+                  items_router.register('items', OrderViewSet)\n    return items_router\n";
+    for (label, files, count) in [
+        (
+            "imported",
+            vec![("config/api.py", made), ("config/urls.py", urls)],
+            1,
+        ),
+        (
+            "subclass",
+            vec![("config/own.py", own), ("config/urls.py", of_own)],
+            1,
+        ),
+        ("chained", vec![("urls.py", at_once)], 1),
+        ("local", vec![("urls.py", nested)], 1),
+        ("others", vec![("urls.py", others)], 0),
+        ("bus", vec![("handlers.py", bus)], 0),
+    ] {
+        let mut files = files;
+        files.push(views);
+        let document = Tree::new(label, &files).json(&[".", "--json"]);
+        let found = document["summary"]["unread_routers"].as_u64().unwrap_or(0);
+        assert_eq!(found, count, "{label}");
+    }
+    let tests = Tree::new("tests", &[("tests/test_urls.py", at_once), views]);
+    assert!(tests.text(&["."]).contains("Not read: 1 view set"));
+    let hint = tests.run(&["match", ".", "--exclude-tests"]).0;
+    assert!(!hint.contains("view set"), "{hint}");
 }
