@@ -232,8 +232,10 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
                 .filter_map(|a| {
                     a.handler.as_ref().map(|h| {
                         format!(
-                            "{h} via {}() at {}:{}",
-                            a.expression, a.file, a.span.start_line
+                            "{h} via {} at {}:{}",
+                            a.call("()"),
+                            a.file,
+                            a.span.start_line
                         )
                     })
                 })

@@ -831,7 +831,7 @@ export const f = () => send({ url: '/api/orders' }); //?
 --- web/b.ts
 export function send({ url, ...init }: any) { return fetch(`${BASE}${url}`, init); }
 
-### interceptor: ClientPrefixUnresolved
+### interceptor: sent
 --- web/a.ts
 import { send } from './b';
 export const f = () => send({ url: '/api/orders' }); //?
