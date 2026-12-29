@@ -240,6 +240,9 @@ fn render_text(analysis: &Analysis) -> String {
     if analysis.no_backend_routes() {
         let _ = writeln!(out, "{}\n", output::wrapped(NO_BACKEND_ROUTES));
     }
+    if let Some(line) = analysis.unread_routers.describe() {
+        let _ = writeln!(out, "{}\n", output::wrapped(&format!("Not read: {line}.")));
+    }
 
     // ── Diagnostics ─────────────────────────────────────────────────
     render_diagnostics(&mut out, analysis);

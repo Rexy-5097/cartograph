@@ -1293,3 +1293,62 @@ fn an_error_about_a_granted_tree_does_not_say_where_it_is() {
         }
     }
 }
+
+// ── what was held back (#317, #320, #322) ───────────────────────────────
+
+/// Two trees that differ in where a client's base URL comes from.
+fn a_base_url_that_moves(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let server = "from fastapi import FastAPI\nfrom models import Order\napp = FastAPI()\n\n\
+                  @app.get('/api/orders')\ndef list_orders(session):\n    \
+                  return session.query(Order).all()\n";
+    let models = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+                  class Order(Base):\n    __tablename__ = 'orders'\n";
+    let tree = |name: &str, base: &str| {
+        let root = fixture.root.join(name);
+        std::fs::create_dir_all(&root).expect("create");
+        let client = format!(
+            "import axios from 'axios';\nconst api = axios.create({{ baseURL: {base} }});\n\
+             export const load = () => api.get('/orders');\n"
+        );
+        for (file, text) in [
+            ("main.py", server),
+            ("models.py", models),
+            ("a.ts", &client),
+        ] {
+            std::fs::write(root.join(file), text).expect("write");
+        }
+        root
+    };
+    (tree("before", "'/api'"), tree("after", "process.env.API"))
+}
+
+#[test]
+fn answers_say_which_refused_requests_may_add_to_them() {
+    let fixture = Fixture::new("held-back");
+    let (before, after) = a_base_url_that_moves(&fixture);
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let blast = as_json(&session.blast(&after, "list_orders").expect("answers"));
+    assert_eq!(blast["dependents"], serde_json::json!([]));
+    assert_eq!(blast["refused"][0]["file"], "a.ts");
+    assert_eq!(blast["refused"][0]["may_reach"][0], "list_orders");
+    let note = blast["notes"][0].as_str().expect("a note");
+    assert!(note.contains("Do not take it for unused"), "{note}");
+
+    let blast = as_json(&session.blast(&before, "list_orders").expect("answers"));
+    assert!(blast.get("refused").is_none(), "{blast}");
+
+    let diff = as_json(&session.diff(&before, &after).expect("answers"));
+    assert_eq!(
+        (&diff["removed"], &diff["unproved"]),
+        (&1.into(), &1.into())
+    );
+    let note = diff["notes"][0].as_str().expect("a note");
+    assert!(note.contains("the request was refused: a.ts:3"), "{note}");
+    let same = as_json(&session.diff(&before, &before).expect("answers"));
+    assert!(same.get("unproved").is_none() && same.get("notes").is_none());
+}
+
+fn as_json(answer: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(answer).expect("serialises")
+}

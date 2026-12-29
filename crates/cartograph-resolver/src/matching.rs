@@ -304,7 +304,9 @@ pub enum UnsupportedReason {
     /// [`Self::ClientPathNotCanonical`]). M05's constant propagation is what
     /// unlocks these. Also a written path sent on an axios base that is not
     /// known for the call (`NormalizationNote::AxiosBaseUnresolved`, #218),
-    /// or on another client's (`NormalizationNote::ClientBaseUnresolved`).
+    /// on another client's (`NormalizationNote::ClientBaseUnresolved`), or
+    /// through the project's own client, which puts something before it
+    /// (`NormalizationNote::WrapperRebases`, #316).
     ClientPrefixUnresolved,
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.
@@ -409,6 +411,11 @@ impl RouteIndex {
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// The routes indexed, in the order they were given.
+    pub fn routes(&self) -> impl Iterator<Item = &CanonicalRoute> {
+        self.routes.iter()
     }
 
     /// Whether the index holds no routes.
@@ -572,7 +579,9 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     if client.notes.iter().any(|note| {
         matches!(
             note,
-            NormalizationNote::AxiosBaseUnresolved | NormalizationNote::ClientBaseUnresolved
+            NormalizationNote::AxiosBaseUnresolved
+                | NormalizationNote::ClientBaseUnresolved
+                | NormalizationNote::WrapperRebases
         )
     }) {
         return Some(UnsupportedReason::ClientPrefixUnresolved);

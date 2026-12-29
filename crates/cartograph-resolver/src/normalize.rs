@@ -112,7 +112,11 @@ pub fn normalize_client_call(
             };
             &composed
         }
-        Some(RequestContext::AxiosBaseUnresolved | RequestContext::ClientBaseUnresolved) => {
+        Some(
+            RequestContext::AxiosBaseUnresolved
+            | RequestContext::ClientBaseUnresolved
+            | RequestContext::WrapperRebases,
+        ) => {
             return on_unresolved_base(
                 &observation.url,
                 methods,
@@ -150,12 +154,13 @@ pub fn normalize_client_call(
     route
 }
 
-/// Whose base is not known: axios's, or another client's.
+/// Whose base is not known: axios's, another client's, or the project's own.
 fn unresolved_note(observation: &HttpCallObservation) -> NormalizationNote {
     match observation.request_context {
         Some(RequestContext::ClientBase(_) | RequestContext::ClientBaseUnresolved) => {
             NormalizationNote::ClientBaseUnresolved
         }
+        Some(RequestContext::WrapperRebases) => NormalizationNote::WrapperRebases,
         _ => NormalizationNote::AxiosBaseUnresolved,
     }
 }

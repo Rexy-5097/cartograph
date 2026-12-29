@@ -298,6 +298,80 @@ impl<'i, 'a> Receivers<'i, 'a> {
         Some(Function { id, assumes })
     }
 
+    /// Where the function a call to `path` reaches is written, as
+    /// [`Self::member_function`] finds it. A field of a class that holds a
+    /// function has no symbol of its own; the class then says which file and
+    /// extent to look for it in.
+    pub(crate) fn member_function_at(
+        &mut self,
+        file: &FileAnalysis,
+        path: &[String],
+    ) -> Option<(&'a FileAnalysis, Span)> {
+        let file = self.modules.file(&file.path)?;
+        self.steps = MAX_STEPS;
+        self.open.clear();
+        self.assumed.clear();
+        if let Some(found) = self.follow(file, path, &[]).found() {
+            let span = match &found.what {
+                What::Function(name) => {
+                    let mut symbols = found.file.symbols.iter();
+                    let symbol = symbols.find(|s| &s.name == name && s.enclosing.is_none());
+                    symbol.map(|symbol| symbol.span)
+                }
+                What::Value(ValueShape::Function(span)) => Some(*span),
+                What::Value(_) | What::Module | What::Field(_) => None,
+            };
+            if let Some(span) = span {
+                return Some((found.file, span));
+            }
+        }
+        let (member, object) = path.split_last()?;
+        let held = self.follow(file, object, &[]).found()?;
+        let What::Value(ValueShape::Instance(class)) = held.what else {
+            return None;
+        };
+        let class = self.follow(held.file, class, &[]).found()?;
+        self.method_of(class, member)
+    }
+
+    /// Where the method that `this.name()` calls at `at` is written.
+    pub(crate) fn own_method(
+        &mut self,
+        file: &FileAnalysis,
+        at: Span,
+        name: &str,
+    ) -> Option<(&'a FileAnalysis, Span)> {
+        let file = self.modules.file(&file.path)?;
+        self.steps = MAX_STEPS;
+        self.open.clear();
+        let class = file.receivers.held.iter().find(
+            |held| matches!(&held.value, ValueShape::Class(class) if contains(class.span, at)),
+        )?;
+        let class = Held::new(file, Vec::new(), What::Value(&class.value));
+        self.method_of(class, name)
+    }
+
+    /// The class, of `class` and those it extends, that has a function called
+    /// `name`: its file and that function's extent.
+    fn method_of(&mut self, class: Held<'a>, name: &str) -> Option<(&'a FileAnalysis, Span)> {
+        let mut class = class;
+        loop {
+            self.step()?;
+            class = self.reach(class, &[]).found()?;
+            let What::Value(ValueShape::Class(shape)) = class.what else {
+                return None;
+            };
+            let mut functions = class.file.handed_on.functions.iter();
+            let own = functions.find(|function| {
+                !function.bound && function.name == name && contains(shape.span, function.span)
+            });
+            if let Some(own) = own {
+                return Some((class.file, own.span));
+            }
+            class = Held::new(class.file, Vec::new(), What::Value(shape.base.as_deref()?));
+        }
+    }
+
     fn facts(&mut self, file: &'a FileAnalysis) -> &Facts<'a> {
         self.facts.entry(&file.path).or_insert_with(|| {
             let facts = &file.receivers;

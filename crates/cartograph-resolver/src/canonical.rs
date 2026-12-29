@@ -220,6 +220,9 @@ pub enum NormalizationNote {
     ClientBaseComposed,
     /// Such a client has a base that is not known here.
     ClientBaseUnresolved,
+    /// The project's own client puts something before the path the call
+    /// writes (#316).
+    WrapperRebases,
     /// The URL is in an object given to a function that is not known to send
     /// requests, `analytics.track({ url })` (#300).
     SenderUnknown,

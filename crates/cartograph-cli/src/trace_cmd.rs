@@ -40,7 +40,6 @@ use cartograph_core::{EdgeKind, NodeId, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::trace::{self, Stop, SymbolError, TraceStep};
 use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
-use cartograph_resolver::MatchStatus;
 use serde::{Serialize, Serializer};
 
 use crate::discovery;
@@ -425,6 +424,9 @@ fn with_gaps(mut text: String, analysis: &Analysis) -> String {
     if analysis.no_backend_routes() {
         let _ = writeln!(text, "\n{}", output::wrapped(NO_BACKEND_ROUTES));
     }
+    if let Some(line) = analysis.unread_routers.describe() {
+        let _ = writeln!(text, "\n{}", output::wrapped(&format!("Not read: {line}.")));
+    }
     if let Some(line) = analysis.unsupported.describe() {
         let _ = writeln!(text, "\nNot read: {line}.");
     }
@@ -578,39 +580,16 @@ fn reaches_table_through_http(steps: &[Step], crossed: bool) -> bool {
 /// belongs to this symbol — it says something nearby was declined, which is
 /// the difference between an honest break and a silent one.
 fn refusals_near(analysis: &Analysis, node: NodeId) -> Vec<Refusal> {
-    let Some(file) = analysis
-        .graph
-        .node(node)
-        .and_then(cartograph_core::Node::location)
-        .map(|l| l.file().to_owned())
-    else {
-        return Vec::new();
-    };
-
-    let mut refusals: Vec<Refusal> = analysis
-        .results
-        .iter()
-        .filter(|result| result.client.provenance.file == file)
-        .filter_map(|result| {
-            let status = match result.status {
-                MatchStatus::Ambiguous => "ambiguous",
-                MatchStatus::NoMatch => "no-match",
-                MatchStatus::Unsupported => "unsupported",
-                _ => return None,
-            };
-            Some(Refusal {
-                file: result.client.provenance.file.clone(),
-                line: result.client.provenance.span.start_line,
-                observation: result.client.to_string(),
-                status,
-                reason: result.unsupported_reason.map(|r| format!("{r:?}")),
-            })
+    let refused = analysis.refused_beside(node, 3).into_iter();
+    refused
+        .map(|refused| Refusal {
+            file: refused.file,
+            line: refused.line,
+            observation: refused.observation,
+            status: refused.status,
+            reason: refused.reason,
         })
-        .collect();
-
-    refusals.sort_by_key(|refusal| refusal.line);
-    refusals.truncate(3);
-    refusals
+        .collect()
 }
 
 // ── rendering ───────────────────────────────────────────────────────

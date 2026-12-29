@@ -110,7 +110,7 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     let envelope = Envelope {
-        schema_version: json::SCHEMA_VERSION_GAPS,
+        schema_version: json::schema_version_with_gaps(analysis, json::SCHEMA_VERSION_GAPS),
         command: COMMAND,
         repository: &analysis.repository,
         languages: &analysis.languages,

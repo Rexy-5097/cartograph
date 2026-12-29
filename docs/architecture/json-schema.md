@@ -18,6 +18,10 @@ either tree:**
 [`cartograph-output-1.6.schema.json`](cartograph-output-1.6.schema.json)
 · **Version:** `1.6`. See [Versioning](#versioning).
 
+**A document that says what was held back from the graph:**
+[`cartograph-output-1.7.schema.json`](cartograph-output-1.7.schema.json)
+· **Version:** `1.7`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -149,7 +153,32 @@ so neither carries these keys; `match` lists the refused names in its own
 `orm_ambiguous`.
 
 `1.6` also adds the [`symbols` command](#the-symbols-result) (#305). No earlier
-version knows its name, so its documents, and its errors, always declare `1.6`.
+version knows its name, so its documents, and its errors, always declare `1.6`
+or, with a key of `1.7`, that.
+
+`1.7` says what was seen and held back, so that an answer built from the graph
+alone is not taken for the whole of it:
+
+```jsonc
+// blast: requests that were refused and may reach the target or a dependent (#317)
+"refused": [
+  { "file": "web/orders.ts", "line": 2, "observation": "GET /{*}/api/orders",
+    "status": "unsupported", "reason": "ClientPrefixUnresolved",
+    "may_reach": ["list_orders"] }
+]
+// diff: on an entry of `removed` the later tree may still have (#322)
+"unproved": { "reason": "refused-request",   // or syntax-errors, refused-model
+              "detail": "the request was refused: web/orders.ts:2 …" }
+// summary: view sets on a Django REST Framework router, which is not read (#320)
+"unread_routers": 2
+```
+
+`refused` is a reason to look, not a relationship: what is known of the request
+fits the route, and at least one segment written in both is the same. `removed`
+still holds every relationship only the earlier tree asserts; an entry with
+`unproved` is one the text and Markdown forms list apart. Each key is present
+only when there is something to say, and **only a document that carries one
+declares `1.7`**.
 
 ## Shape
 
@@ -393,12 +422,19 @@ this one does, when part of a tree could not be read (#257). Each of `map`,
 
 An answer over a tree with no parse problem has neither key.
 
-`map`, `trace` and `blast` can also carry `notes`, a list of sentences about
+`map`, `trace`, `blast` and `diff` can also carry `notes`, a list of sentences about
 what the answer cannot show although every file was read:
 
 - source files in a language Cartograph does not read, by extension (#303);
 - client calls were found and no backend route was (#304);
-- in `blast`, that an empty `dependents` does not prove there is none (#299).
+- in `blast`, that an empty `dependents` does not prove there is none (#299), or
+  that refused requests may add to it (#317);
+- view sets on a Django REST Framework router, whose routes are not read (#320).
+
+The requests are listed in `refused`: in `blast` those of the `1.7` document
+above, in `trace` those written in a file where the walk ended, at most three a
+file. A `diff` counts in `unproved` how many of `removed` the after tree may
+still have, and its `notes` say why (#322).
 
 A not-found message says the first two as well, and why the name is absent when
 the source has it. The key is absent when there is nothing to say.

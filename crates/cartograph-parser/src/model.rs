@@ -203,8 +203,39 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub query_facts: QueryFacts,
+    /// TypeScript only: what each function does with a path it is given; see
+    /// [`PathUse`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub path_uses: Vec<PathUse>,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A call given a parameter of a function around it (#316): `fetch` in
+/// `get = (path) => fetch(BASE + path)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathUse {
+    /// The function whose parameter it is.
+    pub function: Span,
+    /// Which parameter, by position.
+    pub parameter: u32,
+    /// The property of that parameter: `path` for `({ path }) =>` and for
+    /// `options.path`.
+    pub field: Option<String>,
+    /// The call, by [`HttpCallObservation::span`] for one that is also taken
+    /// for a request.
+    pub call: Span,
+    /// What is called, as a property chain; empty when it has no name.
+    pub callee: Vec<String>,
+    /// Which argument of the call it is in.
+    pub position: u32,
+    /// The property of an object written in that argument: `url` for
+    /// `send({ url: path })`.
+    pub into: Option<String>,
+    /// Whether something that is not known to be nothing may stand before it:
+    /// `BASE + path`, `withBase(path)`. What follows it does not count.
+    pub changed: bool,
 }
 
 /// What a Python module binds, asked by a module that imports from it (#252).
@@ -1272,6 +1303,9 @@ pub enum RequestContext {
     ClientBase(String),
     /// Such a client is built with a base that is not known here.
     ClientBaseUnresolved,
+    /// The call is to the project's own client, which puts something before
+    /// the path it is given (#316). The extractor never states it.
+    WrapperRebases,
     /// The call is given an object with a URL, `analytics.track({ url })`, and
     /// nothing in the file says that the function sends it (#300). The
     /// resolver may find that it does.

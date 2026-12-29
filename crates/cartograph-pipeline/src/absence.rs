@@ -8,7 +8,7 @@
 
 use cartograph_core::NodeKind;
 use cartograph_graph::trace;
-use cartograph_parser::model::{FileAnalysis, SymbolKind};
+use cartograph_parser::model::{Callee, FileAnalysis, SourceLanguage, SymbolKind};
 
 use crate::pipeline::Analysis;
 use crate::unread::name_some;
@@ -19,6 +19,88 @@ use crate::unread::name_some;
 pub const NO_BACKEND_ROUTES: &str = "No backend routes were found. Cartograph reads FastAPI, \
      Flask and Django routes, but not Django REST Framework routers. If the back end is in \
      another folder, run it on the folder that holds both.";
+
+/// Where the source gives views to a router of Django REST Framework, whose
+/// routes are not read (#320).
+#[derive(Debug, Clone, Default)]
+pub struct UnreadRouters(Vec<String>);
+
+impl UnreadRouters {
+    /// `router.register(…)` on a name that is such a router's: the file imports
+    /// the framework's routers, or the name says so in a project that uses the
+    /// framework.
+    pub(crate) fn of(analyses: &[FileAnalysis]) -> Self {
+        let imports = |file: &FileAnalysis, what: fn(&str) -> bool| {
+            file.imports.iter().any(|import| what(&import.specifier))
+        };
+        let python = || {
+            let files = analyses.iter();
+            files.filter(|file| file.language == SourceLanguage::Python)
+        };
+        let is_used = python().any(|file| {
+            imports(file, |module| {
+                module.split('.').next() == Some("rest_framework")
+            })
+        });
+        if !is_used {
+            return Self::default();
+        }
+        let mut places = Vec::new();
+        for file in python() {
+            let imports_routers = imports(file, |module| {
+                module == "rest_framework.routers" || module.starts_with("rest_framework_nested")
+            }) || file.imports.iter().any(|import| {
+                let mut named = import.named.iter();
+                import.specifier == "rest_framework" && named.any(|n| n.imported == "routers")
+            });
+            for call in &file.calls {
+                let Callee::Member { object, property } = &call.callee else {
+                    continue;
+                };
+                // `admin.site.register(Order)` is another registry.
+                let [name] = object.as_slice() else { continue };
+                if property == "register"
+                    && name != "admin"
+                    && name != "register"
+                    && (imports_routers || name.to_lowercase().contains("router"))
+                {
+                    places.push(format!("{}:{}", file.path, call.span.start_line));
+                }
+            }
+        }
+        Self(places)
+    }
+
+    /// How many registrations there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What was not read, and what that means for a request; `None` when there
+    /// is nothing to say.
+    #[must_use]
+    pub fn describe(&self) -> Option<String> {
+        let (count, one) = (self.len(), self.len() == 1);
+        (count > 0).then(|| {
+            format!(
+                "{count} view set{} registered on a Django REST Framework router ({}). The routes \
+                 {} not read, so a request to one of them is shown as `no matching route`, and \
+                 nothing is shown to depend on {}",
+                if one { "" } else { "s" },
+                name_some(&self.0, str::to_owned),
+                if one { "it gives are" } else { "they give are" },
+                if one { "it" } else { "them" },
+            )
+        })
+    }
+}
 
 /// The names the source declares, with where: what tells a symbol the graph
 /// left out from one that does not exist.
@@ -128,13 +210,28 @@ impl Analysis {
             .filter(|(file, _)| named_in(file) && !in_graph.contains(&file.as_str()))
             .map(|(file, line)| format!("{file}:{line}"))
             .collect();
-        (!places.is_empty()).then(|| {
-            format!(
-                "`{name}` is declared in the source ({}), but no relationship in this analysis \
-                 touches it",
-                name_some(&places, str::to_owned)
-            )
-        })
+        if places.is_empty() {
+            return None;
+        }
+        // Its callers may be known and refused (#317).
+        let refused: Vec<String> = self
+            .refused_where(|endpoint| endpoint.name == name && named_in(&endpoint.file))
+            .iter()
+            .map(|refused| format!("{}:{}", refused.file, refused.line))
+            .collect();
+        let refused = match refused.len() {
+            0 => String::new(),
+            1 => format!("; a refused request may reach it ({})", refused[0]),
+            count => format!(
+                "; {count} refused requests may reach it ({})",
+                name_some(&refused, str::to_owned)
+            ),
+        };
+        Some(format!(
+            "`{name}` is declared in the source ({}), but no relationship in this analysis \
+             touches it{refused}",
+            name_some(&places, str::to_owned)
+        ))
     }
 }
 

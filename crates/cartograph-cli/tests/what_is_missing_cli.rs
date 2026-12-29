@@ -481,3 +481,255 @@ fn a_name_that_is_not_in_the_graph_leads_to_the_list() {
         );
     }
 }
+
+// ── Requests that were refused (#317) ───────────────────────────────────
+
+const HANDLERS: &str = "from fastapi import FastAPI\nfrom models import Order\napp = FastAPI()\n\n\
+    @app.get('/api/orders')\ndef list_orders(session):\n    return session.query(Order).all()\n\n\
+    @app.post('/api/orders')\ndef create_order(session):\n    return Order()\n\n\
+    @app.get('/api/health')\ndef health(): return 'ok'\n";
+const ORDERS: &str = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+    class Order(Base):\n    __tablename__ = 'orders'\n";
+const SETTING: &str = "import axios from 'axios';\n\
+    export const api = axios.create({ baseURL: import.meta.env.VITE_API_URL });\n";
+const LITERAL: &str = "import axios from 'axios';\n\
+    export const api = axios.create({ baseURL: '/api' });\n";
+const CALLER: &str = "import { api } from './client';\n\
+    export const loadOrders = () => api.get('/orders');\n";
+
+fn a_client(base: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("main.py", HANDLERS.to_owned()),
+        ("models.py", ORDERS.to_owned()),
+        ("web/client.ts", base.to_owned()),
+        ("web/orders.ts", CALLER.to_owned()),
+    ]
+}
+
+fn tree_of(label: &str, files: &[(&str, String)]) -> Tree {
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    Tree::new(label, &files)
+}
+
+#[test]
+fn blast_lists_the_refused_requests_that_may_reach_an_endpoint() {
+    let tree = tree_of("refused", &a_client(SETTING));
+    let line = "web/orders.ts:2 GET /{*}/orders [unsupported, ClientPrefixUnresolved]";
+    let text = tree.text(&["blast", "list_orders"]);
+    assert!(
+        text.contains("no dependent was proved, but it may be in use")
+            && text.contains("1 request was refused, and may reach list_orders:")
+            && text.contains(line)
+            && !text.contains("neither shown nor counted"),
+        "{text}"
+    );
+    // And under a result that is not empty, for what the target is used by.
+    let text = tree.text(&["blast", "orders"]);
+    assert!(
+        text.contains("list_orders OrmAccess") && text.contains(line),
+        "{text}"
+    );
+    // A `POST` route is not one a `GET` may reach.
+    let text = tree.text(&["blast", "create_order"]);
+    assert!(
+        text.contains("no dependent was found") && !text.contains("refused, and may reach"),
+        "{text}"
+    );
+    // One that is in no relationship is not in the graph, and says as much.
+    let hint = tree.hint(&["blast", "health"]);
+    assert!(!hint.contains("refused request"), "{hint}");
+
+    let document = tree.json(&["blast", "list_orders", "--json"]);
+    assert_eq!(document["schema_version"], "1.7");
+    assert_eq!(
+        document["result"]["refused"],
+        serde_json::json!([{
+            "file": "web/orders.ts", "line": 2, "observation": "GET /{*}/orders",
+            "status": "unsupported", "reason": "ClientPrefixUnresolved",
+            "may_reach": ["list_orders"]
+        }])
+    );
+    let linked = tree_of("linked", &a_client(LITERAL));
+    let document = linked.json(&["blast", "list_orders", "--json"]);
+    assert_eq!(document["schema_version"], "1.3");
+    assert!(document["result"].get("refused").is_none());
+}
+
+#[test]
+fn a_handler_that_only_a_refused_request_may_reach_says_so_when_it_is_not_found() {
+    let server = "from fastapi import FastAPI\napp = FastAPI()\n\n\
+                  @app.get('/api/orders')\ndef list_orders(): return []\n";
+    let mut files = a_client(SETTING);
+    files[0].1 = server.to_owned();
+    let hint = tree_of("absent", &files).hint(&["blast", "list_orders"]);
+    assert!(
+        hint.contains("a refused request may reach it (web/orders.ts:2)"),
+        "{hint}"
+    );
+}
+
+/// Which refused requests fit a route: what is known of the path ends it.
+#[test]
+fn only_a_request_whose_known_path_fits_may_reach_a_route() {
+    for (request, reaches) in [
+        ("fetch(`${BASE}/orders`)", true),
+        ("fetch(`${BASE}/api/orders`)", true),
+        ("fetch(`${BASE}/v2/orders`)", false),
+        ("fetch(`${BASE}/customers`)", false),
+        ("fetch(`${BASE}/api/orders/${id}`)", false),
+        ("fetch(`${BASE}/${id}`)", false),
+        ("fetch('http://localhost:8000/api/orders')", true),
+        ("fetch('https://example.com/orders')", false),
+        ("fetch(build(id))", false),
+        ("analytics.track({ url: '/api/orders' })", true),
+    ] {
+        let mut files = a_client(LITERAL);
+        files[3].1 = format!(
+            "import {{ BASE }} from './env';\nexport const load = (id: string) => {request};\n"
+        );
+        let document = tree_of("fits", &files).json(&["blast", "list_orders", "--json"]);
+        let refused = document["result"]["refused"].as_array().map_or(0, Vec::len);
+        assert_eq!(refused, usize::from(reaches), "{request}: {document:#}");
+    }
+}
+
+// ── Django REST Framework routers (#320) ─────────────────────────────────
+
+#[test]
+fn a_rest_framework_router_is_said_not_to_be_read_beside_other_routes() {
+    let urls = "from django.urls import include, path\n\
+                from rest_framework.routers import DefaultRouter\n\
+                from views import OrderViewSet, health\n\n\
+                router = DefaultRouter()\nrouter.register('orders', OrderViewSet)\n\
+                urlpatterns = [path('api/', include(router.urls)), path('health/', health)]\n";
+    let views = "from rest_framework.viewsets import ModelViewSet\n\
+                 from models import Order\n\n\
+                 class OrderViewSet(ModelViewSet):\n    queryset = Order.objects.all()\n\n\
+                 def health(request): return Order.objects.count()\n";
+    let models = "from django.db import models\n\nclass Order(models.Model):\n    \
+                  class Meta:\n        db_table = 'orders'\n";
+    let client = "export const load = () => fetch('/api/orders/');\n";
+    let files = [
+        ("urls.py", urls),
+        ("views.py", views),
+        ("models.py", models),
+        ("web/api.ts", client),
+    ];
+    let tree = Tree::new("routers", &files);
+    let said = "Not read: 1 view set registered on a Django REST Framework router (urls.py:6).";
+    for args in [
+        &["."][..],
+        &["match", "."],
+        &["blast", "orders"],
+        &["trace", "health"],
+    ] {
+        let text = tree.text(args);
+        assert!(text.contains(said), "{args:?}: {text}");
+    }
+    for args in [
+        &[".", "--json"][..],
+        &["blast", "orders", "--json"],
+        &["symbols", ".", "--json"],
+    ] {
+        let document = tree.json(args);
+        assert_eq!(document["schema_version"], "1.7", "{args:?}");
+        assert_eq!(document["summary"]["unread_routers"], 1, "{args:?}");
+    }
+    // Another registry is no router, and neither is another framework's.
+    let admin = "from django.contrib import admin\nfrom rest_framework import serializers\n\
+                 from models import Order\nadmin.site.register(Order)\n";
+    let other = "from bot import router\nrouter.register('orders', print)\n";
+    let tree = Tree::new("admin", &[("admin.py", admin), ("models.py", models)]);
+    assert!(!tree.text(&["."]).contains("REST Framework router ("));
+    let tree = Tree::new("bot", &[("bot_main.py", other), ("models.py", models)]);
+    assert!(!tree.text(&["."]).contains("REST Framework router ("));
+}
+
+// ── What a later tree may still have (#322) ──────────────────────────────
+
+#[test]
+fn diff_sets_apart_what_the_later_tree_may_still_have() {
+    let before = a_client(LITERAL);
+    let change = |index: usize, text: String| {
+        let mut files = a_client(LITERAL);
+        files[index].1 = text;
+        files
+    };
+    let mut two_models = a_client(LITERAL);
+    two_models.push(("old/models.py", ORDERS.to_owned()));
+    let half = HANDLERS.replace("def create_order(session):", "def create_order(session:");
+    for (label, after, reason, detail, removed) in [
+        (
+            "setting",
+            change(2, SETTING.to_owned()),
+            "refused-request",
+            "the request was refused: web/orders.ts:2 GET /{*}/orders",
+            1,
+        ),
+        (
+            "model",
+            two_models,
+            "refused-model",
+            "2 model classes are called `Order`",
+            3,
+        ),
+        (
+            "half",
+            change(0, half),
+            "syntax-errors",
+            "main.py has syntax errors",
+            0,
+        ),
+    ] {
+        let root = Tree::new(label, &[]);
+        for (side, files) in [("before", &before), ("after", &after)] {
+            for (path, text) in files {
+                root.write(format!("{side}/{path}"), text);
+            }
+        }
+        let text = root.text(&["diff", "before", "after"]);
+        assert!(
+            text.contains("no longer proved")
+                && text.contains("NO LONGER PROVED")
+                && text.contains(detail)
+                && !text.contains("REMOVED"),
+            "{label}: {text}"
+        );
+        let markdown = root.text(&["diff", "before", "after", "--markdown"]);
+        assert!(
+            markdown.contains("### No longer proved (") && !markdown.contains("### Removed"),
+            "{label}: {markdown}"
+        );
+        let document = root.json(&["diff", "before", "after", "--json"]);
+        assert_eq!(document["schema_version"], "1.7", "{label}");
+        let gone = document["result"]["removed"].as_array().expect("removed");
+        assert!(removed == 0 || gone.len() == removed, "{label}: {gone:#?}");
+        for entry in gone {
+            assert_eq!(entry["unproved"]["reason"], reason, "{label}: {entry:#}");
+        }
+    }
+}
+
+#[test]
+fn diff_calls_removed_what_the_later_tree_does_not_have() {
+    let root = Tree::new("gone", &[]);
+    // A syntax error that both trees have explains nothing.
+    let broken = format!("{HANDLERS}\ndef unfinished(:\n");
+    for (side, call) in [("before", "api.get('/orders')"), ("after", "null")] {
+        for (path, text) in a_client(LITERAL) {
+            root.write(format!("{side}/{path}"), &text);
+        }
+        root.write(format!("{side}/main.py"), &broken);
+        let caller = CALLER.replace("api.get('/orders')", call);
+        root.write(format!("{side}/web/orders.ts"), &caller);
+    }
+    let text = root.text(&["diff", "before", "after"]);
+    assert!(
+        text.contains("0 added, 1 removed, 0 changed")
+            && text.contains("REMOVED - loadOrders")
+            && !text.contains("PROVED"),
+        "{text}"
+    );
+    let document = root.json(&["diff", "before", "after", "--json"]);
+    assert!(document["result"]["removed"][0].get("unproved").is_none());
+}

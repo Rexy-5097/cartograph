@@ -868,7 +868,7 @@ fn names_in_call(call: Node<'_>, source: &Source<'_>) -> Vec<Vec<String>> {
 }
 
 /// A name, or a property chain on one: `api.orders.load`.
-fn chain(node: Node<'_>, source: &Source<'_>) -> Option<Vec<String>> {
+pub(super) fn chain(node: Node<'_>, source: &Source<'_>) -> Option<Vec<String>> {
     let mut chain = Vec::new();
     let mut node = unwrap_typescript_value(node);
     while node.kind() == "member_expression" {
@@ -884,7 +884,7 @@ fn chain(node: Node<'_>, source: &Source<'_>) -> Option<Vec<String>> {
     Some(chain)
 }
 
-fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return Vec::new();
     };

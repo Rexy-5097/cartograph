@@ -35,6 +35,7 @@ mod axios_through;
 mod handed_on;
 mod interceptors;
 mod outline;
+mod path_uses;
 mod senders;
 
 use axios_through::Target;
@@ -167,6 +168,7 @@ impl TypeScriptExtractor {
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
+            path_uses: Vec::new(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
@@ -234,6 +236,7 @@ impl TypeScriptExtractor {
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
+        path_uses::record(&outline, source, &mut analysis);
         record_url_shadows(&mut analysis, url_shadows);
         let nodes = outline.nodes.iter().copied();
         let nodes = nodes.filter(|node| kinds.contains(*node));

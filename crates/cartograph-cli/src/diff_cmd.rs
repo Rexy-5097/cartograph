@@ -66,6 +66,7 @@ use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::exclude_tests::TestExclusion;
 use cartograph_pipeline::pipeline::{self, Analysis, FileDiagnostic};
+use cartograph_pipeline::unproved::Unproved;
 use cartograph_pipeline::unread::{count_non_utf8, count_unlistable, name_some};
 
 use crate::json::{self, Envelope, Summary};
@@ -98,6 +99,10 @@ pub struct AppearanceJson {
     pub kind: &'static str,
     /// The evidence behind it.
     pub facts: FactsJson,
+    /// On a removed relationship: why the later tree may still have it, though
+    /// its analysis does not prove it. Present only then. Added in 1.7 (#322).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unproved: Option<Unproved>,
 }
 
 /// An edge both sides assert, with differing evidence.
@@ -311,6 +316,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
                 target: a.identity.target.as_str().to_owned(),
                 kind: a.identity.kind,
                 facts: facts(&a.facts),
+                unproved: None,
             })
             .collect(),
         removed: result
@@ -321,6 +327,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
                 target: a.identity.target.as_str().to_owned(),
                 kind: a.identity.kind,
                 facts: facts(&a.facts),
+                unproved: right.why_unproved(left, a),
             })
             .collect(),
         changed: result
@@ -563,7 +570,9 @@ fn render_json(
     let section = payload(left, right, result);
     // A document carrying `parsing` declares the version that defines it;
     // every other document is exactly what it was before #179.
-    let schema_version = if section.parsing.is_some() {
+    let schema_version = if section.removed.iter().any(|gone| gone.unproved.is_some()) {
+        json::SCHEMA_VERSION_HELD_BACK
+    } else if section.parsing.is_some() {
         json::SCHEMA_VERSION_DIFF_PARSING
     } else {
         json::schema_version(right.test_exclusion.as_ref())
@@ -632,17 +641,32 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
         return out;
     }
 
+    let (removed, unproved) = split_removed(left, right, result);
     let _ = writeln!(
         out,
-        "\n{} added, {} removed, {} changed; {} unchanged.",
+        "\n{} added, {} removed{}, {} changed; {} unchanged.",
         result.added.len(),
-        result.removed.len(),
+        removed.len(),
+        match unproved.len() {
+            0 => String::new(),
+            count => format!(", {count} no longer proved"),
+        },
         result.changed.len(),
         result.unchanged
     );
 
-    section(&mut out, "ADDED", '+', &result.added);
-    section(&mut out, "REMOVED", '-', &result.removed);
+    section(&mut out, "ADDED", '+', result.added.iter());
+    section(&mut out, "REMOVED", '-', removed.into_iter());
+    if !unproved.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNO LONGER PROVED — the later tree may still have these"
+        );
+        for (entry, why) in &unproved {
+            let _ = writeln!(out, "{}", side_line('?', entry));
+            let _ = writeln!(out, "      {}", why.detail);
+        }
+    }
     changes(&mut out, &result.changed);
 
     let _ = writeln!(
@@ -656,26 +680,55 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
 ///
 /// Added and removed differ only in their heading and marker, so they share a
 /// renderer rather than two copies that could drift apart.
-fn section(out: &mut String, heading: &str, marker: char, entries: &[EdgeAppearance]) {
+fn section<'e>(
+    out: &mut String,
+    heading: &str,
+    marker: char,
+    entries: impl Iterator<Item = &'e EdgeAppearance>,
+) {
     use std::fmt::Write as _;
 
-    if entries.is_empty() {
+    let mut entries = entries.peekable();
+    if entries.peek().is_none() {
         return;
     }
     let _ = writeln!(out, "\n{heading}");
     for entry in entries {
-        let _ = writeln!(
-            out,
-            "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}",
-            short(&entry.identity.source),
-            short(&entry.identity.target),
-            entry.identity.kind,
-            entry.facts.confidence,
-            provenance_token(entry.facts.provenance),
-            entry.facts.file,
-            entry.facts.line
-        );
+        let _ = writeln!(out, "{}", side_line(marker, entry));
     }
+}
+
+/// One relationship that only one side asserts.
+fn side_line(marker: char, entry: &EdgeAppearance) -> String {
+    format!(
+        "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}",
+        short(&entry.identity.source),
+        short(&entry.identity.target),
+        entry.identity.kind,
+        entry.facts.confidence,
+        provenance_token(entry.facts.provenance),
+        entry.facts.file,
+        entry.facts.line
+    )
+}
+
+/// The relationships only the earlier tree asserts: those the later tree gives
+/// no sign of, and those it may still have, each with why it does not assert it
+/// (#322).
+fn split_removed<'e>(
+    left: &Analysis,
+    right: &Analysis,
+    result: &'e GraphDiff,
+) -> (Vec<&'e EdgeAppearance>, Vec<(&'e EdgeAppearance, Unproved)>) {
+    let mut removed = Vec::new();
+    let mut unproved = Vec::new();
+    for entry in &result.removed {
+        match right.why_unproved(left, entry) {
+            Some(why) => unproved.push((entry, why)),
+            None => removed.push(entry),
+        }
+    }
+    (removed, unproved)
 }
 
 /// The changed section, which shows both observations so a reader can see what
@@ -815,11 +868,16 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
         return out;
     }
 
+    let (removed, unproved) = split_removed(left, right, result);
     let _ = writeln!(
         out,
-        "**{} added · {} removed · {} changed**, with {} unchanged.",
+        "**{} added · {} removed{} · {} changed**, with {} unchanged.",
         result.added.len(),
-        result.removed.len(),
+        removed.len(),
+        match unproved.len() {
+            0 => String::new(),
+            count => format!(" · {count} no longer proved"),
+        },
         result.changed.len(),
         result.unchanged
     );
@@ -828,14 +886,15 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
         &mut out,
         "Added relationships",
         "These are claims the later tree makes and the earlier one did not.",
-        &result.added,
+        &result.added.iter().collect::<Vec<_>>(),
     );
     table(
         &mut out,
         "Removed relationships",
         "These are claims the earlier tree made and the later one does not.",
-        &result.removed,
+        &removed,
     );
+    unproved_table(&mut out, &unproved);
     changed_table(&mut out, &result.changed);
 
     let _ = writeln!(out);
@@ -850,7 +909,7 @@ const FOOTNOTE: &str = "> Confidence is an uncalibrated prior selected by eviden
      that merely moved within its file is not reported.";
 
 /// One side-only section of the review.
-fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]) {
+fn table(out: &mut String, heading: &str, note: &str, entries: &[&EdgeAppearance]) {
     use std::fmt::Write as _;
 
     if entries.is_empty() {
@@ -872,6 +931,38 @@ fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]
             entry.identity.kind,
             entry.facts.confidence,
             code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+        );
+    }
+}
+
+/// The relationships the later tree may still have, with why its analysis does
+/// not prove them.
+fn unproved_table(out: &mut String, entries: &[(&EdgeAppearance, Unproved)]) {
+    use std::fmt::Write as _;
+
+    if entries.is_empty() {
+        return;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### No longer proved ({})", entries.len());
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "The earlier tree proved these. The later one may still have them, but Cartograph \
+         refused what would show it or could not read it, so they are not counted as removed."
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| From | To | Kind | Was observed at | Why |");
+    let _ = writeln!(out, "|---|---|---|---|---|");
+    for (entry, why) in entries {
+        let _ = writeln!(
+            out,
+            "| {} | {} | `{}` | {} | {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
+            entry.identity.kind,
+            code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+            code_span(&why.detail),
         );
     }
 }
