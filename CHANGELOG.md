@@ -7,6 +7,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — more of an ordinary Django or Flask project reaches its tables
+
+- A **Flask-SQLAlchemy** model without `__tablename__` has the table the library
+  gives it, `blog_post` for `BlogPost`, when `db` is traced to `SQLAlchemy(...)`
+  and nothing in the class's bases can have named it (#329). Where the name is
+  not known, `trace` says so and why, instead of only ending at the model.
+- A Django **generic view** is linked to the model it names with `model = Order`:
+  `ListView`, `DetailView`, `CreateView` and the others, also through a mixin or
+  a base view of the project (#333). `LoginRequiredMixin` and Django's other
+  mixins no longer hide a `queryset` that the class inherits.
+- A **manager method** of the project's own, `Order.objects.published()`, is an
+  access to the model, and Django's `create_user`, `create_superuser` and
+  `get_by_natural_key` are read as what they do (#334).
+- Names that a package passes on with **`from .orders import *`** are followed for
+  `views.list_orders`, `models.Order` and `services.load_orders()`, as they were
+  after `from shop.models import Order` (#335).
+
+See [the resolver's ORM page](docs/resolver/orm.md).
+
 ### Fixed — a request through the project's own client is not linked to the path it states
 
 `api.get('/orders')` was read as a request to `/orders` even when the project's

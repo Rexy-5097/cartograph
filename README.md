@@ -214,8 +214,8 @@ Cartograph works in three steps. None of them uses AI.
   guessed. The same goes for the base of an httpx, aiohttp, openapi-fetch, ky,
   got or wretch client, wherever Cartograph can follow the client to
   [what built it](docs/resolver/client-bases.md);
-- database accesses that do not name the model: a query kept in a variable, a
-  custom manager method, `order.save()`, and raw SQL;
+- database accesses that do not name the model: a query kept in a variable,
+  `order.save()`, and raw SQL;
 - SQLModel models.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).

@@ -113,6 +113,8 @@ pub mod dependencies;
 pub mod dynamic;
 pub mod edge;
 pub mod evaluator;
+mod flask_tables;
+mod generic_views;
 pub mod handlers;
 pub mod imports;
 pub mod matching;

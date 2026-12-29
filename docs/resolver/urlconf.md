@@ -217,7 +217,8 @@ request can be followed to a table through the standard Django layout
 | `list_orders`, after `from .views import list_orders` (with or without `as`) | the function |
 | `views.list_orders`, after `from . import views` or `from shop import views as v` | the function |
 | `shop.views.list_orders`, after `import shop.views` (or `as sv`) | the function |
-| a name a `views/` package re-exports | the function, in the file that declares it |
+| a name a `views/` package re-exports, by name or with `from .orders import *` (#335) | the function, in the file that declares it |
+| `list_orders`, after `from .views import *`, when that is the only thing that can bind it | the function |
 | `OrderView.as_view()`, `views.OrderView.as_view()` | the class |
 
 The edge's evidence names the declaration and the import that led to it.

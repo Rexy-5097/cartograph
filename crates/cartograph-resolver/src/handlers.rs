@@ -52,7 +52,9 @@ use cartograph_parser::model::{
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
+use crate::imports::{
+    DunderAll, ModuleIndex, PythonModule, Resolution, bound_undeclared, dunder_all, import_binds,
+};
 use crate::orm::checker_only;
 use crate::urlconf::contains;
 
@@ -174,7 +176,8 @@ fn resolve(
     {
         return None;
     }
-    let (file, name, line, route) = resolve_reference(modules, from, target)?;
+    let (file, name, line, route) = resolve_reference(modules, from, target)
+        .or_else(|| star_imported(modules, from, target, &mut ResolutionContext::new()))?;
 
     // The name must mean one thing in the declaring file. Nodes are
     // identified by `(kind, name, file)`, so a method called `detail` shares
@@ -299,10 +302,49 @@ pub(crate) fn resolve_reference_tracked(
                     let how = format!("{} then {then}", route.how);
                     (file, name, line, Route { how, ..route })
                 }
+                // `from .orders import *` in the package's `__init__.py`.
+                Resolution::NotBound => {
+                    let (file, name, line, then) = star_imported(modules, module, attribute, deps)?;
+                    let how = format!("{} then {}", route.how, then.how);
+                    (file, name, line, Route { how, ..route })
+                }
                 _ => return None,
             }
         }
     })
+}
+
+/// The declaration that only the star imports of `module` can bind `name` to
+/// (#335), under the rules of [`ModuleIndex::resolve_python_star`]: one
+/// declaration, and no star import that is not read.
+///
+/// `None` too when the module binds the name in some way that is no
+/// declaration, such as `import x as name` or `for name in …`.
+pub(crate) fn star_imported(
+    modules: &ModuleIndex<'_>,
+    module: &FileAnalysis,
+    name: &str,
+    deps: &mut ResolutionContext,
+) -> Option<(String, String, u32, Route)> {
+    if name.contains('.')
+        || declares(module, name)
+        || bound_undeclared(module, name)
+        || module
+            .imports
+            .iter()
+            .any(|import| import_binds(import, name))
+    {
+        return None;
+    }
+    match modules.resolve_python_star_tracked(module, name, deps) {
+        Resolution::Declared {
+            file,
+            name,
+            line,
+            route: how,
+        } => Some((file, name, line, Route { how, assumes: None })),
+        _ => None,
+    }
 }
 
 /// The file a module reference in `from` names, and how it was bound.

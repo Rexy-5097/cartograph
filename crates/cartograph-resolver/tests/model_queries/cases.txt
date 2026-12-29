@@ -56,9 +56,88 @@ def n(r): return Order.objects.bulk_update([], ["x"]) #= Order
 def o(r): return Order._default_manager.latest("id") #= Order
 def p(r): return Order.objects.raw("select 1") #= Order
 def q(r): return [o.id for o in Order.objects.iterator()] #= Order
-def s(r): return Order.objects.active() #= -
+def s(r): return Order.objects.active() #= Order
 def t(r): return Order.published.filter(x=1) #= -
 def u(r): return Order.objects #= -
+
+### a manager's own methods
+--- models.py
+@django
+--- views.py
+import models
+from models import Customer, Order
+def a(r): return Order.objects.published() #= Order
+def b(r): return Order.objects.published().filter(x=1) #= Order
+def c(r): return models.Order.objects.published() #= Order
+def d(r): return Order._default_manager.for_user(r.user) #= Order
+def e(r): return Customer.objects.create_user("a", "b", "c") #= Customer
+def f(r): return Customer.objects.create_superuser("a") #= Customer
+async def g(r): return await Customer.objects.acreate_user("a") #= Customer
+def h(r): return Customer.objects.get_by_natural_key("a") #= Customer
+def i(r): return Customer.objects.normalize_email("A") #= -
+def j(r): return Order.objects.contribute_to_class(1, 2) #= -
+def k(r): return Order.objects.all.published() #= -
+def l(r, Order): return Order.objects.published() #= -
+def m(r): return Order.things.published() #= -
+def n(r): return Order.published() #= -
+
+### another method on objects of a model that is not django's
+--- models.py
+@sqlalchemy
+--- views.py
+from models import Order
+def a(r): return Order.objects.published() #= -
+
+### names a package passes on with a star import
+--- app/__init__.py
+--- app/models/__init__.py
+from .order import *
+from .people import *
+--- app/models/order.py
+@django
+--- app/models/people.py
+from django.db import models
+__all__ = ["Person"]
+class Person(models.Model): pass
+class Hidden(models.Model): pass
+--- app/jobs.py
+import app.models
+from app import models
+from app.models import Order
+def a(): return models.Order.objects.all() #= Order
+def b(): return app.models.Order.objects.all() #= Order
+def c(): return Order.objects.all() #= Order
+def d(): return models.Person.objects.all() #= Person
+def e(): return models.Hidden.objects.all() #= -
+
+### a star import that does not say which model it is
+--- app/__init__.py
+--- app/models/__init__.py
+from .order import *
+from thirdparty.models import *
+--- app/models/order.py
+@django
+--- rebound/__init__.py
+--- rebound/models/__init__.py
+from .invoice import *
+Invoice = wrap(Invoice)
+--- rebound/models/invoice.py
+from django.db import models
+class Invoice(models.Model): pass
+--- looped/__init__.py
+--- looped/models/__init__.py
+from .bill import *
+for Bill in (): pass
+--- looped/models/bill.py
+from django.db import models
+class Bill(models.Model): pass
+--- jobs.py
+from app import models
+from rebound import models as rebound
+from looped import models as looped
+def a(): return models.Order.objects.all() #= -
+def b(): return rebound.Invoice.objects.all() #= -
+def c(): return looped.Bill.objects.all() #= -
 
 ### django shortcuts
 --- models.py

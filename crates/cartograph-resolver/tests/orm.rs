@@ -411,8 +411,9 @@ fn model_construction_is_an_access() {
     assert_eq!(a.accesses[0].kind, AccessKind::Persist);
 }
 
+/// #334: what the method does is not read, but it goes through the manager.
 #[test]
-fn an_unrecognised_manager_method_produces_no_access() {
+fn a_manager_method_of_the_projects_own_is_an_access_of_unknown_kind() {
     let a = orm(&[
         ("api/models.py", DJANGO_MODELS),
         (
@@ -420,12 +421,12 @@ fn an_unrecognised_manager_method_produces_no_access() {
             "def weird():\n    return Invoice.objects.nonstandard()\n",
         ),
     ]);
-    // Positive control: the model itself resolved, so the refusal is about the
-    // method rather than a failure to find the model.
-    assert!(a.models.contains_key("Invoice"), "the model was discovered");
-    assert!(
-        a.accesses.is_empty(),
-        "the supported subset is deliberate; an unknown method is not evidence"
+    let [access] = a.accesses.as_slice() else {
+        panic!("one access: {:?}", a.accesses);
+    };
+    assert_eq!(
+        (access.model.as_str(), access.kind),
+        ("Invoice", AccessKind::Unknown)
     );
 }
 

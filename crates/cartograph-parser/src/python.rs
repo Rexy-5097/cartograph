@@ -40,11 +40,11 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding,
-    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter, RouterReference,
-    RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
-    TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
+    NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
+    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter,
+    RouterReference, RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind,
+    TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -60,20 +60,23 @@ const HTTP_CLIENT_OBJECTS: [&str; 6] =
 const ROUTE_DECORATOR_OBJECTS: [&str; 4] = ["app", "router", "api", "blueprint"];
 
 /// Class-body names whose *value* decides what the class means: the options
-/// that give a model its table, and a view's `queryset`.
+/// that give a model its table, and a view's `queryset` and `model`.
 ///
 /// A plain assignment in the class body records its value. Any other binding
 /// there (under `if`, `try`, `with` or `for`, `+=`, a tuple target, `:=`,
 /// `del`, an import) is recorded with no value, so that the name is refused as
 /// unknown rather than read as unset, or as an earlier assignment left it.
-const VALUE_DECIDED_NAMES: [&str; 7] = [
+const VALUE_DECIDED_NAMES: [&str; 10] = [
     "abstract",
     "proxy",
     "db_table",
     "app_label",
     "__tablename__",
+    "__table__",
+    "__abstract__",
     "Meta",
     "queryset",
+    "model",
 ];
 
 /// The same in a Django `apps.py`, whose `AppConfig` gives the app its label.
@@ -1047,6 +1050,7 @@ impl<'a> Walker<'a, '_> {
             }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);
                     if value != RouterValue::default() {
                         self.analysis.router_facts.bindings.push(RouterBinding {
@@ -1065,6 +1069,38 @@ impl<'a> Walker<'a, '_> {
             && (self.scope.is_empty() || Self::is_class_attribute(node));
         if !already_a_variable {
             self.record_targets(left, &owner);
+        }
+    }
+
+    /// Keeps what the call a module-level name is assigned says about a
+    /// database object's models; see [`ModelOption`].
+    fn keep_model_options(&mut self, value: Node<'_>) {
+        let Some(arguments) = value
+            .child_by_field_name("arguments")
+            .filter(|_| value.kind() == "call")
+        else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            let field = |name| argument.child_by_field_name(name);
+            let (name, given) = match argument.kind() {
+                "dictionary_splat" => ("**", None),
+                "keyword_argument" => match field("name").map(|name| self.slice(name)) {
+                    Some(name @ ("model_class" | "disable_autonaming")) => (name, field("value")),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let given = given.and_then(|given| match given.kind() {
+                "true" | "false" => Some(self.text(given)),
+                _ => dotted_name(given, self.source),
+            });
+            self.analysis.module_facts.model_options.push(ModelOption {
+                call: span_of(value, self.source),
+                name: name.to_owned(),
+                value: given,
+            });
         }
     }
 

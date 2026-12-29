@@ -1,0 +1,211 @@
+What each class names as its model (#333). Each case is a project: a line that
+starts with three hashes names it, the text after it is `views.py`, and
+`--- path` starts another file. `models.py` holds the Django models `Order` and
+`Customer`. `#= ...` after a class is the evidence of its access, `#= -` none.
+
+### the views that build on a model
+from django.views import generic
+from django.views.generic import ArchiveIndexView, CreateView, DetailView, ListView
+from django.views.generic.edit import DeleteView, UpdateView as Edit
+import django.views.generic.list
+import models
+from models import Order
+class A(ListView): #= model = Order
+    model = Order
+class B(DetailView): #= model = Order
+    model = Order
+    template_name = "x.html"
+class C(CreateView): #= model = Order
+    model = Order
+    fields = ["a"]
+class D(Edit): #= model = Order
+    model = Order
+class E(DeleteView): #= model = Order
+    model = Order
+class F(generic.ListView): #= model = Order
+    model = Order
+class G(ArchiveIndexView): #= model = models.Order
+    model = models.Order
+class H(django.views.generic.list.ListView): #= model = Order
+    model = Order
+class I(ListView): #= model = Order
+    model: type = Order
+
+### classes in which it means something else
+from django.contrib import admin
+from django.views import View
+from django.views.generic import FormView, TemplateView
+from rest_framework import generics
+from elsewhere import ListView
+from models import Order
+class A: #= -
+    model = Order
+class B(TemplateView): #= -
+    model = Order
+class C(FormView): #= -
+    model = Order
+class D(View): #= -
+    model = Order
+class E(admin.TabularInline): #= -
+    model = Order
+class F(generics.ListAPIView): #= -
+    model = Order
+class G(ListView): #= -
+    model = Order
+class H(forms.ModelForm): #= -
+    class Meta:
+        model = Order
+
+### a class of the project's own with the name of django's
+from models import Order
+from base import ListView
+class A(ListView): #= -
+    model = Order
+--- base.py
+class ListView: pass
+
+### what the model can be
+from django.contrib.auth import get_user_model
+from django.views.generic import ListView
+from models import Customer, Order
+import settings
+class A(ListView): #= -
+    model = get_user_model()
+class B(ListView): #= -
+    model = None
+class C(ListView): #= -
+    model = settings.ORDER_MODEL
+class D(ListView): #= -
+    model = Order if settings.X else Customer
+class E(ListView): #= -
+    if settings.X:
+        model = Order
+    else:
+        model = Customer
+class F(ListView): #= -
+    model = Order
+    model = Customer
+class G(ListView): #= -
+    @property
+    def model(self): return Order
+class H(ListView): #= -
+    template_name = "x.html"
+class I(ListView): #= -
+    model = "Order"
+class J(ListView): #= -
+    model = Order.objects
+
+### a queryset goes first
+from django.views.generic import ListView
+from models import Customer, Order
+class A(ListView): #= Customer.objects.all(...)
+    model = Order
+    queryset = Customer.objects.all()
+class B(ListView): #= -
+    model = Order
+    queryset = build()
+class C(ListView): #= model = Order
+    model = Order
+    queryset = None
+class WithOne: #= Customer.objects.all(...)
+    queryset = Customer.objects.all()
+class D(WithOne, ListView): #= Customer.objects.all(...) from WithOne
+    model = Order
+class E(WithOne, ListView): #= model = Order
+    model = Order
+    queryset = None
+class F(ListView, WithOne): #= model = Order
+    model = Order
+
+### one that is inherited
+from django.views.generic import DetailView, ListView
+from models import Customer, Order
+class OrderMixin: #= -
+    model = Order
+class A(OrderMixin, ListView): #= model = Order from OrderMixin
+    pass
+class B(ListView, OrderMixin): #= -
+    pass
+class Base(ListView): #= model = Order
+    model = Order
+class C(Base): #= model = Order from Base
+    pass
+class D(Base): #= model = Customer
+    model = Customer
+class E(Base): #= -
+    model = pick()
+class F(Base): #= -
+    model = None
+class G(OrderMixin): #= -
+    pass
+
+### bases outside the project
+from braces.views import SelectRelatedMixin
+from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
+from django.contrib.messages.views import SuccessMessageMixin
+from django.views.generic import CreateView, ListView, TemplateView
+from models import Customer, Order
+class A(LoginRequiredMixin, PermissionRequiredMixin, ListView): #= model = Order
+    model = Order
+class B(SuccessMessageMixin, CreateView): #= model = Order
+    model = Order
+class C(SelectRelatedMixin, ListView): #= model = Order, assumes SelectRelatedMixin (outside the project) set no `queryset`
+    model = Order
+class OrderMixin: #= -
+    model = Order
+class D(LoginRequiredMixin, OrderMixin, ListView): #= model = Order from OrderMixin
+    pass
+class E(SelectRelatedMixin, OrderMixin, ListView): #= -
+    pass
+class WithOne: #= Customer.objects.all(...)
+    queryset = Customer.objects.all()
+class F(LoginRequiredMixin, WithOne, ListView): #= Customer.objects.all(...) from WithOne
+    pass
+
+### a get_queryset that shows another model
+from django.views.generic import ListView
+from models import Customer, Order
+class A(ListView): #= -
+    model = Order
+    def get_queryset(self):
+        return Customer.objects.all()
+class B(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        return Order.objects.filter(customer__in=Customer.objects.all())
+class F(ListView): #= -
+    model = Order
+    def get_queryset(self):
+        name = self.request.GET.get("name")
+        return Customer.objects.filter(name=name, pk=int(name)).order_by("pk")
+class C(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        customer = Customer.objects.get(pk=1)
+        return super().get_queryset().filter(customer=customer)
+class D(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        customer = Customer.objects.get(pk=1)
+        return self.model.objects.filter(customer=customer)
+class E(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        customer = Customer.objects.get(pk=1)
+        return customer.orders.all()
+
+### a model and a base from other files
+from bases import *
+from shop import models
+class A(OrderBase): #= model = Order from OrderBase
+    pass
+class B(OrderBase): #= model = models.Customer
+    model = models.Customer
+--- bases.py
+from django.views.generic import ListView
+from models import Order
+class OrderBase(ListView): #= model = Order
+    model = Order
+--- shop/__init__.py
+--- shop/models/__init__.py
+from models import Customer

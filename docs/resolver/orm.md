@@ -146,7 +146,8 @@ and every edge. An import never resolves to a stub either
 |---|---|
 | `__tablename__ = "orders"` | `Declared` — read exactly |
 | `Meta.db_table = "orders"` | `Declared` — read exactly |
-| SQLAlchemy without `__tablename__` | **Unresolved** |
+| Flask-SQLAlchemy model without `__tablename__`, its base the `Model` of a `db` traced to `SQLAlchemy(...)` | `Derived` — the class name in snake case, `blog_post` for `BlogPost` ([below](#flask-sqlalchemys-default-329)) |
+| any other SQLAlchemy model without `__tablename__` | **Unresolved** |
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
 | Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`, or `proxy` to anything but a literal `False`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
@@ -161,7 +162,8 @@ and every edge. An import never resolves to a stub either
 | `db_table = settings.TABLE` | **Unresolved** — not a string literal |
 
 An explicit declaration always wins. **No name is ever derived from a class
-name alone.** Django's default is `applabel_modelname` and the app label lives
+name alone**: it takes a library whose documented rule that is, shown to be the
+one in use. Django's default is `applabel_modelname` and the app label lives
 in the app's configuration, not the model file — deriving `order` from `Order`
 would be wrong for every app that sets a label. The label is therefore read
 from the app package's own `apps.py`: the `label` its `AppConfig` subclass
@@ -211,7 +213,7 @@ in a method, a nested class, a `lambda` or a comprehension is not the class's,
 and one under `if TYPE_CHECKING:` (`typing`'s) never runs: `__tablename__: str`
 there leaves the real `__tablename__ = "orders"` as it is.
 
-SQLAlchemy 2.0 requires
+Plain SQLAlchemy 2.0 requires
 `__tablename__` on a concrete model, so its absence means abstract or a naming
 callback this analysis cannot see. Both refuse.
 
@@ -224,6 +226,36 @@ nests a class called `Meta`, so matching the attribute by owner *name* attribute
 the first `db_table` in a file to every model in it. That was a real defect,
 found by inspecting output: a model with a dynamic `db_table` inherited an
 unrelated model's table.
+
+### Flask-SQLAlchemy's default (#329)
+
+```python
+db = SQLAlchemy(app)
+
+class BlogPost(db.Model):       # the table `blog_post`
+    id = db.Column(db.Integer, primary_key=True)
+```
+
+The library names a table after the class, in snake case: `HTTPLog` is
+`http_log` and `OAuthClient` is `o_auth_client`. The name is derived where the
+library would do so and nothing else can have named the table:
+
+| Written | Table |
+|---|---|
+| `class A(db.Model)`, where `db` is traced, through any number of modules, to `SQLAlchemy(...)` from `flask_sqlalchemy` | derived |
+| `db.Model` that is SQLAlchemy's by its spelling only: nothing binds `db`, `db = make_db()` | **Unresolved** |
+| `SQLAlchemy(model_class=Base)`, `Base` a class of the project that derives from `DeclarativeBase`, `DeclarativeBaseNoMeta` or the library's own `Model`, or has no base | derived |
+| a `model_class` that names a table itself, is `declarative_base()`'s result, or is not read | **Unresolved** |
+| `disable_autonaming=True`, or anything but a literal `False`; `SQLAlchemy(**options)` | **Unresolved** |
+| `db` made by a project subclass of `SQLAlchemy` | derived, unless the subclass has an `__init__`, a `Model` or a `make_declarative_base` of its own, or another base |
+| the class says `__abstract__ = True` | **Unresolved** — it has no table. A subclass of it has one |
+| a base in the project, at any depth, with a `__tablename__` or `__table__` | **Unresolved** — that is used instead |
+| `class Dog(Animal)`, `Animal` a model with a table | **Unresolved** — `Dog` shares it unless it has a primary key of its own, which is not read |
+| a base from outside the project, `class User(UserMixin, db.Model)` | derived; the rule says ``assumes UserMixin (outside the project) set no __tablename__`` |
+| a base that does not resolve, or is not a name (`Generic[T]`, a call), or a metaclass | **Unresolved** |
+| Flask-AppBuilder's `Model`, or `SQLA().Model` | **Unresolved** — only its older versions name tables |
+
+`trace` says why, where it ends at a model whose table is not known.
 
 ## A base outside the analysed tree (#162)
 
@@ -303,6 +335,9 @@ Only a call that names the model is an access.
 |---|---|
 | `Order.objects.filter(…)` and every other method Django documents for a manager or queryset that reads: `get`, `all`, `order_by`, `select_related`, `prefetch_related`, `values`, `annotate`, `aggregate`, `using`, `raw`, … and the asynchronous `aget`, `acount`, … | `Query` |
 | `Order.objects.create/update/delete/bulk_create/bulk_update/get_or_create/update_or_create`, and their asynchronous forms | `Persist` |
+| `User.objects.create_user`, `create_superuser`, and their asynchronous forms, from Django's `UserManager` | `Persist` |
+| `User.objects.get_by_natural_key`, `with_perm` | `Query` |
+| `Order.objects.published()`: any other method on the manager of a Django model (#334) | `Unknown` |
 | `get_object_or_404(Order, …)`, `get_list_or_404(Order, …)` and their asynchronous forms, from `django.shortcuts` or `rest_framework.generics`; the first argument may be the manager, `Order.objects` | `Query` |
 | `select(Order)`, `select(Order.id, Customer.id)`, `exists`, `distinct`, `aliased`, `func.count(Order.id)`, imported from `sqlalchemy` or `sqlmodel`, or as `sa.select`, or on Flask-SQLAlchemy's module-level `db` | `Query` |
 | `insert(Order)`, `update(Order)`, `delete(Order)`, the same way | `Persist` |
@@ -335,9 +370,12 @@ class of the project that declares the method called. A name that a parameter,
 a local or another import gives something else is not SQLAlchemy's `select`. The model has to be of the same ORM: a Django
 model given to `session.query` is no access.
 
-A manager method that Django does not have is the project's own, and what it
-does is not read, so `Order.objects.active()` produces nothing. An access on a
-non-model produces nothing. A module-scope access names no handler and produces no edge —
+A manager method that Django does not have is the project's own. The call goes
+through the manager of `Order`, so it is an access to `Order`. What the method
+does is not read, so its kind is `Unknown`. A few of a manager's methods ask the
+database nothing, and are no access: `normalize_email`, `make_random_password`,
+`check`, `deconstruct`, `contribute_to_class`, `from_queryset`, `as_manager`. An
+access on a non-model produces nothing. A module-scope access names no handler and produces no edge —
 attributing it to one would be a guess.
 
 **Shadowing disqualifies.** If anything at module scope binds the model's name
@@ -375,7 +413,7 @@ has no `objects`.
 removed from the model set entirely and listed in `ambiguous` — 25 such names
 in SQLAlchemy's own repository, 158 in Django's.
 
-## Class-based views: `queryset` (#126)
+## Class-based views: `queryset` (#126) and `model` (#333)
 
 A Django or DRF class-based view names its model on the class:
 
@@ -413,7 +451,10 @@ order whose body assigns `queryset` decides:
 
 - a readable assignment gives the access, with evidence naming that class;
 - an unreadable one gives nothing;
-- a base the analysis cannot read (a library class such as DRF's
+- one of Django's own classes known to have none is passed over:
+  `LoginRequiredMixin` and the others of `django.contrib.auth.mixins`,
+  `SuccessMessageMixin`, `View`, `TemplateView`;
+- any other base the analysis cannot read (a library class such as DRF's
   `ListAPIView`, or a name that does not resolve) gives nothing. It may assign
   `queryset` itself, as `GenericAPIView` does (`queryset = None`), so
   `class V(ListAPIView, CompanyMixin)` does not inherit the mixin's queryset.
@@ -422,7 +463,37 @@ Bases are followed across files, through `from m import Mixin` and
 `import m` / `m.Mixin`. A cycle, an order C3 cannot reconcile, or a chain
 deeper than 24 classes gives nothing.
 
-Every access is a `Query`: the attribute names what the view reads, not what
+**Django's generic views may name the model instead** (#333):
+
+```python
+class OrderList(LoginRequiredMixin, ListView):
+    model = Order
+```
+
+`ListView`, `DetailView`, `CreateView`, `UpdateView`, `DeleteView`, the date
+views and the mixins they are made of (`SingleObjectMixin`,
+`MultipleObjectMixin`, `ModelFormMixin`) build their query, or their form, from
+`model` when there is no `queryset`. The evidence is the assignment, `model =
+Order in OrderList`. In any other class a `model` is whatever the class makes of
+it, as in an admin inline or a form's `Meta`, so it counts only where:
+
+- the class inherits, to the end, from one of those, imported from
+  `django.views.generic` or a module in it;
+- `model` is the name of a Django model, `Order` or `models.Order`, assigned
+  once and not under a condition. `get_user_model()`, a string and a setting are
+  not read;
+- no class before the generic view has a `queryset` other than `None`, which
+  goes first;
+- `get_queryset`, if the class has one, does more than query other models. One
+  that only returns `Customer.objects.all()` shows customers.
+
+`model` is inherited as `queryset` is, from a mixin or a base view. A base from
+another library that comes before the class with the `model` may have one itself,
+and refuses. One that comes after it could only have a `queryset`, and the
+evidence says that it is assumed to have none:
+``assumes FilterMixin (outside the project) set no `queryset` ``.
+
+Every access is a `Query`: the attribute names what the view works on, not what
 it writes.
 
 ## Edges
@@ -430,7 +501,8 @@ it writes.
 Two distinct relationships, never conflated:
 
 - **handler → model**, `OrmAccess`, evidenced by the call as written. The
-  handler is a function or method, or a class whose `queryset` names the model.
+  handler is a function or method, or a class whose `queryset` or `model` names
+  the model.
 - **model → table**, `Queries`, evidenced by the declaration that named it.
 
 Both carry provenance `orm-resolution` and its prior (0.80), which remains
@@ -455,6 +527,9 @@ Raw SQL mapping is a possible future milestone.
 - `queryset = Company.objects.all() if c else None` is read as `Company`, and so
   is `… else wrap(Contact.objects.all())`: only a second manager call standing
   on its own is noticed, not another branch.
+- A `model` on a view that reaches Django's generic views only through another
+  library, such as `django_filters`' `FilterView`, one given in the URL conf,
+  `ListView.as_view(model=Order)`, and a `form_class` are not read.
 - An access is attributed to the function that makes it. A view that reaches
   a model through a helper function is joined to it by a `Call` edge into the
   helper, never by an access edge of its own

@@ -977,3 +977,41 @@ fn a_router_is_found_where_it_is_made() {
     let hint = tests.run(&["match", ".", "--exclude-tests"]).0;
     assert!(!hint.contains("view set"), "{hint}");
 }
+
+/// #329: a walk that ends at a model says that its table is what is missing.
+#[test]
+fn a_walk_that_ends_at_a_model_says_why_it_has_no_table() {
+    let handler = "@app.get('/api/posts')\ndef list_posts():\n    return BlogPost.query.all()\n";
+    let client = (
+        "web/api.ts",
+        "export const loadPosts = () => fetch('/api/posts');\n",
+    );
+    let with = |database: &str| {
+        format!(
+            "from flask import Flask\nfrom flask_sqlalchemy import SQLAlchemy\n\
+             app = Flask(__name__)\ndb = {database}\n\
+             class BlogPost(db.Model):\n    id = db.Column(db.Integer)\n{handler}"
+        )
+    };
+    let named = with("SQLAlchemy(app)");
+    let tree = Tree::new("named", &[("app.py", &named), client]);
+    let text = tree.text(&["trace", "loadPosts"]);
+    assert!(text.contains("blog_post (table)"), "{text}");
+    assert!(
+        text.contains("derived \"blog_post\" by Flask-SQLAlchemy's default"),
+        "{text}"
+    );
+
+    let unnamed = with("SQLAlchemy(app, disable_autonaming=True)");
+    let tree = Tree::new("unnamed", &[("app.py", &unnamed), client]);
+    let why = "chain ends here — this is an ORM model whose table is not known: no __tablename__ \
+               declared; the database object is made with `disable_autonaming=True`";
+    for symbol in ["loadPosts", "BlogPost"] {
+        let text = tree.text(&["trace", symbol]);
+        assert!(text.contains(why), "{symbol}: {text}");
+    }
+    // The document says it where it lists the models.
+    let document = tree.json(&["trace", "BlogPost", "--json"]);
+    assert_eq!(document["result"]["stop"], "chain-end");
+    assert!(document["result"].get("no_table").is_none(), "{document}");
+}

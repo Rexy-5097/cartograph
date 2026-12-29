@@ -1759,6 +1759,81 @@ mod access_cache {
         repo.assert_matches_clean(&mut state, "after rapid mutation");
     }
 
+    /// #335, #333, #329 — an access through a star import, a view's `model`
+    /// and a table named after its class follow every file they were read from.
+    #[test]
+    fn what_a_star_import_and_a_view_were_read_from_is_recorded() {
+        let repo = Repo::new("star-and-view");
+        repo.write("app/__init__.py", "")
+            .write("app/models/__init__.py", "from .order import *\n")
+            .write(
+                "app/models/order.py",
+                "from django.db import models\nclass Order(models.Model): pass\n",
+            )
+            .write("app/bases.py", "class Shared: pass\n")
+            .write(
+                "app/views.py",
+                "from django.views.generic import ListView\n\
+                 from app import models\n\
+                 from app.bases import Shared\n\
+                 class OrderList(Shared, ListView):\n\
+                 \x20   model = models.Order\n\
+                 def count(r):\n\
+                 \x20   return models.Order.objects.open()\n",
+            )
+            .write(
+                "ext.py",
+                "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\n",
+            )
+            .write(
+                "post.py",
+                "from ext import db\nclass BlogPost(db.Model): pass\n",
+            );
+        let accesses = |graph: &cartograph_graph::ArchitectureGraph| {
+            let edges = canonical(graph).edges;
+            edges.iter().filter(|e| e.contains("OrmAccess")).count()
+        };
+        let named = |graph: &cartograph_graph::ArchitectureGraph| {
+            graph.nodes().any(|node| node.name() == "blog_post")
+        };
+        let mut state = IncrementalState::new();
+        let first = repo.run(&mut state).graph;
+        assert_eq!(accesses(&first), 2);
+        assert!(named(&first));
+
+        // The package gives the name another value.
+        repo.write(
+            "app/models/__init__.py",
+            "from .order import *\nOrder = f(Order)\n",
+        );
+        repo.assert_matches_clean(&mut state, "the package rebinds the name");
+        assert_eq!(accesses(&repo.run(&mut state).graph), 0);
+        // The module no longer passes it on.
+        repo.write("app/models/__init__.py", "from .order import *\n")
+            .write(
+                "app/models/order.py",
+                "from django.db import models\n__all__ = []\nclass Order(models.Model): pass\n",
+            );
+        repo.assert_matches_clean(&mut state, "__all__ leaves the name out");
+        assert_eq!(accesses(&repo.run(&mut state).graph), 0);
+        repo.write(
+            "app/models/order.py",
+            "from django.db import models\nclass Order(models.Model): pass\n",
+        );
+        repo.assert_matches_clean(&mut state, "and passes it on again");
+        // A base gains a queryset, which goes before `model`.
+        repo.write("app/bases.py", "class Shared:\n    queryset = find()\n")
+            .write(
+                "ext.py",
+                "from flask_sqlalchemy import SQLAlchemy\n\
+                 db = SQLAlchemy(disable_autonaming=True)\n",
+            );
+        repo.assert_matches_clean(&mut state, "a base and the database object change");
+        let last = repo.run(&mut state).graph;
+        assert_eq!(accesses(&last), 1);
+        assert!(!named(&last));
+    }
+
     /// PART 24 — two independent chains. Changing one must not invalidate the
     /// other, in either direction.
     #[test]
