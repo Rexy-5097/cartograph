@@ -1620,8 +1620,7 @@ fn a_literal_holding_an_escape_is_not_read_as_a_name() {
 #[test]
 fn an_alias_is_not_read_as_the_model_whose_name_it_reuses() {
     // S-09: `Ledger as Order` makes `Order` mean Ledger. The access is not
-    // drawn to `Order`; drawing it to Ledger through the alias is not
-    // supported (third review, U-12).
+    // drawn to `Order` but, since #309, to Ledger.
     let a = orm(&[
         (
             "shop/models.py",
@@ -1632,16 +1631,8 @@ fn an_alias_is_not_read_as_the_model_whose_name_it_reuses() {
             "from shop.models import Ledger as Order\n\n\ndef v(request):\n    return Order.objects.all()\n",
         ),
     ]);
-    assert!(
-        a.accesses.iter().all(|x| x.model != "Order"),
-        "an access to Ledger was attributed to Order: {:?}",
-        a.accesses
-    );
-    assert!(
-        a.accesses.iter().all(|x| x.model != "Ledger"),
-        "the alias is now followed; update this test and the CHANGELOG: {:?}",
-        a.accesses
-    );
+    let models: Vec<&str> = a.accesses.iter().map(|x| x.model.as_str()).collect();
+    assert_eq!(models, ["Ledger"], "{:?}", a.accesses);
 }
 
 #[test]

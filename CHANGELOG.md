@@ -7,6 +7,29 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added — everyday Django and SQLAlchemy queries reach their table
+
+Only 12 Django manager methods, and for SQLAlchemy only `Order(...)`, gave an
+access, so most views and every handler that only reads had no edge to a table
+(#308, #309). Now read: every manager and queryset method Django documents, with
+the asynchronous forms; `get_object_or_404` and `get_list_or_404`;
+`select(Order)`, `insert`, `update`, `delete` and `func.count(Order.id)` from
+SQLAlchemy; `session.query(Order)`, `session.get(Order, pk)` and the joins on
+them; Flask-SQLAlchemy's `Order.query` and `db.select`. The model may be written
+`models.Order` or imported under another name. The function has to come from the
+ORM and the object has to be a session, so `cache.get(Order, key)` stays no
+access. On InvenTree this finds 3,875 accesses instead of 3,180, and loses none.
+See [the resolver's ORM page](docs/resolver/orm.md#handler--model-access).
+
+### Changed — a harmless interceptor, or a mock in a test, keeps an axios base
+
+`api.interceptors.request.use(…)` made the base of an instance unknown, and every
+request on it was refused, although most interceptors only add a header. So did
+a test that wraps the instance in a mock adapter (parts of #310). An interceptor
+whose code can be read, and which leaves the address of the request alone, now
+leaves the base known, and a response interceptor always does. What a test file
+does to an instance counts only for the requests in test files.
+
 ### Added — the architecture gate sees a prohibited crate that another crate brings in
 
 QG-006 read what the manifests declare, so a crate that itself depends on

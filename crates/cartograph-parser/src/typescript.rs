@@ -33,6 +33,7 @@
 mod axios_flow;
 mod axios_through;
 mod handed_on;
+mod interceptors;
 mod outline;
 mod senders;
 
@@ -176,6 +177,7 @@ impl TypeScriptExtractor {
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
+            query_facts: crate::model::QueryFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -2466,7 +2468,8 @@ impl<'src> Walker<'src> {
     /// when a request is sent. No ordering is attempted: a written base is an
     /// unresolved base. The same holds for replacing `defaults` whole or
     /// handing it on (`Object.assign(api.defaults, …)`, `const {defaults} =
-    /// api`), for an interceptor, which may rewrite any request's base, and
+    /// api`), for an interceptor that may rewrite a request's base (one that
+    /// only adds a header does not; see [`interceptors`]), and
     /// for the instance itself passed to a function, stored, returned or
     /// destructured: the code it reaches may do any of these, through a name
     /// this reading cannot follow. Writes to another default
@@ -2508,8 +2511,12 @@ impl<'src> Walker<'src> {
                         self.unsettled_locals.insert(self.text(node));
                         continue;
                     }
-                    if !may_change || (property == "defaults" && !self.may_write_base(at, outline))
-                    {
+                    let left_alone = match property {
+                        "defaults" => !self.may_write_base(at, outline),
+                        "interceptors" => self.leaves_the_address(at, outline),
+                        _ => true,
+                    };
+                    if left_alone {
                         continue;
                     }
                     if object.kind() != "identifier" {
