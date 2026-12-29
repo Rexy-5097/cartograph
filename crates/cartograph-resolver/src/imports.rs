@@ -27,7 +27,7 @@ use std::cell::{LazyCell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    Callee, ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind,
+    Callee, ExportStatus, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
@@ -1675,11 +1675,21 @@ pub(crate) enum DunderAll {
     Unreadable,
 }
 
-/// Whether a module binds `name` at module scope without declaring it: by a
-/// tuple, `for` or `with` target, or a `global` in a function.
+/// Whether a module binds `name` at module scope without declaring it, by a
+/// tuple, `for` or `with` target.
+///
+/// A `global` in a function counts only where a call in the file goes through
+/// the name: it may do no more than read it.
 pub(crate) fn bound_undeclared(module: &FileAnalysis, name: &str) -> bool {
+    let in_a_function = |span: Span| {
+        module.symbols.iter().any(|holder| {
+            matches!(holder.kind, SymbolKind::Function | SymbolKind::Method)
+                && crate::orm::within(span, holder.span)
+        })
+    };
     let facts = module.module_facts.bindings.iter();
     facts
+        .filter(|b| b.name == name && !in_a_function(b.span))
         .chain(&module.name_bindings)
         .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
 }

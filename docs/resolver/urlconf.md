@@ -218,7 +218,7 @@ request can be followed to a table through the standard Django layout
 | `views.list_orders`, after `from . import views` or `from shop import views as v` | the function |
 | `shop.views.list_orders`, after `import shop.views` (or `as sv`) | the function |
 | a name a `views/` package re-exports, by name or with `from .orders import *` (#335) | the function, in the file that declares it |
-| `list_orders`, after `from .views import *`, when that is the only thing that can bind it | the function |
+| `list_orders`, after `from .views import *`, when nothing else in the file can bind it at module level, and no function, class, lambda or comprehension around an entry of that name binds it (#335) | the function |
 | `OrderView.as_view()`, `views.OrderView.as_view()` | the class |
 
 The edge's evidence names the declaration and the import that led to it.
@@ -256,9 +256,11 @@ of that name in the URL conf. Refused when:
   chain that may (a chain back to the URL conf adds nothing). `__all__` is
   not read, and bindings by a tuple, `for` or `global` are not seen.
 
-Not refused, and a known limit: a view name used inside the function that
-builds the routes is resolved at module level, so a parameter or a nested
-`def` of that name is not seen and the edge goes to the module-level view.
+Not refused, and a known limit: a view name that the URL conf declares or
+imports by name is resolved at module level wherever it is used. A parameter, a
+local, a nested `def` or the variable of a comprehension or lambda of that name
+is not seen, and the edge goes to the module-level view. After a star import it
+is seen, and refused.
 
 Two limits are deliberate:
 

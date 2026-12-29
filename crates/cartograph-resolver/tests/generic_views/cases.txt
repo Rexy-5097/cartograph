@@ -163,6 +163,7 @@ class F(LoginRequiredMixin, WithOne, ListView): #= Customer.objects.all(...) fro
     pass
 
 ### a get_queryset that shows another model
+from django.shortcuts import get_list_or_404
 from django.views.generic import ListView
 from models import Customer, Order
 class A(ListView): #= -
@@ -193,6 +194,89 @@ class E(ListView): #= model = Order
     def get_queryset(self):
         customer = Customer.objects.get(pk=1)
         return customer.orders.all()
+class G(ListView): #= -
+    model = Order
+    def get_queryset(self):
+        qs = Customer.objects.all()
+        if self.request.GET.get("q"):
+            qs = qs.filter(name="x")
+        return qs
+class H(ListView): #= -
+    model = Order
+    def get_queryset(self):
+        now = timezone.now()
+        return Customer.objects.filter(Q(at=now))
+class I(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        qs = Order.objects.all()
+        seen = Customer.objects.filter(pk=1)
+        return qs.filter(customer__in=seen)
+class J(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        customer = Customer.objects.get(pk=1)
+        return visible_orders(customer)
+class K(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        return Customer.objects.orders_for(self.request.user)
+class L(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        customer = Customer.objects.filter(pk=1).first()
+        return self.get_orders(customer)
+class M(ListView): #= model = Order
+    model = Order
+    def get_queryset(self):
+        seen = Customer.objects.filter(pk=1)
+        return get_list_or_404(Order, customer__in=seen)
+
+### the get_queryset that runs is the first one
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.views.generic import ListView
+from models import Customer, Order
+class Base(ListView): #= model = Order
+    model = Order
+class A(Base): #= -
+    def get_queryset(self):
+        return Customer.objects.all()
+class CustomerRows: #= -
+    def get_queryset(self):
+        return Customer.objects.all()
+class B(CustomerRows, Base): #= -
+    pass
+class C(Base, CustomerRows): #= model = Order from Base
+    pass
+class OrderMixin: #= -
+    model = Order
+class D(LoginRequiredMixin, OrderMixin, ListView): #= -
+    def get_queryset(self):
+        return Customer.objects.all()
+class E(Base): #= model = Order from Base
+    def get_queryset(self):
+        return super().get_queryset().filter(customer__in=Customer.objects.all())
+class F(A): #= -
+    def get_queryset(self):
+        return super().get_queryset().order_by("pk")
+class G(A): #= model = Order from Base
+    def get_queryset(self):
+        return Order.objects.all()
+
+### a queryset after a base that only has the model
+from django.views.generic import DetailView
+from django.views.generic.detail import SingleObjectMixin
+from models import Customer, Order
+class OrderMixin(SingleObjectMixin): #= model = Order
+    model = Order
+class Base(DetailView): #= Customer.objects.all(...)
+    queryset = Customer.objects.all()
+class A(OrderMixin, Base): #= -
+    pass
+class Plain(DetailView): #= -
+    template_name = "x.html"
+class B(OrderMixin, Plain): #= model = Order from OrderMixin
+    pass
 
 ### a model and a base from other files
 from bases import *

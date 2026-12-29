@@ -169,6 +169,10 @@ impl Above {
             is_a_model |= derives;
             if table_member(holder, parent).is_some() {
                 self.refuse(format!("its base `{name}` says what a table is called"));
+            } else if names_its_subclasses(holder, parent) {
+                self.refuse(format!(
+                    "its base `{name}` has an `__init_subclass__`, which may name the table"
+                ));
             } else if derives && is_abstract(holder, parent) != Some(true) {
                 self.refuse(format!(
                     "it inherits from the model `{name}`, and whether it shares that one's table \
@@ -189,6 +193,13 @@ fn only_class<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> {
     named
         .next()
         .filter(|only| only.kind == SymbolKind::Class && named.next().is_none())
+}
+
+/// Whether a class runs code of its own when it is subclassed, before the
+/// library looks for a name.
+fn names_its_subclasses(file: &FileAnalysis, class: &Symbol) -> bool {
+    let mut own = class_bindings(file, class, "__init_subclass__");
+    own.next().is_some()
 }
 
 /// Whether a class says it is abstract itself, which its subclasses do not
@@ -256,11 +267,12 @@ pub(crate) fn on_a_model_class(
         let Some((holder, class)) = index
             .file(&path)
             .and_then(|holder| Some((holder, only_class(holder, &name)?)))
-            .filter(|(_, class)| class.other_bases.is_empty())
+            // `@as_declarative()` makes it declarative already.
+            .filter(|(_, class)| class.other_bases.is_empty() && class.decorators.is_empty())
         else {
             return not_known(UNREAD);
         };
-        if table_member(holder, class).is_some() {
+        if table_member(holder, class).is_some() || names_its_subclasses(holder, class) {
             return not_known("says what a table is called");
         }
         pending.extend(class.bases.iter().map(|base| (holder, base.clone())));

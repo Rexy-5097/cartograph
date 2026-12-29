@@ -245,11 +245,12 @@ library would do so and nothing else can have named the table:
 | `class A(db.Model)`, where `db` is traced, through any number of modules, to `SQLAlchemy(...)` from `flask_sqlalchemy` | derived |
 | `db.Model` that is SQLAlchemy's by its spelling only: nothing binds `db`, `db = make_db()` | **Unresolved** |
 | `SQLAlchemy(model_class=Base)`, `Base` a class of the project that derives from `DeclarativeBase`, `DeclarativeBaseNoMeta` or the library's own `Model`, or has no base | derived |
-| a `model_class` that names a table itself, is `declarative_base()`'s result, or is not read | **Unresolved** |
+| a `model_class` that names a table itself, has an `__init_subclass__` or a decorator, such as `@as_declarative()`, is `declarative_base()`'s result, or is not read | **Unresolved** |
 | `disable_autonaming=True`, or anything but a literal `False`; `SQLAlchemy(**options)` | **Unresolved** |
 | `db` made by a project subclass of `SQLAlchemy` | derived, unless the subclass has an `__init__`, a `Model` or a `make_declarative_base` of its own, or another base |
 | the class says `__abstract__ = True` | **Unresolved** — it has no table. A subclass of it has one |
 | a base in the project, at any depth, with a `__tablename__` or `__table__` | **Unresolved** — that is used instead |
+| a base in the project, at any depth, with an `__init_subclass__` | **Unresolved** — it runs before the library looks for a name, and may set one |
 | `class Dog(Animal)`, `Animal` a model with a table | **Unresolved** — `Dog` shares it unless it has a primary key of its own, which is not read |
 | a base from outside the project, `class User(UserMixin, db.Model)` | derived; the rule says ``assumes UserMixin (outside the project) set no __tablename__`` |
 | a base that does not resolve, or is not a name (`Generic[T]`, a call), or a metaclass | **Unresolved** |
@@ -483,9 +484,18 @@ it, as in an admin inline or a form's `Meta`, so it counts only where:
   once and not under a condition. `get_user_model()`, a string and a setting are
   not read;
 - no class before the generic view has a `queryset` other than `None`, which
-  goes first;
-- `get_queryset`, if the class has one, does more than query other models. One
-  that only returns `Customer.objects.all()` shows customers.
+  goes first. Nor has another view after it: in `class A(OrderMixin, Base)`,
+  with `OrderMixin(SingleObjectMixin)` and `Base(DetailView)`, Python comes to
+  `Base` before the library's own `queryset`;
+- the `get_queryset` that runs, if the project has one, does not show another
+  model. It is the first one in method resolution order, and the next one too
+  where it calls `super()`. `return Customer.objects.all()` shows customers, and
+  so does `qs = Customer.objects.all()` followed by `return qs.filter(...)`. One
+  that queries another model still counts where something in it may come to
+  `model`: a query of `model` itself, a call on `self`, a related manager
+  (`customer.orders.all()`), or a manager method of the project's own. A helper
+  function that is given the other model's rows is not read, and refuses;
+  one that is given a single object, `Customer.objects.get(...)`, does not.
 
 `model` is inherited as `queryset` is, from a mixin or a base view. A base from
 another library that comes before the class with the `model` may have one itself,

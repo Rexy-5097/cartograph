@@ -43,8 +43,8 @@ use crate::model::{
     HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
     NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
     RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter,
-    RouterReference, RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind,
-    TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact, Symbol,
+    SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -184,6 +184,7 @@ impl PythonExtractor {
                 builder.read_python(node, scope);
             },
         );
+        find_inner_handlers(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
@@ -317,6 +318,48 @@ struct Frame<'t> {
     boundary: Option<usize>,
     /// Whether the frames below this one make what it holds run later.
     deferred_below: bool,
+}
+
+/// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
+/// function or class around a URL-conf entry binds: a parameter, a local or a
+/// nested `def`. [`Walker`] has added what an expression does.
+fn find_inner_handlers(analysis: &mut FileAnalysis) {
+    let within = |inner: Span, outer: Span| {
+        (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+            && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+    };
+    let mut found: Vec<String> = Vec::new();
+    for route in &analysis.routes {
+        let Some(root) = route
+            .handler
+            .as_deref()
+            .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+            .and_then(|handler| handler.split('.').next())
+        else {
+            continue;
+        };
+        let around = |span: Span| {
+            analysis.symbols.iter().any(|holder| {
+                holder.kind != SymbolKind::Variable
+                    && holder.span != span
+                    && within(route.span, holder.span)
+                    && within(span, holder.span)
+            })
+        };
+        let bound = analysis.name_bindings.iter().any(|binding| {
+            binding.name == root
+                && (binding.function.is_some() || binding.class.is_some())
+                && around(binding.span)
+        });
+        let declared = analysis
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == root && symbol.enclosing.is_some() && around(symbol.span));
+        if bound || declared {
+            found.push(root.to_owned());
+        }
+    }
+    analysis.module_facts.inner_handlers.extend(found);
 }
 
 /// Drops the bindings no call in the file goes through: they cannot change
@@ -2618,6 +2661,12 @@ impl<'a> Walker<'a, '_> {
                 .filter(|callee| callee.ends_with(".as_view")),
             _ => None,
         });
+
+        let root = handler.as_deref().and_then(|h| h.split('.').next());
+        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+            let root = root.to_owned();
+            self.analysis.module_facts.inner_handlers.push(root);
+        }
 
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,

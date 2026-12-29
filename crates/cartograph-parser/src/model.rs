@@ -316,6 +316,11 @@ pub struct ModuleFacts {
     /// What the calls assigned to module-level names are told about the models
     /// of a database object, in source order.
     pub model_options: Vec<ModelOption>,
+    /// The first names of the handlers that a function, class body, lambda or
+    /// comprehension around a URL-conf entry binds itself: `index` in
+    /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
+    /// what the entry means by it.
+    pub inner_handlers: Vec<String>,
 }
 
 /// A keyword that decides what the models of a Flask-SQLAlchemy database

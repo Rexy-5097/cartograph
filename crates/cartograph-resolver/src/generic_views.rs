@@ -13,9 +13,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use cartograph_parser::model::{
-    AssignedValue, CallSite, Callee, FileAnalysis, Span, Symbol, SymbolKind,
-};
+use cartograph_parser::model::{AssignedValue, Callee, FileAnalysis, Span, Symbol, SymbolKind};
 
 use crate::dependencies::ResolutionContext;
 use crate::imports::ModuleIndex;
@@ -155,9 +153,10 @@ fn members<'f>(
 ///
 /// The attributes are looked up as Python does, in method resolution order.
 /// Nothing is said when a class before the generic view has a `queryset`,
-/// which goes first, or when the first `model` is not a known one. A base from
-/// another library is taken to have no `queryset`, and the access says so; one
-/// that comes before the class with the `model` may have a `model` itself.
+/// which goes first, when the first `model` is not a known one, or when the
+/// `get_queryset` that runs shows other models. A base from another library is
+/// taken to have no `queryset`, and the access says so; one that comes before
+/// the class with the `model` may have a `model` itself.
 pub(crate) fn named_by_model<S: BuildHasher>(
     file: &FileAnalysis,
     class: &Symbol,
@@ -173,15 +172,17 @@ pub(crate) fn named_by_model<S: BuildHasher>(
     let (order, reached) = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
     let mut found: Option<(Named, &FileAnalysis, &Symbol)> = None;
     let mut unread: Vec<&str> = Vec::new();
+    let mut read: Vec<(&FileAnalysis, &Symbol)> = Vec::new();
     let mut has_no_queryset = false;
     let mut is_a_view = false;
     for ancestor in &order {
         let (path, name, line) = match ancestor {
             Ancestor::Class(path, name, line) => (path, name, *line),
+            Ancestor::Opaque(_) if is_a_view => continue,
             Ancestor::Opaque(base) => match library_base(base) {
                 LibraryBase::ModelView => {
                     is_a_view = true;
-                    break;
+                    continue;
                 }
                 LibraryBase::HasNoModel => continue,
                 LibraryBase::Other if found.is_some() => {
@@ -194,6 +195,26 @@ pub(crate) fn named_by_model<S: BuildHasher>(
         let holder = index.file(path)?;
         deps.record_file(path);
         let declared = class_at(holder, name, line)?;
+        // After the generic view only a view matters: what the two have in
+        // common, `SingleObjectMixin`, comes after both.
+        if is_a_view {
+            let (above, _) = linearize(
+                index,
+                holder,
+                declared,
+                ancestor,
+                &mut Vec::new(),
+                deps,
+                memo,
+            )?;
+            let is_model_view = |base: &Ancestor| {
+                matches!(base, Ancestor::Opaque(base)
+                    if library_base(base) == LibraryBase::ModelView)
+            };
+            if !above.iter().any(is_model_view) {
+                continue;
+            }
+        }
         if !has_no_queryset {
             match own_queryset(holder, declared, models, index, deps) {
                 OwnQueryset::Absent => {}
@@ -201,21 +222,26 @@ pub(crate) fn named_by_model<S: BuildHasher>(
                 OwnQueryset::Model { .. } | OwnQueryset::Unknown => return None,
             }
         }
-        let queries = Queries::new(holder, models, index);
-        if found.is_none() {
+        read.push((holder, declared));
+        if found.is_none() && !is_a_view {
+            let queries = Queries::new(holder, models, index);
             found = match own_model(holder, declared, &queries, deps) {
                 OwnModel::Absent => None,
                 OwnModel::Is(named) => Some((named, holder, declared)),
                 OwnModel::Unknown => return None,
             };
         }
-        if let Some((named, _, _)) = &found
-            && reads_another(holder, declared, &named.model, &queries, deps)
-        {
-            return None;
-        }
     }
     let (named, holder, declared) = found.filter(|_| is_a_view)?;
+    // The first `get_queryset` runs, and the next one where it calls `super()`.
+    for (holder, declared) in read {
+        let queries = Queries::new(holder, models, index);
+        match shown(holder, declared, &named.model, &queries, deps) {
+            Shown::ByTheNext => {}
+            Shown::MayBeTheModel => break,
+            Shown::Others => return None,
+        }
+    }
     let inherited = !std::ptr::eq(declared, class);
     let no_queryset = (!unread.is_empty()).then(|| {
         let bases = unread.join(", ");
@@ -243,39 +269,110 @@ pub(crate) fn named_by_model<S: BuildHasher>(
     })
 }
 
-/// Whether all that the `get_queryset` of `class` does is to query other models
-/// than `model`: the view then shows those. Anything else it calls,
-/// `super().get_queryset()`, `self.model.objects.all()` or
-/// `customer.orders.all()`, may come to `model`.
-fn reads_another<S: BuildHasher>(
+/// What the `get_queryset` of a class shows.
+enum Shown {
+    /// There is none, or it calls `super()`.
+    ByTheNext,
+    /// The view's `model`, as far as its calls tell.
+    MayBeTheModel,
+    /// Other models.
+    Others,
+}
+
+/// The manager methods that give one object, or none: it is looked up on the
+/// way to what is shown.
+const GIVES_ONE: [&str; 9] = [
+    "create",
+    "earliest",
+    "first",
+    "get",
+    "get_by_natural_key",
+    "get_or_create",
+    "last",
+    "latest",
+    "update_or_create",
+];
+
+/// Reads the `get_queryset` of `class` by the calls in it. One that queries
+/// another model shows that one, unless something in it may come to `model`: a
+/// query of `model`, `self.model.objects.all()`, `customer.orders.all()`, or a
+/// manager method of the project's own. A method of a local, `qs.filter(…)`, or
+/// a function, `Q(…)`, does not.
+fn shown<S: BuildHasher>(
     file: &FileAnalysis,
     class: &Symbol,
     model: &str,
     queries: &Queries<'_, '_, S>,
     deps: &mut ResolutionContext,
-) -> bool {
-    let of_the_request = |callee: &Callee| {
-        matches!(callee, Callee::Member { object, .. }
-            if object.first().is_some_and(|name| name == "self")
-                && object.get(1).is_some_and(|name| name == "request" || name == "kwargs"))
-    };
+) -> Shown {
+    let mut methods = members(file, class, "get_queryset").peekable();
+    if methods.peek().is_none() {
+        return Shown::ByTheNext;
+    }
     let mut others = false;
-    for method in members(file, class, "get_queryset") {
-        let calls = file.calls.iter().filter(|c| within(c.span, method.span));
-        let calls: Vec<_> = calls.filter(|c| !of_the_request(&c.callee)).collect();
-        for call in &calls {
-            let is_inside =
-                |outer: &&&CallSite| outer.span != call.span && within(call.span, outer.span);
-            if calls.iter().any(|outer| is_inside(&outer)) {
-                continue;
-            }
-            match queries.on_a_model(&call.callee, call.span, deps) {
-                Some(access) if access.model != model => others = true,
-                _ => return false,
+    for method in methods {
+        let calls: Vec<_> = file
+            .calls
+            .iter()
+            .filter(|call| within(call.span, method.span))
+            .map(|call| (call, queries.on_a_model(&call.callee, call.span, deps)))
+            .collect();
+        if calls
+            .iter()
+            .any(|(call, _)| matches!(&call.callee, Callee::Identifier { name } if name == "super"))
+        {
+            return Shown::ByTheNext;
+        }
+        let given = file.query_facts.calls.iter();
+        let mut given = given.filter(|call| within(call.span, method.span));
+        if given.any(|call| {
+            let accesses = queries.given_a_model(call, deps);
+            accesses.iter().any(|access| access.model == model)
+        }) {
+            return Shown::MayBeTheModel;
+        }
+        for (call, access) in &calls {
+            let may_be_it = match access {
+                Some(access) if access.model == model => true,
+                // An argument of another model's query is not what is shown.
+                _ if calls.iter().any(|(outer, access)| {
+                    access.is_some() && outer.span != call.span && within(call.span, outer.span)
+                }) =>
+                {
+                    false
+                }
+                Some(access) => {
+                    let gives_one = matches!(&call.callee, Callee::Member { property, .. }
+                        if GIVES_ONE.contains(&property.as_str()));
+                    others |= !gives_one && access.kind != AccessKind::Unknown;
+                    access.kind == AccessKind::Unknown
+                }
+                None => may_come_to_the_model(&call.callee),
+            };
+            if may_be_it {
+                return Shown::MayBeTheModel;
             }
         }
     }
-    others
+    if others {
+        Shown::Others
+    } else {
+        Shown::MayBeTheModel
+    }
+}
+
+/// Whether an unread call may give the view's `model`: one that starts at the
+/// view itself, or goes through an attribute of something.
+fn may_come_to_the_model(callee: &Callee) -> bool {
+    let Callee::Member { object, .. } = callee else {
+        return false;
+    };
+    match object.as_slice() {
+        [view, attribute, ..] if view == "self" => attribute != "request" && attribute != "kwargs",
+        [only] => only == "self",
+        [] => false,
+        _ => true,
+    }
 }
 
 #[cfg(test)]

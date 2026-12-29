@@ -300,3 +300,31 @@ class One(Two, db.Model): #= ? it inherits from the model
     pass
 class Two(One): #= ? it inherits from the model
     pass
+
+### what runs when a class is subclassed
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class Plural:
+    def __init_subclass__(cls, **kw):
+        cls.__tablename__ = cls.__name__.lower() + "s"
+        super().__init_subclass__(**kw)
+class A(Plural, db.Model): #= ? `Plural` has an `__init_subclass__`
+    pass
+class Own(db.Model): #= own
+    def __init_subclass__(cls, **kw): pass
+--- m2.py
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase):
+    def __init_subclass__(cls, **kw): pass
+db = SQLAlchemy(model_class=Base)
+class B(db.Model): #= ? says what a table is called
+    pass
+--- m3.py
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import as_declarative
+@as_declarative()
+class Base3: pass
+db = SQLAlchemy(model_class=Base3)
+class C(db.Model): #= ? `Base3`, is not a class this analysis can read
+    pass

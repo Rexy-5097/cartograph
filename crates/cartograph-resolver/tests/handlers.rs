@@ -814,9 +814,52 @@ fn a_star_module_that_imports_the_name_may_rebind_it() {
     }
 }
 
+/// #335: the star import is not what a name means where a parameter, a local
+/// or a loop binds it.
+#[test]
+fn a_name_bound_around_the_entry_is_not_the_star_imports() {
+    for (body, expected) in [
+        ("urlpatterns = [path('orders/', list_orders)]\n", true),
+        (
+            "def urls():\n    return [path('orders/', list_orders)]\n",
+            true,
+        ),
+        (
+            "def urls(list_orders):\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "def urls():\n    list_orders = make()\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "def urls():\n    def list_orders(request): ...\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "urlpatterns = [path('orders/', list_orders) for list_orders in VIEWS]\n",
+            false,
+        ),
+        (
+            "urls = lambda list_orders: path('orders/', list_orders)\n",
+            false,
+        ),
+        // Another function's parameter hides nothing here.
+        (
+            "def other(list_orders):\n    return list_orders\n\nurlpatterns = [path('orders/', list_orders)]\n",
+            true,
+        ),
+    ] {
+        let urls = format!("from django.urls import path\nfrom .views import *\n\n{body}");
+        let files = star_files(&urls);
+        let found = declared(&files, "shop/urls.py", "list_orders");
+        assert_eq!(found.is_some(), expected, "{body}");
+    }
+}
+
 // ── Fifth review ─────────────────────────────────────────────────────────
 
-fn star_files(urls: &'static str) -> [(&'static str, &'static str); 2] {
+fn star_files(urls: &str) -> [(&str, &str); 2] {
     [
         (
             "shop/views.py",

@@ -52,9 +52,7 @@ use cartograph_parser::model::{
 };
 
 use crate::dependencies::ResolutionContext;
-use crate::imports::{
-    DunderAll, ModuleIndex, PythonModule, Resolution, bound_undeclared, dunder_all, import_binds,
-};
+use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
 use crate::orm::checker_only;
 use crate::urlconf::contains;
 
@@ -176,8 +174,14 @@ fn resolve(
     {
         return None;
     }
-    let (file, name, line, route) = resolve_reference(modules, from, target)
-        .or_else(|| star_imported(modules, from, target, &mut ResolutionContext::new()))?;
+    let (file, name, line, route) = resolve_reference(modules, from, target).or_else(|| {
+        // A parameter, a local or a loop's name is not the star import's.
+        let mut inner = from.module_facts.inner_handlers.iter();
+        if inner.any(|name| name == target) {
+            return None;
+        }
+        star_imported(modules, from, target, &mut ResolutionContext::new())
+    })?;
 
     // The name must mean one thing in the declaring file. Nodes are
     // identified by `(kind, name, file)`, so a method called `detail` shares
@@ -328,7 +332,7 @@ pub(crate) fn star_imported(
 ) -> Option<(String, String, u32, Route)> {
     if name.contains('.')
         || declares(module, name)
-        || bound_undeclared(module, name)
+        || module.module_facts.bindings.iter().any(|b| b.name == name)
         || module
             .imports
             .iter()

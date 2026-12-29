@@ -145,7 +145,7 @@ when that is known:
 | `Ambiguous` | two star modules declare the name. Python takes the last one, but that makes the answer import order |
 | `Unresolved` | a star import leaves the project, or matches several files: it may bind the name too |
 | `Unresolved` | the star module has an `__all__` that is not a literal list or tuple holding the name. A listed name is followed whether the module declares it, imports it or star-imports it in turn. A name that is not listed, a computed `__all__` (`BASE + ["Order"]`), one assigned conditionally or more than once, and one extended later are refused rather than assumed |
-| `Unresolved` | the module the name is taken from binds it by a tuple, `for` or `with` target, or by a `global` in a function |
+| `Unresolved` | the module the name is taken from binds it by a tuple, `for` or `with` target, or by a `global` in a function when the name is a module-level variable or a call in that module goes through it |
 | `Unresolved` | the star module binds the name more than once, conditionally (under `if`, `try` or `with`), in a form not read, or binds it and then star-imports a module that may bind it again |
 | `Unresolved` | as before, `does not declare or re-export`, when no star module binds the name; a name starting with `_` is never bound by a star import from a module without `__all__` |
 
