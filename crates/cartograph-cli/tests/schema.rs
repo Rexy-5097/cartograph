@@ -316,6 +316,7 @@ fn unsupported_keywords_are_not_silently_ignored() {
     walk(&schema_version_file("1.4"), "schema-1.4", &mut unsupported);
     walk(&schema_version_file("1.5"), "schema-1.5", &mut unsupported);
     walk(&schema_version_file("1.6"), "schema-1.6", &mut unsupported);
+    walk(&schema_version_file("1.7"), "schema-1.7", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -1149,5 +1150,95 @@ fn schema_1_6_is_1_5_plus_its_additions_and_nothing_else() {
         .expect("oneOf");
     assert_eq!(branches.len(), 4);
     branches.pop();
+    assert_eq!(newer, older);
+}
+
+// ── 1.7: what was held back (#317, #320, #322) ──────────────────────────
+
+/// A document that says what was held back declares 1.7 and conforms to it.
+#[test]
+fn documents_that_say_what_was_held_back_conform_to_1_7() {
+    let server = "from fastapi import FastAPI\nfrom rest_framework.routers import DefaultRouter\n\
+                  from models import Order\napp = FastAPI()\nrouter = DefaultRouter()\n\
+                  router.register('orders', Order)\n\n\
+                  @app.get('/api/orders')\ndef list_orders(session):\n    \
+                  return session.query(Order).all()\n";
+    let models = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+                  class Order(Base):\n    __tablename__ = 'orders'\n";
+    let refused = "export const load = () => fetch(`${process.env.API}/api/orders`);\n";
+    let linked = "export const load = () => fetch('/api/orders');\n";
+    let tree = |client: &str| {
+        throwaway::Dir::with(&[
+            ("main.py", server),
+            ("models.py", models),
+            ("web.ts", client),
+            ("web/Page.vue", "<template></template>\n"),
+        ])
+    };
+    let (before, after) = (tree(linked), tree(refused));
+    let (before, after) = (
+        before.0.to_str().expect("UTF-8 temp path"),
+        after.0.to_str().expect("UTF-8 temp path"),
+    );
+    for args in [
+        vec![after, "--json"],
+        vec!["trace", "list_orders", "--json", "--path", after],
+        vec!["blast", "list_orders", "--json", "--path", after],
+        vec![
+            "blast",
+            "orders",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            after,
+        ],
+        vec!["symbols", after, "--json"],
+        vec!["diff", before, after, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.7", "{args:?}");
+        assert_conforms_to("1.7", &format!("{args:?}"), &document);
+    }
+    // `match` is frozen, and a diff that removes nothing says nothing.
+    for args in [
+        vec!["match", after, "--json"],
+        vec!["diff", after, after, "--json"],
+    ] {
+        assert_eq!(json_of(&args)["schema_version"], "1.3", "{args:?}");
+    }
+}
+
+/// 1.7 is 1.6 with three optional keys, and nothing else.
+#[test]
+fn schema_1_7_is_1_6_plus_its_additions_and_nothing_else() {
+    let mut newer = schema_version_file("1.7");
+    let mut older = schema_version_file("1.6");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    for (place, added) in [
+        ("/properties/summary", "unread_routers"),
+        ("/properties/result/oneOf/1", "refused"),
+        (
+            "/properties/result/oneOf/2/properties/removed/items",
+            "unproved",
+        ),
+    ] {
+        let object = newer.pointer_mut(place).expect(place);
+        object["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.7 adds {place} {added}"));
+        let required = object["required"].as_array().expect("required");
+        assert!(!required.iter().any(|r| r == added), "{added} is optional");
+    }
     assert_eq!(newer, older);
 }

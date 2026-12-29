@@ -341,6 +341,9 @@ fn render_text(analysis: &Analysis) -> String {
     if analysis.no_backend_routes() {
         let _ = writeln!(out, "\n{}", output::wrapped(NO_BACKEND_ROUTES));
     }
+    if let Some(line) = analysis.unread_routers.describe() {
+        let _ = writeln!(out, "\n{}", output::wrapped(&format!("Not read: {line}.")));
+    }
     out
 }
 
@@ -522,6 +525,13 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
         .contains(&NormalizationNote::ClientBaseUnresolved)
     {
         return Some("is sent on a client whose base URL Cartograph did not resolve");
+    }
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::WrapperRebases)
+    {
+        return Some("goes through a function that puts something before it");
     }
     if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
         || result

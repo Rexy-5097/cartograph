@@ -231,9 +231,23 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   nothing that shows a URL, such as a parameter (`service(config)`) or
   `service(error.config)`, is not recorded as a request. An instance held
   below module scope, by a local or a class member (`this.http`), is never
-  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
-  a wrapper does with the URL itself, such as putting a prefix before it, is
-  not read.
+  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on.
+- **The project's own client is followed to see whether it changes the path**
+  (#316). `api.get('/orders')` on an object or a class of the project is refused
+  when its `get`, or a function that one calls, puts anything before the path
+  that is not known to be nothing: `fetch(BASE + path)`, `new URL(path, BASE)`,
+  `$fetch(path, { baseURL })`. The prefix is not composed, not even a literal
+  one. Nothing are `''`, `/` and the page's own origin, also by way of a
+  constant, imported or not, a field of the class, or a parameter whose default
+  is one of them and that no call gives. What follows the path, its parameters
+  and its slashes change nothing (`path.replace(':id', id)`,
+  `path.replace(/\/?$/, '/')`).
+  A function the path goes through is read, in any file: `fetch(this.buildUrl(path))`
+  is sent to the path when `buildUrl` gives it back with nothing before it. One
+  that cannot be read, a package's, counts as changing it, but for `String`,
+  `encodeURI`, `withQuery`, `generatePath` and `stringifyUrl`. A client whose own
+  function cannot be found keeps its match: a parameter, a hook's result, or a
+  function that a call makes, `{ get: make('/v2') }`.
 - **Other clients' bases are read where the client can be followed.** The base
   of an httpx, aiohttp, openapi-fetch, ky, got or wretch client is composed
   when it is a literal, and the request refused when it is not. A client that

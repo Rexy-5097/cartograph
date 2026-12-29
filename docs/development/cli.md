@@ -246,8 +246,15 @@ use it, search for its name.
 When the output knows of something that may hold the missing use, it says so
 after the result:
 
+- `1 request was refused, and may reach list_orders`: requests `blast` could not
+  link, whose known path fits the endpoint, or one the target is used by (#317).
+  Their base URL may come from the environment, for example. A request to a
+  public host is not one of them: most go to another company's server;
+- `3 requests in this project were refused, and none is known to fit it`: there
+  are others, and `cartograph match` says why each was refused;
 - `Incomplete:` a file or directory could not be read (#256);
-- `Not read:` source files in a language Cartograph does not read (#303);
+- `Not read:` source files in a language Cartograph does not read (#303), or view
+  sets on a Django REST Framework router, whose routes are not read (#320);
 - `No backend routes were found`: there were client calls and nothing to match
   them with (#304);
 - `Tests excluded:` relationships `--exclude-tests` left out;
@@ -257,6 +264,14 @@ after the result:
 
 Compares two checked-out trees and reports what changed architecturally:
 relationships added, removed and changed, and how many were unchanged.
+
+A relationship the later tree may still have is listed apart, as **no longer
+proved**, with the reason (#322): the request is still there and was refused, a
+second model now has the class's name, or a file has a syntax error it had not.
+The later code has to show it: a request that was refused before as well, or a
+model the function no longer names, explains nothing, and the relationship is
+listed as removed. So is one in a file that had a syntax error before, when the
+parser takes a new error for part of the old one.
 
 ```bash
 # the commit this branch started from, beside this one

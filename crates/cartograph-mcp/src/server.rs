@@ -302,7 +302,8 @@ pub fn tools(session: &Session) -> Vec<Tool> {
             "What breaks if this changes? Reverse reachability from one symbol, with \
                      each dependent's weakest-link confidence and distance. A `warning` says \
                      that part of the tree could not be read, so dependents may be missing \
-                     and an empty list is not evidence that there are none; `parsing` names what.",
+                     and an empty list is not evidence that there are none; `parsing` names what. \
+                     `refused` lists requests that were seen but not proved to reach it, and may.",
             schema(
                 &serde_json::json!({
                     "tree": string_arg(&tree),

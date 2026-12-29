@@ -193,6 +193,7 @@ fn failed_analysis(
         router_inclusions: Vec::new(),
         url_inclusions: Vec::new(),
         url_facts: Vec::new(),
+        path_facts: crate::model::PathFacts::default(),
         name_bindings: Vec::new(),
         type_checking_blocks: Vec::new(),
         dunder_all: Vec::new(),

@@ -884,7 +884,7 @@ fn chain(node: Node<'_>, source: &Source<'_>) -> Option<Vec<String>> {
     Some(chain)
 }
 
-fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return Vec::new();
     };

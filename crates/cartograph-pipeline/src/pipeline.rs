@@ -34,13 +34,15 @@ use cartograph_resolver::{
 };
 use serde::Serialize;
 
-use crate::absence::Declarations;
+use crate::absence::{Declarations, UnreadRouters};
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
 use crate::exclude_tests::is_test;
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
+use crate::refused::Endpoint;
 use crate::test_path::{self, TestClass};
+use crate::unproved::ClassUses;
 use crate::unread::Unread;
 use crate::unsupported::UnsupportedFiles;
 
@@ -302,6 +304,9 @@ pub struct Analysis {
     pub languages: Languages,
     /// Every match decision, including the refusals.
     pub results: Vec<MatchResult>,
+    /// Every backend route a request can be compared with, and the node one to
+    /// it ends at. Read through [`Analysis::refused_where`].
+    pub endpoints: Vec<Endpoint>,
     /// The ORM layer.
     pub orm: OrmAnalysis,
     /// The graph itself. The deliverable; the decisions above are the
@@ -348,6 +353,12 @@ pub struct Analysis {
     /// The names the source declares, in the graph or not. Read through
     /// [`Analysis::why_absent`].
     pub declarations: Declarations,
+    /// Where a Django REST Framework router is given views (#320). Its routes
+    /// are not read, so a request to one is a `no-match`.
+    pub unread_routers: UnreadRouters,
+    /// Which functions name a class no access resolves to. Read through
+    /// [`Analysis::why_unproved`].
+    pub class_uses: ClassUses,
 }
 
 impl Analysis {
@@ -445,6 +456,23 @@ fn load_grammars() -> Result<Analyzer, CliError> {
     })
 }
 
+/// How much of the last run the cache saved.
+fn log_cache_use(state: &IncrementalState) {
+    // M10 instrumentation. Counts only — never a file's contents, and never a
+    // path beyond the repository-relative ones already in the fact model. Not
+    // a CLI contract: this is behind `-v` for correctness and performance work
+    // on the cache, and nothing parses it.
+    let parse_stats = state.facts.stats();
+    tracing::debug!(
+        files_seen = parse_stats.seen,
+        files_reused = parse_stats.reused,
+        files_parsed = parse_stats.parsed,
+        entries_evicted = parse_stats.evicted,
+        cached_entries = state.facts.len(),
+        "parse cache"
+    );
+}
+
 fn analyse(
     path: &Path,
     options: Options,
@@ -506,23 +534,12 @@ fn analyse(
         eprintln!("  analysing… {total}/{total} files");
     }
 
-    // M10 instrumentation. Counts only — never a file's contents, and never a
-    // path beyond the repository-relative ones already in the fact model. Not
-    // a CLI contract: this is behind `-v` for correctness and performance work
-    // on the cache, and nothing parses it.
-    let parse_stats = state.facts.stats();
-    tracing::debug!(
-        files_seen = parse_stats.seen,
-        files_reused = parse_stats.reused,
-        files_parsed = parse_stats.parsed,
-        entries_evicted = parse_stats.evicted,
-        cached_entries = state.facts.len(),
-        "parse cache"
-    );
+    log_cache_use(state);
 
     let Resolved {
         mut graph,
         mut results,
+        endpoints,
         mut orm,
         mut totals,
         url_evaluations,
@@ -551,12 +568,15 @@ fn analyse(
     finish_totals(&mut totals, &graph, &analyses);
     let read = read_files(&analyses);
     let declarations = Declarations::of(&analyses);
+    let unread_routers = UnreadRouters::of(&analyses, exclude_tests);
+    let class_uses = ClassUses::of(&analyses, &orm);
 
     Ok(Analysis {
         repository,
         totals,
         languages,
         results,
+        endpoints,
         orm,
         graph,
         diagnostics,
@@ -569,6 +589,8 @@ fn analyse(
         non_utf8_names: passed_over.non_utf8,
         unsupported,
         declarations,
+        unread_routers,
+        class_uses,
     })
 }
 
@@ -710,10 +732,11 @@ fn collect_routes(
 fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
-    (axios, bases, senders): (
+    (axios, bases, senders, wrappers): (
         &AxiosBases<'a>,
         &cartograph_resolver::ClientBases<'_>,
         &cartograph_resolver::Senders,
+        &cartograph_resolver::Wrappers,
     ),
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
@@ -751,7 +774,15 @@ fn collect_clients<'a>(
         if let Some(context) = axios.context(analysis, call) {
             effective.request_context = context;
         } else if effective.request_context.is_none() {
-            effective.request_context = bases.context(analysis, call, &effective.url);
+            effective.request_context = bases
+                .context(analysis, call, &effective.url)
+                // The project's own client says nothing of a base, and may
+                // still put one before the path (#316).
+                .or_else(|| {
+                    wrappers
+                        .rebase(&analysis.path, call)
+                        .then_some(cartograph_parser::model::RequestContext::WrapperRebases)
+                });
         }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
         if enum_path {
@@ -862,6 +893,7 @@ enum UrlEvaluation {
 struct Resolved {
     graph: ArchitectureGraph,
     results: Vec<MatchResult>,
+    endpoints: Vec<Endpoint>,
     orm: OrmAnalysis,
     totals: Totals,
     /// One per client observation, in the order of `results`.
@@ -928,6 +960,9 @@ fn resolve(
     // A request described to a function that is not known to send it, until
     // the function's own code shows that it does (#300).
     let senders = cartograph_resolver::Senders::build(analyses, &axios.application);
+    // And one on the project's own client may be sent to another path than it
+    // states (#316).
+    let wrappers = cartograph_resolver::Wrappers::build(analyses, &modules);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -940,7 +975,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            (axios.of(&analysis.path), &bases, &senders),
+            (axios.of(&analysis.path), &bases, &senders, &wrappers),
             &scope,
             &mut clients,
             &mut url_evaluations,
@@ -949,6 +984,10 @@ fn resolve(
     }
 
     let index = RouteIndex::build(backend);
+    let endpoints = index
+        .routes()
+        .map(|route| Endpoint::of(route, &handlers))
+        .collect();
     let results: Vec<MatchResult> = clients.iter().map(|c| match_client(c, &index)).collect();
 
     // Edges are built only from accepted matches; the graph is the product of
@@ -1028,6 +1067,7 @@ fn resolve(
     Ok(Resolved {
         graph,
         results,
+        endpoints,
         orm,
         totals,
         url_evaluations,

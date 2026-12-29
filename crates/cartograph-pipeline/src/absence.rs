@@ -6,10 +6,13 @@
 //! takes the gap for a finding. The clients that say so, the CLI and the MCP
 //! server, take the words from here, so neither says more than the other.
 
+use std::collections::HashSet;
+
 use cartograph_core::NodeKind;
 use cartograph_graph::trace;
-use cartograph_parser::model::{FileAnalysis, SymbolKind};
+use cartograph_parser::model::{Callee, FileAnalysis, Import, SourceLanguage, SymbolKind};
 
+use crate::exclude_tests::is_test;
 use crate::pipeline::Analysis;
 use crate::unread::name_some;
 
@@ -20,10 +23,167 @@ pub const NO_BACKEND_ROUTES: &str = "No backend routes were found. Cartograph re
      Flask and Django routes, but not Django REST Framework routers. If the back end is in \
      another folder, run it on the folder that holds both.";
 
+/// Where the source gives views to a router of Django REST Framework, whose
+/// routes are not read (#320).
+#[derive(Debug, Clone, Default)]
+pub struct UnreadRouters(Vec<String>);
+
+impl UnreadRouters {
+    /// `router.register(…)` on a router of the framework: one the file makes,
+    /// or imports from a file that makes routers. Those in test files are left
+    /// out with `without_tests`.
+    pub(crate) fn of(analyses: &[FileAnalysis], without_tests: bool) -> Self {
+        let python: Vec<&FileAnalysis> = analyses
+            .iter()
+            .filter(|file| file.language == SourceLanguage::Python)
+            .collect();
+        let makers = files_with_routers(&python);
+        if makers.is_empty() {
+            return Self::default();
+        }
+        let mut places = Vec::new();
+        for (index, file) in python.iter().enumerate() {
+            if without_tests && is_test(&file.path) {
+                continue;
+            }
+            let declares = |file: &FileAnalysis, name: &str| {
+                let mut symbols = file.symbols.iter();
+                symbols.any(|s| s.kind == SymbolKind::Variable && s.name == name)
+            };
+            let is_router = |name: &str| {
+                // A local of a function is no symbol; its name has to say it.
+                let own = makers.contains(&index)
+                    && (declares(file, name) || name.to_lowercase().contains("router"))
+                    && !file.imports.iter().any(|import| binds(import, name));
+                own || file.imports.iter().any(|import| {
+                    let mut named = import.named.iter();
+                    let named = named.find(|n| n.local.as_ref().unwrap_or(&n.imported) == name);
+                    named.is_some_and(|named| {
+                        makers.iter().any(|maker| {
+                            is_module(&python[*maker].path, &import.specifier)
+                                && declares(python[*maker], &named.imported)
+                        })
+                    })
+                })
+            };
+            for call in &file.calls {
+                if let Callee::Member { object, property } = &call.callee
+                    && let [name] = object.as_slice()
+                    && property == "register"
+                    && is_router(name)
+                {
+                    places.push(format!("{}:{}", file.path, call.span.start_line));
+                }
+            }
+            // `DefaultRouter().register(…)`.
+            for call in file
+                .chained_calls
+                .iter()
+                .filter(|c| c.property == "register")
+            {
+                let mut made = file.calls.iter();
+                let made = made.find(|made| made.span == call.receiver);
+                let made_a_router = made.is_some_and(|made| match &made.callee {
+                    Callee::Identifier { name } | Callee::Member { property: name, .. } => {
+                        name.ends_with("Router")
+                    }
+                });
+                if makers.contains(&index) && made_a_router {
+                    places.push(format!("{}:{}", file.path, call.span.start_line));
+                }
+            }
+        }
+        Self(places)
+    }
+
+    /// How many registrations there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What was not read, and what that means for a request; `None` when there
+    /// is nothing to say.
+    #[must_use]
+    pub fn describe(&self) -> Option<String> {
+        let (count, one) = (self.len(), self.len() == 1);
+        (count > 0).then(|| {
+            format!(
+                "{count} view set{} registered on a Django REST Framework router ({}). The routes \
+                 {} not read, so a request to one of them is shown as `no matching route`, and \
+                 nothing is shown to depend on {}",
+                if one { "" } else { "s" },
+                name_some(&self.0, str::to_owned),
+                if one { "it gives are" } else { "they give are" },
+                if one { "it" } else { "them" },
+            )
+        })
+    }
+}
+
+/// The files, by index, that import the framework's router classes, or a class
+/// of the project named as a router from one that does.
+fn files_with_routers(python: &[&FileAnalysis]) -> HashSet<usize> {
+    let imports_theirs = |file: &FileAnalysis| {
+        file.imports.iter().any(|import| {
+            let module = import.specifier.as_str();
+            let mut named = import.named.iter();
+            module == "rest_framework.routers"
+                || module.starts_with("rest_framework_nested")
+                || (module == "rest_framework" && named.any(|n| n.imported == "routers"))
+        })
+    };
+    let mut makers: HashSet<usize> = (0..python.len())
+        .filter(|index| imports_theirs(python[*index]))
+        .collect();
+    // A router class of the project's own, however many modules away.
+    loop {
+        let more: Vec<usize> = (0..python.len())
+            .filter(|index| !makers.contains(index))
+            .filter(|index| {
+                python[*index].imports.iter().any(|import| {
+                    let mut named = import.named.iter();
+                    named.any(|n| n.imported.ends_with("Router"))
+                        && makers
+                            .iter()
+                            .any(|maker| is_module(&python[*maker].path, &import.specifier))
+                })
+            })
+            .collect();
+        if more.is_empty() {
+            return makers;
+        }
+        makers.extend(more);
+    }
+}
+
+/// Whether the file at `path` may be the module `specifier` names, by its last
+/// name.
+fn is_module(path: &str, specifier: &str) -> bool {
+    let module = path.strip_suffix(".py").unwrap_or(path);
+    let module = module.strip_suffix("/__init__").unwrap_or(module);
+    let last = specifier.rsplit('.').next().unwrap_or_default();
+    !last.is_empty() && module.rsplit('/').next() == Some(last)
+}
+
+/// Whether an import gives a file the name.
+fn binds(import: &Import, name: &str) -> bool {
+    let mut named = import.named.iter();
+    named.any(|n| n.local.as_ref().unwrap_or(&n.imported) == name)
+        || import.namespace_name.as_deref() == Some(name)
+        || (import.named.is_empty() && import.specifier.split('.').next() == Some(name))
+}
+
 /// The names the source declares, with where: what tells a symbol the graph
 /// left out from one that does not exist.
 #[derive(Debug, Clone, Default)]
-pub struct Declarations(Vec<Declaration>);
+pub struct Declarations(Vec<Declaration>, Vec<Box<str>>);
 
 #[derive(Debug, Clone)]
 struct Declaration {
@@ -32,6 +192,8 @@ struct Declaration {
     file: usize,
     line: u32,
     is_class: bool,
+    /// The class or function it is declared in.
+    holder: Option<Box<str>>,
 }
 
 impl Declarations {
@@ -48,10 +210,37 @@ impl Declarations {
                         file,
                         line: symbol.span.start_line,
                         is_class: symbol.kind == SymbolKind::Class,
+                        holder: symbol.enclosing.as_deref().map(Into::into),
                     })
                 })
                 .collect(),
+            analyses.iter().map(|a| a.path.as_str().into()).collect(),
         )
+    }
+
+    /// Whether `file` declares `name`.
+    pub(crate) fn has(&self, name: &str, file: &str) -> bool {
+        self.in_file(name, file).next().is_some()
+    }
+
+    /// The classes and functions of `file` that something called `name` is
+    /// declared in.
+    pub(crate) fn holders<'d>(
+        &'d self,
+        name: &'d str,
+        file: &'d str,
+    ) -> impl Iterator<Item = &'d str> + 'd {
+        self.in_file(name, file)
+            .filter_map(|declaration| declaration.holder.as_deref())
+    }
+
+    fn in_file<'d>(
+        &'d self,
+        name: &'d str,
+        file: &'d str,
+    ) -> impl Iterator<Item = &'d Declaration> + 'd {
+        let named = self.0.iter().filter(move |d| &*d.name == name);
+        named.filter(move |d| self.1.get(d.file).is_some_and(|path| &**path == file))
     }
 }
 
@@ -128,13 +317,28 @@ impl Analysis {
             .filter(|(file, _)| named_in(file) && !in_graph.contains(&file.as_str()))
             .map(|(file, line)| format!("{file}:{line}"))
             .collect();
-        (!places.is_empty()).then(|| {
-            format!(
-                "`{name}` is declared in the source ({}), but no relationship in this analysis \
-                 touches it",
-                name_some(&places, str::to_owned)
-            )
-        })
+        if places.is_empty() {
+            return None;
+        }
+        // Its callers may be known and refused (#317).
+        let refused: Vec<String> = self
+            .refused_where(|endpoint| endpoint.name == name && named_in(&endpoint.file))
+            .iter()
+            .map(|refused| format!("{}:{}", refused.file, refused.line))
+            .collect();
+        let refused = match refused.len() {
+            0 => String::new(),
+            1 => format!("; a refused request may reach it ({})", refused[0]),
+            count => format!(
+                "; {count} refused requests may reach it ({})",
+                name_some(&refused, str::to_owned)
+            ),
+        };
+        Some(format!(
+            "`{name}` is declared in the source ({}), but no relationship in this analysis \
+             touches it{refused}",
+            name_some(&places, str::to_owned)
+        ))
     }
 }
 

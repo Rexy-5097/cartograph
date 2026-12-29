@@ -58,6 +58,7 @@ use cartograph_pipeline::error::{CliError, ErrorCode};
 use cartograph_pipeline::incremental::CacheStats;
 use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
+use cartograph_pipeline::refused::Refused;
 
 mod notes;
 pub mod parsing;
@@ -363,10 +364,16 @@ impl Session {
         let start = select(&analysis, symbol)?;
 
         let walk = trace::trace(graph, start, max_depth);
+        let refused = refused_beside_ends(&analysis, &walk);
+        let mut notes = notes::notes(&analysis);
+        if !refused.is_empty() {
+            notes.insert(0, notes::REFUSED_BESIDE.to_owned());
+        }
         Ok(TraceAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
-            notes: notes::notes(&analysis),
+            notes,
+            refused,
             from: describe_node(graph, walk.from),
             max_depth: walk.max_depth,
             reaches_table: reaches_table(graph, &walk.steps),
@@ -391,15 +398,20 @@ impl Session {
         let target = select(&analysis, symbol)?;
 
         let radius = blast::blast_radius(graph, target);
+        let refused = analysis.refused_into(target, &radius);
         let mut notes = notes::notes(&analysis);
-        if radius.is_empty() {
-            notes.insert(0, notes::NO_DEPENDENT.to_owned());
+        if !refused.is_empty() {
+            notes.insert(0, notes::may_be_reached(refused.len()));
+        } else if radius.is_empty() {
+            let refused = analysis.refused_elsewhere(target);
+            notes.insert(0, notes::no_dependent(refused.as_deref()));
         }
         Ok(BlastAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
             notes,
             target: describe_node(graph, target),
+            refused,
             dependents: radius
                 .reached
                 .iter()
@@ -434,11 +446,15 @@ impl Session {
         let right = self.analyse_admitted(&pair.1, after)?;
 
         let result = diff::diff(&left.graph, &right.graph);
+        let why = |gone| right.why_unproved(&left, gone);
+        let unproved: Vec<_> = result.removed.iter().filter_map(why).collect();
         Ok(DiffAnswer {
             warning: parsing::diff_warning(&left, &right),
             parsing: parsing::diff_parsing(&left, &right),
             added: result.added.len(),
             removed: result.removed.len(),
+            unproved: unproved.len(),
+            notes: notes::unproved(&unproved),
             changed: result.changed.len(),
             unchanged: result.unchanged,
         })
@@ -561,6 +577,10 @@ pub struct TraceAnswer {
     pub from: NodeRef,
     /// The hops.
     pub steps: Vec<Step>,
+    /// Requests that were refused, written in a file where the walk ended:
+    /// where it might have gone on. Absent when there is none (#317).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     /// Whether any branch reached a database table.
     pub reaches_table: bool,
     /// Why the walk stopped immediately, when it did.
@@ -605,6 +625,11 @@ pub struct BlastAnswer {
     pub notes: Vec<String>,
     /// The artefact asked about.
     pub target: NodeRef,
+    /// Requests that were refused and may reach the artefact or one of
+    /// `dependents`: each may add a dependent that is not listed. Absent when
+    /// there is none (#317).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     /// What depends on it, most-affected first.
     pub dependents: Vec<Dependent>,
 }
@@ -623,10 +648,22 @@ pub struct DiffAnswer {
     pub added: usize,
     /// Relationships only in the before tree.
     pub removed: usize,
+    /// How many of `removed` the after tree may still have: what would show
+    /// it was refused, or could not be read. Absent when zero (#322).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unproved: usize,
+    /// Why, for each reason. Absent when there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Relationships in both, with different evidence.
     pub changed: usize,
     /// Relationships in both, unchanged.
     pub unchanged: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// The refusal of an integer argument that is out of range or not an integer.
@@ -753,6 +790,44 @@ fn steps_of(
             })
         })
         .collect()
+}
+
+/// The refused requests written in the files where the walk came to an end
+/// that is no table.
+fn refused_beside_ends(analysis: &Analysis, walk: &cartograph_graph::trace::Trace) -> Vec<Refused> {
+    use cartograph_core::NodeKind;
+    use cartograph_graph::trace::{Stop, TraceStep};
+
+    const EACH: usize = 3;
+    fn ends(steps: &[TraceStep], out: &mut Vec<NodeId>) {
+        for step in steps {
+            if step.stop == Some(Stop::ChainEnd) {
+                out.push(step.to);
+            }
+            ends(&step.next, out);
+        }
+    }
+    let mut at = Vec::new();
+    if walk.steps.is_empty() {
+        at.push(walk.from);
+    }
+    ends(&walk.steps, &mut at);
+    let mut refused: Vec<Refused> = Vec::new();
+    for node in at {
+        let is_table = analysis
+            .graph
+            .node(node)
+            .is_some_and(|node| node.kind() == NodeKind::Table);
+        if is_table {
+            continue;
+        }
+        for request in analysis.refused_beside(node, EACH) {
+            if !refused.contains(&request) {
+                refused.push(request);
+            }
+        }
+    }
+    refused
 }
 
 fn reaches_table(

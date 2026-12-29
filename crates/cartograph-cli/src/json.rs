@@ -58,7 +58,11 @@
 //! not read (#303), and `summary.orm_ambiguous`, the model names two classes
 //! share (#302). Each is present only when there is one, and only a document
 //! carrying one declares 1.6. The `symbols` command (#305) and its `result`
-//! branch are new in it, so its documents always do.
+//! branch are new in it, so its documents always do. **1.7** — a document says
+//! what was held back from the graph: `result.refused` of a `blast`, requests
+//! that may reach the target (#317); `unproved` on an entry of a `diff`'s
+//! `removed` (#322); `summary.unread_routers` (#320). Only a document carrying
+//! one of them declares 1.7.
 //!
 //! # Compatibility
 //!
@@ -114,11 +118,21 @@ pub const SCHEMA_VERSION_INCOMPLETE: &str = "1.5";
 /// One minor above 1.5, whose optional fields it keeps.
 pub const SCHEMA_VERSION_GAPS: &str = "1.6";
 
+/// The version a document declares when it says what was held back: refused
+/// requests that may reach the target of a `blast` (#317), registrations on a
+/// router that is not read (#320), and a removed relationship the later tree
+/// may still have (#322).
+///
+/// One minor above 1.6, whose optional fields it keeps.
+pub const SCHEMA_VERSION_HELD_BACK: &str = "1.7";
+
 /// The version a document with [`Summary::with_gaps`] declares, where
 /// `otherwise` is the one its other fields call for.
 #[must_use]
 pub fn schema_version_with_gaps(analysis: &Analysis, otherwise: &'static str) -> &'static str {
-    if analysis.unsupported.is_empty() && analysis.totals.orm_ambiguous == 0 {
+    if !analysis.unread_routers.is_empty() {
+        SCHEMA_VERSION_HELD_BACK
+    } else if analysis.unsupported.is_empty() && analysis.totals.orm_ambiguous == 0 {
         otherwise
     } else {
         SCHEMA_VERSION_GAPS
@@ -276,6 +290,10 @@ pub struct Summary {
     /// Absent when there is none. Added in 1.6.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_files: Option<UnsupportedFiles>,
+    /// View sets registered on a Django REST Framework router, whose routes are
+    /// not read. Absent when there is none. Added in 1.7 (#320).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_routers: Option<usize>,
 }
 
 impl Summary {
@@ -305,6 +323,7 @@ impl Summary {
             excluded_tests: None,
             orm_ambiguous: None,
             unsupported_files: None,
+            unread_routers: None,
         }
     }
 
@@ -328,6 +347,8 @@ impl Summary {
             orm_ambiguous: (totals.orm_ambiguous > 0).then_some(totals.orm_ambiguous),
             unsupported_files: (!analysis.unsupported.is_empty())
                 .then(|| analysis.unsupported.clone()),
+            unread_routers: (!analysis.unread_routers.is_empty())
+                .then_some(analysis.unread_routers.len()),
             ..Self::of(analysis)
         }
     }

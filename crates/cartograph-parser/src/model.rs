@@ -203,8 +203,102 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub query_facts: QueryFacts,
+    /// TypeScript only: what each function does with a path it is given; see
+    /// [`PathFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub path_facts: PathFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What the functions of a `TypeScript` file do with a path they are given
+/// (#316), so that a request through the project's own client can be followed
+/// to where it is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathFacts {
+    /// The calls given a parameter of a function around them.
+    pub uses: Vec<PathUse>,
+    /// What each function that has a name gives back of a parameter.
+    pub returns: Vec<PathFlow>,
+    /// The module's constants, and properties of them, that are nothing before
+    /// a path: empty, `/`, or the page's origin. Each by its names, sorted.
+    pub nothing: Vec<Vec<String>>,
+}
+
+/// A function's parameter, and what became of it by some place in the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFlow {
+    /// The function whose parameter it is.
+    pub function: Span,
+    /// Which parameter, by position.
+    pub parameter: u32,
+    /// The property of that parameter: `path` for `({ path }) =>` and for
+    /// `options.path`.
+    pub field: Option<String>,
+    /// Whether something that is not nothing may stand before it:
+    /// `'/v2' + path`. What follows it does not count.
+    pub changed: bool,
+    /// What stands before it that the file alone does not decide. It is as it
+    /// was given when each of these is nothing.
+    pub before: Vec<PathBefore>,
+    /// The functions it was handed through, in order: `buildUrl` in
+    /// `fetch(buildUrl(path))`. It is as it was given when each gives it back.
+    pub through: Vec<PathStep>,
+}
+
+/// Something before a path; see [`PathFlow::before`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathBefore {
+    /// A name another file declares, or a property of one: nothing when that
+    /// file lists it in [`PathFacts::nothing`].
+    Constant(Vec<String>),
+    /// A parameter that is nothing when it is left out: nothing when every call
+    /// of the function, or `new` of the class, gives it no such argument.
+    Default {
+        /// The function's or the class's name.
+        of: String,
+        /// The parameter's position.
+        position: u32,
+    },
+}
+
+/// A call whose result goes on for a path; see [`PathFlow::through`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStep {
+    /// What is called, as a property chain.
+    pub callee: Vec<String>,
+    /// The function, when a plain name calls one written in this file.
+    pub called: Option<Span>,
+    /// The call.
+    pub at: Span,
+    /// Which argument the path is in.
+    pub position: u32,
+    /// The property of an object written in that argument.
+    pub into: Option<String>,
+}
+
+/// A call given a parameter of a function around it (#316): `fetch` in
+/// `get = (path) => fetch(BASE + path)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathUse {
+    /// The parameter, and what became of it.
+    pub path: PathFlow,
+    /// The call, by [`HttpCallObservation::span`] for one that is also taken
+    /// for a request.
+    pub call: Span,
+    /// What is called, as a property chain; empty when nothing can be told by
+    /// it. Of a member of a local, the member's name after an empty one.
+    pub callee: Vec<String>,
+    /// The function, when a plain name calls one written in this file.
+    pub called: Option<Span>,
+    /// Which argument of the call it is in.
+    pub position: u32,
+    /// The property of an object written in that argument: `url` for
+    /// `send({ url: path })`.
+    pub into: Option<String>,
+    /// Whether the call's options state a base: `$fetch(path, { baseURL })`.
+    pub rebased: bool,
 }
 
 /// What a Python module binds, asked by a module that imports from it (#252).
@@ -1272,6 +1366,9 @@ pub enum RequestContext {
     ClientBase(String),
     /// Such a client is built with a base that is not known here.
     ClientBaseUnresolved,
+    /// The call is to the project's own client, which puts something before
+    /// the path it is given (#316). The extractor never states it.
+    WrapperRebases,
     /// The call is given an object with a URL, `analytics.track({ url })`, and
     /// nothing in the file says that the function sends it (#300). The
     /// resolver may find that it does.
