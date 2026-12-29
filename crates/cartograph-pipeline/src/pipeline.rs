@@ -26,17 +26,18 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
-    HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig, RouteIndex,
-    RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
-    add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
-    normalize_route_declaration, resolve_url, scope_for_file_in, with_composed_prefix,
-    with_resolved_url,
+    AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
+    RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with,
+    add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
+    normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file_in,
+    with_composed_prefix, with_resolved_url,
 };
 use serde::Serialize;
 
 use crate::absence::Declarations;
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
+use crate::exclude_tests::is_test;
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::test_path::{self, TestClass};
@@ -710,7 +711,7 @@ fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
     (axios, bases, senders): (
-        &cartograph_resolver::AxiosBases<'a>,
+        &AxiosBases<'a>,
         &cartograph_resolver::ClientBases<'_>,
         &cartograph_resolver::Senders,
     ),
@@ -759,6 +760,41 @@ fn collect_clients<'a>(
                 .push(cartograph_resolver::NormalizationNote::EnumUrlBuilder);
         }
         clients.push(normalized);
+    }
+}
+
+/// The axios bases of the application's requests, and of those tests make.
+///
+/// What a test does to an instance, such as wrapping it in a mock, holds when
+/// the tests run, and changes no request of the application's (#310).
+struct AxiosOf<'a> {
+    application: AxiosBases<'a>,
+    /// `None` when no test changes anything.
+    tests: Option<AxiosBases<'a>>,
+}
+
+impl<'a> AxiosOf<'a> {
+    fn build(analyses: &'a [FileAnalysis], modules: &'a ModuleIndex<'a>) -> Self {
+        let changes_one = |file: &FileAnalysis| {
+            !file.axios.unsettled.is_empty()
+                || file.axios.library_unsettled
+                || !file.receivers.writes.is_empty()
+        };
+        let mut files = analyses.iter();
+        Self {
+            application: AxiosBases::build_without(analyses, modules, &is_test),
+            tests: files
+                .any(|file| changes_one(file) && is_test(&file.path))
+                .then(|| AxiosBases::build(analyses, modules)),
+        }
+    }
+
+    /// The bases that hold for requests in the file at `path`.
+    fn of(&self, path: &str) -> &AxiosBases<'a> {
+        match &self.tests {
+            Some(tests) if is_test(path) => tests,
+            _ => &self.application,
+        }
     }
 }
 
@@ -855,13 +891,13 @@ fn resolve(
     let handlers = HandlerIndex::build(analyses, &modules);
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
-    let axios = cartograph_resolver::AxiosBases::build(analyses, &modules);
+    let axios = AxiosOf::build(analyses, &modules);
     // And so may any other client's: `httpx.Client(base_url=…)` in a factory
     // or a fixture, `createClient({ baseUrl })` in a shared module.
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
     // A request described to a function that is not known to send it, until
     // the function's own code shows that it does (#300).
-    let senders = cartograph_resolver::Senders::build(analyses, &axios);
+    let senders = cartograph_resolver::Senders::build(analyses, &axios.application);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -874,7 +910,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            (&axios, &bases, &senders),
+            (axios.of(&analysis.path), &bases, &senders),
             &scope,
             &mut clients,
             &mut url_evaluations,

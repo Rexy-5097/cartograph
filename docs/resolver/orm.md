@@ -297,16 +297,44 @@ import, is not named at all, and leaves no candidate by itself.
 
 ## Handler → model access
 
-A deliberate supported subset, not every ORM API.
+Only a call that names the model is an access.
 
 | Pattern | Kind |
 |---|---|
-| `Order.objects.get/filter/all/exclude/count/exists/first/last` | `Query` |
-| `Order.objects.create/update/delete/bulk_create` | `Persist` |
+| `Order.objects.filter(…)` and every other method Django documents for a manager or queryset that reads: `get`, `all`, `order_by`, `select_related`, `prefetch_related`, `values`, `annotate`, `aggregate`, `using`, `raw`, … and the asynchronous `aget`, `acount`, … | `Query` |
+| `Order.objects.create/update/delete/bulk_create/bulk_update/get_or_create/update_or_create`, and their asynchronous forms | `Persist` |
+| `get_object_or_404(Order, …)`, `get_list_or_404(Order, …)` and their asynchronous forms, from `django.shortcuts` or `rest_framework.generics`; the first argument may be the manager, `Order.objects` | `Query` |
+| `select(Order)`, `select(Order.id, Customer.id)`, `exists`, `distinct`, `aliased`, `func.count(Order.id)`, imported from `sqlalchemy` or `sqlmodel`, or as `sa.select`, or on Flask-SQLAlchemy's `db` | `Query` |
+| `insert(Order)`, `update(Order)`, `delete(Order)`, the same way | `Persist` |
+| `session.query(Order)`, `session.get(Order, pk)`, `session.get_one(…)`, `db.get_or_404(…)` | `Query` |
+| `session.bulk_insert_mappings(Order, …)`, `bulk_update_mappings` | `Persist` |
+| `.join(Customer)`, `.outerjoin`, `.select_from`, `.with_entities`, `.add_columns` on any of these queries | `Query` |
+| `Order.query.filter_by(…)`, Flask-SQLAlchemy's, unless the model declares `query` itself | `Query`, or `Persist` for `delete` and `update` |
 | `Order(...)` | `Persist` |
 
-An unrecognised manager method produces nothing. An access on a non-model
-produces nothing. A module-scope access names no handler and produces no edge —
+`_default_manager` and `_base_manager` are read like `objects`. The model may
+be written `models.Order`, through the import that binds `models`, or under
+another name, `from shop.models import Order as OrderModel`. Several models in
+one call are each an access.
+
+**An argument alone proves nothing** (#309): `cache.get(Order, key)` and
+`registry.query(Order)` read no table. The call has to be the ORM's. A function
+has to be imported from it. A method has to be called on a session, which is
+known by
+
+- its name: one that contains `session`, `db` or one ending in `_db`, on any
+  object (`self._session`, `db.session`, `info.context["db"]`), or a call of
+  such a name, `get_session()`, `Session(engine)`;
+- what its function says it holds: `s: Session`, `with SessionLocal() as s`,
+  `s = Session(engine)`.
+
+It is not one when the function says it holds a class of the project that
+declares `get` or `query` itself. The model has to be of the same ORM: a Django
+model given to `session.query` is no access.
+
+A manager method that Django does not have is the project's own, and what it
+does is not read, so `Order.objects.active()` produces nothing. An access on a
+non-model produces nothing. A module-scope access names no handler and produces no edge —
 attributing it to one would be a guess.
 
 **Shadowing disqualifies.** If anything at module scope binds the model's name
@@ -424,17 +452,21 @@ Raw SQL mapping is a possible future milestone.
 - `queryset = Company.objects.all() if c else None` is read as `Company`, and so
   is `… else wrap(Contact.objects.all())`: only a second manager call standing
   on its own is noticed, not another branch.
-- `models.Company.objects` is followed in a class's `queryset` only. Inside a
-  function, only `Company.objects` is recognised.
 - An access is attributed to the function that makes it. A view that reaches
   a model through a helper function is joined to it by a `Call` edge into the
   helper, never by an access edge of its own
   ([Python helper calls](python-calls.md)).
-
-- SQLAlchemy `session.query(Order)` / `select(Order)` are not recognised:
-  the model appears as a call *argument*, and M02 records argument counts
-  rather than argument identities. Model construction and Django managers
-  cover the common cases; extending this needs an argument-level parser fact.
+- A query is read where the model is named. `Order.query` or `Order.objects`
+  kept in a variable or returned, with no call on it, is not an access, and
+  neither is a call on such a variable, or on an instance (`order.save()`,
+  `session.delete(order)`).
+- A session under a name that says nothing (`tx.query(Order)`), with no
+  annotation or value in its own function that does, is not recognised, and
+  neither is a manager under another name than Django's own
+  (`Order.published.filter(…)`).
+- `session` and `db` are read by name: a class from outside the project, bound
+  to such a name and asked for a model, `db.get(Order, key)`, is taken for a
+  session.
 - Only SQLAlchemy and Django. The models of SQLModel, Peewee, Tortoise, ormar,
   PynamoDB, cqlengine, umongo, Redis OM and other Python ORMs are not
   recognised, although several call their base `Model` or `models.Model`: no

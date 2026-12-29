@@ -1846,7 +1846,7 @@ fixed.defaults.headers.common['X'] = 'y';
 function rebase(instance: any) { instance.defaults.baseURL = '/v4'; }
 rebase(passed);
 if (flag) { api.defaults.baseURL = '/v5'; }
-axios.interceptors.request.use((c) => c);
+axios.interceptors.request.use(rewrite);
 export const a = () => api.get('/orders');
 export const b = () => fixed.get('/orders', { params });
 export const c = () => client.get('/orders');

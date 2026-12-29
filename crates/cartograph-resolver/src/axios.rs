@@ -8,9 +8,10 @@
 //! - A request through an imported instance is sent on the base the creating
 //!   module gives it — when no module anywhere unsettles it: writes its
 //!   `defaults` base (in a function or a branch, whether or not it has run),
-//!   uses its `interceptors`, or passes, stores, returns or destructures it,
-//!   handing it to code that may do either through a name not followed here.
-//!   One unsettled use anywhere unsettles every request on it.
+//!   gives it an interceptor that may change where a request goes, or passes,
+//!   stores, returns or destructures it, handing it to code that may do either
+//!   through a name not followed here. One unsettled use anywhere unsettles
+//!   every request on it, but one in a test only those made in tests (#310).
 //! - `axios.defaults` is shared by the whole program: unsettling the library
 //!   in any module unsettles every request on the library itself and on any
 //!   instance created without a `baseURL`.
@@ -140,9 +141,24 @@ impl<'a> AxiosBases<'a> {
     /// Reads every module's axios facts.
     #[must_use]
     pub fn build(analyses: &'a [FileAnalysis], modules: &'a ModuleIndex<'a>) -> Self {
+        Self::build_without(analyses, modules, &|_| false)
+    }
+
+    /// [`build`](Self::build), but for what the files `left_out` accepts do to
+    /// an instance or a config. A test that wraps an instance in a mock, or
+    /// gives it another base, does so when the tests run: the application's
+    /// requests are sent as its own modules say (#310).
+    #[must_use]
+    pub fn build_without(
+        analyses: &'a [FileAnalysis],
+        modules: &'a ModuleIndex<'a>,
+        left_out: &dyn Fn(&str) -> bool,
+    ) -> Self {
+        let changing: Vec<&'a FileAnalysis> =
+            analyses.iter().filter(|a| !left_out(&a.path)).collect();
         let mut bases = Self {
             modules,
-            library_unsettled: analyses.iter().any(|a| a.axios.library_unsettled),
+            library_unsettled: changing.iter().any(|a| a.axios.library_unsettled),
             unsettled: HashSet::new(),
             configured: HashMap::new(),
             requests: HashMap::new(),
@@ -157,8 +173,8 @@ impl<'a> AxiosBases<'a> {
                 bases.requests.entry(key).or_default().push(request);
             }
         }
-        bases.configured = bases.configured_bases(analyses);
-        for file in analyses {
+        bases.configured = bases.configured_bases(analyses, &changing);
+        for file in changing {
             for name in &file.axios.unsettled {
                 let bound = bases.bound(file, name, 0);
                 instances(bound, &mut bases.unsettled);
@@ -168,7 +184,11 @@ impl<'a> AxiosBases<'a> {
     }
 
     /// Reads the base of every instance whose config another file states.
-    fn configured_bases(&self, analyses: &'a [FileAnalysis]) -> HashMap<Instance, Option<String>> {
+    fn configured_bases(
+        &self,
+        analyses: &'a [FileAnalysis],
+        changing: &[&'a FileAnalysis],
+    ) -> HashMap<Instance, Option<String>> {
         let mut waiting = analyses.iter().flat_map(|file| {
             let created = file.axios.instances.iter();
             created.filter_map(move |instance| match &instance.binding {
@@ -181,7 +201,7 @@ impl<'a> AxiosBases<'a> {
         let Some(first) = waiting.next() else {
             return HashMap::new();
         };
-        let written = self.written_configs(analyses);
+        let written = self.written_configs(changing);
         std::iter::once(first)
             .chain(waiting)
             .map(|(file, name, config)| {
@@ -193,9 +213,9 @@ impl<'a> AxiosBases<'a> {
 
     /// The constants that a file importing them may write to. What the file
     /// declaring one does with it, the extractor has read.
-    fn written_configs(&self, analyses: &'a [FileAnalysis]) -> HashSet<Instance> {
+    fn written_configs(&self, changing: &[&'a FileAnalysis]) -> HashSet<Instance> {
         let mut written = HashSet::new();
-        for file in analyses {
+        for &file in changing {
             let passed = file.axios.unsettled.iter();
             let passed = passed.filter(|name| !file.axios.only_spread.contains(name));
             let assigned = file.receivers.writes.iter().map(|write| &write.path[0]);

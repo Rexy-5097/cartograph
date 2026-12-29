@@ -198,6 +198,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub router_facts: RouterFacts,
+    /// Python only: the calls that may be given an ORM model; see
+    /// [`QueryFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub query_facts: QueryFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -403,6 +408,35 @@ pub struct ChainedCall {
     pub property: String,
 }
 
+/// The calls in a Python file that may be given an ORM model, and what tells
+/// whether they are an ORM's (#308, #309).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryFacts {
+    /// The calls, in source order.
+    pub calls: Vec<QueryCall>,
+    /// Every binding of a name [`calls`](Self::calls) start from, which
+    /// [`FileAnalysis::name_bindings`] keeps only for a name that is called.
+    pub bindings: Vec<NameBinding>,
+    /// For the span of such a binding, the names in the annotation of the
+    /// parameter, or in what makes the value: `Session` for `s: Session` and
+    /// for `with Session(engine) as s`.
+    pub held: Vec<(Span, Vec<String>)>,
+}
+
+/// A call given names by position: `select(Order)`,
+/// `session.query(Order.id)`, `get_object_or_404(Order, pk=pk)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryCall {
+    /// What is called, name by name. A part that is itself called ends in
+    /// `()`: `Session(engine).get` is `Session()`, `get`.
+    pub callee: Vec<String>,
+    /// Each argument that is a name or a chain of names. Of a `get`, only the
+    /// first argument.
+    pub given: Vec<Vec<String>>,
+    /// The whole call.
+    pub span: Span,
+}
+
 /// What a file's functions do with a request described to them (#300).
 ///
 /// `load({ url: '/orders' })` is a request when `load` sends what it is given,
@@ -491,8 +525,8 @@ pub struct AxiosFacts {
     pub instances: Vec<AxiosInstance>,
     /// Module-scope names whose instance this file may change or hand to code
     /// that may: a write to its `defaults` base (`api.defaults.baseURL = …`,
-    /// `defaults` replaced, destructured or passed on), any use of its
-    /// `interceptors`, or the instance itself passed as an argument, stored,
+    /// `defaults` replaced, destructured or passed on), an interceptor that may
+    /// change where a request goes, or the instance itself passed as an argument, stored,
     /// returned or destructured. The library's own binding is
     /// [`library_unsettled`](Self::library_unsettled) instead.
     pub unsettled: Vec<String>,

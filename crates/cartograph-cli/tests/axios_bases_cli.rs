@@ -502,7 +502,7 @@ fn an_imported_instance_is_refused_when_any_module_may_change_it() {
             "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
         ),
         (
-            "import {api} from './instance';\napi.interceptors.request.use((c) => c);\n",
+            "import {api} from './instance';\napi.interceptors.request.use((c) => { c.baseURL = '/v1'; return c; });\n",
             "import {api} from './instance';\nexport function load(){return api.get('/orders');}\n",
         ),
         (
@@ -647,4 +647,129 @@ fn a_receiver_that_cannot_be_followed_is_refused_unless_it_is_a_package() {
         (decision.0.as_str(), decision.3.as_str()),
         ("exact", "list_default")
     );
+}
+
+/// An interceptor whose code can be read, and which does nothing to where a
+/// request goes, leaves the base known; any other makes it unknown (#310).
+#[test]
+fn an_interceptor_that_leaves_the_address_alone_keeps_the_base() {
+    let harmless = [
+        "api.interceptors.request.use((config) => { config.headers.Authorization = 'x'; return config; });",
+        "api.interceptors.request.use(config => config);",
+        "api.interceptors.request.use(async (config: InternalAxiosRequestConfig) => { const token = await getToken(); config.headers.set('A', token); return config; }, (error) => Promise.reject(error));",
+        "api.interceptors.request.use(function (config) { if (config && config.headers) { config.headers!.A = token(); } return config; });",
+        "api.interceptors.request.use((config) => ({ ...config, headers: { ...config.headers, A: '1' } }));",
+        "api.interceptors.request.use((config) => { const { url, headers } = config; if (url.startsWith('/login')) return config; headers.A = '1'; return Promise.resolve(config); });",
+        "api.interceptors.request.use((config) => { console.log(config.url, `${config.baseURL}`); config.params = { t: 1 }; return config as any; });",
+        "api.interceptors.request.use((config) => getToken().then((t) => { config.headers.A = t; return config; }));",
+        "function addToken(config) { config.headers.A = '1'; return config; }\napi.interceptors.request.use(addToken);",
+        "const addToken = (config) => { config.headers.A = '1'; return config; };\nconst id = api.interceptors.request.use(addToken, null);\napi.interceptors.request.eject(id);",
+        "api.interceptors.request.use(null, (error) => Promise.reject(error));",
+        "api.interceptors.response.use((response) => response.data, async (error) => { if (error.response.status === 401) { await refresh(); return api(error.config); } throw error; });",
+        "api.interceptors.response.use(unwrap, onError);",
+    ];
+    let unknown = [
+        "api.interceptors.request.use((config) => { config.baseURL = '/v2'; return config; });",
+        "api.interceptors.request.use((config) => { config.url = '/v2' + config.url; return config; });",
+        "api.interceptors.request.use((config) => { config['url'] = '/x'; return config; });",
+        "api.interceptors.request.use((config) => { delete config.baseURL; return config; });",
+        "api.interceptors.request.use((config) => { config.url += '/x'; return config; });",
+        "api.interceptors.request.use((config) => { (config as any).url = '/x'; return config; });",
+        "api.interceptors.request.use((config) => { config.adapter = mock; return config; });",
+        "api.interceptors.request.use((config) => { config.method = 'post'; return config; });",
+        "api.interceptors.request.use((config) => ({ ...config, baseURL: '/v2' }));",
+        "api.interceptors.request.use((config) => ({ ...config, ...other() }));",
+        "api.interceptors.request.use((config) => ({ url: '/v2' + config.url, headers: config.headers }));",
+        "api.interceptors.request.use((config) => { const next = { ...config }; next.url = '/x'; return next; });",
+        "api.interceptors.request.use((config) => { const c = config; c.url = '/x'; return config; });",
+        "api.interceptors.request.use((config) => { [config.url] = ['/x']; return config; });",
+        "api.interceptors.request.use((config) => { rewrite(config); return config; });",
+        "api.interceptors.request.use((config) => rewrite(config.url));",
+        "api.interceptors.request.use(function () { arguments[0].url = '/x'; return arguments[0]; });",
+        "api.interceptors.request.use(({ headers, ...rest }) => ({ headers, ...rest, url: '/x' }));",
+        "api.interceptors.request.use(imported);",
+        "api.interceptors.request.use(rewrite());",
+        "let add = (config) => config;\nadd = other;\napi.interceptors.request.use(add);",
+        "function addToken(config) { config.url = '/x'; return config; }\napi.interceptors.request.use(addToken);",
+        "setup(api.interceptors);",
+        "const { request } = api.interceptors;",
+        "api.interceptors.request.handlers.push({ fulfilled: rewrite });",
+        "api.interceptors.request.use((config) => config);\napi.interceptors.request.use(rewrite);",
+    ];
+    let decided = |line: &str| {
+        let tree = Tree::new("interceptors");
+        tree.write(
+            "client.ts",
+            &format!(
+                "import axios from 'axios';\nconst api = axios.create({{baseURL:'/v1'}});\n{line}\nexport function load(){{return api.get('/orders');}}\n"
+            ),
+        );
+        tree.write(
+            "app.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/v1/orders')\ndef list_v1(): return []\n",
+        );
+        only_match(&tree.matched(), "client.ts")
+    };
+    for line in harmless {
+        let decision = decided(line);
+        assert_eq!(
+            (decision.0.as_str(), decision.3.as_str()),
+            ("exact", "list_v1"),
+            "{line}: {decision:?}"
+        );
+    }
+    for line in unknown {
+        let decision = decided(line);
+        assert_eq!(decision.0, "unsupported", "{line}: {decision:?}");
+        assert_eq!(decision.2, "ClientPrefixUnresolved", "{line}: {decision:?}");
+    }
+}
+
+/// What a test does to an instance holds for the requests tests make, not for
+/// the application's (#310).
+#[test]
+fn a_test_changes_the_base_of_requests_in_tests_only() {
+    let changes = [
+        "const mock = new MockAdapter(api);",
+        "api.defaults.baseURL = 'http://test';",
+        "api.interceptors.request.use(rewrite);",
+    ];
+    for change in changes {
+        for (path, in_a_test) in [
+            ("tests/api.ts", true),
+            ("src/api.test.ts", true),
+            ("src/__tests__/setup.tsx", true),
+            ("src/setup.ts", false),
+        ] {
+            let tree = Tree::new("mocked-in-tests");
+            tree.write(
+                "src/api.ts",
+                "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v2'});\n",
+            );
+            tree.write(
+                "src/client.ts",
+                "import {api} from './api';\nexport function load(){return api.get('/orders');}\n",
+            );
+            let from = if path == "tests/api.ts" {
+                "../src/api"
+            } else if path.contains("__tests__") {
+                "../api"
+            } else {
+                "./api"
+            };
+            tree.write(
+                path,
+                &format!(
+                    "import MockAdapter from 'axios-mock-adapter';\nimport {{api}} from '{from}';\n{change}\nexport const check = () => api.get('/orders');\n"
+                ),
+            );
+            tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+            let report = tree.matched();
+            let decision = only_match(&report, "src/client.ts");
+            let expected = if in_a_test { "exact" } else { "unsupported" };
+            assert_eq!(decision.0, expected, "{path} {change}: {decision:?}");
+            let own = only_match(&report, path);
+            assert_eq!(own.0, "unsupported", "{path} {change}: {own:?}");
+        }
+    }
 }

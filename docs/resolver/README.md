@@ -148,12 +148,12 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   not extracted as routes.
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
-- **ORM: SQLAlchemy and Django only**, and only direct accesses inside a handler —
-  `Model(...)` and `Model.objects.…` — or a class-based view's `queryset`,
-  its own or inherited. An access made through a service or
-  repository layer is not followed; `session.query(Model)` and `select(Model)`
-  are not recognised; raw SQL is not linked to models; SQLModel and other ORMs
-  are not recognised ([orm.md](orm.md)).
+- **ORM: SQLAlchemy and Django only**, and only accesses that name the model
+  inside a handler — `Model(...)`, `Model.objects.…`, `session.query(Model)`,
+  `select(Model)`, `get_object_or_404(Model)` — or a class-based view's
+  `queryset`, its own or inherited. An access made through a service or
+  repository layer is not followed; raw SQL is not linked to models; SQLModel
+  and other ORMs are not recognised ([orm.md](orm.md)).
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
   match. A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
@@ -178,9 +178,17 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   workspace package ([imports.md](imports.md)), and may be called itself,
   `request({ url })`, as well as through its methods (#246). A module unsettles it by
   writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
-  any condition), replacing, destructuring or passing on `defaults`, using
-  its `interceptors`, or passing, storing, returning or destructuring the
-  instance itself. The config may be a `const` object literal, or spread one,
+  any condition), replacing, destructuring or passing on `defaults`, giving it
+  an interceptor that may change where a request goes, or passing, storing,
+  returning or destructuring the instance itself. A response interceptor
+  changes nothing about the request. A request interceptor is read when it is
+  written in place or declared in the same file, and leaves the base known when
+  all it does with the config is read it, change something other than `url`,
+  `baseURL`, `method`, `adapter` and the like, and give it back
+  (`config.headers.Authorization = …; return config`). One that passes the
+  config on, copies it to a name or gives back another object is not (#310).
+  What a test file does (`path-test/1`, the rule of `--exclude-tests`) counts
+  only for the requests in test files. The config may be a `const` object literal, or spread one,
   of the same file or imported from another: its `baseURL` is used, and it has
   none when every entry can be read and none is a `baseURL`. A constant that
   any file writes to, passes on or copies to another name is not read, nor is

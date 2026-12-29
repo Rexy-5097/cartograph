@@ -31,6 +31,8 @@
 //! - **Exports** are [`ExportStatus::NotApplicable`] unless the module declares
 //!   `__all__`, which is Python's genuine export list.
 
+mod query_calls;
+
 use tree_sitter::{Node, Parser};
 
 use crate::clients::KindsRead;
@@ -125,6 +127,7 @@ impl PythonExtractor {
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
+            query_facts: crate::model::QueryFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -152,6 +155,8 @@ impl PythonExtractor {
             binders: std::collections::HashMap::new(),
             assigned: Vec::new(),
             returns: Vec::new(),
+            held: Vec::new(),
+            expression_names: std::collections::HashMap::new(),
             router_parameters: Vec::new(),
             parameters: Vec::new(),
             calls: Vec::new(),
@@ -163,6 +168,7 @@ impl PythonExtractor {
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
+        walker.keep_query_calls();
         walker.keep_router_facts();
         crate::clients::read_facts(
             nodes,
@@ -448,6 +454,12 @@ struct Walker<'a, 'm> {
     /// The value each assignment to a plain name in a function gives it, by
     /// the span of that name; see [`Walker::keep_router_facts`].
     assigned: Vec<(crate::model::Span, Node<'a>)>,
+    /// What a parameter's annotation, or the value of `with … as name`, says
+    /// that name holds; see [`Walker::keep_query_calls`].
+    held: Vec<(crate::model::Span, Node<'a>)>,
+    /// For a call in a `lambda` or a comprehension, by its node's number, the
+    /// names those bind.
+    expression_names: std::collections::HashMap<usize, Vec<String>>,
     /// Every `return` statement.
     returns: Vec<Node<'a>>,
     /// The parameters whose annotation names a router class.
@@ -703,14 +715,20 @@ impl<'a> Walker<'a, '_> {
                 self.record_target_field(node, "left");
             }
             "for_statement" => self.record_target_field(node, "left"),
-            "as_pattern" | "except_clause" => self.record_target_field(node, "alias"),
+            "as_pattern" | "except_clause" => {
+                self.record_target_field(node, "alias");
+                self.hold_with_target(node);
+            }
             "named_expression" => self.record_target_field(node, "name"),
             "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
             "return_statement" => self.returns.push(node),
             "if_statement" => self.record_type_checking_block(node),
             "case_clause" => self.record_case_captures(node),
-            "call" => self.extract_call(node),
+            "call" => {
+                self.extract_call(node);
+                self.note_expression_names(node);
+            }
             "string" => {
                 if self.concat_depth == 0 {
                     self.extract_string(node);
@@ -841,7 +859,7 @@ impl<'a> Walker<'a, '_> {
 
     // ── Symbols and decorators ───────────────────────────────────────
 
-    fn extract_decorated<'t>(&mut self, node: Node<'t>, next: &mut Vec<Step<'t>>) {
+    fn extract_decorated(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         let mut decorators = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -877,11 +895,11 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    fn extract_function<'t>(
+    fn extract_function(
         &mut self,
-        node: Node<'t>,
+        node: Node<'a>,
         decorators: Vec<String>,
-        next: &mut Vec<Step<'t>>,
+        next: &mut Vec<Step<'a>>,
     ) {
         let Some(name_node) = node.child_by_field_name("name") else {
             next.push(Step::Children(node));
@@ -1398,7 +1416,7 @@ impl<'a> Walker<'a, '_> {
 
     /// A function's parameters are locals of it: `x`, `x=1`, `x: int`,
     /// `x: int = 1`, `*x`, `**x`, `*x: int`.
-    fn record_parameters(&mut self, function: Node<'_>, name: &str) {
+    fn record_parameters(&mut self, function: Node<'a>, name: &str) {
         let Some(parameters) = function.child_by_field_name("parameters") else {
             return;
         };
@@ -1433,6 +1451,7 @@ impl<'a> Walker<'a, '_> {
                     });
                     before = before.map(|n| n + 1);
                 }
+                self.hold(identifier, parameter.child_by_field_name("type"));
                 // `r: APIRouter`, `r: "APIRouter"`, `r: APIRouter | None`.
                 if parameter.child_by_field_name("type").is_some_and(|t| {
                     self.text(t)

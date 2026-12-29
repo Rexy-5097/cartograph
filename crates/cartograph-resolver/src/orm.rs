@@ -36,6 +36,7 @@ use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::model_base::{
     BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
 };
+use crate::model_queries::{Access, Queries};
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
     TypeCheckingBlock,
@@ -162,7 +163,8 @@ pub struct OrmAccessSite {
     /// would be a guess.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
-    /// The call as written, e.g. `Order.objects.create`.
+    /// What is called, e.g. `Order.objects.create`. For a call that is given
+    /// the model, the argument too: `session.get(Order)`.
     pub expression: String,
     /// Whether the access reads or writes through a query.
     pub kind: AccessKind,
@@ -182,6 +184,20 @@ pub struct OrmAccessSite {
     /// from, took for granted; see [`OrmModel::assumes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumes: Option<String>,
+}
+
+impl OrmAccessSite {
+    /// The call, with `arguments` standing for what it is given unless
+    /// [`expression`](Self::expression) says it.
+    #[must_use]
+    pub fn call(&self, arguments: &str) -> String {
+        let written = &self.expression;
+        if written.ends_with(')') {
+            written.clone()
+        } else {
+            format!("{written}{arguments}")
+        }
+    }
 }
 
 /// What an [`OrmAccessSite`]'s `handler` names.
@@ -229,15 +245,6 @@ pub enum AccessKind {
     Persist,
 }
 
-/// `Django` queryset methods that express a query.
-const DJANGO_QUERY_METHODS: [&str; 8] = [
-    "get", "filter", "all", "exclude", "count", "exists", "first", "last",
-];
-/// `Django` queryset methods that write.
-const DJANGO_WRITE_METHODS: [&str; 4] = ["create", "update", "delete", "bulk_create"];
-/// `SQLAlchemy` session methods taking a model as their first argument.
-const SQLALCHEMY_SESSION_METHODS: [&str; 5] = ["query", "get", "add", "merge", "delete"];
-
 /// One file's ORM access contribution, with what producing it depended on.
 ///
 /// The unit a future Stage C cache would key. The accesses are exactly what
@@ -257,12 +264,14 @@ pub struct PerFileAccessAnalysis {
 /// Identity of the merged model set **as Stage C sees it**.
 ///
 /// Deliberately narrow. Tracing `discover_accesses` proves that access
-/// resolution consults exactly two things about a model: whether its name is a
-/// key of the merged map (`classify_access`), and which file declares it
-/// (`resolves_to_the_model`, comparing `declared.file`). It never reads
-/// `flavor`, `base`, `table` or the model's span.
+/// resolution consults exactly three things about a model: whether its name is
+/// a key of the merged map, which file declares it (`resolves_to_the_model`,
+/// comparing `declared.file`), and which ORM it is of, since `select(Order)`
+/// reads only a `SQLAlchemy` model (#309). It never reads `base` or `table`.
+/// The one use of the model's span is with the declaring file, which is
+/// recorded as read.
 ///
-/// So the fingerprint covers `(name, declaring file)` and nothing else.
+/// So the fingerprint covers `(name, declaring file, ORM)` and nothing else.
 /// Including the table would be an oversized dependency: renaming a table
 /// changes the model-to-table edge, which `add_table_edges` builds, but cannot
 /// change which accesses resolve — and folding it in would spuriously
@@ -297,7 +306,7 @@ impl ModelSetFingerprint {
     }
 }
 
-/// The merged model set in canonical form: `name@file`, sorted.
+/// The merged model set in canonical form: `name@file (ORM)`, sorted.
 ///
 /// Sorted rather than map-ordered, so two runs over the same repository agree
 /// regardless of hash iteration order. Repository-relative paths only.
@@ -305,7 +314,7 @@ impl ModelSetFingerprint {
 pub fn canonical_model_set<S: BuildHasher>(models: &HashMap<String, OrmModel, S>) -> Vec<String> {
     let mut out: Vec<String> = models
         .values()
-        .map(|m| format!("{}@{}", m.name, m.file))
+        .map(|m| format!("{}@{} ({:?})", m.name, m.file, m.flavor))
         .collect();
     out.sort();
     out
@@ -2302,42 +2311,38 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
         .map(|s| (s.span.start_line, s.span.start_column))
         .collect();
 
+    let queries = Queries::new(file, models, index);
+    let mut accesses: Vec<(Span, Access)> = Vec::new();
     for call in &file.calls {
         if claimed.contains(&(call.span.start_line, call.span.start_column)) {
             continue;
         }
-        let Some((model, kind)) = classify_access(&call.callee, models) else {
+        let Some(access) = queries.on_a_model(&call.callee, call.span, deps) else {
             continue;
         };
-        // A local binding of the same name shadows the model; the access can no
-        // longer be attributed to it safely.
-        if shadows_model(file, &model, call.span) {
-            continue;
-        }
-        // The name has to resolve to *this* model's declaration. Airflow's
-        // architecture diagrams call `User("DAG Author")` having imported User
-        // from the `diagrams` package; matching on the name alone attributed
-        // 218 of those to the Flask-AppBuilder User model.
-        if !resolves_to_the_model(file, &model, models, index, deps) {
-            continue;
-        }
-        if matches!(call.callee, Callee::Identifier { .. })
-            && is_the_builtin(file, &model, models, index, deps)
+        if matches!(&call.callee, Callee::Identifier { name }
+            if is_the_builtin(file, name, models, index, deps))
         {
             continue;
         }
-        sites.push(OrmAccessSite {
-            handler: enclosing_symbol(file, call.span),
-            expression: call.callee.to_string(),
-            model,
-            kind,
-            file: file.path.clone(),
-            span: call.span,
-            owner: AccessOwner::Function,
-            inherited_from: None,
-            assumes: None,
-        });
+        accesses.push((call.span, access));
     }
+    for call in &file.query_facts.calls {
+        let given = queries.given_a_model(call, deps);
+        accesses.extend(given.into_iter().map(|access| (call.span, access)));
+    }
+    accesses.sort_by_key(|(span, _)| (span.start_line, span.start_column));
+    sites.extend(accesses.into_iter().map(|(span, access)| OrmAccessSite {
+        handler: enclosing_symbol(file, span),
+        expression: access.expression,
+        model: access.model,
+        kind: access.kind,
+        file: file.path.clone(),
+        span,
+        owner: AccessOwner::Function,
+        inherited_from: None,
+        assumes: access.assumes,
+    }));
     sites
 }
 
@@ -2432,36 +2437,20 @@ fn own_queryset<S: BuildHasher>(
     if another {
         return OwnQueryset::Unknown;
     }
-    let (model, assumes) = match &object[..object.len() - 1] {
-        // `Company.objects`: the rule every other access follows.
-        [name] => {
-            if !models.contains_key(name)
-                || shadows_model(file, name, call.span)
-                || !resolves_to_the_model(file, name, models, index, deps)
-            {
-                return OwnQueryset::Unknown;
-            }
-            (name.clone(), None)
-        }
-        // `models.Company.objects`: the module, then the model inside it,
-        // which must be the model of that name.
-        path => {
-            let Some((declared_in, name, _, route)) =
-                crate::handlers::resolve_reference_tracked(index, file, &path.join("."), deps)
-            else {
-                return OwnQueryset::Unknown;
-            };
-            match models.get(&name) {
-                Some(m) if m.file == declared_in && m.name == name => (name, route.assumes),
-                _ => return OwnQueryset::Unknown,
-            }
-        }
+    // `Company.objects`, or `models.Company.objects`: the rule every other
+    // access follows.
+    let named = &object[..object.len() - 1];
+    let Some(reached) = Queries::new(file, models, index)
+        .reached(named, call.span, deps)
+        .filter(|reached| reached.names == named.len())
+    else {
+        return OwnQueryset::Unknown;
     };
     OwnQueryset::Model {
-        model,
+        model: reached.model,
         expression: call.callee.to_string(),
         span: call.span,
-        assumes,
+        assumes: reached.assumes,
     }
 }
 
@@ -2729,41 +2718,6 @@ pub(crate) fn within(inner: Span, outer: Span) -> bool {
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
-/// Classifies a call as an ORM access against a known model, or not at all.
-fn classify_access<S: std::hash::BuildHasher>(
-    callee: &Callee,
-    models: &HashMap<String, OrmModel, S>,
-) -> Option<(String, AccessKind)> {
-    match callee {
-        // `Order(...)` — construction, but only for a name that is a model.
-        Callee::Identifier { name } if models.contains_key(name) => {
-            Some((name.clone(), AccessKind::Persist))
-        }
-        Callee::Identifier { .. } => None,
-
-        Callee::Member { object, property } => {
-            // `Order.objects.<method>` — Django.
-            if object.len() == 2 && object[1] == "objects" && models.contains_key(&object[0]) {
-                let kind = if DJANGO_WRITE_METHODS.contains(&property.as_str()) {
-                    AccessKind::Persist
-                } else if DJANGO_QUERY_METHODS.contains(&property.as_str()) {
-                    AccessKind::Query
-                } else {
-                    // An unrecognised manager method: not part of the
-                    // supported subset, so no edge.
-                    return None;
-                };
-                return Some((object[0].clone(), kind));
-            }
-            // `session.query(Order)` and friends are handled by argument
-            // inspection, which M02 does not record; those are recognised via
-            // `select(Order)`-style identifier calls instead.
-            let _ = (object, property, SQLALCHEMY_SESSION_METHODS);
-            None
-        }
-    }
-}
-
 /// Does the name at this access site resolve to this model's declaration?
 ///
 /// Answered by [`ModuleIndex::resolve_python`], which walks the file's own
@@ -2775,7 +2729,7 @@ fn classify_access<S: std::hash::BuildHasher>(
 /// model. Refusing those would trade M07's false positives for false
 /// negatives, so they are allowed and the reason is recorded here. A builtin's
 /// name is the exception: see [`is_the_builtin`].
-fn resolves_to_the_model<S: std::hash::BuildHasher>(
+pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
     models: &HashMap<String, OrmModel, S>,
@@ -3198,12 +3152,19 @@ fn add_access_edges(
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(match &access.inherited_from {
                 None => format!(
-                    "{}(...) in {} at {}:{}{assumes}",
-                    access.expression, handler, access.file, access.span.start_line
+                    "{} in {} at {}:{}{assumes}",
+                    access.call("(...)"),
+                    handler,
+                    access.file,
+                    access.span.start_line
                 ),
                 Some(from) => format!(
-                    "{}(...) in {} at {}:{}, inherited by {}{assumes}",
-                    access.expression, from.class, from.file, from.line, handler
+                    "{} in {} at {}:{}, inherited by {}{assumes}",
+                    access.call("(...)"),
+                    from.class,
+                    from.file,
+                    from.line,
+                    handler
                 ),
             })
             .map_err(|_| bad_node())?,

@@ -203,6 +203,7 @@ fn failed_analysis(
         receivers: crate::model::ReceiverFacts::default(),
         module_facts: crate::model::ModuleFacts::default(),
         router_facts: crate::model::RouterFacts::default(),
+        query_facts: crate::model::QueryFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,
