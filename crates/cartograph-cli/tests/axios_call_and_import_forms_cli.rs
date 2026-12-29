@@ -326,7 +326,7 @@ fn an_instance_below_module_scope_is_refused_unless_it_has_no_base() {
     }
     for change in [
         "api.defaults.baseURL = '/v2';",
-        "api.interceptors.request.use(c => c);",
+        "api.interceptors.request.use(rewrite);",
         "setup(api);",
     ] {
         clients(
@@ -2116,7 +2116,7 @@ fn an_imported_config_constant_must_be_readable_and_unwritten() {
                     REFUSED,
                 ),
                 (
-                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\napi.interceptors.request.use(c => c);\nexport const f = () => api.get('/orders');\n",
+                    "import axios from 'axios';\nimport { common } from './config';\nconst api = axios.create(common);\napi.interceptors.request.use(rewrite);\nexport const f = () => api.get('/orders');\n",
                     REFUSED,
                 ),
             ],
@@ -2255,7 +2255,7 @@ fn a_package_that_names_only_its_build_is_read_by_its_whole_source() {
             "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v1' });\n",
             "import axios from 'axios';\nexport const api = axios.create();\n",
             "import axios from 'axios';\nexport const api = axios.create({ baseURL: process.env.API });\n",
-            "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v2' });\napi.interceptors.request.use(c => c);\n",
+            "import axios from 'axios';\nexport const api = axios.create({ baseURL: '/v2' });\napi.interceptors.request.use(rewrite);\n",
             "export const api = { get: (url: string) => fetch(url) };\n",
         ] {
             check(
