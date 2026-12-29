@@ -421,6 +421,10 @@ pub struct QueryFacts {
     /// parameter, or in what makes the value: `Session` for `s: Session` and
     /// for `with Session(engine) as s`.
     pub held: Vec<(Span, Vec<String>)>,
+    /// The same for what the module's own assignments give a name that may be
+    /// a session's, `db = SQLAlchemy()`, in source order. Kept in a file
+    /// without calls too: another imports the name.
+    pub module_held: Vec<(String, Vec<String>)>,
 }
 
 /// A call given names by position: `select(Order)`,

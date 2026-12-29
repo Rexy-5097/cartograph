@@ -48,6 +48,12 @@ const GIVEN_A_MODEL: [&str; 23] = [
 /// writes, and reading each link of it again from the start costs its square.
 const LONGEST_CHAIN: usize = 64;
 
+/// Whether a module's name may be a session's, going by its letters.
+fn may_be_a_session(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("sess") || name.contains("db")
+}
+
 impl<'a> Walker<'a, '_> {
     /// Keeps the calls that may be given a model, before
     /// [`Self::keep_router_facts`] takes the calls, and what else the resolver
@@ -68,14 +74,22 @@ impl<'a> Walker<'a, '_> {
             .filter_map(|call| self.query_call(*call, &aliases))
             .collect();
         calls.sort_by_key(|call| (call.span.start_line, call.span.start_column));
-        if calls.is_empty() {
-            return;
-        }
         let roots: HashSet<&str> = calls
             .iter()
             .flat_map(|call| call.given.iter().chain([&call.callee]))
             .filter_map(|path| path.first().map(String::as_str))
             .collect();
+        let module_held: Vec<(String, Vec<String>)> = self
+            .module_held
+            .iter()
+            .map(|(name, value)| (self.slice(*name), value))
+            .filter(|(name, _)| roots.contains(name) || may_be_a_session(name))
+            .map(|(name, value)| (name.to_owned(), self.words(*value)))
+            .collect();
+        if calls.is_empty() {
+            self.analysis.query_facts.module_held = module_held;
+            return;
+        }
         let bindings: Vec<NameBinding> = self
             .analysis
             .name_bindings
@@ -94,11 +108,13 @@ impl<'a> Walker<'a, '_> {
             .iter()
             .filter(|(span, _)| bound.contains(span))
             .map(|(span, value)| (*span, self.words(*value)));
-        let held = assigned.chain(held).collect();
+        // What an annotation says goes before what the value does.
+        let held = held.chain(assigned).collect();
         self.analysis.query_facts = QueryFacts {
             calls,
             bindings,
             held,
+            module_held,
         };
     }
 
@@ -234,12 +250,28 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// The names in an annotation, or in what makes a value:
-    /// `Annotated[Session, Depends(get_db)]`, `SessionLocal()`.
+    /// `Annotated[Session, Depends(get_db)]`, `SessionLocal()`. A display or
+    /// a constant is `dict`, `str` and the like, by what it makes.
     fn words(&self, node: Node<'_>) -> Vec<String> {
         let node = match node.kind() {
             "await" => node.named_child(0).unwrap_or(node),
             _ => node,
         };
+        let made = match node.kind() {
+            "dictionary" | "dictionary_comprehension" => Some("dict"),
+            "list" | "list_comprehension" => Some("list"),
+            "set" | "set_comprehension" => Some("set"),
+            "tuple" | "generator_expression" => Some("tuple"),
+            // An annotation may be written as a string.
+            "string" if parent_of(node).is_some_and(|parent| parent.kind() != "type") => {
+                Some("str")
+            }
+            "integer" | "float" => Some("int"),
+            _ => None,
+        };
+        if let Some(made) = made {
+            return vec![made.to_owned()];
+        }
         // What the call is given says nothing about its result.
         let read = match node.kind() {
             "call" => node.child_by_field_name("function").unwrap_or(node),

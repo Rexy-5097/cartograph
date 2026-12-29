@@ -304,7 +304,7 @@ Only a call that names the model is an access.
 | `Order.objects.filter(…)` and every other method Django documents for a manager or queryset that reads: `get`, `all`, `order_by`, `select_related`, `prefetch_related`, `values`, `annotate`, `aggregate`, `using`, `raw`, … and the asynchronous `aget`, `acount`, … | `Query` |
 | `Order.objects.create/update/delete/bulk_create/bulk_update/get_or_create/update_or_create`, and their asynchronous forms | `Persist` |
 | `get_object_or_404(Order, …)`, `get_list_or_404(Order, …)` and their asynchronous forms, from `django.shortcuts` or `rest_framework.generics`; the first argument may be the manager, `Order.objects` | `Query` |
-| `select(Order)`, `select(Order.id, Customer.id)`, `exists`, `distinct`, `aliased`, `func.count(Order.id)`, imported from `sqlalchemy` or `sqlmodel`, or as `sa.select`, or on Flask-SQLAlchemy's `db` | `Query` |
+| `select(Order)`, `select(Order.id, Customer.id)`, `exists`, `distinct`, `aliased`, `func.count(Order.id)`, imported from `sqlalchemy` or `sqlmodel`, or as `sa.select`, or on Flask-SQLAlchemy's module-level `db` | `Query` |
 | `insert(Order)`, `update(Order)`, `delete(Order)`, the same way | `Persist` |
 | `session.query(Order)`, `session.get(Order, pk)`, `session.get_one(…)`, `db.get_or_404(…)` | `Query` |
 | `session.bulk_insert_mappings(Order, …)`, `bulk_update_mappings` | `Persist` |
@@ -322,14 +322,17 @@ one call are each an access.
 has to be imported from it. A method has to be called on a session, which is
 known by
 
-- its name: one that contains `session`, `db` or one ending in `_db`, on any
-  object (`self._session`, `db.session`, `info.context["db"]`), or a call of
-  such a name, `get_session()`, `Session(engine)`;
-- what its function says it holds: `s: Session`, `with SessionLocal() as s`,
-  `s = Session(engine)`.
+- what the code says it holds: `s: Session`, `with SessionLocal() as s`,
+  `s = Session(engine)`, `db = SQLAlchemy()` in this module or the one it is
+  imported from. The last value before the call counts;
+- where nothing says, its name: one that ends in `session`, `db` or one ending
+  in `_db`, on any object (`self._session`, `db.session`,
+  `info.context["db"]`), or a call of a name with `session` in it,
+  `get_session()`, `SessionLocal()`.
 
-It is not one when the function says it holds a class of the project that
-declares `get` or `query` itself. The model has to be of the same ORM: a Django
+It is not one when the code says it holds a `dict` or the like, a cache, or a
+class of the project that declares the method called. A name that a parameter,
+a local or another import gives something else is not SQLAlchemy's `select`. The model has to be of the same ORM: a Django
 model given to `session.query` is no access.
 
 A manager method that Django does not have is the project's own, and what it

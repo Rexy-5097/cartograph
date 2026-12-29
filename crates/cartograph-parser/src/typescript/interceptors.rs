@@ -28,6 +28,15 @@ fn is_address(name: &str) -> bool {
     ADDRESS.contains(&name)
 }
 
+/// Whether a part of the address is a string, which no code can change but by
+/// giving the config another.
+fn is_text(name: &str) -> bool {
+    matches!(name, "url" | "baseURL" | "method")
+}
+
+/// The most values read inside one another: `a ? config : b ? config : …`.
+const DEEPEST: usize = 32;
+
 fn is_function(kind: &str) -> bool {
     matches!(
         kind,
@@ -68,11 +77,17 @@ impl Walker<'_> {
             "use" => outline.nodes[call]
                 .child_by_field_name("arguments")
                 .and_then(|arguments| outline.find(arguments))
-                .and_then(|arguments| {
-                    let mut given = outline.children(arguments);
-                    given.find(|at| outline.kinds[*at] != "comment")
-                })
-                .is_some_and(|handler| self.handler_leaves_the_address(handler, outline)),
+                .is_some_and(|arguments| {
+                    let mut given = outline
+                        .children(arguments)
+                        .filter(|at| outline.kinds[*at] != "comment");
+                    given
+                        .next()
+                        .is_some_and(|handler| self.handler_leaves_the_address(handler, outline))
+                        && given
+                            .next()
+                            .is_none_or(|rejected| self.gives_back_no_config(rejected, outline))
+                }),
             _ => false,
         }
     }
@@ -93,14 +108,11 @@ impl Walker<'_> {
     /// nothing in it does anything to its config but what
     /// [`Self::use_leaves_the_address`] accepts.
     fn handler_leaves_the_address(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
-        let handler = match outline.kinds[at] {
-            "null" | "undefined" => return true,
-            "arrow_function" | "function_expression" => at,
-            "identifier" => match self.function_called(at, outline) {
-                Some(function) => function,
-                None => return false,
-            },
-            _ => return false,
+        if matches!(outline.kinds[at], "null" | "undefined") {
+            return true;
+        }
+        let Some(handler) = self.function_given(at, outline) else {
+            return false;
         };
         let node = outline.nodes[handler];
         let parameter = node.child_by_field_name("parameter").or_else(|| {
@@ -121,7 +133,12 @@ impl Walker<'_> {
         self.gives_back_the_config(handler, &config, outline)
             && outline.range(handler).all(|at| {
                 let kind = outline.kinds[at];
-                if !matches!(kind, "identifier" | "shorthand_property_identifier") {
+                if !matches!(
+                    kind,
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ) {
                     return true;
                 }
                 let node = outline.nodes[at];
@@ -130,8 +147,26 @@ impl Walker<'_> {
                 name != "arguments"
                     && (name != config
                         || node == parameter
-                        || self.use_leaves_the_address(at, outline))
+                        || self.use_leaves_the_address(at, handler, outline))
             })
+    }
+
+    /// Whether what is called when an earlier interceptor fails gives back
+    /// nothing: a value would be the config of the request.
+    fn gives_back_no_config(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+        matches!(outline.kinds[at], "null" | "undefined" | "object")
+            || self
+                .function_given(at, outline)
+                .is_some_and(|handler| self.gives_back_the_config(handler, "", outline))
+    }
+
+    /// The function an argument is, written in place or by its name.
+    fn function_given(&self, at: usize, outline: &Outline<'_, '_>) -> Option<usize> {
+        match outline.kinds[at] {
+            "arrow_function" | "function_expression" => Some(at),
+            "identifier" => self.function_called(at, outline),
+            _ => None,
+        }
     }
 
     /// The function a name of the module's own is declared as, once.
@@ -140,19 +175,13 @@ impl Walker<'_> {
         if self.is_shadowed(name, outline.nodes[at]) {
             return None;
         }
-        let mut declared = (0..outline.len()).filter(|&at| {
-            let is_named = |node: tree_sitter::Node<'_>| {
-                node.child_by_field_name("name")
-                    .is_some_and(|n| self.slice(n) == name)
-            };
-            matches!(
-                outline.kinds[at],
-                "function_declaration" | "variable_declarator"
-            ) && is_named(outline.nodes[at])
-        });
-        let (only, None) = (declared.next()?, declared.next()) else {
+        // A `function` too can be given another value under its name.
+        if outline.is_reassigned(name) {
             return None;
-        };
+        }
+        // Of the module itself: one in another function is not what the name
+        // means here, whatever it is instead.
+        let only = outline.declared_once(name, self.source)?;
         if outline.kinds[only] == "function_declaration" {
             return Some(only);
         }
@@ -168,7 +197,7 @@ impl Walker<'_> {
 
     /// Whether one use of the config, the identifier at `at`, leaves the
     /// address alone.
-    fn use_leaves_the_address(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+    fn use_leaves_the_address(&self, at: usize, handler: usize, outline: &Outline<'_, '_>) -> bool {
         let node = outline.nodes[at];
         let parent = outline.parent(at);
         let holder = outline.nodes[parent];
@@ -177,7 +206,8 @@ impl Walker<'_> {
             "member_expression" => {
                 holder.child_by_field_name("object") == Some(node)
                     && holder.child_by_field_name("property").is_some_and(|name| {
-                        !is_address(self.slice(name)) || !Self::may_write(parent, outline)
+                        let name = self.slice(name);
+                        !is_address(name) || (is_text(name) && !Self::may_write(parent, outline))
                     })
             }
             // `const { headers } = config`.
@@ -193,7 +223,7 @@ impl Walker<'_> {
                 let object = outline.parent(parent);
                 outline.kinds[object] == "object"
                     && self.states_no_address(object, parent, outline)
-                    && self.is_given_back(object, outline)
+                    && self.is_given_back(object, handler, outline)
             }
             // `if (config && config.headers)`.
             "binary_expression"
@@ -204,7 +234,7 @@ impl Walker<'_> {
             {
                 true
             }
-            _ => self.is_given_back(at, outline),
+            _ => self.is_given_back(at, handler, outline),
         }
     }
 
@@ -225,32 +255,64 @@ impl Walker<'_> {
         })
     }
 
-    /// Whether the value at `at` is what a function gives back:
-    /// `return config`, `=> config`, `return Promise.resolve(config)`.
-    fn is_given_back(&self, at: usize, outline: &Outline<'_, '_>) -> bool {
+    /// Whether the value at `at` is what `handler` gives back:
+    /// `return config`, `=> config`, `return Promise.resolve(config)`,
+    /// `return ready.then(() => config)`.
+    ///
+    /// Given back by another function in it, `const get = () => config`, it is
+    /// the config under a name not followed here.
+    fn is_given_back(&self, at: usize, handler: usize, outline: &Outline<'_, '_>) -> bool {
         let mut value = at;
         loop {
             let parent = outline.parent(value);
             let holder = outline.nodes[parent];
-            match outline.kinds[parent] {
-                "return_statement" => return true,
-                "arrow_function" => {
-                    return holder.child_by_field_name("body") == Some(outline.nodes[value]);
+            let function = match outline.kinds[parent] {
+                "return_statement" => {
+                    let mut around = outline.parent(parent);
+                    while !is_function(outline.kinds[around]) && around > 0 {
+                        around = outline.parent(around);
+                    }
+                    around
+                }
+                "arrow_function"
+                    if holder.child_by_field_name("body") == Some(outline.nodes[value]) =>
+                {
+                    parent
                 }
                 "parenthesized_expression"
                 | "as_expression"
                 | "satisfies_expression"
                 | "non_null_expression"
-                | "ternary_expression" => value = parent,
+                | "await_expression"
+                | "ternary_expression" => {
+                    value = parent;
+                    continue;
+                }
                 "arguments" => {
                     let call = outline.parent(parent);
                     if self.called(call, outline) != Some("Promise.resolve") {
                         return false;
                     }
                     value = call;
+                    continue;
                 }
                 _ => return false,
+            };
+            if function == handler {
+                return true;
             }
+            // `ready.then(() => config)`, which is given back in turn.
+            let given = outline.parent(function);
+            let call = outline.parent(given);
+            let is_then = outline.kinds[given] == "arguments"
+                && self
+                    .called(call, outline)
+                    .and_then(|called| called.rsplit_once('.'))
+                    .is_some_and(|(_, method)| method == "then");
+            if !is_then {
+                return false;
+            }
+            value = call;
         }
     }
 
@@ -268,10 +330,21 @@ impl Walker<'_> {
         config: &str,
         outline: &Outline<'_, '_>,
     ) -> bool {
+        self.gives_back_within(function, config, 0, outline)
+    }
+
+    /// [`Self::gives_back_the_config`], `depth` values into another.
+    fn gives_back_within(
+        &self,
+        function: usize,
+        config: &str,
+        depth: usize,
+        outline: &Outline<'_, '_>,
+    ) -> bool {
         let body = outline.nodes[function].child_by_field_name("body");
         let body = body.and_then(|body| outline.find(body));
         if let Some(body) = body.filter(|body| outline.kinds[*body] != "statement_block") {
-            return self.is_the_config(body, config, outline);
+            return self.is_the_config(body, config, depth, outline);
         }
         outline.range(function).all(|at| {
             if outline.kinds[at] != "return_statement" {
@@ -285,11 +358,21 @@ impl Walker<'_> {
                 || outline
                     .children(at)
                     .find(|value| outline.kinds[*value] != "comment")
-                    .is_none_or(|value| self.is_the_config(value, config, outline))
+                    .is_none_or(|value| self.is_the_config(value, config, depth, outline))
         })
     }
 
-    fn is_the_config(&self, at: usize, config: &str, outline: &Outline<'_, '_>) -> bool {
+    fn is_the_config(
+        &self,
+        at: usize,
+        config: &str,
+        depth: usize,
+        outline: &Outline<'_, '_>,
+    ) -> bool {
+        if depth > DEEPEST {
+            return false;
+        }
+        let depth = depth + 1;
         let inner = |at: usize| {
             let mut children = outline.children(at);
             children.find(|child| outline.kinds[*child] != "comment")
@@ -306,13 +389,13 @@ impl Walker<'_> {
             | "satisfies_expression"
             | "non_null_expression"
             | "await_expression" => {
-                inner(at).is_some_and(|value| self.is_the_config(value, config, outline))
+                inner(at).is_some_and(|value| self.is_the_config(value, config, depth, outline))
             }
             "ternary_expression" => ["consequence", "alternative"].iter().all(|branch| {
                 outline.nodes[at]
                     .child_by_field_name(branch)
                     .and_then(|value| outline.find(value))
-                    .is_some_and(|value| self.is_the_config(value, config, outline))
+                    .is_some_and(|value| self.is_the_config(value, config, depth, outline))
             }),
             "call_expression" => {
                 let given = outline.nodes[at]
@@ -328,11 +411,11 @@ impl Walker<'_> {
                     Some(("Promise", "reject")) => true,
                     Some(("Promise", "resolve")) => given
                         .next()
-                        .is_some_and(|value| self.is_the_config(value, config, outline)),
+                        .is_some_and(|value| self.is_the_config(value, config, depth, outline)),
                     // `getToken().then((token) => { …; return config; })`.
                     Some((_, "then")) => given.all(|value| {
                         is_function(outline.kinds[value])
-                            && self.gives_back_the_config(value, config, outline)
+                            && self.gives_back_within(value, config, depth, outline)
                     }),
                     _ => false,
                 }
@@ -361,6 +444,17 @@ impl Walker<'_> {
 
     /// Whether the member at `at` may be given another value where it stands.
     fn may_write(at: usize, outline: &Outline<'_, '_>) -> bool {
+        // `config.url!`, `(config.url)`, `config.url as string`.
+        let mut at = at;
+        while matches!(
+            outline.kinds[outline.parent(at)],
+            "parenthesized_expression"
+                | "non_null_expression"
+                | "as_expression"
+                | "satisfies_expression"
+        ) {
+            at = outline.parent(at);
+        }
         let parent = outline.parent(at);
         match outline.kinds[parent] {
             "assignment_expression" => is_assigned(at, outline),
@@ -373,7 +467,7 @@ impl Walker<'_> {
             | "subscript_expression"
             | "arguments"
             | "binary_expression"
-            | "parenthesized_expression"
+            | "if_statement"
             | "variable_declarator"
             | "template_substitution"
             | "ternary_expression"

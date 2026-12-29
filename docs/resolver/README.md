@@ -188,7 +188,7 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   (`config.headers.Authorization = …; return config`). One that passes the
   config on, copies it to a name or gives back another object is not (#310).
   What a test file does (`path-test/1`, the rule of `--exclude-tests`) counts
-  only for the requests in test files. The config may be a `const` object literal, or spread one,
+  only for the requests in test files, unless the application imports that file. The config may be a `const` object literal, or spread one,
   of the same file or imported from another: its `baseURL` is used, and it has
   none when every entry can be read and none is a `baseURL`. A constant that
   any file writes to, passes on or copies to another name is not read, nor is

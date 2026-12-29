@@ -2937,7 +2937,7 @@ fn bound_in_the_class_body(file: &FileAnalysis, name: &str, at: Span) -> bool {
 /// Models are module-scope classes, so a model's own declaration never
 /// matches. Scope names alone cannot tell two same-named methods apart, so
 /// the binding must also lie inside the function's span.
-fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
+pub(crate) fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
     let contains = |outer: Span, inner: Span| {
         outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
     };

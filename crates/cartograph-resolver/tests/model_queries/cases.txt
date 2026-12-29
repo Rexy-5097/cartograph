@@ -286,3 +286,138 @@ from models import Order
 def a(session): return session.query(Order) #= -
 def b(session): return select(Order) #= -
 def c(): return Order.query.all() #= -
+
+### a database of the project's own
+--- models.py
+@sqlalchemy
+--- repo.py
+class Repo:
+    def get(self, *a): pass
+    def query(self, *a): pass
+    def delete(self, *a): pass
+    def insert(self, *a): pass
+    def select(self, *a): pass
+class Extended(SQLAlchemy):
+    def get(self, *a): pass
+db = Repo()
+real_db = Extended()
+--- app.py
+from models import Order, Customer
+from repo import Repo
+db = Repo()
+session = {}
+SESSION_TTLS = {}
+def a(): return db.delete(Order) #= -
+def b(db: Repo): return db.insert(Order) #= -
+def c(self): return self.db.select(Order) #= -
+def d(user_db): return user_db.func.count(Order.id) #= -
+def e(): return db.get(Order, 1) #= -
+def f(): return session.get(Order, None) #= -
+def g(): return SESSION_TTLS.get(Order, 30) #= -
+def h(self): return self._sessions.get(Order, None) #= -
+def i(self): return self.session_factories.get(Order, None) #= -
+def j(self): return self.session.get(Order, None) #= Order
+--- imported.py
+from models import Order
+from repo import db, real_db
+def k(): return db.query(Order) #= -
+def l(): return real_db.get(Order, 1) #= Order
+def m(): return real_db.select(Order) #= Order
+
+### what a session's name holds
+--- models.py
+@sqlalchemy
+--- app.py
+from sqlalchemy.orm import Session
+from models import Order, Customer
+def a():
+    db = {}
+    return db.get(Order, None) #= -
+def b(db: dict):
+    return db.get(Order, None) #= -
+def c(sessions: dict[str, int]):
+    return sessions.get(Order, 0) #= -
+def d():
+    handlers_db = {Order: 1}
+    return handlers_db.get(Order, 0) #= -
+def e(session_cache: LRUCache):
+    return session_cache.get(Order, 0) #= -
+def f():
+    s = SessionLocal()
+    s = dict()
+    return s.get(Order, None) #= -
+def g(session: Session):
+    session = {}
+    return session.get(Order, None) #= -
+def h():
+    s = None
+    s = Session(engine)
+    return s.get(Order, 1) #= Order
+def i(s=None):
+    with Session(engine) as s:
+        return s.query(Customer) #= Customer
+def j(flag):
+    if flag:
+        s = make()
+    else:
+        s = Session(engine)
+    return s.get(Order, 1) #= Order
+def k():
+    tx: Session = factory()
+    return tx.query(Order) #= Order
+def l():
+    db: dict = load()
+    return db.get(Order, 1) #= -
+def m(db: "Session | None" = None):
+    return db.get(Order, 1) #= Order
+def n(session2):
+    return session2.get(Order, 1) #= Order
+
+### another value under the model's name
+--- models.py
+@sqlalchemy
+--- a.py
+from sqlalchemy import select
+from models import Order
+Order, other = load_kinds()
+def a(): return select(Order) #= -
+--- b.py
+from models import Order
+for Order in kinds: pass
+def b(session): return session.query(Order) #= -
+--- c.py
+from models import Order
+with registry() as Order: pass
+def c(session): return session.query(Order) #= -
+--- d.py
+from models import Order
+names = [Order for Order in kinds]
+def d(session): return session.query(Order) #= Order
+
+### another function under the name of sqlalchemy's
+--- models.py
+@sqlalchemy
+--- a.py
+import sqlalchemy as sa
+from sqlalchemy import select, delete, func
+from models import Order
+def a(select): return select(Order) #= -
+def b(items):
+    def delete(model): return items.remove(model)
+    return delete(Order) #= -
+def c(registry):
+    select = registry.pick
+    return select(Order) #= -
+def d(sa): return sa.select(Order) #= -
+def e(func): return func.count(Order.id) #= -
+def f(): return delete(Order) #= Order
+--- b.py
+from sqlalchemy import select
+from registry import select
+from models import Order
+def g(): return select(Order) #= -
+--- c.py
+from sqlalchemy import select
+from sqlmodel import select
+from models import Order
+def h(): return select(Order) #= Order

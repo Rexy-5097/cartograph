@@ -156,6 +156,7 @@ impl PythonExtractor {
             assigned: Vec::new(),
             returns: Vec::new(),
             held: Vec::new(),
+            module_held: Vec::new(),
             expression_names: std::collections::HashMap::new(),
             router_parameters: Vec::new(),
             parameters: Vec::new(),
@@ -457,6 +458,9 @@ struct Walker<'a, 'm> {
     /// What a parameter's annotation, or the value of `with … as name`, says
     /// that name holds; see [`Walker::keep_query_calls`].
     held: Vec<(crate::model::Span, Node<'a>)>,
+    /// The module's own assignments to a plain name: the name, and the
+    /// annotation or the value.
+    module_held: Vec<(Node<'a>, Node<'a>)>,
     /// For a call in a `lambda` or a comprehension, by its node's number, the
     /// names those bind.
     expression_names: std::collections::HashMap<usize, Vec<String>>,
@@ -1033,6 +1037,13 @@ impl<'a> Walker<'a, '_> {
         };
         let owner = self.binding_owner();
         if left.kind() == "identifier" {
+            let says = node.child_by_field_name("type");
+            if self.scope.is_empty() {
+                let says = says.or_else(|| node.child_by_field_name("right"));
+                self.module_held.extend(says.map(|says| (left, says)));
+            } else {
+                self.hold(left, says);
+            }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
                     let value = self.router_value(right);

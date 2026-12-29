@@ -766,8 +766,10 @@ fn collect_clients<'a>(
 /// The axios bases of the application's requests, and of those tests make.
 ///
 /// What a test does to an instance, such as wrapping it in a mock, holds when
-/// the tests run, and changes no request of the application's (#310).
+/// the tests run, and changes no request of the application's (#310). A file
+/// the application imports is not one of them, whatever its folder is called.
 struct AxiosOf<'a> {
+    in_tests: HashSet<&'a str>,
     application: AxiosBases<'a>,
     /// `None` when no test changes anything.
     tests: Option<AxiosBases<'a>>,
@@ -780,22 +782,50 @@ impl<'a> AxiosOf<'a> {
                 || file.axios.library_unsettled
                 || !file.receivers.writes.is_empty()
         };
+        let in_tests = in_tests_only(analyses, modules);
         let mut files = analyses.iter();
         Self {
-            application: AxiosBases::build_without(analyses, modules, &is_test),
+            application: AxiosBases::build_without(analyses, modules, &|path| {
+                in_tests.contains(path)
+            }),
             tests: files
-                .any(|file| changes_one(file) && is_test(&file.path))
+                .any(|file| changes_one(file) && in_tests.contains(file.path.as_str()))
                 .then(|| AxiosBases::build(analyses, modules)),
+            in_tests,
         }
     }
 
     /// The bases that hold for requests in the file at `path`.
     fn of(&self, path: &str) -> &AxiosBases<'a> {
         match &self.tests {
-            Some(tests) if is_test(path) => tests,
+            Some(tests) if self.in_tests.contains(path) => tests,
             _ => &self.application,
         }
     }
+}
+
+/// The TypeScript test files no other file leads to by its imports.
+fn in_tests_only<'a>(analyses: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> HashSet<&'a str> {
+    let is_script = |file: &&FileAnalysis| !cartograph_resolver::imports::is_python(file);
+    let (tests, mut leading): (Vec<_>, Vec<_>) = analyses
+        .iter()
+        .filter(is_script)
+        .partition(|file| is_test(&file.path));
+    let mut in_tests: HashSet<&str> = tests.iter().map(|file| file.path.as_str()).collect();
+    while let Some(file) = leading.pop() {
+        if in_tests.is_empty() {
+            break;
+        }
+        for import in &file.imports {
+            let Some(imported) = modules.imported_module(file, &import.specifier) else {
+                continue;
+            };
+            if in_tests.remove(imported.path.as_str()) {
+                leading.push(imported);
+            }
+        }
+    }
+    in_tests
 }
 
 /// The read-file inventory: one entry per analysed file.

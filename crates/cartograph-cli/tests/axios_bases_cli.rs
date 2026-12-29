@@ -665,6 +665,10 @@ fn an_interceptor_that_leaves_the_address_alone_keeps_the_base() {
         "function addToken(config) { config.headers.A = '1'; return config; }\napi.interceptors.request.use(addToken);",
         "const addToken = (config) => { config.headers.A = '1'; return config; };\nconst id = api.interceptors.request.use(addToken, null);\napi.interceptors.request.eject(id);",
         "api.interceptors.request.use(null, (error) => Promise.reject(error));",
+        "api.interceptors.request.use((config) => config, (error) => { console.log(error); return Promise.reject(error); });",
+        "api.interceptors.request.use((config) => { if (!config.url!.startsWith('/a') && track(config.url as string)) { config.headers.A = '1'; } return config; });",
+        "api.interceptors.request.use(async (config) => { return await ready.then(() => config); });",
+        "export const addToken = (config) => config;\napi.interceptors.request.use(addToken);",
         "api.interceptors.response.use((response) => response.data, async (error) => { if (error.response.status === 401) { await refresh(); return api(error.config); } throw error; });",
         "api.interceptors.response.use(unwrap, onError);",
     ];
@@ -691,6 +695,19 @@ fn an_interceptor_that_leaves_the_address_alone_keeps_the_base() {
         "api.interceptors.request.use(rewrite());",
         "let add = (config) => config;\nadd = other;\napi.interceptors.request.use(add);",
         "function addToken(config) { config.url = '/x'; return config; }\napi.interceptors.request.use(addToken);",
+        "function other(){ const addBase = (c) => c; return addBase; }\napi.interceptors.request.use(addBase);",
+        "const { addBase } = require('./auth');\nfunction other(){ const addBase = (c) => c; return addBase; }\napi.interceptors.request.use(addBase);",
+        "function add(config) { return config; }\nadd = other;\napi.interceptors.request.use(add);",
+        "api.interceptors.request.use((config) => { const cur = () => config; cur().baseURL = '/v2'; return config; });",
+        "api.interceptors.request.use((config) => { function cur() { return config; } cur().url = '/x'; return config; });",
+        "api.interceptors.request.use((config) => { (() => config)().baseURL = '/v2'; return config; });",
+        "api.interceptors.request.use((config) => { ready.then(() => config).then(setBase); return config; });",
+        "api.interceptors.request.use(undefined, (e) => ({ baseURL: '/v2', url: '/x' }));",
+        "api.interceptors.request.use((config) => config, recover);",
+        "api.interceptors.request.use((config) => { config.proxy.host = 'other'; return config; });",
+        "api.interceptors.request.use((config) => { (config.baseURL) = '/v2'; return config; });",
+        "api.interceptors.request.use((config) => { config.url! = '/v2'; return config; });",
+        "api.interceptors.request.use((config) => { ({ config } = window.wrap); return config; });",
         "setup(api.interceptors);",
         "const { request } = api.interceptors;",
         "api.interceptors.request.handlers.push({ fulfilled: rewrite });",
@@ -718,7 +735,12 @@ fn an_interceptor_that_leaves_the_address_alone_keeps_the_base() {
             "{line}: {decision:?}"
         );
     }
-    for line in unknown {
+    // However deep: it used to be read by a function calling itself.
+    let deep = format!(
+        "api.interceptors.request.use((config) => {{ return {}config; }});",
+        "x ? config : ".repeat(3000)
+    );
+    for line in unknown.into_iter().chain([deep.as_str()]) {
         let decision = decided(line);
         assert_eq!(decision.0, "unsupported", "{line}: {decision:?}");
         assert_eq!(decision.2, "ClientPrefixUnresolved", "{line}: {decision:?}");
@@ -771,5 +793,39 @@ fn a_test_changes_the_base_of_requests_in_tests_only() {
             let own = only_match(&report, path);
             assert_eq!(own.0, "unsupported", "{path} {change}: {own:?}");
         }
+    }
+}
+
+/// A file the application imports is part of it, whatever its folder is
+/// called.
+#[test]
+fn a_test_folder_the_application_imports_from_may_change_a_base() {
+    for (load, expected) in [
+        (
+            "import {useV2} from './features/testing';\nuseV2();\n",
+            "unsupported",
+        ),
+        ("", "exact"),
+    ] {
+        let tree = Tree::new("testing-folder");
+        tree.write(
+            "src/api.ts",
+            "import axios from 'axios';\nexport const api = axios.create({baseURL:'/v2'});\n",
+        );
+        tree.write(
+            "src/features/testing/index.ts",
+            "export { useV2 } from './use';\n",
+        );
+        tree.write(
+            "src/features/testing/use.ts",
+            "import {api} from '../../api';\nexport function useV2(){ api.defaults.baseURL = '/v1'; }\n",
+        );
+        tree.write(
+            "src/load.ts",
+            &format!("import {{api}} from './api';\n{load}export function load(){{return api.get('/orders');}}\n"),
+        );
+        tree.write("app.py", ORDERS_DEFAULT_AND_V2);
+        let decision = only_match(&tree.matched(), "src/load.ts");
+        assert_eq!(decision.0, expected, "{load}: {decision:?}");
     }
 }
