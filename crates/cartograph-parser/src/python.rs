@@ -40,11 +40,11 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding,
-    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter, RouterReference,
-    RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
-    TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
+    NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
+    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter,
+    RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact, Symbol,
+    SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -60,20 +60,23 @@ const HTTP_CLIENT_OBJECTS: [&str; 6] =
 const ROUTE_DECORATOR_OBJECTS: [&str; 4] = ["app", "router", "api", "blueprint"];
 
 /// Class-body names whose *value* decides what the class means: the options
-/// that give a model its table, and a view's `queryset`.
+/// that give a model its table, and a view's `queryset` and `model`.
 ///
 /// A plain assignment in the class body records its value. Any other binding
 /// there (under `if`, `try`, `with` or `for`, `+=`, a tuple target, `:=`,
 /// `del`, an import) is recorded with no value, so that the name is refused as
 /// unknown rather than read as unset, or as an earlier assignment left it.
-const VALUE_DECIDED_NAMES: [&str; 7] = [
+const VALUE_DECIDED_NAMES: [&str; 10] = [
     "abstract",
     "proxy",
     "db_table",
     "app_label",
     "__tablename__",
+    "__table__",
+    "__abstract__",
     "Meta",
     "queryset",
+    "model",
 ];
 
 /// The same in a Django `apps.py`, whose `AppConfig` gives the app its label.
@@ -181,6 +184,7 @@ impl PythonExtractor {
                 builder.read_python(node, scope);
             },
         );
+        find_inner_handlers(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
@@ -314,6 +318,48 @@ struct Frame<'t> {
     boundary: Option<usize>,
     /// Whether the frames below this one make what it holds run later.
     deferred_below: bool,
+}
+
+/// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
+/// function or class around a URL-conf entry binds: a parameter, a local or a
+/// nested `def`. [`Walker`] has added what an expression does.
+fn find_inner_handlers(analysis: &mut FileAnalysis) {
+    let within = |inner: Span, outer: Span| {
+        (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+            && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+    };
+    let mut found: Vec<String> = Vec::new();
+    for route in &analysis.routes {
+        let Some(root) = route
+            .handler
+            .as_deref()
+            .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+            .and_then(|handler| handler.split('.').next())
+        else {
+            continue;
+        };
+        let around = |span: Span| {
+            analysis.symbols.iter().any(|holder| {
+                holder.kind != SymbolKind::Variable
+                    && holder.span != span
+                    && within(route.span, holder.span)
+                    && within(span, holder.span)
+            })
+        };
+        let bound = analysis.name_bindings.iter().any(|binding| {
+            binding.name == root
+                && (binding.function.is_some() || binding.class.is_some())
+                && around(binding.span)
+        });
+        let declared = analysis
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == root && symbol.enclosing.is_some() && around(symbol.span));
+        if bound || declared {
+            found.push(root.to_owned());
+        }
+    }
+    analysis.module_facts.inner_handlers.extend(found);
 }
 
 /// Drops the bindings no call in the file goes through: they cannot change
@@ -1047,6 +1093,7 @@ impl<'a> Walker<'a, '_> {
             }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);
                     if value != RouterValue::default() {
                         self.analysis.router_facts.bindings.push(RouterBinding {
@@ -1065,6 +1112,38 @@ impl<'a> Walker<'a, '_> {
             && (self.scope.is_empty() || Self::is_class_attribute(node));
         if !already_a_variable {
             self.record_targets(left, &owner);
+        }
+    }
+
+    /// Keeps what the call a module-level name is assigned says about a
+    /// database object's models; see [`ModelOption`].
+    fn keep_model_options(&mut self, value: Node<'_>) {
+        let Some(arguments) = value
+            .child_by_field_name("arguments")
+            .filter(|_| value.kind() == "call")
+        else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            let field = |name| argument.child_by_field_name(name);
+            let (name, given) = match argument.kind() {
+                "dictionary_splat" => ("**", None),
+                "keyword_argument" => match field("name").map(|name| self.slice(name)) {
+                    Some(name @ ("model_class" | "disable_autonaming")) => (name, field("value")),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let given = given.and_then(|given| match given.kind() {
+                "true" | "false" => Some(self.text(given)),
+                _ => dotted_name(given, self.source),
+            });
+            self.analysis.module_facts.model_options.push(ModelOption {
+                call: span_of(value, self.source),
+                name: name.to_owned(),
+                value: given,
+            });
         }
     }
 
@@ -2582,6 +2661,12 @@ impl<'a> Walker<'a, '_> {
                 .filter(|callee| callee.ends_with(".as_view")),
             _ => None,
         });
+
+        let root = handler.as_deref().and_then(|h| h.split('.').next());
+        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+            let root = root.to_owned();
+            self.analysis.module_facts.inner_handlers.push(root);
+        }
 
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,

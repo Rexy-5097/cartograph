@@ -32,14 +32,16 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 
 use crate::access_cache::{AccessCache, AccessCacheError, GlobalFingerprints};
 use crate::dependencies::ResolutionContext;
+use crate::flask_tables::derive_default_table;
+use crate::generic_views::{LibraryBase, library_base, named_by_model};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::model_base::{
     BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
 };
 use crate::model_queries::{Access, Queries};
 use cartograph_parser::model::{
-    CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
-    TypeCheckingBlock,
+    AssignedValue, CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact,
+    Symbol, SymbolKind, TypeCheckingBlock,
 };
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +166,8 @@ pub struct OrmAccessSite {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
     /// What is called, e.g. `Order.objects.create`. For a call that is given
-    /// the model, the argument too: `session.get(Order)`.
+    /// the model, the argument too: `session.get(Order)`. For a view's `model`
+    /// attribute, the assignment: `model = Order`.
     pub expression: String,
     /// Whether the access reads or writes through a query.
     pub kind: AccessKind,
@@ -173,11 +176,12 @@ pub struct OrmAccessSite {
     /// Where the access is.
     pub span: Span,
     /// What `handler` names: a function or method, or a class whose body
-    /// assigns `queryset` (a Django or DRF class-based view, issue #126).
+    /// assigns `queryset` (a Django or DRF class-based view, issue #126) or
+    /// `model` (a Django generic view, #333).
     #[serde(default, skip_serializing_if = "AccessOwner::is_function")]
     pub owner: AccessOwner,
-    /// For a class that inherits its `queryset`, the class body that assigns
-    /// it. `None` when the access is written where `handler` is declared.
+    /// For a class that inherits its `queryset` or `model`, the class body
+    /// that assigns it. `None` when the access is written where `handler` is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<InheritedQueryset>,
     /// What reaching the model, or the class the `queryset` is inherited
@@ -192,7 +196,7 @@ impl OrmAccessSite {
     #[must_use]
     pub fn call(&self, arguments: &str) -> String {
         let written = &self.expression;
-        if written.ends_with(')') {
+        if written.ends_with(')') || written.contains(" = ") {
             written.clone()
         } else {
             format!("{written}{arguments}")
@@ -207,7 +211,7 @@ pub enum AccessOwner {
     /// A function or method that makes the call.
     #[default]
     Function,
-    /// A class whose `queryset` attribute is the access. `line` is where the
+    /// A class whose `queryset` or `model` attribute is the access. `line` is where the
     /// class is declared, which is where its graph node is.
     Class {
         /// Line the class declaration starts on.
@@ -243,6 +247,9 @@ pub enum AccessKind {
     Query,
     /// Construction or persistence: `Order(...)`, `session.add`, `create`.
     Persist,
+    /// Through a manager method of the project's own, which is not read:
+    /// `Order.objects.published()`.
+    Unknown,
 }
 
 /// One file's ORM access contribution, with what producing it depended on.
@@ -431,6 +438,7 @@ impl OrmAnalysis {
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         for mut model in discovered {
             derive_django_default_table(&mut model, &python, &index);
+            derive_default_table(&mut model, &index, &mut trace);
             by_name.entry(model.name.clone()).or_default().push(model);
         }
         for (name, mut classes) in by_name {
@@ -726,7 +734,7 @@ fn inherited_table_options(
 }
 
 /// What a base class written in `at` refers to.
-enum BaseKind {
+pub(crate) enum BaseKind {
     /// Declared in the project: walk it.
     Project(String, String),
     /// Bound by an import that leaves the project: not readable here.
@@ -735,7 +743,7 @@ enum BaseKind {
     Unreadable,
 }
 
-fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> BaseKind {
+pub(crate) fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> BaseKind {
     if let Some((declared_in, name, _, _)) = crate::handlers::resolve_reference(index, at, base) {
         return BaseKind::Project(declared_in, name);
     }
@@ -807,7 +815,7 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
 type ProjectBase = ((String, String), Option<String>);
 
 /// `first` and `second`, as one clause of an edge's evidence.
-fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
+pub(crate) fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
     match (first, second) {
         (Some(first), Some(second)) if !first.contains(second.as_str()) => {
             Some(format!("{first}; {second}"))
@@ -1789,7 +1797,7 @@ fn is_field_module(module: &str) -> bool {
 ///
 /// `None` unless exactly one import binds the object's first name and no
 /// module-level declaration rebinds it.
-fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
+pub(crate) fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
     let (head, rest) = object.split_first()?;
     if file
         .symbols
@@ -1917,7 +1925,7 @@ fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
 
 /// The `__tablename__` or `__table__` a class body binds, by assignment or by
 /// a method (`@declared_attr`).
-fn table_member<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> Option<&'f Symbol> {
+pub(crate) fn table_member<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> Option<&'f Symbol> {
     class_bindings(file, class, "__tablename__")
         .chain(class_bindings(file, class, "__table__"))
         .min_by_key(|s| (s.span.start_line, s.span.start_column))
@@ -2040,7 +2048,7 @@ fn is_typing_guard(file: &FileAnalysis, block: &TypeCheckingBlock) -> bool {
 
 /// Every binding of `name` in the body of the class `owner`, of any kind: an
 /// assignment, a method, a nested class, or one recorded with no value.
-fn class_bindings<'f>(
+pub(crate) fn class_bindings<'f>(
     file: &'f FileAnalysis,
     owner: &'f Symbol,
     name: &'f str,
@@ -2352,15 +2360,18 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
 // `queryset = Company.objects.all()`, often on a mixin it inherits. That
 // assignment is how the view reaches its table, and the class is the node a
 // URL conf's `CompanyList.as_view()` already resolves to, so the access is
-// drawn from the class.
+// drawn from the class. A Django generic view may say `model = Company`
+// instead, which `crate::generic_views` reads.
 
 /// The deepest inheritance chain followed before giving up.
 const MAX_INHERITANCE_DEPTH: usize = 24;
 
 /// What a class body says about `queryset`.
-enum OwnQueryset {
+pub(crate) enum OwnQueryset {
     /// The body does not assign it.
     Absent,
+    /// It assigns `None`: the class has none, whatever its bases assign.
+    Nothing,
     /// It assigns a queryset of a known model, in one statement.
     Model {
         model: String,
@@ -2380,7 +2391,7 @@ enum OwnQueryset {
 /// `queryset = wrap(Company.objects.all())` is unknown: what `wrap` returns
 /// is not read here. Any manager method counts, `none()` included: the
 /// attribute names the view's model whatever the view later does with it.
-fn own_queryset<S: BuildHasher>(
+pub(crate) fn own_queryset<S: BuildHasher>(
     file: &FileAnalysis,
     class: &Symbol,
     models: &HashMap<String, OrmModel, S>,
@@ -2403,6 +2414,9 @@ fn own_queryset<S: BuildHasher>(
     let Some(value) = assignment.value_span else {
         return OwnQueryset::Unknown;
     };
+    if matches!(&assignment.assigned, Some(AssignedValue::Name { name }) if name == "None") {
+        return OwnQueryset::Nothing;
+    }
     let root = file.calls.iter().find(|call| {
         (call.span.start_line, call.span.start_column) == (value.start_line, value.start_column)
             && within(call.span, value)
@@ -2495,11 +2509,13 @@ fn class_queryset_sites<S: BuildHasher>(
                 assumes,
             }),
             OwnQueryset::Unknown => {}
-            OwnQueryset::Absent => {
-                if let Some(site) = inherited_queryset(file, class, models, index, deps, &mut memo)
-                {
-                    sites.push(site);
-                }
+            own @ (OwnQueryset::Absent | OwnQueryset::Nothing) => {
+                let inherited = matches!(own, OwnQueryset::Absent)
+                    .then(|| inherited_queryset(file, class, models, index, deps, &mut memo));
+                let site = inherited
+                    .flatten()
+                    .or_else(|| named_by_model(file, class, models, index, deps, &mut memo));
+                sites.extend(site);
             }
         }
     }
@@ -2509,10 +2525,11 @@ fn class_queryset_sites<S: BuildHasher>(
 /// A class in the inheritance walk: one this analysis can read, or a base it
 /// cannot (a library class, a dotted name, a name it cannot resolve).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Ancestor {
+pub(crate) enum Ancestor {
     /// Keyed by file, name and declaration line.
     Class(String, String, u32),
-    /// A base as written, whose attributes are unknown.
+    /// A base whose attributes are not read: the path it is imported by, or as
+    /// written when no one import says.
     Opaque(String),
 }
 
@@ -2522,7 +2539,8 @@ enum Ancestor {
 ///
 /// Refused — `None` — when an ancestor this analysis cannot read comes first:
 /// DRF's `GenericAPIView` assigns `queryset = None`, so a library base ahead
-/// of a mixin hides the mixin's queryset. Also refused when the first
+/// of a mixin hides the mixin's queryset. One of Django's own that is known to
+/// have none, `LoginRequiredMixin`, does not. Also refused when the first
 /// ancestor that assigns it assigns something unreadable, when the order is
 /// inconsistent, and past [`MAX_INHERITANCE_DEPTH`].
 fn inherited_queryset<S: BuildHasher>(
@@ -2539,15 +2557,17 @@ fn inherited_queryset<S: BuildHasher>(
     let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
     let (order, reached) = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
     for ancestor in order.iter().skip(1) {
-        let Ancestor::Class(path, name, line) = ancestor else {
-            return None;
+        let (path, name, line) = match ancestor {
+            Ancestor::Class(path, name, line) => (path, name, line),
+            Ancestor::Opaque(base) if library_base(base) == LibraryBase::HasNoModel => continue,
+            Ancestor::Opaque(_) => return None,
         };
         let holder = index.file(path)?;
         deps.record_file(path);
         let declared = class_at(holder, name, *line)?;
         match own_queryset(holder, declared, models, index, deps) {
             OwnQueryset::Absent => {}
-            OwnQueryset::Unknown => return None,
+            OwnQueryset::Nothing | OwnQueryset::Unknown => return None,
             OwnQueryset::Model {
                 model,
                 expression,
@@ -2582,10 +2602,10 @@ fn inherited_queryset<S: BuildHasher>(
 }
 
 /// A class's ancestors in order, itself first, and what reaching them assumes.
-type Linearized = (Vec<Ancestor>, BTreeSet<String>);
+pub(crate) type Linearized = (Vec<Ancestor>, BTreeSet<String>);
 
 /// The C3 linearisation of a class, with unreadable bases as opaque leaves.
-fn linearize(
+pub(crate) fn linearize(
     index: &ModuleIndex<'_>,
     file: &FileAnalysis,
     class: &Symbol,
@@ -2664,11 +2684,17 @@ fn resolve_base<'a>(
     Option<(&'a FileAnalysis, &'a Symbol)>,
     Option<String>,
 ) {
-    let opaque = || (Ancestor::Opaque(base.to_owned()), None, None);
+    // `ListView` and `generic.ListView` are one class.
+    let opaque = || {
+        let names: Vec<String> = base.split('.').map(str::to_owned).collect();
+        let path = object_module(file, &names).unwrap_or_else(|| base.to_owned());
+        (Ancestor::Opaque(path), None, None)
+    };
     // `Mixin` and `mixins.Mixin` alike; a library base such as
     // `generics.ListAPIView` names no file in the repository and stays opaque.
     let Some((path, name, line, route)) =
         crate::handlers::resolve_reference_tracked(index, file, base, deps)
+            .or_else(|| crate::handlers::star_imported(index, file, base, deps))
     else {
         return opaque();
     };
@@ -2687,7 +2713,7 @@ fn resolve_base<'a>(
 }
 
 /// The module-level class `name` declared on `line` of `file`.
-fn class_at<'f>(file: &'f FileAnalysis, name: &str, line: u32) -> Option<&'f Symbol> {
+pub(crate) fn class_at<'f>(file: &'f FileAnalysis, name: &str, line: u32) -> Option<&'f Symbol> {
     file.symbols.iter().find(|s| {
         s.kind == SymbolKind::Class
             && s.name == name

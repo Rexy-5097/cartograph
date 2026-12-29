@@ -12,6 +12,7 @@ use cartograph_parser::model::{
     AssignedValue, Callee, FileAnalysis, Import, Span, Symbol, SymbolKind,
 };
 
+use crate::flask_tables::{TableNames, of_a_subclass, on_a_model_class};
 use crate::handlers::join_specifier;
 use crate::imports::ModuleIndex;
 use crate::orm::{
@@ -130,9 +131,11 @@ enum Thing {
     /// An ORM's model base class.
     Orm(BaseEvidence),
     /// `Flask-SQLAlchemy`'s `SQLAlchemy` class, or a subclass of it.
-    DatabaseClass,
+    DatabaseClass(TableNames),
     /// An instance of that class, whose `Model` is a declarative base.
-    Database,
+    Database(TableNames),
+    /// That `Model`: `SQLAlchemy`'s declarative base, one that may name tables.
+    DatabaseModel(TableNames),
     /// A module of the project, by path.
     Module(String),
     /// A dotted path inside the project that is no file: a package without an
@@ -154,13 +157,28 @@ impl Thing {
     /// Whether this is known not to be an ORM's model base.
     fn is_other(&self) -> bool {
         match self {
-            Self::Bare | Self::Plain | Self::Module(_) | Self::Database | Self::DatabaseClass => {
-                true
-            }
+            Self::Bare
+            | Self::Plain
+            | Self::Module(_)
+            | Self::Database(_)
+            | Self::DatabaseClass(_) => true,
             Self::Outside(path) => {
                 is_in_any(path, &OTHER_LIBRARIES) || is_in_any(path, &ORM_LIBRARIES)
             }
-            Self::Orm(_) | Self::Package(_) | Self::Placeholder | Self::Unknown => false,
+            Self::Orm(_)
+            | Self::DatabaseModel(_)
+            | Self::Package(_)
+            | Self::Placeholder
+            | Self::Unknown => false,
+        }
+    }
+
+    /// The ORM whose model base this is.
+    fn evidence(&self) -> Option<BaseEvidence> {
+        match self {
+            Self::Orm(evidence) => Some(*evidence),
+            Self::DatabaseModel(_) => Some(BaseEvidence::SqlAlchemy),
+            _ => None,
         }
     }
 }
@@ -189,8 +207,14 @@ fn exported_model_base(module: &str, name: &str) -> Option<Thing> {
         "DeclarativeBase" | "DeclarativeBaseNoMeta" if module_is_in(module, "sqlalchemy") => {
             Some(Thing::Orm(BaseEvidence::SqlAlchemy))
         }
-        "SQLAlchemy" if module_is_in(module, "flask_sqlalchemy") => Some(Thing::DatabaseClass),
-        "SQLA" if module_is_in(module, "flask_appbuilder") => Some(Thing::DatabaseClass),
+        "SQLAlchemy" if module_is_in(module, "flask_sqlalchemy") => {
+            Some(Thing::DatabaseClass(TableNames::AfterTheClass(Vec::new())))
+        }
+        // Its `Model` named tables through Flask-SQLAlchemy's metaclass, and
+        // since version 5 is a plain declarative base.
+        "SQLA" if module_is_in(module, "flask_appbuilder") => Some(Thing::DatabaseClass(
+            TableNames::NotKnown("not every version of Flask-AppBuilder names one".into()),
+        )),
         _ => None,
     }
 }
@@ -203,11 +227,11 @@ fn judge(things: &[Thing]) -> BaseVerdict {
     let (mut orm, mut other, mut count) = (0, 0, 0);
     for thing in things.iter().filter(|t| **t != Thing::Placeholder) {
         count += 1;
-        if let Thing::Orm(proven) = thing {
+        if let Some(proven) = thing.evidence() {
             orm += 1;
             evidence = Some(match evidence {
-                Some(known) if known != *proven => BaseEvidence::Either,
-                _ => *proven,
+                Some(known) if known != proven => BaseEvidence::Either,
+                _ => proven,
             });
         } else if thing.is_other() {
             other += 1;
@@ -231,7 +255,7 @@ fn alternatives(branches: Vec<Vec<Thing>>) -> Vec<Thing> {
     let is_orm = |branch: &Vec<Thing>| matches!(judge(branch), BaseVerdict::Orm(_));
     let things = || branches.iter().flatten();
     if branches.iter().any(is_orm)
-        && things().any(|t| !matches!(t, Thing::Orm(_) | Thing::Placeholder))
+        && things().any(|t| t.evidence().is_none() && *t != Thing::Placeholder)
         && things().all(|t| *t == Thing::Bare || !t.is_other())
     {
         return vec![Thing::Orm(BaseEvidence::Either)];
@@ -338,6 +362,20 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
         Some(judge(&things))
     }
 
+    /// Whether the base of a class is the `Model` of a Flask-SQLAlchemy database
+    /// object, and whether that names the tables of its models (#329). `None`
+    /// when it is not known to be one.
+    pub(crate) fn table_names(&mut self, file: &FileAnalysis, base: &str) -> Option<TableNames> {
+        let things = self.written(file, base);
+        let mut things = things.iter().filter(|t| **t != Thing::Placeholder);
+        let Thing::DatabaseModel(names) = things.next()? else {
+            return None;
+        };
+        things
+            .all(|t| matches!(t, Thing::DatabaseModel(other) if other == names))
+            .then(|| names.clone())
+    }
+
     /// The things a name or dotted name written in `file` can be. A
     /// conventional spelling that [`judge_written`] accepts is what it says.
     fn written(&mut self, file: &FileAnalysis, written: &str) -> Vec<Thing> {
@@ -358,7 +396,13 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
                     .collect(),
             );
         }
-        if conventional_evidence(written).is_some()
+        let is_a_databases = |t: &Thing| matches!(t, Thing::DatabaseModel(_));
+        let traced = things.iter().any(is_a_databases)
+            && things
+                .iter()
+                .all(|t| is_a_databases(t) || *t == Thing::Placeholder);
+        if !traced
+            && conventional_evidence(written).is_some()
             && let BaseVerdict::Orm(evidence) = judge_written(written, &things)
         {
             return vec![Thing::Orm(evidence)];
@@ -462,7 +506,7 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
                     .find(|call| call.span == value)
                     .map_or_else(
                         || vec![Thing::Unknown],
-                        |call| vec![self.call(file, &call.callee)],
+                        |call| vec![self.call(file, &call.callee, Some(value))],
                     ),
                 (None, None) => vec![Thing::Unknown],
             },
@@ -476,8 +520,8 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
         let mut plain = class.decorators.is_empty();
         for base in &class.bases {
             let things = self.written(file, base);
-            if things.as_slice() == [Thing::DatabaseClass] {
-                return Thing::DatabaseClass;
+            if let [Thing::DatabaseClass(names)] = things.as_slice() {
+                return Thing::DatabaseClass(of_a_subclass(file, class, names));
             }
             match judge(&things) {
                 BaseVerdict::Orm(evidence) => return Thing::Orm(evidence),
@@ -488,7 +532,7 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
         for base in &class.other_bases {
             // `class Model(declarative_base())`.
             if let Some(callee) = base
-                && let made @ Thing::Orm(_) = self.call(file, callee)
+                && let made @ Thing::Orm(_) = self.call(file, callee, None)
             {
                 return made;
             }
@@ -526,22 +570,46 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
 
     /// What calling `callee` returns: a declarative base from
     /// `declarative_base()` or a database object's `make_declarative_base()`,
-    /// a database object from `SQLAlchemy()`.
-    fn call(&mut self, file: &FileAnalysis, callee: &Callee) -> Thing {
+    /// a database object from `SQLAlchemy()`. `at` is the call.
+    fn call(&mut self, file: &FileAnalysis, callee: &Callee, at: Option<Span>) -> Thing {
         if is_declarative_callee(file, callee) {
             return Thing::Orm(BaseEvidence::SqlAlchemy);
         }
         if let Callee::Member { object, property } = callee
             && property == "make_declarative_base"
-            && self.written(file, &object.join(".")).as_slice() == [Thing::Database]
+            && matches!(
+                self.written(file, &object.join(".")).as_slice(),
+                [Thing::Database(_)]
+            )
         {
             return Thing::Orm(BaseEvidence::SqlAlchemy);
         }
-        if self.written(file, &callee.to_string()).as_slice() == [Thing::DatabaseClass] {
-            Thing::Database
-        } else {
-            Thing::Unknown
+        match self.written(file, &callee.to_string()).as_slice() {
+            [Thing::DatabaseClass(names)] => Thing::Database(self.told(file, at, names)),
+            _ => Thing::Unknown,
         }
+    }
+
+    /// Whether a database object names tables, given what the call that makes
+    /// it is told: `SQLAlchemy(model_class=Base, disable_autonaming=True)`.
+    fn told(&self, file: &FileAnalysis, call: Option<Span>, names: &TableNames) -> TableNames {
+        let not_known = |why: &str| TableNames::NotKnown(why.to_owned());
+        let options = file.module_facts.model_options.iter();
+        let mut names = names.clone();
+        for option in options.filter(|option| Some(option.call) == call) {
+            if matches!(names, TableNames::NotKnown(_)) {
+                break;
+            }
+            names = match (option.name.as_str(), option.value.as_deref()) {
+                ("disable_autonaming", Some("False")) => continue,
+                ("disable_autonaming", Some("True")) => {
+                    not_known("the database object is made with `disable_autonaming=True`")
+                }
+                ("model_class", Some(class)) => on_a_model_class(self.index, file, class),
+                _ => not_known("what the database object is made with is not read"),
+            };
+        }
+        names
     }
 
     fn attribute(&mut self, file: &FileAnalysis, thing: &Thing, name: &str) -> Vec<Thing> {
@@ -567,8 +635,8 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
                     .map_or_else(|| vec![Thing::Unknown], |path| vec![Thing::Module(path)])
             }
             Thing::Package(path) | Thing::Outside(path) => self.member(file, path, name),
-            Thing::Database if name == SHARED_BASE => {
-                vec![Thing::Orm(BaseEvidence::SqlAlchemy)]
+            Thing::Database(names) if name == SHARED_BASE => {
+                vec![Thing::DatabaseModel(names.clone())]
             }
             Thing::Placeholder => vec![Thing::Placeholder],
             _ => vec![Thing::Unknown],

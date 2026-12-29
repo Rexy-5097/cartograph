@@ -636,10 +636,10 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 
     let excluded = analysis.test_exclusion.is_some();
     let _ = writeln!(out, "{}", render_node(&result.from));
-    render_steps(&mut out, &result.steps, "");
+    render_steps(&mut out, analysis, &result.steps, "");
 
     if let Some(stop) = result.stop {
-        let _ = writeln!(out, "  ⊘ {}", stop.describe());
+        let _ = writeln!(out, "  ⊘ {}", why_it_ends(analysis, stop, &result.from));
         render_refusals(&mut out, &result.refusals, "  ");
     }
     if let Some(max_paths) = result.max_paths {
@@ -758,7 +758,7 @@ fn render_no_table(out: &mut String, incomplete: bool, excluded: bool) {
 /// `pad` is the column the *node* on this level starts at; the edge that leads
 /// to it is drawn two columns further in, so the arrow always sits under the
 /// node it leaves.
-fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
+fn render_steps(out: &mut String, analysis: &Analysis, steps: &[Step], pad: &str) {
     let branching = steps.len() > 1;
 
     for (index, step) in steps.iter().enumerate() {
@@ -791,12 +791,30 @@ fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
             // A chain that ends at a table has arrived, not stalled.
             if !(stop == StepStop::Graph(Stop::ChainEnd) && matches!(step.to.kind, NodeKind::Table))
             {
-                let _ = writeln!(out, "{inner}  ⊘ {}", stop.describe());
+                let why = why_it_ends(analysis, stop, &step.to);
+                let _ = writeln!(out, "{inner}  ⊘ {why}");
             }
             render_refusals(out, &step.refusals, &format!("{inner}  "));
         }
 
-        render_steps(out, &step.next, &inner);
+        render_steps(out, analysis, &step.next, &inner);
+    }
+}
+
+/// The sentence for a stop at `node`. A walk that ends at a model says that the
+/// name of its table is what is missing (#329), which `match --json` lists as
+/// the model's `table_evidence`.
+fn why_it_ends(analysis: &Analysis, stop: StepStop, node: &JsonNode) -> String {
+    let model = analysis.orm.models.get(&node.name).filter(|model| {
+        node.kind == NodeKind::Class
+            && node.file.as_ref() == Some(&model.file)
+            && stop == StepStop::Graph(Stop::ChainEnd)
+    });
+    match model.map(|model| &model.table) {
+        Some(cartograph_resolver::TableName::Unresolved { reason }) => {
+            format!("chain ends here — this is an ORM model whose table is not known: {reason}")
+        }
+        _ => stop.describe().to_owned(),
     }
 }
 

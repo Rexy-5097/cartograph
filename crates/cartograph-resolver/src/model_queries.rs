@@ -28,7 +28,7 @@ use crate::orm::{
 
 /// `Django` queryset methods that express a query. Those that begin with `a`
 /// are the asynchronous forms.
-const DJANGO_QUERY_METHODS: [&str; 51] = [
+const DJANGO_QUERY_METHODS: [&str; 54] = [
     "aaggregate",
     "acontains",
     "acount",
@@ -37,6 +37,7 @@ const DJANGO_QUERY_METHODS: [&str; 51] = [
     "aexplain",
     "afirst",
     "aget",
+    "aget_by_natural_key",
     "aggregate",
     "ain_bulk",
     "aiterator",
@@ -62,6 +63,7 @@ const DJANGO_QUERY_METHODS: [&str; 51] = [
     "filter",
     "first",
     "get",
+    "get_by_natural_key",
     "get_queryset",
     "in_bulk",
     "intersection",
@@ -80,13 +82,16 @@ const DJANGO_QUERY_METHODS: [&str; 51] = [
     "using",
     "values",
     "values_list",
+    "with_perm",
 ];
 
-/// `Django` queryset methods that write.
-const DJANGO_WRITE_METHODS: [&str; 14] = [
+/// `Django` queryset methods that write, and `UserManager`'s.
+const DJANGO_WRITE_METHODS: [&str; 18] = [
     "abulk_create",
     "abulk_update",
     "acreate",
+    "acreate_superuser",
+    "acreate_user",
     "adelete",
     "aget_or_create",
     "aupdate",
@@ -94,10 +99,24 @@ const DJANGO_WRITE_METHODS: [&str; 14] = [
     "bulk_create",
     "bulk_update",
     "create",
+    "create_superuser",
+    "create_user",
     "delete",
     "get_or_create",
     "update",
     "update_or_create",
+];
+
+/// What a `Django` manager has besides that asks the database nothing: what
+/// the class is built with, and `UserManager`'s helpers.
+const NO_QUERY_METHODS: [&str; 7] = [
+    "as_manager",
+    "check",
+    "contribute_to_class",
+    "deconstruct",
+    "from_queryset",
+    "make_random_password",
+    "normalize_email",
 ];
 
 /// The names `Django` itself gives a model's manager.
@@ -310,10 +329,12 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
                     AccessKind::Persist
                 } else if DJANGO_QUERY_METHODS.contains(&method.as_str()) {
                     AccessKind::Query
-                } else {
-                    // An unrecognised manager method: what it does is the
-                    // project's own, and not read.
+                } else if NO_QUERY_METHODS.contains(&method.as_str()) {
                     return None;
+                } else {
+                    // The project's own. It goes through the model's manager,
+                    // and what it does there is not read (#334).
+                    AccessKind::Unknown
                 }
             }
             // Flask-SQLAlchemy's `Order.query`, or a scoped session's
@@ -334,6 +355,10 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
         if path.get(place + 1).is_some_and(|name| name == "query")
             && !self.has_a_query(&reached.model)
         {
+            return None;
+        }
+        // `objects` is Django's manager on a Django model only.
+        if kind == AccessKind::Unknown && !self.is_of(&reached.model, OrmFlavor::Django) {
             return None;
         }
         Some(Access {
@@ -362,7 +387,7 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
     }
 
     /// Whether a model is, or may be, one of this ORM's.
-    fn is_of(&self, model: &str, flavor: OrmFlavor) -> bool {
+    pub(crate) fn is_of(&self, model: &str, flavor: OrmFlavor) -> bool {
         self.models
             .get(model)
             .is_some_and(|model| model.flavor == flavor || model.flavor == OrmFlavor::Unspecified)

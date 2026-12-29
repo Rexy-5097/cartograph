@@ -1,0 +1,330 @@
+The table of each model (#329). Each case is a project: a line that starts with
+three hashes names it, the text after it is `models.py`, and `--- path` starts
+another file. After a class, `#= ` is its table, and what that assumes; `#= ? `
+is a part of the reason why it has none.
+
+### the default
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class BlogPost(db.Model): #= blog_post
+    id = db.Column(db.Integer, primary_key=True)
+class User(db.Model): #= user
+    pass
+class HTTPLog(db.Model): #= http_log
+    pass
+class Named(db.Model): #= declared names
+    __tablename__ = "names"
+class Computed(db.Model): #= ? not a string literal
+    __tablename__ = PREFIX + "x"
+class Given(db.Model): #= ? no __tablename__ declared
+    __table__ = db.Table("given", db.metadata)
+class Schema(db.Model): #= schema
+    __table_args__ = {"schema": "public"}
+
+### the database object from another module
+from app.extensions import db
+class A(db.Model): #= a
+    pass
+--- again.py
+from app import db
+class B(db.Model): #= b
+    pass
+--- starred.py
+from app.extensions import *
+class C(db.Model): #= c
+    pass
+--- app/__init__.py
+from .extensions import db
+--- app/extensions.py
+import flask_sqlalchemy
+db = flask_sqlalchemy.SQLAlchemy(session_options={"autoflush": False})
+
+### one that is named db only
+from somewhere import db
+class A(db.Model): #= ? no __tablename__ declared
+    pass
+
+### made by something else
+from app import db
+from flask_sqlalchemy import SQLAlchemy
+db2 = make_db()
+class A(db.Model): #= ? no __tablename__ declared
+    pass
+--- app.py
+def make_db(): return SQLAlchemy()
+db = make_db()
+
+### sqlalchemy without flask
+from sqlalchemy.orm import DeclarativeBase, declarative_base
+class Base(DeclarativeBase): pass
+class A(Base): #= ? no __tablename__ declared
+    pass
+--- old.py
+from sqlalchemy.orm import declarative_base
+Base = declarative_base()
+class B(Base): #= ? no __tablename__ declared
+    pass
+
+### flask appbuilder
+from flask_appbuilder import Model, SQLA
+db = SQLA()
+class A(Model): #= ? no __tablename__ declared
+    pass
+class B(db.Model): #= ? not every version of Flask-AppBuilder names one
+    pass
+
+### abstract models
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class Base(db.Model): #= ? `__abstract__ = True`, so it has no table
+    __abstract__ = True
+class A(Base): #= a
+    pass
+class B(A): #= ? it inherits from the model `A`
+    pass
+class C(db.Model): #= c
+    __abstract__ = False
+class D(db.Model): #= ? whether the class is abstract is not known
+    __abstract__ = FLAG
+class Middle(Base): #= ? `__abstract__ = True`, so it has no table
+    __abstract__ = True
+class E(Middle): #= e
+    pass
+class Unsure(db.Model): #= ? whether the class is abstract is not known
+    if FLAG:
+        __abstract__ = True
+class F(Unsure): #= ? it inherits from the model `Unsure`
+    pass
+
+### mixins
+from flask_login import UserMixin
+from sqlalchemy.orm import declared_attr
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy_serializer import SerializerMixin
+db = SQLAlchemy()
+class Stamped:
+    created = db.Column(db.DateTime)
+class Prefixed:
+    @declared_attr
+    def __tablename__(cls): return "app_" + cls.__name__.lower()
+class Fixed:
+    __tablename__ = "fixed"
+class A(Stamped, db.Model): #= a
+    pass
+class User(UserMixin, db.Model): #= user assumes UserMixin (outside the project) set no __tablename__
+    pass
+class Both(db.Model, UserMixin, SerializerMixin): #= both assumes SerializerMixin, UserMixin (outside the project) set no __tablename__
+    pass
+class C(Prefixed, db.Model): #= ? its base `Prefixed` says what a table is called
+    pass
+class E(make_mixin(), db.Model): #= ? a base or metaclass of `E` is not a name
+    pass
+class F(Missing, db.Model): #= ? base `Missing` does not resolve to one class
+    pass
+class G(db.Model, metaclass=Meta): #= ? a base or metaclass of `G` is not a name
+    pass
+
+### a base class of the project's
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class Base(DeclarativeBase): pass
+db = SQLAlchemy(model_class=Base)
+class A1(db.Model): #= a1
+    pass
+--- m2.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class NoMeta(DeclarativeBaseNoMeta): pass
+db = SQLAlchemy(model_class=NoMeta)
+class A2(db.Model): #= a2
+    pass
+--- m3.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class Dataclass(DeclarativeBase, MappedAsDataclass): pass
+db = SQLAlchemy(model_class=Dataclass)
+class A3(db.Model): #= a3
+    pass
+--- m4.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class Theirs(Model): pass
+db = SQLAlchemy(model_class=Theirs)
+class A4(db.Model): #= a4
+    pass
+--- m5.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class Plain:
+    def save(self): pass
+db = SQLAlchemy(model_class=Plain)
+class A5(db.Model): #= a5
+    pass
+--- m6.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+class Named(DeclarativeBase):
+    @classmethod
+    def __tablename__(cls): return cls.__name__
+db = SQLAlchemy(model_class=Named)
+class A6(db.Model): #= ? `Named`, says what a table is called
+    pass
+--- m7.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+Old = declarative_base()
+db = SQLAlchemy(model_class=Old)
+class A7(db.Model): #= ? `Old`, is not a class this analysis can read
+    pass
+--- m8.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+db = SQLAlchemy(model_class=DeclarativeBase)
+class A8(db.Model): #= a8
+    pass
+--- m9.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+db = SQLAlchemy(model_class=make_base())
+class A9(db.Model): #= ? is not read
+    pass
+--- m10.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+from outside import Extra
+class Mixed(Extra, DeclarativeBase): pass
+db = SQLAlchemy(model_class=Mixed)
+class B1(db.Model): #= b1 assumes Extra (outside the project) set no __tablename__
+    pass
+--- m11.py
+from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, MappedAsDataclass, declarative_base
+from flask_sqlalchemy import SQLAlchemy
+from flask_sqlalchemy.model import Model
+from outside import Extra
+class Unread(Extra): pass
+db = SQLAlchemy(model_class=Unread)
+class B2(db.Model): #= ? `Unread`, is not a class this analysis can read
+    pass
+
+### what the database object is told
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(disable_autonaming=True)
+class A1(db.Model): #= ? made with `disable_autonaming=True`
+    pass
+--- m2.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(disable_autonaming=False)
+class A2(db.Model): #= a2
+    pass
+--- m3.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(disable_autonaming=FLAG)
+class A3(db.Model): #= ? is not read
+    pass
+--- m4.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(**options)
+class A4(db.Model): #= ? is not read
+    pass
+--- m5.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(app, engine_options={"disable_autonaming": True})
+class A5(db.Model): #= a5
+    pass
+
+### a subclass of the database class
+from flask_sqlalchemy import SQLAlchemy
+class Pooled(SQLAlchemy):
+    def apply_driver_hacks(self, app, info, options): pass
+db = Pooled()
+class A1(db.Model): #= a1
+    pass
+--- m2.py
+from flask_sqlalchemy import SQLAlchemy
+class Own(SQLAlchemy):
+    def __init__(self, app=None): super().__init__(app, disable_autonaming=True)
+db = Own()
+class A2(db.Model): #= ? `Own` may give the database object
+    pass
+--- m3.py
+from flask_sqlalchemy import SQLAlchemy
+class Based(SQLAlchemy):
+    def make_declarative_base(self, model, metadata=None): return Base
+db = Based()
+class A3(db.Model): #= ? `Based` may give the database object
+    pass
+--- m4.py
+from flask_sqlalchemy import SQLAlchemy
+class Two(Mixin, SQLAlchemy): pass
+db = Two()
+class A4(db.Model): #= ? no __tablename__ declared
+    pass
+
+### two databases, or one of two
+from flask_sqlalchemy import SQLAlchemy
+if FLAG:
+    db = SQLAlchemy()
+else:
+    db = SQLAlchemy(disable_autonaming=True)
+class A(db.Model): #= ? no __tablename__ declared
+    pass
+--- m2.py
+from flask_sqlalchemy import SQLAlchemy
+try:
+    db = SQLAlchemy(app)
+except Exception:
+    db = SQLAlchemy()
+class B(db.Model): #= b
+    pass
+--- m3.py
+from flask_sqlalchemy import SQLAlchemy
+db = None
+db = SQLAlchemy()
+class C(db.Model): #= c
+    pass
+
+### bases in a circle
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class One(Two, db.Model): #= ? it inherits from the model
+    pass
+class Two(One): #= ? it inherits from the model
+    pass
+
+### what runs when a class is subclassed
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class Plural:
+    def __init_subclass__(cls, **kw):
+        cls.__tablename__ = cls.__name__.lower() + "s"
+        super().__init_subclass__(**kw)
+class A(Plural, db.Model): #= ? `Plural` has an `__init_subclass__`
+    pass
+class Own(db.Model): #= own
+    def __init_subclass__(cls, **kw): pass
+--- m2.py
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase):
+    def __init_subclass__(cls, **kw): pass
+db = SQLAlchemy(model_class=Base)
+class B(db.Model): #= ? says what a table is called
+    pass
+--- m3.py
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import as_declarative
+@as_declarative()
+class Base3: pass
+db = SQLAlchemy(model_class=Base3)
+class C(db.Model): #= ? `Base3`, is not a class this analysis can read
+    pass
