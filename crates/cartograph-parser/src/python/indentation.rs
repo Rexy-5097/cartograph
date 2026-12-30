@@ -8,12 +8,12 @@
 //! What is open at some point of the file depends on how the parser recovers
 //! from errors: after an unclosed bracket it opens levels where Python has
 //! none. So nothing is said here about strings, brackets or blocks. An open
-//! level is wider than the one around it, and its width is that of some line:
-//! there are never more levels than lines of different widths.
+//! level is wider than the one around it, and every width is the indentation of
+//! some line, with that of the lines joined to it by a backslash: there are
+//! never more levels than different widths, nor more strings than quotes.
 
 /// Whether the scanner's state may not fit. Never `false` for a file that
-/// overflows it; `true` for one that would not takes hundreds of lines, each
-/// indented differently.
+/// overflows it; `true` for one that would not takes 384 different widths.
 pub(super) fn may_overflow_the_scanner(source: &str) -> bool {
     let bytes = source.as_bytes();
     let quotes = bytes.iter().filter(|b| matches!(b, b'"' | b'\'' | b'`'));
@@ -22,39 +22,52 @@ pub(super) fn may_overflow_the_scanner(source: &str) -> bool {
     strings > 0 && 2 * levels(bytes) + strings >= 1023
 }
 
-/// At least as many as the indentation levels that can be open at once.
+/// How many different widths a level may have, up to [`ENOUGH`].
 fn levels(bytes: &[u8]) -> usize {
     // The scanner counts in 16 bits too.
     let mut seen = vec![false; 1 << 16];
     let mut levels = 0;
     let mut at = 0;
-    // Lines of nothing but a backslash above this one: the widths add up.
-    let mut joined = 0;
-    while at < bytes.len() {
+    // The widths there may be so far where a line of nothing but a backslash
+    // ends: the next line's is added to them.
+    let mut joined: Vec<u16> = Vec::new();
+    while at < bytes.len() && levels < ENOUGH {
         let mut width: u16 = 0;
         loop {
             match bytes.get(at) {
                 Some(b' ') => width = width.wrapping_add(1),
                 Some(b'\t') => width = width.wrapping_add(8),
-                Some(b'\r' | b'\x0c') => width = 0,
+                Some(b'\r' | b'\x0c') => {
+                    width = 0;
+                    joined.clear();
+                }
                 _ => break,
             }
             at += 1;
         }
+        for before in &mut joined {
+            *before = before.wrapping_add(width);
+        }
+        joined.push(width);
+        joined.sort_unstable();
+        joined.dedup();
         // A comment opens no level. The scanner ends it at a NUL as well.
         let is_comment = bytes.get(at) == Some(&b'#');
-        if !is_comment && !std::mem::replace(&mut seen[usize::from(width)], true) {
-            levels += usize::from(width > 0);
+        for &width in joined.iter().filter(|width| !is_comment && **width > 0) {
+            levels += usize::from(!std::mem::replace(&mut seen[usize::from(width)], true));
         }
-        levels += joined;
         let rest = &bytes[at..];
-        let is_joined = rest.starts_with(b"\\\n") || rest.starts_with(b"\\\r\n");
-        joined = if is_joined { joined + 1 } else { 0 };
+        if !rest.starts_with(b"\\\n") && !rest.starts_with(b"\\\r\n") {
+            joined.clear();
+        }
         let ends = |b: &u8| *b == b'\n' || (is_comment && *b == 0);
         at += rest.iter().position(ends).map_or(rest.len(), |end| end + 1);
     }
     levels
 }
+
+/// The levels that overflow the state with one string open.
+const ENOUGH: usize = 511;
 
 #[cfg(test)]
 mod tests {
@@ -73,9 +86,21 @@ mod tests {
             ("a\n# b\0  c\n", 1),
             // `b` may be at 2, or at 1 + 2.
             ("a\n \\\n  b\n", 3),
+            ("a\n\\\n\\\n\\\n    b\n\\\n    c\n", 1),
         ] {
             assert_eq!(levels(source.as_bytes()), expected, "{source:?}");
         }
+    }
+
+    /// A width is counted once, and a file of such lines is read in one pass.
+    #[test]
+    fn lines_joined_by_a_backslash_are_no_levels_of_their_own() {
+        let repeated = "x = 'a'\n".to_owned() + &"\\\n    y = 1\n".repeat(5_000);
+        assert!(!may_overflow_the_scanner(&repeated));
+        let alone = "x = 'a'\n".to_owned() + &"\\\n".repeat(100_000);
+        assert!(!may_overflow_the_scanner(&alone));
+        let growing = "x = 'a'\n".to_owned() + &" \\\n".repeat(100_000);
+        assert!(may_overflow_the_scanner(&growing));
     }
 
     #[test]

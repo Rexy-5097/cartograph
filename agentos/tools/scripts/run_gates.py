@@ -12,6 +12,7 @@ AgentOS); it lives beside the framework tooling for discoverability.
 import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -340,7 +341,7 @@ def workspace_manifest(rel, manifests):
     folder = rel.rpartition("/")[0]
     named = manifests[rel].get("package", {}).get("workspace")
     if named:
-        return manifests.get(os.path.normpath(f"{folder}/{named}/Cargo.toml").replace(os.sep, "/"), {})
+        return manifests.get(posixpath.normpath(posixpath.join(folder, named, "Cargo.toml")), {})
     while True:
         above = manifests.get(f"{folder}/Cargo.toml" if folder else "Cargo.toml", {})
         if "workspace" in above or not folder:

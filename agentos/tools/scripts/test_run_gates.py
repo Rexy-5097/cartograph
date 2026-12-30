@@ -508,6 +508,10 @@ class ArchitectureGate(unittest.TestCase):
         self.assertEqual(self.problems({"b/Cargo.toml": root, "a/x/Cargo.toml": named})[-1:],
                          ["petgraph dependency outside cartograph-graph: b/Cargo.toml"])
         self.assertIn(found[0], self.problems({"b/Cargo.toml": root, "a/x/Cargo.toml": named}))
+        db = '[workspace.dependencies]\ndb = { package = "diesel", version = "2" }\n'
+        outer = '[package]\nworkspace = "ws"\n[dependencies]\ndb.workspace = true\n'
+        self.assertIn("prohibited v1 dependency `diesel` in Cargo.toml",
+                      self.problems({"ws/Cargo.toml": db, "Cargo.toml": outer}))
 
     def test_the_core_crate_depends_on_no_other(self):
         for text in (
