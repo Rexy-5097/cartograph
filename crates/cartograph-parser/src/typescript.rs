@@ -3428,6 +3428,8 @@ impl<'src> Walker<'src> {
             value_bool: None,
             assigned: None,
             other_bases: Vec::new(),
+            qualified: String::new(),
+            container: None,
         });
     }
 
@@ -3693,6 +3695,7 @@ impl<'src> Walker<'src> {
                 method_hint: config_method(stated, property),
                 url,
                 enclosing: self.scope.last().cloned(),
+                caller: None,
                 span,
             });
             return;
@@ -3765,6 +3768,7 @@ impl<'src> Walker<'src> {
             method_hint,
             url,
             enclosing: self.scope.last().cloned(),
+            caller: None,
             span: request_location(call_node, self.source),
         });
     }
@@ -4206,6 +4210,7 @@ impl<'src> Walker<'src> {
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
+            caller: None,
             span: request_location(call_node, self.source),
         });
         self.record_passed_on(through.as_ref(), call_node);

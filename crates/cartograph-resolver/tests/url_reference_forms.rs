@@ -60,6 +60,7 @@ fn observe(url: UrlObservation, context: Option<RequestContext>) -> CanonicalRou
         &HttpCallObservation {
             request_context: context,
             enclosing: None,
+            caller: None,
             callee: "fetch".into(),
             method_hint: Some(HttpMethodHint::Get),
             url,

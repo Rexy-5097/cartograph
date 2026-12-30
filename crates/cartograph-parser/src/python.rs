@@ -2159,6 +2159,8 @@ impl<'a> Walker<'a, '_> {
             value_bool: None,
             assigned: None,
             other_bases: Vec::new(),
+            qualified: String::new(),
+            container: None,
         });
     }
 
@@ -3466,6 +3468,7 @@ impl<'a> Walker<'a, '_> {
             method_hint: Some(verb),
             url: self.url_observation(first),
             enclosing: self.scope.last().cloned(),
+            caller: None,
             // At `.get`, not at the start of a parenthesised chain whose
             // receiver sits on an earlier line (#168), as in TypeScript.
             span: request_span(

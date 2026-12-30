@@ -491,6 +491,7 @@ pub fn with_resolved_url(
         method_hint: call.method_hint,
         url: resolved.observation.clone(),
         enclosing: call.enclosing.clone(),
+        caller: call.caller.clone(),
         span: call.span,
     }
 }

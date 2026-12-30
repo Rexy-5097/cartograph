@@ -1746,6 +1746,7 @@ impl<'a> ClientBases<'a> {
                 method_hint: None,
                 url,
                 enclosing: None,
+                caller: None,
                 span: NOWHERE,
             },
             place.file,

@@ -518,6 +518,17 @@ fn unsupported_extensions_are_refused_not_guessed() {
     ));
 }
 
+/// What the graph calls each declaration (#301) is not serialised either.
+fn forget_names(analysis: &mut FileAnalysis) {
+    for symbol in &mut analysis.symbols {
+        symbol.qualified.clear();
+        symbol.container = None;
+    }
+    for call in &mut analysis.http_calls {
+        call.caller = None;
+    }
+}
+
 #[test]
 fn analysis_round_trips_through_json() {
     let mut analysis = analyze("component.tsx");
@@ -540,6 +551,7 @@ fn analysis_round_trips_through_json() {
     for call in &mut analysis.calls {
         call.local_binding = None;
     }
+    forget_names(&mut analysis);
     assert_eq!(analysis, back);
 }
 

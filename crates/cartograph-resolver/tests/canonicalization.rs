@@ -69,6 +69,7 @@ fn call(url: &str, method: Option<HttpMethodHint>) -> CanonicalRoute {
         &HttpCallObservation {
             request_context: None,
             enclosing: None,
+            caller: None,
             callee: "fetch".into(),
             method_hint: method,
             url: UrlObservation::Literal {
@@ -87,6 +88,7 @@ fn call_template(parts: Vec<TemplatePart>, method: Option<HttpMethodHint>) -> Ca
         &HttpCallObservation {
             request_context: None,
             enclosing: None,
+            caller: None,
             callee: "fetch".into(),
             method_hint: method,
             url: UrlObservation::Template { parts },
@@ -629,6 +631,7 @@ fn a_dynamic_url_is_not_interpreted() {
         &HttpCallObservation {
             request_context: None,
             enclosing: None,
+            caller: None,
             callee: "requests.post".into(),
             method_hint: Some(HttpMethodHint::Post),
             url: UrlObservation::Dynamic {

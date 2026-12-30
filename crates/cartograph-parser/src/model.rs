@@ -1186,6 +1186,18 @@ pub struct Symbol {
     /// serialised either.
     #[serde(skip)]
     pub other_bases: Vec<Option<Callee>>,
+    /// What the graph calls this declaration: its name after the names of the
+    /// declarations around it, `AuditRepo.create`, and with a number when an
+    /// earlier one in the file has the same (#301, ADR-0025; see
+    /// [`crate::names`]). An export alias has that of the declaration it stands
+    /// for. Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub qualified: String,
+    /// Where the innermost declaration around this one is: in TypeScript also
+    /// a `const` whose value holds it, which [`enclosing`](Self::enclosing)
+    /// does not name. Not serialised either.
+    #[serde(skip)]
+    pub container: Option<Span>,
 }
 
 /// The value of a Python assignment, as far as it is made of names.
@@ -1508,6 +1520,11 @@ pub struct HttpCallObservation {
     /// attaching a component straight to a backend handler.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enclosing: Option<String>,
+    /// What the graph calls [`enclosing`](Self::enclosing), its
+    /// [`Symbol::qualified`] (#301). Not serialised, like
+    /// [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub caller: Option<String>,
     /// Where the call is.
     pub span: Span,
 }
