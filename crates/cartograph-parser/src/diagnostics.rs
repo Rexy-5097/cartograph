@@ -40,6 +40,9 @@ pub enum DiagnosticKind {
     NotUtf8,
     /// The file could not be read.
     Unreadable,
+    /// The file is indented in so many different ways that parsing it could
+    /// end the process (#258).
+    IndentedTooDeeply,
     /// More diagnostics occurred than the per-file cap; the rest were dropped.
     Truncated,
 }

@@ -2356,3 +2356,26 @@ fn version_json_is_the_documented_exception_to_the_envelope() {
         "the CLI reference does not describe `version --json`: {section}"
     );
 }
+
+/// #258: one such file ended the process, with nothing on stdout.
+#[test]
+fn a_deeply_indented_python_file_is_reported_and_the_rest_is_read() {
+    let root = std::env::temp_dir().join(format!("cartograph-cli-deep-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let deep: String = (0..511).map(|n| " ".repeat(n) + "if x:\n").collect();
+    let routes =
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/users')\ndef users(): ...\n";
+    std::fs::write(root.join("deep.py"), deep + &" ".repeat(511) + "x = 'a'\n").expect("write");
+    std::fs::write(root.join("main.py"), routes).expect("write");
+    let output = cartograph()
+        .args(["match", "--json"])
+        .arg(&root)
+        .output()
+        .expect("runs");
+    let _ = std::fs::remove_dir_all(&root);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one document");
+    assert_eq!(report["totals"]["files_failed"], 1, "{report:#}");
+    assert_eq!(report["totals"]["backend_routes"], 1, "{report:#}");
+    assert_eq!(report["diagnostics"][0]["file"], "deep.py");
+    assert_eq!(report["diagnostics"][0]["kind"], "IndentedTooDeeply");
+}

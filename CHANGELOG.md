@@ -29,6 +29,21 @@ request to `/me` was linked to `@users.route("/me")` with confidence, and one to
 `add_resource` is still not read, and neither is flask-restful. See
 [the rules](docs/resolver/routers.md#flask-restx).
 
+### Fixed — a deeply indented Python file no longer ends the process
+
+With a string inside 511 nested blocks the Python grammar's scanner overflowed
+its state and the process ended with no output (#258). Such a file is now a
+failed file with a diagnostic, `IndentedTooDeeply`, and the rest is analysed.
+
+### Fixed — the architecture gate finds a dependency however it is declared
+
+QG-006 read manifests line by line and knew only `name = ...`. A prohibited crate
+passed when it was declared as `[dependencies.sqlx]`, `db = { package = "diesel" }`
+or `redis.workspace = true`, and so did `petgraph` in a table outside
+`cartograph-graph` (#275). The manifests are now parsed, with names given in the
+workspace's manifest followed. The gate needs Python 3.11 or newer. Nothing in the
+repository was in breach.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its
