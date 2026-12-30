@@ -26,6 +26,9 @@
 //! would mean threading a cancellation token through the pipeline, which is a
 //! change to M10's accepted code and does not belong in a shell slice.
 
+use std::collections::BTreeMap;
+
+use cartograph_core::{NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 
 use cartograph_graph::layout::{self, LayoutParams};
@@ -34,7 +37,8 @@ use crate::evidence::{AnalysisId, AnalysisSession};
 use crate::report::{self, AnalysisReport};
 use crate::scene::{self, Scene};
 use cartograph_pipeline::overview::OverviewIndex;
-use cartograph_pipeline::pipeline::{self, Options};
+use cartograph_pipeline::pipeline::{self, Analysis, Options};
+use cartograph_pipeline::table_names;
 
 use crate::error::DesktopError;
 use crate::repository::ValidatedRepository;
@@ -143,6 +147,19 @@ pub fn analyze_report_as(
     Ok((payload, report, session))
 }
 
+/// What is said of each table that more than one model names (#327).
+fn table_notes(analysis: &Analysis) -> BTreeMap<NodeId, String> {
+    let nodes = analysis.graph.nodes();
+    nodes
+        .filter(|node| node.kind() == NodeKind::Table)
+        .filter_map(|table| {
+            let named_by = analysis.named_by(table.id());
+            (!named_by.is_empty())
+                .then(|| (table.id(), table_names::describe(table.name(), &named_by)))
+        })
+        .collect()
+}
+
 /// What an analysis builds beyond the payload and the graph. Everything is
 /// off by default, so a caller pays only for what it asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -203,7 +220,8 @@ fn run(
         },
         scene,
     };
-    let session = AnalysisSession::new(id, analysis.graph);
+    let table_notes = table_notes(&analysis);
+    let session = AnalysisSession::new(id, analysis.graph).with_table_notes(table_notes);
     let session = match overview {
         Some(overview) => session.with_overview(overview),
         None => session,

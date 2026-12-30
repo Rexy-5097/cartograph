@@ -156,7 +156,7 @@ function baseNodeSize(graph: Graph, key: string): number {
   return nodeSize(kind);
 }
 
-/** A one-line summary of what a blast result found, for the status area. */
+/** A short summary of what a blast result found, for the status area. */
 export function describeBlast(result: BlastResult | null): string | null {
   if (result === null) {
     return null;
@@ -166,7 +166,8 @@ export function describeBlast(result: BlastResult | null): string | null {
   }
   const depth = Math.max(...result.reached.map((entry) => entry.depth));
   const count = result.reached.length;
-  return `${count} artefact${count === 1 ? "" : "s"} depend${
+  const found = `${count} artefact${count === 1 ? "" : "s"} depend${
     count === 1 ? "s" : ""
   } on this, up to ${depth} hop${depth === 1 ? "" : "s"} away.`;
+  return result.note === undefined ? found : `${found} ${result.note}`;
 }
