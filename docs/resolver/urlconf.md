@@ -85,7 +85,8 @@ Every refusal leaves the entry **exactly as written**, as in
 [routers.md](routers.md). A `re_path` entry whose pattern holds a regex
 character (`^ $ \ [ ] + ? ( )`) is never composed, because it is never
 interpreted; one without, such as `re_path(".*", ...)`, is composed like a
-`path` entry. The pattern may be written with constants, `path(STATS, view)`:
+`path` entry. It still counts as a route that may take a request before
+another ([matching.md](matching.md#a-route-that-was-not-read)). The pattern may be written with constants, `path(STATS, view)`:
 one known in full is read as though it were written out (#323), and for that
 `path` has to be Django's own, by its import. A target that cannot be found mounts nothing, so the module or
 list it names is placed as though nothing mounted it.

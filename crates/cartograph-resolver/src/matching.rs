@@ -30,7 +30,9 @@
 //!   comparison is safe. That is [`MatchStatus::Unsupported`] until M05
 //!   evaluates the constant. So is a call that would be `Exact` or `Strong`
 //!   but whose best candidate is a route not known to be
-//!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]).
+//!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]), or
+//!   stands behind a route that could not be read and may take the request
+//!   first ([`UnsupportedReason::UnreadRouteMayServe`]).
 //!
 //! # Not in this module
 //!
@@ -43,9 +45,11 @@ use std::collections::HashMap;
 use cartograph_core::Confidence;
 
 use crate::canonical::{
-    CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind, Segment,
+    CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind,
+    RouteProvenance, Segment,
 };
 use crate::dispatch::is_named_as_a_test;
+use crate::unread::{self, UnreadRoute};
 
 /// How a client observation relates to the backend routes it was compared with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,9 +222,33 @@ pub struct MatchResult {
     pub candidates: Vec<Candidate>,
     /// Why the result is [`MatchStatus::Unsupported`], when it is.
     pub unsupported_reason: Option<UnsupportedReason>,
+    /// The route that may serve the request instead, for
+    /// [`UnsupportedReason::UnreadRouteMayServe`].
+    pub unread_route: Option<RouteProvenance>,
 }
 
 impl MatchResult {
+    fn new(client: &CanonicalRoute, status: MatchStatus, candidates: Vec<Candidate>) -> Self {
+        Self {
+            client: client.clone(),
+            status,
+            candidates,
+            unsupported_reason: None,
+            unread_route: None,
+        }
+    }
+
+    fn unsupported(
+        client: &CanonicalRoute,
+        candidates: Vec<Candidate>,
+        reason: UnsupportedReason,
+    ) -> Self {
+        Self {
+            unsupported_reason: Some(reason),
+            ..Self::new(client, MatchStatus::Unsupported, candidates)
+        }
+    }
+
     /// The single accepted candidate, if this result produced one.
     ///
     /// `None` for ambiguous, unmatched and unsupported results — an edge may
@@ -322,6 +350,11 @@ pub enum UnsupportedReason {
     /// (`NormalizationNote::SenderUnknown`, #300). The candidates are kept as
     /// the evidence: were it a request, it could reach them.
     SenderUnknown,
+    /// A route whose path was not read may take the request before the best
+    /// candidate, which the call would otherwise be joined to (#323): a
+    /// `re_path` in front of `path("orders/<str:number>/", …)`.
+    /// [`MatchResult::unread_route`] says which.
+    UnreadRouteMayServe,
 }
 
 /// Uncalibrated starting priors for M04.
@@ -372,17 +405,21 @@ pub struct RouteIndex {
     routes: Vec<CanonicalRoute>,
     by_arity: HashMap<usize, Vec<usize>>,
     wildcard: Vec<usize>,
+    /// The routes whose path is not read. They are no candidates.
+    unread: Vec<UnreadRoute>,
 }
 
 impl RouteIndex {
     /// Builds an index over backend route declarations.
     ///
     /// Observations that are not route declarations, and routes that could not
-    /// be canonicalised, are skipped: neither can support a comparison.
+    /// be canonicalised, are skipped: neither can support a comparison. Of the
+    /// latter it is kept that they are there, and what is known of their paths.
     #[must_use]
     pub fn build(routes: impl IntoIterator<Item = CanonicalRoute>) -> Self {
         let mut index = Self::default();
         for route in routes {
+            index.unread.extend(UnreadRoute::of(&route));
             if route.provenance.kind != ObservationKind::RouteDeclaration
                 || route.status == NormalizationStatus::Unsupported
             {
@@ -445,12 +482,7 @@ impl RouteIndex {
 #[must_use]
 pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult {
     if let Some(reason) = unsupported_reason(client) {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates: Vec::new(),
-            unsupported_reason: Some(reason),
-        };
+        return MatchResult::unsupported(client, Vec::new(), reason);
     }
 
     let mut candidates: Vec<Candidate> = index
@@ -492,12 +524,7 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             .iter()
             .all(|candidate| int_converter_refuses(client, &candidate.route))
     {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::NoMatch,
-            candidates: Vec::new(),
-            unsupported_reason: None,
-        };
+        return MatchResult::new(client, MatchStatus::NoMatch, Vec::new());
     }
 
     let status = classify(client, &candidates);
@@ -511,24 +538,14 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             .first()
             .is_some_and(|best| int_converter_refuses(client, &best.route))
     {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Ambiguous,
-            candidates,
-            unsupported_reason: None,
-        };
+        return MatchResult::new(client, MatchStatus::Ambiguous, candidates);
     }
     // The URL is one a route serves, in a call that may only log it or link to
     // it (#300). Refused here rather than before the comparison, so one that
     // fits no route stays a plain `NoMatch`: whether it is sent matters to
     // nothing then.
     if status != MatchStatus::NoMatch && client.notes.contains(&NormalizationNote::SenderUnknown) {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates,
-            unsupported_reason: Some(UnsupportedReason::SenderUnknown),
-        };
+        return MatchResult::unsupported(client, candidates, UnsupportedReason::SenderUnknown);
     }
     // A route not known to be served where it is placed (issue #122). It
     // stays a rival — a tie it causes is still `Ambiguous`, and when it ranks
@@ -542,19 +559,21 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
                 .contains(&NormalizationNote::MountPrefixUnknown)
         })
     {
+        return MatchResult::unsupported(client, candidates, UnsupportedReason::RoutePrefixUnknown);
+    }
+    // A route that was not read may take the request first (#323). Like the
+    // refusals above, this can only remove an edge.
+    let taken = candidates
+        .first()
+        .filter(|_| matches!(status, MatchStatus::Exact | MatchStatus::Strong))
+        .and_then(|best| unread::taken_by(client, best, &index.unread));
+    if let Some(route) = taken {
         return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates,
-            unsupported_reason: Some(UnsupportedReason::RoutePrefixUnknown),
+            unread_route: Some(route.provenance.clone()),
+            ..MatchResult::unsupported(client, candidates, UnsupportedReason::UnreadRouteMayServe)
         };
     }
-    MatchResult {
-        client: client.clone(),
-        status,
-        candidates,
-        unsupported_reason: None,
-    }
+    MatchResult::new(client, status, candidates)
 }
 
 /// Leaves out the routes only tests declare, for a request the application
@@ -608,8 +627,12 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     None
 }
 
-/// Assesses one client/route pair, or rejects it.
-fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> {
+/// How the methods of a request and a route relate; `None` when the route does
+/// not serve the request's.
+pub(crate) fn methods_of(
+    client: &CanonicalRoute,
+    route: &CanonicalRoute,
+) -> Option<MethodCompatibility> {
     // An omitted Fetch init cannot send a POST. Keep the method undeclared
     // (including the confidence discount) and only exclude impossible routes.
     if client
@@ -620,10 +643,12 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
         return None;
     }
     let method = MethodCompatibility::of(&client.methods, &route.methods);
-    if !method.is_possible() {
-        return None;
-    }
+    method.is_possible().then_some(method)
+}
 
+/// Assesses one client/route pair, or rejects it.
+fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> {
+    let method = methods_of(client, route)?;
     let (path, mut reasons, static_matches) = compare_paths(client, route);
     if !path.is_possible() {
         return None;

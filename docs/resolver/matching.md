@@ -140,7 +140,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed | no |
+| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed, or a route that was not read may take the request first | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -205,6 +205,46 @@ fits it, an ambiguous one included (#300): `analytics.track({ url:
 '/api/orders' })` may name the address without calling it
 ([client-tracing.md](client-tracing.md#what-is-recorded)). The candidates are
 kept. A URL that fits no route stays `NoMatch`.
+
+### A route that was not read
+
+`UnreadRouteMayServe` (#323) refuses a call that would be `Exact` or `Strong`
+when a route whose path Cartograph does not read may take the request first:
+
+```python
+re_path(r"^api/orders/(?:stats|summary)/$", views.order_stats),
+path("api/orders/<str:number>/", views.order_detail),
+```
+
+`/api/orders/stats/` fits the second entry, and Django serves it by the first.
+Such a route is a `re_path` pattern, or a path with a part whose value is not
+known, `f"/api/orders/{settings.STATS}"`. The text output and `unread_route` in
+`--json` name it. One unread route must not take the links of a project away, so
+all of this has to hold:
+
+- **It is not known to stand behind the route that fits.** Django and FastAPI
+  serve a request by the first route that fits, in the order of the list or of
+  the decorators, and an `include` stands for all that it brings. The order is
+  known within one list, one module and one function. A list put together by a
+  call, `insert`, or a list put in front of another leaves it unknown. Flask
+  does not go by the order at all.
+- **It serves the request's method, is not declared for tests only, belongs to
+  no other application, and has another handler.**
+- **Its path fits.** A pattern is tested on the path, without and with the slash
+  that Django adds. An unknown part of the request, `${id}`, is tried as a
+  number, a year, a word, a code, a slug and two forms of id. Lookarounds,
+  flags, back references and `\b` are not understood, and then it only may fit.
+- **When it only may fit, or the order is not known, what is written of it says
+  as much as the route that fits.** Its text before the first unknown part has
+  to cover as many segments as are written in both the request and that route,
+  the request has to be written in full and bind a parameter, and what follows
+  must hold no digit. So `^(?!api/).*$`, `settings.HEALTH_URL` and
+  `f"/api/{X}"` take no request to `/api/orders/<str:number>/`, and
+  `/api/orders/7` is still linked beside `f"/api/orders/{X}"`.
+
+Not seen, so that a link may be drawn past them: the routes of a Django REST
+Framework router (`include(router.urls)`, #320), the old `url(r"^…")`, and a
+parameter within a segment (`{name}.pdf`), which is read as text.
 
 ## Confidence
 

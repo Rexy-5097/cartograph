@@ -54,6 +54,10 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
     title: "May not be a request",
     text: "The address is in an object given to a function that nothing in the code shows to send requests: it may log the address, or link to it. The route it fits is kept as evidence, and no link is drawn.",
   },
+  UnreadRouteMayServe: {
+    title: "Another route may serve this",
+    text: "A route whose address Cartograph could not read, such as one written as a regular expression, may take this request before the route it fits. The route it fits is kept as evidence, and no link is drawn.",
+  },
 };
 
 /** `MethodCompatibility`: how a request's method relates to a route's. */

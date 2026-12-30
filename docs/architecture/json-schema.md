@@ -455,3 +455,8 @@ rest of the `match` body, `totals.excluded_tests` is not covered by the
 envelope schema files, 1.4 included: they describe the envelope, and the
 `match` body sits outside them. This page and the CLI reference are its
 contract.
+
+A match refused as `UnreadRouteMayServe` has `unread_route`, the route that may
+serve the request instead (#323): its `file` and `line`, its `path` as it is
+written, and its `handler` when it names one. No other match has the key. In
+`parse`, a route added by a call has the `style` `registration`.

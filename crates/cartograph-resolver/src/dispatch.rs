@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 
-use cartograph_parser::model::{FileAnalysis, IncludedUrlConf, Span};
+use cartograph_parser::model::{
+    FileAnalysis, IncludedUrlConf, RouteObservation, Span, TemplatePart, UrlObservation,
+};
 
 use crate::imports::{ModuleIndex, PythonModule, is_python};
 use crate::routers::is_test_path;
@@ -18,6 +20,53 @@ pub struct Dispatch {
     pub in_tests: bool,
     /// Where it stands among the routes of its application, when that is known.
     pub place: Option<Place>,
+    /// What is known of its path, when that was not read.
+    pub unread: Option<Unread>,
+}
+
+/// The path of a route that is not read: a regular expression, or text with a
+/// part whose value is not known (#323).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// The prefix the route is served under.
+    pub mount: String,
+    /// What is written behind it.
+    pub written: Written,
+}
+
+/// The unread path itself; see [`Unread`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    /// The pattern of a Django `re_path`.
+    Regex(String),
+    /// Text up to the first part that is not known.
+    Partly(String),
+}
+
+impl Unread {
+    /// What is known of `route`, once it is served under `mount`. `None` when
+    /// its path is read.
+    #[must_use]
+    pub fn of(route: &RouteObservation, mount: &str, is_regex: bool) -> Option<Self> {
+        let written = match &route.path {
+            UrlObservation::Literal { value } if is_regex => Written::Regex(value.clone()),
+            UrlObservation::Literal { .. } => return None,
+            UrlObservation::Dynamic { .. } => Written::Partly(String::new()),
+            UrlObservation::Template { parts } => Written::Partly(
+                parts
+                    .iter()
+                    .map_while(|part| match part {
+                        TemplatePart::Text { value } => Some(value.as_str()),
+                        TemplatePart::Expression { .. } => None,
+                    })
+                    .collect(),
+            ),
+        };
+        Some(Self {
+            mount: mount.to_owned(),
+            written,
+        })
+    }
 }
 
 /// How a framework chooses between the routes that fit a request.

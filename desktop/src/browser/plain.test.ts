@@ -172,6 +172,15 @@ describe("findings", () => {
     expect(screens?.body).toContain("1 use an address that cannot be read");
   });
 
+  it("counts a request another route may take apart from an unreadable one", () => {
+    const contested = { ...decision("web/a.ts", "unsupported"), unsupportedReason: "UnreadRouteMayServe" };
+    const unreadable = { ...decision("web/b.ts", "unsupported"), unsupportedReason: "ClientPathNotCanonical" };
+    const out = findings(report([contested, unreadable], { unsupported: 2 }), scene, isTest);
+    const screens = out.find((f) => f.title.startsWith("The screens"));
+    expect(screens?.body).toContain("1 fit an endpoint, but another one may answer first");
+    expect(screens?.body).toContain("1 use an address that cannot be read");
+  });
+
   it("says the screens are linked when a frontend request was accepted, and omits absent findings", () => {
     const out = findings(report([decision("web/a.ts", "strong")]), { ...scene, edges: [] }, isTest);
     expect(out.map((f) => f.title)).toEqual(["The screens are linked to the server."]);

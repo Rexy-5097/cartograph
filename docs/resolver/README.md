@@ -160,7 +160,8 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   repository layer is not followed; raw SQL is not linked to models; SQLModel
   and other ORMs are not recognised ([orm.md](orm.md)).
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
-  match. A `re_path` *mount* composes only when its pattern is an anchored
+  match. A request that one may take before the route it fits is refused
+  ([matching.md](matching.md#a-route-that-was-not-read)). A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
 - **Prefix composition follows named routers only.** An `include_router`
   whose parent or child Cartograph cannot follow to a router does not compose,

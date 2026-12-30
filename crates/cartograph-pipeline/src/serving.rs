@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation};
 use cartograph_resolver::{
-    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, Place, RouterIndex, Scope,
-    UrlConfIndex, normalize_route_declaration, read_route_path, test_only_files,
+    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, Place, PrefixResolution, RouterIndex,
+    Scope, Unread, UrlConfIndex, normalize_route_declaration, read_route_path, test_only_files,
     with_composed_prefix,
 };
 
@@ -42,6 +42,28 @@ impl<'a> Serving<'a> {
         }
     }
 
+    /// What is known of the path of a route that is not read (#323). `None` also
+    /// when where it is served is not known either.
+    fn unread(
+        &self,
+        file: &str,
+        route: &RouteObservation,
+        mount: Option<&PrefixResolution>,
+        placed: &CanonicalRoute,
+    ) -> Option<Unread> {
+        let noted = |note| placed.notes.contains(&note);
+        if noted(NormalizationNote::MountPrefixUnknown) {
+            return None;
+        }
+        let is_regex = noted(NormalizationNote::RegexNotInterpreted);
+        if route.style == RouteDeclarationStyle::UrlConfEntry {
+            let around = self.urlconfs.prefix_for(file, route.span);
+            return Unread::of(route, around.known()?, is_regex);
+        }
+        let around = mount.and_then(PrefixResolution::known);
+        Unread::of(route, around.unwrap_or_default(), is_regex)
+    }
+
     /// Adds the routes `analysis` declares, at the paths they are served on.
     pub(crate) fn collect_routes(
         &self,
@@ -75,6 +97,7 @@ impl<'a> Serving<'a> {
                 placed.dispatch = Dispatch {
                     in_tests: self.in_tests.contains(analysis.path.as_str()),
                     place: self.place_of(analysis, route),
+                    unread: None,
                 };
                 placed
             };
@@ -97,11 +120,10 @@ impl<'a> Serving<'a> {
             // Every URL-conf entry whose placement is not a path it is known to
             // be served on is marked, so no request is joined to it (issue
             // #122).
-            backend.push(urlconfs.mark_unknown_prefix(
-                &analysis.path,
-                route,
-                placed(composed.as_ref()),
-            ));
+            let mut placed =
+                urlconfs.mark_unknown_prefix(&analysis.path, route, placed(composed.as_ref()));
+            placed.dispatch.unread = self.unread(&analysis.path, route, mount, &placed);
+            backend.push(placed);
         }
     }
 }

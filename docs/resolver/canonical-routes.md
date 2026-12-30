@@ -131,13 +131,14 @@ decoding it would invent a segment boundary the source never contained.
 becomes one `Dynamic` segment; one glued to adjacent text (`` /v${major}/x ``)
 makes that whole segment unknown rather than inventing a value. A *leading*
 substitution adds `TemplatePrefixUnknown`, because `` `${BASE}/orders` `` is
-not `/orders`. Resolving `BASE` is M05's constant propagation.
+not `/orders`. Resolving `BASE` is M05's constant propagation, which reads the
+[paths of routes](dynamic-urls.md#paths-of-routes) too.
 
 ## Unsupported cases
 
 | Case | Status | Behaviour |
 |---|---|---|
-| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted |
+| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted. Matching [tests it](matching.md#a-route-that-was-not-read) to refuse a request it may take |
 | Dynamic path (`url`, `'/' + param`) | `Unsupported` | Not interpreted; raw source retained |
 | Client URL with no path (`''`, `?page=2`, `#top`) | `Unsupported` | Not rooted at `/`; query and fragment retained |
 | Client URL with a dot segment (`./orders`, `/a/../orders`) | `Unsupported` | Dots not resolved; segments retained as written |

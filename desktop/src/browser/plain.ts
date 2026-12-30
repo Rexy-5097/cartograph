@@ -259,13 +259,17 @@ export function findings(
     const unsent = front.filter(
       (d) => d.status === "unsupported" && d.unsupportedReason === "SenderUnknown",
     ).length;
+    const contested = front.filter(
+      (d) => d.status === "unsupported" && d.unsupportedReason === "UnreadRouteMayServe",
+    ).length;
     const unreadable =
-      front.filter((d) => d.status === "unsupported").length - unplaced - elsewhere - unsent;
+      front.filter((d) => d.status === "unsupported").length - unplaced - elsewhere - unsent - contested;
     const parts: string[] = [];
     if (noMatch > 0) parts.push(`${n(noMatch)} had no matching endpoint in the code`);
     if (unreadable > 0) parts.push(`${n(unreadable)} use an address that cannot be read from the code alone`);
     if (elsewhere > 0) parts.push(`${n(elsewhere)} call another host`);
     if (unplaced > 0) parts.push(`${n(unplaced)} fit an endpoint whose served address is unknown`);
+    if (contested > 0) parts.push(`${n(contested)} fit an endpoint, but another one may answer first`);
     if (unsent > 0) parts.push(`${n(unsent)} may only name an address, not send a request to it`);
     out.push({
       title: "The screens are not yet linked to the server.",

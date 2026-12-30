@@ -219,3 +219,45 @@ fn a_byte_order_mark_does_not_make_the_first_import_conditional() {
         assert_eq!(value["totals"]["exact"], 1, "{tag}: {}", value["matches"]);
     }
 }
+
+/// A pattern is not read as a path, and it may take the request first (#323).
+#[test]
+fn a_route_that_was_not_read_is_named_where_it_may_serve_a_request() {
+    let tree = Tree::new("unread");
+    tree.write(
+        "shop/urls.py",
+        "from django.urls import path, re_path\nfrom . import views\nurlpatterns = [\n    \
+         re_path(r'^api/orders/(?:stats|summary)/$', views.order_stats),\n    \
+         path('api/orders/<str:number>/', views.order_detail),\n]\n",
+    );
+    tree.write(
+        "web/client.ts",
+        "export const stats = () => fetch('/api/orders/stats/');\n\
+         export const one = () => fetch('/api/orders/7/');\n",
+    );
+    let report = tree.json("match");
+    let refused = decision(&report, "web/client.ts", 1);
+    assert_eq!(refused["unsupported_reason"], "UnreadRouteMayServe");
+    assert_eq!(
+        refused["unread_route"],
+        serde_json::json!({
+            "file": "shop/urls.py",
+            "line": 4,
+            "path": "^api/orders/(?:stats|summary)/$",
+            "handler": "views.order_stats",
+        })
+    );
+    assert_eq!(refused["candidates"][0]["line"], 5);
+    let linked = decision(&report, "web/client.ts", 2);
+    assert_eq!(linked["status"], "strong");
+    assert!(linked.get("unread_route").is_none());
+
+    let text = tree.text("match");
+    for expected in [
+        "UNSUPPORTED — UnreadRouteMayServe",
+        "route shop/urls.py:5  UNKNOWN /api/orders/{number}/  → views.order_detail  (fits, unless the other takes it first)",
+        "other shop/urls.py:4  ^api/orders/(?:stats|summary)/$  → views.order_stats  (Cartograph did not read its path)",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}

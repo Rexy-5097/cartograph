@@ -454,3 +454,192 @@ from main import app
 outer = FastAPI()
 outer.mount('/api', app)
 => GET /orders = exact orders
+
+### a regex in front of a parameter route
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^api/orders/(?:stats|summary)/$', views.order_stats),
+    path('api/orders/<str:number>/', views.order_detail),
+    path('api/orders/', views.orders),
+]
+--- shop/views.py
+def order_stats(request): ...
+def order_detail(request, number): ...
+def orders(request): ...
+=> GET /api/orders/stats/ = UnreadRouteMayServe
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/other/ = strong views.order_detail
+=> GET /api/orders/7/ = strong views.order_detail
+=> GET /api/orders/${id}/ = strong views.order_detail
+=> GET /api/orders/ = strong views.orders
+
+### and behind it
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    path('api/orders/<str:number>/', views.order_detail),
+    re_path(r'^api/orders/(?:stats|summary)/$', views.order_stats),
+]
+urlpatterns += [re_path(r'^.*$', views.spa)]
+--- shop/views.py
+def order_stats(request): ...
+def order_detail(request, number): ...
+def spa(request): ...
+=> GET /api/orders/stats/ = strong views.order_detail
+=> GET /api/orders/7/ = strong views.order_detail
+
+### a pattern of numbers in front
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^api/orders/(?P<pk>[0-9]+)/$', views.by_id),
+    re_path(r'^api/orders/(?P<code>[A-Z]+)/$', views.by_code),
+    re_path(r'^api/items/(?P<pk>[0-9]+)/$', views.item),
+    path('api/orders/<str:number>/', views.by_number),
+    path('api/items/<str:pk>/', views.item),
+]
+--- shop/views.py
+def by_id(request, pk): ...
+def by_code(request, code): ...
+def by_number(request, number): ...
+def item(request, pk): ...
+=> GET /api/orders/stats/ = strong views.by_number
+=> GET /api/orders/7/ = UnreadRouteMayServe
+=> GET /api/orders/${id}/ = UnreadRouteMayServe
+=> GET /api/items/7/ = strong views.item
+
+### the last route of a page, wherever it is, and one that is not understood
+--- shop/urls.py
+from django.urls import include, path, re_path
+from django.views.static import serve
+from . import views
+urlpatterns = [
+    re_path(r'^(?!api/).*$', views.spa),
+    re_path(r'^media/(?P<path>.*)$', serve),
+    path('api/', include('shop.orders')),
+    re_path(r'^(?P<path>.+)$', views.spa),
+]
+--- shop/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.order_detail), path('orders/', views.orders)]
+--- shop/views.py
+def spa(request): ...
+def orders(request): ...
+def order_detail(request, number): ...
+=> GET /api/orders/stats/ = strong views.order_detail
+=> GET /api/orders/ = strong views.orders
+
+### a pattern that takes everything, in front
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [re_path(r'^api/.*$', views.gone), path('api/orders/', views.orders), path('orders/', views.orders)]
+--- shop/views.py
+def gone(request): ...
+def orders(request): ...
+=> GET /api/orders/ = UnreadRouteMayServe
+=> GET /orders/ = strong views.orders
+
+### the order of two modules is that of their includes
+--- one/urls.py
+from django.urls import include, path
+urlpatterns = [path('api/', include('one.stats')), path('api/', include('one.orders'))]
+--- one/stats.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^orders/(stats|summary)/$', views.stats)]
+--- one/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.detail)]
+--- one/views.py
+def stats(request): ...
+def detail(request, number): ...
+=> GET /api/orders/stats/ = UnreadRouteMayServe
+
+### and the other way round
+--- one/urls.py
+from django.urls import include, path
+urlpatterns = [path('api/', include('one.orders')), path('api/', include('one.stats'))]
+--- one/stats.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^orders/(stats|summary)/$', views.stats)]
+--- one/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.detail)]
+--- one/views.py
+def stats(request): ...
+def detail(request, number): ...
+=> GET /api/orders/stats/ = strong views.detail
+
+### a pattern of another application, or of a test
+--- a/urls.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^api/orders/(stats|summary)/$', views.stats)]
+--- a/views.py
+def stats(request): ...
+--- b/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('api/orders/<str:number>/', views.detail)]
+--- b/views.py
+def detail(request, number): ...
+--- b/tests/urls.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^api/orders/stats/$', views.fake)]
+=> GET /api/orders/stats/ = strong views.detail
+
+### a FastAPI path with a part that is not known
+--- main.py
+from fastapi import FastAPI
+from settings import settings
+app = FastAPI()
+@app.get(settings.HEALTH_URL)
+def health(): ...
+@app.get(f'/api/{settings.X}')
+def one(): ...
+@app.get(f'/api/orders/{settings.STATS}')
+def stats(): ...
+@app.post(f'/api/items/{settings.STATS}')
+def item_stats(): ...
+@app.get('/api/orders/{number}')
+def order(number): ...
+@app.get('/api/orders')
+def orders(): ...
+@app.get('/api/items/{number}')
+def item(number): ...
+@app.get('/api/users/{name}')
+def user(name): ...
+@app.get(f'/api/users/{settings.STATS}')
+def user_stats(): ...
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/7 = strong order
+=> GET /api/orders/${id} = strong order
+=> GET /api/orders = exact orders
+=> GET /api/items/stats = strong item
+=> GET /api/users/stats = strong user
+
+### Flask, where the order does not matter
+--- app.py
+import os
+from flask import Flask
+app = Flask(__name__)
+STATS = os.environ['STATS']
+@app.get('/api/orders/<number>')
+def order(number): ...
+@app.get('/api/orders')
+def orders(): ...
+@app.get('/api/orders/' + STATS)
+def stats(): ...
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/7 = strong order
+=> GET /api/orders = exact orders

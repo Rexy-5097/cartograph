@@ -19,6 +19,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An application mounted in another, `app.mount("/api/v1", v1)`, is served
   **under that path**. Before, a request to `/api/v1/orders` found nothing and
   one to `/orders` was linked (part of #343).
+- A request is refused when a route **that could not be read** may take it
+  first: `re_path(r"^api/orders/(?:stats|summary)/$", …)` in front of
+  `path("api/orders/<str:number>/", …)`. `match` names that route. The reason
+  is `UnreadRouteMayServe`, and `match --json` has the new `unread_route` with
+  it. The order of the routes counts for Django and FastAPI, so a route that
+  stands behind takes nothing (#323).
 
 See [route matching](docs/resolver/matching.md).
 
