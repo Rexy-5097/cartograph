@@ -45,6 +45,7 @@ use cartograph_core::Confidence;
 use crate::canonical::{
     CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind, Segment,
 };
+use crate::dispatch::is_named_as_a_test;
 
 /// How a client observation relates to the backend routes it was compared with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -452,10 +453,11 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         };
     }
 
-    let candidates: Vec<Candidate> = index
+    let mut candidates: Vec<Candidate> = index
         .candidates_for(client.path.arity())
         .filter_map(|route| assess(client, route))
         .collect();
+    set_aside_routes_of_tests(client, &mut candidates);
 
     // Most specific path first, then strongest evidence; ties broken on the
     // route's own path so ordering cannot depend on index insertion order.
@@ -552,6 +554,23 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         status,
         candidates,
         unsupported_reason: None,
+    }
+}
+
+/// Leaves out the routes only tests declare, for a request the application
+/// sends and one of its own routes takes (#343).
+///
+/// `@app.get("/users/me")` in `main.py` and again on the small application of
+/// `tests/test_auth.py` are not two routes a page may reach. A route that
+/// shares no written segment with the request takes everything and shows
+/// nothing, so the last route of a single-page application sets none aside.
+fn set_aside_routes_of_tests(client: &CanonicalRoute, candidates: &mut Vec<Candidate>) {
+    let in_tests = |candidate: &Candidate| candidate.route.dispatch.in_tests;
+    if candidates.iter().any(in_tests)
+        && candidates.iter().any(|c| c.discriminating && !in_tests(c))
+        && !is_named_as_a_test(&client.provenance.file)
+    {
+        candidates.retain(|candidate| !in_tests(candidate));
     }
 }
 

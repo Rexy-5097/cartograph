@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request goes to the route that serves its path
+
+- A route that **only a test declares** no longer makes the application's own
+  route ambiguous, nor takes its request (part of #343).
+
+See [route matching](docs/resolver/matching.md).
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its

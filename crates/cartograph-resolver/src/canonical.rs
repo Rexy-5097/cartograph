@@ -34,6 +34,8 @@ use std::fmt;
 use cartograph_parser::model::{HttpMethodHint, SourceLanguage, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::dispatch::Dispatch;
+
 /// One position in a canonical path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -421,6 +423,10 @@ pub struct CanonicalRoute {
     pub notes: Vec<NormalizationNote>,
     /// Where this came from, and what it looked like before.
     pub provenance: RouteProvenance,
+    /// What is known of how the framework reaches a route, beside its path.
+    /// Used to choose between routes; no part of the canonical form.
+    #[serde(skip)]
+    pub dispatch: Dispatch,
 }
 
 impl CanonicalRoute {

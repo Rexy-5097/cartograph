@@ -1,0 +1,148 @@
+Which route serves a request. Each case is a project: a line that starts with
+three hashes names it, `--- path` starts a file, and `=>` is a request and what
+it comes to, written in `web/client.ts` unless `in FILE` says where. The method
+is `?` when it is not known, and `-` for a `fetch` given only an address.
+
+### a route declared again by a test does not compete
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = exact me
+=> in web/users.spec.ts GET /users/me = ambiguous
+
+### nor does one in conftest.py or orders_tests.py
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+@app.get('/orders')
+def orders(): ...
+--- conftest.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+--- shop/orders_tests.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_in_test(): ...
+=> GET /users/me = exact me
+=> GET /orders = exact orders
+
+### nor one in the tests.py of a Django application
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('api/orders/', views.orders)]
+--- shop/views.py
+def orders(request): ...
+--- shop/tests.py
+from django.urls import path
+def fake(request): ...
+urlpatterns = [path('api/orders/', fake)]
+=> GET /api/orders/ = strong views.orders
+
+### the application's parameter comes before the test's fixed word
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/{user_id}')
+def read_user(user_id): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = strong read_user
+
+### a route only a test declares is still found
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders(): ...
+@app.post('/users/me')
+def change_me(): ...
+@app.get('/{path:path}')
+def page(path): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = exact me_in_test
+
+### two routes of the application still tie
+--- a/main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- b/main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = ambiguous
+
+### a folder called tests that the application uses is a part of it
+--- exam/main.py
+from fastapi import FastAPI
+from exam.tests import router
+app = FastAPI()
+app.include_router(router)
+@app.get('/api/{kind}/{number}')
+def anything(kind, number): ...
+--- exam/tests/__init__.py
+from .routes import router
+--- exam/tests/routes.py
+from fastapi import APIRouter
+router = APIRouter()
+@router.get('/api/tests/latest')
+def latest(): ...
+=> GET /api/tests/latest = exact latest
+
+### and one a URL conf includes
+--- project/urls.py
+from django.urls import include, path
+from . import views
+urlpatterns = [
+    path('api/tests/', include('exam.tests.urls')),
+    path('api/<str:kind>/latest/', views.anything),
+]
+--- project/views.py
+def anything(request, kind): ...
+--- exam/tests/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('latest/', views.latest)]
+--- exam/tests/views.py
+def latest(request): ...
+=> GET /api/tests/latest/ = strong views.latest
+
+### names that only look like a test's
+--- src/contest.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- src/testing/api.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = ambiguous

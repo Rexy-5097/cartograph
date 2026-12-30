@@ -29,6 +29,8 @@
 //!   is compared against indexed backend routes, classified, and only then,
 //!   only if accepted, turned into an `HttpCall` edge carrying confidence,
 //!   provenance and evidence.
+//! - [`dispatch`] — what decides between routes that all fit a request, beside
+//!   their paths: what only tests declare.
 //! - [`imports`] — a name at a use site resolved through its own import
 //!   statement to the declaration it refers to, following re-exports for a
 //!   bounded number of hops.
@@ -110,6 +112,7 @@ pub mod canonical;
 pub mod client_trace;
 pub mod clients;
 pub mod dependencies;
+pub mod dispatch;
 pub mod dynamic;
 pub mod edge;
 pub mod evaluator;
@@ -145,6 +148,7 @@ pub use clients::ClientBases;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };
+pub use dispatch::{Dispatch, test_only_files};
 pub use dynamic::{
     ExportedConstants, ResolvedUrl, collect_exported_constants, resolve_url, scope_for_file,
     scope_for_file_in, with_resolved_url,

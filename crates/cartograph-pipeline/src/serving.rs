@@ -1,0 +1,94 @@
+//! Where each route the project declares is served.
+
+use std::collections::HashSet;
+
+use cartograph_parser::model::FileAnalysis;
+use cartograph_resolver::{
+    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, RouterIndex, UrlConfIndex,
+    normalize_route_declaration, test_only_files, with_composed_prefix,
+};
+
+use crate::pipeline::Totals;
+
+/// What says where the project's routes are served.
+///
+/// A route's served path is not the path its declaration states: the router it
+/// is registered on may carry a prefix, and that router may itself be included
+/// in another.
+pub(crate) struct Serving<'a> {
+    routers: RouterIndex,
+    /// A Django URL-conf entry has no receiver; what mounts it is an
+    /// `include(...)` or a spread elsewhere.
+    urlconfs: UrlConfIndex,
+    /// The files whose routes only tests declare (#343).
+    in_tests: HashSet<&'a str>,
+}
+
+impl<'a> Serving<'a> {
+    pub(crate) fn build(analyses: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> Self {
+        Self {
+            routers: RouterIndex::build(analyses, modules),
+            urlconfs: UrlConfIndex::build(analyses, modules),
+            in_tests: test_only_files(analyses, modules),
+        }
+    }
+
+    /// Adds the routes `analysis` declares, at the paths they are served on.
+    pub(crate) fn collect_routes(
+        &self,
+        analysis: &FileAnalysis,
+        backend: &mut Vec<CanonicalRoute>,
+        totals: &mut Totals,
+    ) {
+        let (routers, urlconfs) = (&self.routers, &self.urlconfs);
+        // A decorator on a parameter serves one path for each router its function
+        // is called with.
+        let endpoints = analysis
+            .routes
+            .iter()
+            // `path("api/", api.urls)` mounts a django-ninja API (#262).
+            .filter(|route| !routers.is_ninja_mount(&analysis.path, route));
+        let served = endpoints.flat_map(|route| {
+            let mut mounts = routers.prefixes_for_route(&analysis.path, route);
+            let first = mounts.next();
+            std::iter::once((route, first)).chain(mounts.map(move |mount| (route, Some(mount))))
+        });
+        for (route, mount) in served {
+            let placed = |composed: Option<&_>| {
+                let mut placed = normalize_route_declaration(
+                    composed.unwrap_or(route),
+                    &analysis.path,
+                    analysis.language,
+                );
+                placed.dispatch = Dispatch {
+                    in_tests: self.in_tests.contains(analysis.path.as_str()),
+                };
+                placed
+            };
+            if mount.is_some_and(|m| m.known().is_none()) {
+                totals.unresolved_mounts += 1;
+                let conditional = routers
+                    .conditional_prefix_for_route(&analysis.path, route)
+                    .and_then(|m| with_composed_prefix(route, m));
+                let mut candidate = placed(conditional.as_ref());
+                candidate.notes.push(NormalizationNote::MountPrefixUnknown);
+                backend.push(candidate);
+                continue;
+            }
+            let composed = mount
+                .and_then(|m| with_composed_prefix(route, m))
+                .or_else(|| urlconfs.served(&analysis.path, route));
+            if composed.is_some() {
+                totals.routes_composed += 1;
+            }
+            // Every URL-conf entry whose placement is not a path it is known to
+            // be served on is marked, so no request is joined to it (issue
+            // #122).
+            backend.push(urlconfs.mark_unknown_prefix(
+                &analysis.path,
+                route,
+                placed(composed.as_ref()),
+            ));
+        }
+    }
+}

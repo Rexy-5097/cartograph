@@ -50,6 +50,7 @@ pub mod overview;
 pub mod pipeline;
 pub mod redaction;
 pub mod refused;
+mod serving;
 pub mod test_path;
 pub mod unproved;
 pub mod unread;

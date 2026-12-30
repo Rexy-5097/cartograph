@@ -25,6 +25,18 @@ Only route *declarations* are indexed, and only ones that canonicalised. A
 client call can never enter the index (two client calls must never "match" each
 other), and an uninterpreted regex offers no structure to compare.
 
+**A route only tests declare does not compete for a request of the application.**
+`@app.get("/users/me")` in `main.py` and again on the small application of
+`tests/test_auth.py` made every call `Ambiguous`, and a test's `/users/me` was
+taken before the application's `/users/{user_id}` (#343). Such a route is now
+left out when a route of the application fits as well and shares a written
+segment with the request. It keeps its calls when no other route fits, and
+requests written in a test see every route, as before. A file counts as a
+test's by its name (a folder `test`, `tests` or `__tests__`, `test_*.py`,
+`*_test.py`, `*_tests.py`, `tests.py`, `conftest.py`) and only when no import or
+`include("…")` of the application leads to it: the folder `tests` of a project
+about examinations is a part of the application.
+
 ## Compatibility rules
 
 ### Method
