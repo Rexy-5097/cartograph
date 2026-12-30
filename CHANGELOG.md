@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — skipped directories named `migrations` are named
+
+A directory called `migrations` is never read, and nothing said so, although a
+request or a model in it is then missing (#343). The summary, `match` text and the
+hint for a name that was not found now list those that hold source. What is read,
+and every JSON document, is unchanged.
+
 ### Fixed — `diff` no longer reports the removal of a request that is still there
 
 A function with two equal requests that became one was shown as

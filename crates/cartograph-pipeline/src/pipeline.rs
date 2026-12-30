@@ -347,6 +347,10 @@ pub struct Analysis {
     /// each is also a [`NON_UTF8_NAME`] diagnostic, and `--strict` fails on
     /// them.
     pub non_utf8_names: Vec<String>,
+    /// Repository-relative directories named `migrations` that hold or may hold
+    /// source, sorted (#343); see [`discovery::Sources::migrations`]. For the
+    /// text of a result: no document carries them.
+    pub skipped_migrations: Vec<String>,
     /// How many files in a language Cartograph does not read were found, by
     /// extension (#303). Not a partial analysis: `--strict` passes them.
     pub unsupported: UnsupportedFiles,
@@ -484,6 +488,7 @@ fn analyse(
     let discovery::Sources {
         root,
         files,
+        migrations,
         manifests,
         unlistable,
         non_utf8,
@@ -501,7 +506,12 @@ fn analyse(
         non_utf8,
     };
     if files.is_empty() {
-        return Err(no_sources(&repository, &passed_over, &unsupported));
+        return Err(no_sources(
+            &repository,
+            &migrations,
+            &passed_over,
+            &unsupported,
+        ));
     }
 
     let mut analyzer = load_grammars()?;
@@ -523,13 +533,7 @@ fn analyse(
                 eprintln!("  analysing… {index}/{total} files");
             }
         })
-        .map_err(|error| {
-            CliError::new(
-                ErrorCode::AnalysisFailed,
-                "analysis failed while reading a file",
-            )
-            .with_hint(format!("underlying cause: {error}"))
-        })?;
+        .map_err(|error| reading_failed(&error))?;
     if progress {
         eprintln!("  analysing… {total}/{total} files");
     }
@@ -587,6 +591,7 @@ fn analyse(
         test_exclusion,
         unlistable_directories: passed_over.unlistable,
         non_utf8_names: passed_over.non_utf8,
+        skipped_migrations: migrations,
         unsupported,
         declarations,
         unread_routers,
@@ -594,9 +599,19 @@ fn analyse(
     })
 }
 
+/// The error for a fault of the analyser itself while it read a file.
+fn reading_failed(error: &cartograph_parser::ParserError) -> CliError {
+    CliError::new(
+        ErrorCode::AnalysisFailed,
+        "analysis failed while reading a file",
+    )
+    .with_hint(format!("underlying cause: {error}"))
+}
+
 /// The error for a path that holds nothing to analyse.
 fn no_sources(
     repository: &Repository,
+    migrations: &[String],
     passed_over: &Unread,
     unsupported: &UnsupportedFiles,
 ) -> CliError {
@@ -609,6 +624,7 @@ fn no_sources(
     )
     .with_hint(discovery::no_sources_hint(
         &repository.skipped_directories,
+        migrations,
         passed_over,
         unsupported,
     ))

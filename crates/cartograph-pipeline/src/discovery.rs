@@ -19,9 +19,12 @@
 //!
 //! # What is skipped
 //!
-//! Hidden directories, dependency and interpreter trees, generated
-//! migrations and AWS CDK's cloud assembly are never the project's own
-//! source, and are skipped silently. A directory named like build output
+//! Hidden directories, dependency and interpreter trees and AWS CDK's cloud
+//! assembly are never the project's own source, and are skipped silently. A
+//! directory named `migrations` is skipped too, whatever it holds, and is
+//! named in the summary when it may hold source: in Django and Alembic it is
+//! generated, but a front end can have a page of that name (#343). A directory
+//! named like build output
 //! (`build`, `dist`, `coverage`, `target`) is read only when [`SKIP_RULE`]
 //! says so. Every one skipped is reported, because the name alone is not
 //! proof (issue #123), and so is every one read, because what a directory
@@ -66,6 +69,10 @@ const ALWAYS_SKIPPED: [&str; 8] = [
     // model it duplicates ambiguous.
     "cdk.out",
 ];
+
+/// The one name in [`ALWAYS_SKIPPED`] that a project also gives to source of
+/// its own.
+const MIGRATIONS: &str = "migrations";
 
 /// The names build tools give their output.
 ///
@@ -133,6 +140,10 @@ pub struct Sources {
     /// [`SKIP_RULE`] skipped, sorted. Reported so a summary never implies the
     /// whole tree was read.
     pub skipped: Vec<String>,
+    /// Repository-relative directories named `migrations` that hold or may
+    /// hold a source file, sorted. Never read, and named in text so that
+    /// nobody looks for what is in them (#343).
+    pub migrations: Vec<String>,
     /// Repository-relative directories named like build output that
     /// [`SKIP_RULE`] read because they hold source, sorted. Reported too: the
     /// rule reads what a directory holds, not how it was made, so a stale
@@ -179,6 +190,7 @@ impl Sources {
     fn sort(&mut self) {
         self.files.sort();
         self.skipped.sort();
+        self.migrations.sort();
         self.read_build_named.sort();
         self.unlistable.sort();
         self.non_utf8.sort();
@@ -204,10 +216,11 @@ impl Sources {
 /// Why discovery does not descend into a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
-    /// Hidden, a dependency or interpreter tree, generated migrations, or
-    /// AWS CDK's cloud assembly: never the project's own source, so not
-    /// reported.
+    /// Hidden, a dependency or interpreter tree, or AWS CDK's cloud assembly:
+    /// never the project's own source, so not reported.
     Always,
+    /// Named [`MIGRATIONS`]. Reported when it may hold source.
+    Migrations,
     /// Named like build output and not read under [`SKIP_RULE`]. Reported,
     /// because the name alone is not proof.
     BuildOutput,
@@ -220,7 +233,9 @@ pub enum Skip {
 /// exactly what discovery skips.
 #[must_use]
 pub fn skip(dir: &Path, name: &str) -> Option<Skip> {
-    if name.starts_with('.') || ALWAYS_SKIPPED.contains(&name) {
+    if name == MIGRATIONS {
+        Some(Skip::Migrations)
+    } else if name.starts_with('.') || ALWAYS_SKIPPED.contains(&name) {
         Some(Skip::Always)
     } else if OUTPUT_NAMES.contains(&name) && !holds_source(dir) {
         Some(Skip::BuildOutput)
@@ -384,10 +399,30 @@ pub fn describe_read(read: &[String]) -> Option<String> {
     describe(read, "analysed", str::to_owned)
 }
 
+/// The directories named `migrations` that hold or may hold source, in one
+/// line of the same form as [`describe_skipped`]. `None` when none does.
+#[must_use]
+pub fn describe_migrations(migrations: &[String]) -> Option<String> {
+    let line = name_directories(migrations, "migrations not analysed", str::to_owned)?;
+    Some(format!(
+        "{line}; nothing in a directory of that name is read"
+    ))
+}
+
 /// One line for [`describe_skipped_with`] and [`describe_read`]: `verb` says
 /// what happened to the directories, and `path` writes each path and each of
 /// [`RULE_NAMES`].
 fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Option<String> {
+    let named = format!("build, dist, coverage or target {verb}");
+    let line = name_directories(dirs, &named, &path)?;
+    let rule = RULE_NAMES.iter().fold(SKIP_RULE.to_owned(), |rule, name| {
+        rule.replace(name, &path(name))
+    });
+    Some(format!("{line}; {rule}"))
+}
+
+/// How many directories, what `named` says of them, and the first five.
+fn name_directories(dirs: &[String], named: &str, path: impl Fn(&str) -> String) -> Option<String> {
     const SHOWN: usize = 5;
     if dirs.is_empty() {
         return None;
@@ -398,7 +433,7 @@ fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Optio
         "directories"
     };
     let mut line = format!(
-        "{} {noun} named build, dist, coverage or target {verb}: {}",
+        "{} {noun} named {named}: {}",
         dirs.len(),
         dirs.iter()
             .take(SHOWN)
@@ -409,21 +444,19 @@ fn describe(dirs: &[String], verb: &str, path: impl Fn(&str) -> String) -> Optio
     if dirs.len() > SHOWN {
         let _ = write!(line, ", and {} more", dirs.len() - SHOWN);
     }
-    let rule = RULE_NAMES.iter().fold(SKIP_RULE.to_owned(), |rule, name| {
-        rule.replace(name, &path(name))
-    });
-    let _ = write!(line, "; {rule}");
     Some(line)
 }
 
 /// The hint for an analysis that found nothing to read: what Cartograph
 /// reads, what it skips by design, and — when discovery skipped any — the
-/// build-output directories by name, since they may be where the source was.
+/// build-output directories and those named `migrations` by name, since they
+/// may be where the source was.
 /// So may what discovery could not read, which is named too, and source in a
 /// language Cartograph does not read, which is counted.
 #[must_use]
 pub fn no_sources_hint(
     skipped: &[String],
+    migrations: &[String],
     unread: &Unread,
     unsupported: &UnsupportedFiles,
 ) -> String {
@@ -435,6 +468,9 @@ pub fn no_sources_hint(
         let _ = write!(hint, " Found and not read: {line}.");
     }
     if let Some(line) = describe_skipped(skipped) {
+        let _ = write!(hint, " Also skipped: {line}.");
+    }
+    if let Some(line) = describe_migrations(migrations) {
         let _ = write!(hint, " Also skipped: {line}.");
     }
     if let Some(line) = unread.describe() {
@@ -498,6 +534,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
             root,
             files: vec![name],
             skipped: Vec::new(),
+            migrations: Vec::new(),
             read_build_named: Vec::new(),
             manifests: ManifestInventory::default(),
             unlistable: Vec::new(),
@@ -519,6 +556,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         root: path.to_path_buf(),
         files: Vec::new(),
         skipped: Vec::new(),
+        migrations: Vec::new(),
         read_build_named: Vec::new(),
         manifests: ManifestInventory::default(),
         unlistable: Vec::new(),
@@ -663,6 +701,14 @@ fn list(root: &Path, dir: &Path, out: &mut Sources) -> Result<Vec<PathBuf>, CliE
         if file_type.is_dir() {
             match skip(&path, name) {
                 Some(Skip::Always) => {}
+                Some(Skip::Migrations) => {
+                    if may_hold_source(&path, PROBE_LIMIT) {
+                        if let Ok(rel) = path.strip_prefix(root) {
+                            out.migrations
+                                .push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
                 Some(Skip::BuildOutput) => {
                     if let Ok(rel) = path.strip_prefix(root) {
                         out.skipped.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1244,9 +1290,9 @@ mod tests {
         assert_eq!(sources.unlistable, ["shop/other"]);
     }
 
-    /// Dependency and interpreter trees, hidden directories and migrations are
-    /// skipped whatever they hold, and are not reported: none is ever the
-    /// project's own source to lose.
+    /// Dependency and interpreter trees and hidden directories are skipped
+    /// whatever they hold, and are not reported: none is ever the project's
+    /// own source to lose.
     #[test]
     fn dependency_and_generated_trees_are_skipped_without_a_report() {
         let tree = Tree::new(
@@ -1257,7 +1303,6 @@ mod tests {
                 "venv/lib/site.py",
                 ".venv/lib/site.py",
                 "lib/site-packages/pkg/__init__.py",
-                "app/migrations/0001_initial.py",
                 "app/__pycache__/main.py",
                 ".github/scripts/release.py",
                 // `cdk synth`'s copy of a Lambda function.
@@ -1272,6 +1317,57 @@ mod tests {
             sources.read_build_named.is_empty(),
             "{:?}",
             sources.read_build_named
+        );
+    }
+
+    /// A directory named `migrations` is never read, and is named when it may
+    /// hold a source file (#343).
+    #[test]
+    fn a_directory_named_migrations_is_named_when_it_may_hold_source() {
+        let tree = Tree::new(
+            "migrations",
+            &[
+                "app/main.py",
+                "web/migrations/list.ts",
+                "shop/migrations/0001_initial.py",
+                "alembic/migrations/versions/x.py",
+                // A directory of another name.
+                "site/Migrations/page.ts",
+                // Nothing here is read under any name.
+                "prisma/migrations/2024/migration.sql",
+                "notes/migrations/README.md",
+                "old/migrations/node_modules/x/index.ts",
+                "node_modules/x/migrations/a.ts",
+            ],
+        );
+        std::fs::create_dir_all(tree.0.join("empty/migrations")).expect("directory");
+        let sources = discover(&tree.0).expect("discoverable");
+        assert_eq!(sources.files, ["app/main.py", "site/Migrations/page.ts"]);
+        assert_eq!(
+            sources.migrations,
+            ["alembic/migrations", "shop/migrations", "web/migrations"]
+        );
+        assert!(sources.skipped.is_empty(), "{:?}", sources.skipped);
+    }
+
+    #[test]
+    fn the_migrations_line_counts_and_names_five() {
+        let dirs = |n: usize| {
+            (1..=n)
+                .map(|i| format!("a{i}/migrations"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(describe_migrations(&[]), None);
+        assert_eq!(
+            describe_migrations(&dirs(1)).unwrap(),
+            "1 directory named migrations not analysed: a1/migrations; nothing in a directory \
+             of that name is read"
+        );
+        assert_eq!(
+            describe_migrations(&dirs(7)).unwrap(),
+            "7 directories named migrations not analysed: a1/migrations, a2/migrations, \
+             a3/migrations, a4/migrations, a5/migrations, and 2 more; nothing in a directory \
+             of that name is read"
         );
     }
 
@@ -1413,11 +1509,12 @@ mod tests {
 
     #[test]
     fn the_no_sources_hint_names_skipped_directories_only_when_there_are_some() {
-        let plain = no_sources_hint(&[], &Unread::default(), &UnsupportedFiles::default());
+        let plain = no_sources_hint(&[], &[], &Unread::default(), &UnsupportedFiles::default());
         assert!(plain.contains(".pyi"), "{plain}");
         assert!(!plain.contains("Also skipped"), "{plain}");
         let named = no_sources_hint(
             &["web/dist".to_owned()],
+            &[],
             &Unread::default(),
             &UnsupportedFiles::default(),
         );
@@ -1509,6 +1606,7 @@ mod tests {
                 "alpha/build".to_owned(),
                 "Mid/coverage".to_owned(),
             ],
+            migrations: vec!["web/migrations".to_owned(), "api/migrations".to_owned()],
             read_build_named: vec![
                 "zeta/build".to_owned(),
                 "beta/dist".to_owned(),
@@ -1534,6 +1632,7 @@ mod tests {
         assert_eq!(sources.javascript, ["web/a.mjs", "web/b.js"]);
         assert_eq!(sources.module_config, ["package.json", "web/tsconfig.json"]);
         assert_eq!(sources.unsupported, ["a.js", "web/b.vue"]);
+        assert_eq!(sources.migrations, ["api/migrations", "web/migrations"]);
         // The walk collects every manifest in one list; sorting separates the
         // analysed folder's own from those of projects inside it.
         assert_eq!(sources.manifests.root_manifests, ["package.json"]);
@@ -1768,14 +1867,14 @@ mod tests {
             non_utf8: vec!["caf\u{FFFD}.py".to_owned()],
             ..Unread::default()
         };
-        let hint = no_sources_hint(&[], &unread, &UnsupportedFiles::default());
+        let hint = no_sources_hint(&[], &[], &unread, &UnsupportedFiles::default());
         assert!(
             hint.contains("Not read: 1 file or directory name"),
             "{hint}"
         );
         assert!(hint.contains("caf\u{FFFD}.py"), "{hint}");
         assert!(
-            !no_sources_hint(&[], &Unread::default(), &UnsupportedFiles::default())
+            !no_sources_hint(&[], &[], &Unread::default(), &UnsupportedFiles::default())
                 .contains("Not read")
         );
     }

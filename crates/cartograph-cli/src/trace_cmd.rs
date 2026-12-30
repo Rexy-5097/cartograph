@@ -392,6 +392,9 @@ fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
     if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = write!(hint, ". Skipped: {line}");
     }
+    if let Some(line) = discovery::describe_migrations(&analysis.skipped_migrations) {
+        let _ = write!(hint, ". Skipped: {line}");
+    }
     // Said as a possibility, not a finding: whether the symbol was one of the
     // artefacts left out would take the unfiltered analysis to know.
     if analysis.test_exclusion.is_some() {

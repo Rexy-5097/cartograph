@@ -296,6 +296,59 @@ fn a_tree_with_nothing_cartograph_reads_says_what_it_holds() {
     );
 }
 
+/// A directory named `migrations` is never read (#343). The text says so, also
+/// where a name was not found; the documents do not change.
+#[test]
+fn directories_named_migrations_are_named_in_text_only() {
+    let files = [
+        (
+            "main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/orders')\n\
+             def orders():\n    return []\n",
+        ),
+        ("web/orders.ts", CLIENT),
+    ];
+    let line = "2 directories named migrations not analysed: shop/migrations, web/migrations; \
+                nothing in a directory of that name is read";
+    let tree = Tree::new("generated", &files);
+    let commands: [&[&str]; 3] = [&["."], &["match", "."], &["blast", "orders"]];
+    let before = commands.map(|args| tree.text(args));
+    let hint = tree.hint(&["trace", "load"]);
+    let document = tree.run(&["match", ".", "--json"]).0;
+    for text in before.iter().chain([&hint]) {
+        assert!(!text.contains("migrations"), "{text}");
+    }
+
+    // One that holds nothing Cartograph reads is not worth a word.
+    tree.write("prisma/migrations/1/migration.sql", "select 1;\n");
+    assert_eq!(tree.hint(&["trace", "load"]), hint);
+
+    tree.write("shop/migrations/0001_initial.py", "x = 1\n");
+    tree.write("web/migrations/list.ts", "fetch('/api/orders');\n");
+    for args in &commands[..2] {
+        let text = tree.text(args);
+        assert_eq!(text.matches(line).count(), 1, "{args:?}: {text}");
+    }
+    assert_eq!(tree.text(commands[2]), before[2]);
+    let hint = tree.hint(&["trace", "load"]);
+    assert!(hint.contains(&format!("Skipped: {line}")), "{hint}");
+    assert_eq!(tree.run(&["match", ".", "--json"]).0, document);
+}
+
+#[test]
+fn a_tree_whose_only_source_is_under_migrations_says_so() {
+    let tree = Tree::new("only-migrations", &[("web/migrations/list.ts", CLIENT)]);
+    let (_, stderr, code) = tree.run(&["."]);
+    assert_ne!(code, 0);
+    assert!(
+        one_line(&stderr).contains(
+            "Also skipped: 1 directory named migrations not analysed: web/migrations; nothing \
+             in a directory of that name is read."
+        ),
+        "{stderr}"
+    );
+}
+
 /// `--exclude-tests` can empty the list. That is not "nothing was proved".
 #[test]
 fn an_emptied_list_says_what_emptied_it() {

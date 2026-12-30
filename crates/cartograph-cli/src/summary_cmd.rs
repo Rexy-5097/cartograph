@@ -128,6 +128,9 @@ fn render_text(analysis: &Analysis) -> String {
     if let Some(skipped) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = writeln!(out, "  skipped         {skipped}");
     }
+    if let Some(skipped) = discovery::describe_migrations(&analysis.skipped_migrations) {
+        let _ = writeln!(out, "  skipped         {skipped}");
+    }
     // Named too, because the rule reads what a directory holds, not how it
     // was made: a stale copy of the source in `build/` is read, and this
     // line is where it shows.

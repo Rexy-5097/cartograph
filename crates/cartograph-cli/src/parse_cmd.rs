@@ -75,6 +75,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
     let discovery::Sources {
         root,
         files,
+        migrations,
         unlistable,
         non_utf8,
         unsupported,
@@ -92,6 +93,7 @@ pub fn run(path: &Path, json: bool, strict: bool) -> Result<(String, ExitCode), 
         )
         .with_hint(discovery::no_sources_hint(
             &repository.skipped_directories,
+            &migrations,
             &unread,
             &UnsupportedFiles::count(&unsupported, &files),
         )));
