@@ -744,6 +744,37 @@
                   }
                 }
               }
+            },
+            "named_by": {
+              "type": "array",
+              "minItems": 2,
+              "description": "Added in 1.7. The models that name the target, when it is a table and more than one does. A table is one artefact per name, and whether the models share one Base, database and schema is not read: the name may stand for different tables, and `reached` then holds what depends on any of them. Absent otherwise.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "model",
+                  "file",
+                  "line"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "refused": {
+                    "type": "boolean",
+                    "const": true,
+                    "description": "Present, and true, when the model was refused because another model class has its name: what uses it is not in `reached`."
+                  }
+                }
+              }
             }
           }
         },

@@ -8,6 +8,7 @@
 
 use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_pipeline::pipeline::Analysis;
+use cartograph_pipeline::table_names::{NamedBy, describe};
 use cartograph_pipeline::unproved::Unproved;
 
 /// Said beside an empty list of dependents, with how many requests were
@@ -31,6 +32,14 @@ pub(crate) fn may_be_reached(refused: usize) -> String {
         "{refused} request{} seen and refused, and may reach this or one of its dependents: see \
          `refused`. Do not take it for unused.",
         if refused == 1 { " was" } else { "s were" }
+    )
+}
+
+/// Said when several models name the table a blast is about (#327).
+pub(crate) fn named_by(table: &str, models: &[NamedBy]) -> String {
+    format!(
+        "{} To ask about one of them, ask `blast` about its model.",
+        describe(table, models)
     )
 }
 

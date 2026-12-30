@@ -575,6 +575,13 @@ Both carry provenance `orm-resolution` and its prior (0.80), which remains
 **uncalibrated** until M08. A model whose table is unresolved gets no table
 edge — the access is still a fact, the table is not.
 
+**A table is one node per name** (#327). Two services with a `users` table each,
+in two databases, have one node, and what depends on it is what depends on
+either. Nothing tells them apart for certain: two `Base` classes may share one
+`MetaData`, and two projects one database. So the links are kept, and `blast` of
+a table that more than one model names lists those models and says that they may
+be different tables. A model that has its parent's table does not name it.
+
 Repeated accesses from one handler produce **one** edge: the same fact stated
 three times is one fact.
 
@@ -621,6 +628,9 @@ Raw SQL mapping is a possible future milestone.
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
   parent package is not used.
+- The schema (`__table_args__`), the database a session or `Base` is bound to,
+  `__bind_key__` and Django's `managed = False` are not read: tables of one name
+  are one node (see [Edges](#edges)).
 - A base from outside the project (a library mixin) cannot be read. It is
   assumed to set no `app_label` or `db_table`, and the derived table's rule
   names it.

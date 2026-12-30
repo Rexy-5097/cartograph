@@ -22,6 +22,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   object is traced to `SQLAlchemy(...)` (#343). A project written that way had no
   model at all. As with `db.Model`, such a model and a Django one of the same
   class name are now both refused as ambiguous.
+- `blast` of a table that **more than one model names** says so and lists them,
+  in text, in JSON (`named_by`, schema 1.7) and in the MCP tool: two services
+  with a `users` table each have one `users` in the graph, and what depends on
+  either was listed with no word about it (#327). When all the models that name a
+  table were refused for sharing a class name, `blast` and `trace` say that
+  instead of only that nothing has the name.
 
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 

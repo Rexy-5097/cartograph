@@ -254,8 +254,8 @@ impl Analysis {
 
     /// Why the symbol `query` names is not in the graph, when the source has
     /// it: a model whose name two classes share, a class that may be a model,
-    /// or a declaration no proved relationship touches. `None` when nothing
-    /// read declares it.
+    /// or a declaration no proved relationship touches; or the table of a model
+    /// that was refused. `None` when nothing read declares it.
     ///
     /// `query` is read as [`trace::resolve_symbol`] reads it, and a file
     /// qualifier narrows the answer as it narrows the lookup. Meant for a
@@ -318,7 +318,10 @@ impl Analysis {
             .map(|(file, line)| format!("{file}:{line}"))
             .collect();
         if places.is_empty() {
-            return None;
+            let may_be_a_table = kind.is_none_or(|kind| kind == NodeKind::Table);
+            return Some(name)
+                .filter(|_| may_be_a_table && file_hint.is_none())
+                .and_then(|name| self.why_no_table(name));
         }
         // Its callers may be known and refused (#317).
         let refused: Vec<String> = self

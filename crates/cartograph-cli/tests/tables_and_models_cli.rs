@@ -1,5 +1,5 @@
 //! What `trace` and `blast` say of a table that more than one model has: a
-//! model that shares its parent's (#343).
+//! model that shares its parent's (#343), and models that each name it (#327).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -99,5 +99,156 @@ fn a_flask_subclass_whose_primary_key_is_not_read_ends_the_trace_with_the_reason
              not read"
         ),
         "{trace}"
+    );
+}
+
+// ── a table that several models name (#327) ─────────────────────────────
+
+const BASE: &str =
+    "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase): pass\n\n";
+
+/// A model of its own `Base`.
+fn model(class: &str, table: &str) -> String {
+    format!("{BASE}class {class}(Base):\n    __tablename__ = \"{table}\"\n")
+}
+
+/// A function that queries `class` of `module`.
+fn job(module: &str, class: &str, name: &str) -> String {
+    format!(
+        "from {module} import {class}\n\ndef {name}(session):\n    \
+         return session.query({class}).all()\n"
+    )
+}
+
+/// The issue: two services, each with a `users` table.
+#[test]
+fn blast_says_that_a_table_is_named_by_more_than_one_model() {
+    let tree = Tree::new(
+        "two-services",
+        &[
+            ("shop/models.py", &model("ShopUser", "users")),
+            ("crm/models.py", &model("CrmUser", "users")),
+            ("shop/jobs.py", &job("shop.models", "ShopUser", "shop_job")),
+            ("crm/jobs.py", &job("crm.models", "CrmUser", "crm_job")),
+        ],
+    );
+    let blast = tree.text(&["blast", "table:users"]);
+    assert!(
+        blast.contains(
+            "4 artefacts depend on it, up to 2 hops away `users` is named by 2 models: CrmUser \
+             (crm/models.py:5), ShopUser (shop/models.py:5). Whether they share one Base, one \
+             database and one schema is not read. If they do not, these are different tables, \
+             and some of what is listed depends on another `users`. To ask about one of them, \
+             name its model: `cartograph blast CrmUser`."
+        ),
+        "{blast}"
+    );
+    // Nothing is left out, and the advice leads to one service alone.
+    for dependent in ["CrmUser", "ShopUser", "crm_job", "shop_job"] {
+        assert!(blast.contains(dependent), "{dependent}: {blast}");
+    }
+    let one = tree.text(&["blast", "CrmUser"]);
+    assert!(
+        one.contains("crm_job") && !one.contains("shop_job"),
+        "{one}"
+    );
+    assert!(!one.contains("is named by"), "{one}");
+}
+
+/// Ordinary projects hear nothing: one model, however many use it, and the
+/// models of one hierarchy that share its table.
+#[test]
+fn blast_says_nothing_of_a_table_one_model_names() {
+    let family = format!(
+        "{}\nclass Admin(User):\n    __mapper_args__ = {{\"polymorphic_identity\": \"a\"}}\n",
+        model("User", "users")
+    );
+    let tree = Tree::new(
+        "one-model",
+        &[
+            ("shared/models.py", &family),
+            ("shop/jobs.py", &job("shared.models", "User", "shop_job")),
+            ("crm/jobs.py", &job("shared.models", "Admin", "crm_job")),
+            ("crm/models.py", &model("Audit", "auth.users")),
+        ],
+    );
+    let blast = tree.text(&["blast", "table:users"]);
+    assert!(blast.contains("crm_job"), "{blast}");
+    assert!(!blast.contains("is named by"), "{blast}");
+    let json = tree.text(&["blast", "table:users", "--json"]);
+    assert!(!json.contains("named_by"), "{json}");
+    assert!(json.contains("\"schema_version\": \"1.3\""), "{json}");
+}
+
+/// Models of two frameworks, named and derived, and a test's stand-in.
+#[test]
+fn blast_counts_every_model_that_names_the_table_and_no_excluded_test() {
+    let django = "from django.db import models\n\nclass Order(models.Model):\n    \
+                  class Meta:\n        managed = False\n        db_table = \"orders\"\n";
+    let flask = "from flask_sqlalchemy import SQLAlchemy\ndatabase = SQLAlchemy()\n\n\
+                 class Orders(database.Model):\n    \
+                 id = database.Column(database.Integer, primary_key=True)\n";
+    let tree = Tree::new(
+        "frameworks",
+        &[
+            ("web/models.py", django),
+            ("worker/models.py", flask),
+            ("tests/test_orders.py", &model("FakeOrder", "orders")),
+        ],
+    );
+    let blast = tree.text(&["blast", "table:orders"]);
+    assert!(
+        blast.contains(
+            "named by 3 models: FakeOrder (tests/test_orders.py:5), Order (web/models.py:3), \
+             Orders (worker/models.py:4)"
+        ),
+        "{blast}"
+    );
+    let blast = tree.text(&["blast", "table:orders", "--exclude-tests"]);
+    assert!(blast.contains("named by 2 models: Order"), "{blast}");
+}
+
+/// Two classes of one name are both refused, so neither has a link.
+#[test]
+fn a_table_of_refused_models_is_explained_and_not_called_unknown() {
+    let user = model("User", "users");
+    let account = model("Account", "users");
+    let files = [
+        ("shop/models.py", user.as_str()),
+        ("crm/models.py", user.as_str()),
+        ("auth/models.py", account.as_str()),
+    ];
+    let tree = Tree::new("refused", &files[..2]);
+    for command in ["blast", "trace"] {
+        for symbol in ["users", "table:users"] {
+            let (said, code) = tree.run(&[command, symbol]);
+            assert_eq!(code, 5, "{said}");
+            assert!(
+                said.contains(
+                    "`users` is the table of 2 models, which were each refused because another \
+                     model class has the same name: User (crm/models.py:5), User \
+                     (shop/models.py:5)"
+                ),
+                "{command} {symbol}: {said}"
+            );
+        }
+    }
+    let (said, code) = tree.run(&["blast", "table:orders"]);
+    assert_eq!(code, 5);
+    assert!(!said.contains("is the table of"), "{said}");
+
+    let tree = Tree::new("refused-and-one", &files);
+    let blast = tree.text(&["blast", "table:users"]);
+    assert!(
+        blast.contains("named by 3 models: Account (auth/models.py:5), User (crm/models.py:5)"),
+        "{blast}"
+    );
+    assert!(
+        blast.contains(
+            "User (crm/models.py:5), User (shop/models.py:5) were refused because another model \
+             class has the same name, so what uses them is not listed. To ask about one of them, \
+             name its model: `cartograph blast Account`."
+        ),
+        "{blast}"
     );
 }
