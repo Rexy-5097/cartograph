@@ -34,7 +34,9 @@ Router, Vue Router and every routing table in the corpus describe screens with
 table into outbound requests — a larger false-positive class than the true
 positives this finds.
 
-The value must be a literal or template whose text begins a URL path. A method
+The value must be a literal or template whose text begins a URL path. On a client
+known by its name or binding, as `api` is in `api.request({ url: 'orders' })`, it
+may be any that is not empty (#343). A method
 comes from a literal `method` property, or failing that from a callee named for
 a verb; `.get({url})` is a GET because that is what it says.
 
@@ -75,7 +77,9 @@ browser provides, calls no function of the project but one it was given.
 
 When none of them says that the function sends, the call is still observed, and
 refused as `SenderUnknown` where a route fits it ([matching.md](matching.md)).
-Its function is not taken for a client wrapper.
+Its function is not taken for a client wrapper. Neither is one around a call that
+only looks like a request, `cache.get('/orders')` on a `Map`
+([client-bases.md](client-bases.md#what-is-not-a-request)).
 
 A request body is not a configuration object. In `axios.post('/orders', data)`
 the URL and method are the call's own, even when `data` has `url` or `method`

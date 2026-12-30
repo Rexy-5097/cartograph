@@ -8,7 +8,7 @@ Cartograph 0.1.0 — fixtures
 
 OBSERVED — what the source says
   routes                     15   route declarations found in source
-  HTTP call sites            18   syntactically HTTP-looking calls
+  HTTP call sites            18   calls read as HTTP requests
   ORM models                  0   classes recognised as ORM models
 
 RESOLVED — what the resolver determined

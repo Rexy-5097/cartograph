@@ -7,6 +7,48 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request that a Next.js route file answers is not linked to Python
+
+With an `app/api/orders/route.ts`, `fetch("/api/orders")` in a page is answered by
+the Next.js application, and was linked to a Python route with the same path (#325).
+It is now refused with the new reason `ServedByFrontEnd`. The text of `match` names
+the file; `match --json` gives the reason only.
+A catch-all file such as `app/api/[...path]/route.ts`, rewrites in `next.config.*`
+that may come before the file, a generated client's `request(OpenAPI, { url })`, and
+a request of another application in the repository keep their link
+([what counts](docs/resolver/matching.md#requests-that-the-front-end-answers)).
+
+When a route file passes the request on to Python at the same path, the page loses
+its direct link to the handler. `blast` on the handler lists the page's request among
+the refused ones.
+
+### Fixed — a row read from a database session is not listed as a request
+
+SQLAlchemy's `session.get(Order, 1)` was also listed as an HTTP request whose URL
+could not be read (#343). `get` on an object called `session` is no request when a
+class name and an identity are what it is given. The model it reads is found as
+before.
+
+### Fixed — a relative URL in a request's config is read
+
+With `const api = axios.create({ baseURL: "/api" })`, `api.get("orders")` was
+linked and `api.request({ url: "orders" })` was not listed at all (#343). The `url`
+of a config now needs no leading slash on a client whose name or binding says that
+it is one. It is joined to the client's base, or refused where there is none, as
+the URL of `api.get("orders")` is.
+
+### Fixed — a value read from a Map is not a request
+
+`cache.get("/api/orders")` on a `Map` was linked to the route with confidence
+0.98, and so were the functions that call it (#324). A call of `get`, `post`,
+`delete` and the like is now left out when its receiver is known to send no
+request: a `Map`, `Set`, `URLSearchParams`, `Headers` or `FormData`, by its value
+or its TypeScript type, a cache or store of a known package such as `lru-cache`,
+`redis` or `django.core.cache`, or a router of Express, Fastify, Hono and others.
+A class of a package that is not known may be the client of a service, and stays a
+request. So does a class of the project that keeps values in a `Map`
+([the rule and the list](docs/resolver/client-bases.md#what-is-not-a-request)).
+
 ### Fixed — models and the tables they share
 
 - SQLAlchemy's **`class Base(DeclarativeBase)`** is no longer counted as a model

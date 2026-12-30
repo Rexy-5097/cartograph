@@ -22,7 +22,8 @@
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
 //!   `http://` or `https://`. `map.get("key")` is therefore not observed unless its
-//!   argument looks like a path. A call given a request's description instead,
+//!   argument looks like a path, and when it does the resolver leaves it out if
+//!   `map` is known to send no request (#324). A call given a request's description instead,
 //!   `request({ url: '/orders' })`, is one when the function is known to send
 //!   it ([`senders`]), and what a mock library is told to answer never is (#300).
 //! - **Variables** are extracted at module scope only (what M05's constant
@@ -3641,20 +3642,24 @@ impl<'src> Walker<'src> {
         let positional_client =
             global_fetch || library_fetch || self.is_axios_function(callee, call_node);
         let configs = self.config_arguments(property, positional_client, &arg_nodes);
-        if let Some((url, stated, url_node, config)) = self.request_config(configs) {
+        let known = self.is_known_client(callee, call_node);
+        if let Some((url, stated, url_node, config)) = self.request_config(configs, known) {
             let sender = self.sender(Some(callee), call_node, config, stated);
             if sender == Sender::Not {
                 return;
             }
             self.note_url_shadows(url_node);
-            let method = config_method(stated, property);
+            let span = request_location(call_node, self.source);
+            if config != first {
+                self.analysis.handed_on.described_second.push(span);
+            }
             self.analysis.http_calls.push(HttpCallObservation {
                 request_context: axios_context.or(sender.context()),
                 callee: callee.to_string(),
-                method_hint: method,
+                method_hint: config_method(stated, property),
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: request_location(call_node, self.source),
+                span,
             });
             return;
         }
@@ -3686,11 +3691,7 @@ impl<'src> Walker<'src> {
                 let Some(verb) = HttpMethodHint::from_name(property) else {
                     return;
                 };
-                let known_client = object.len() == 1
-                    && (self.axios_bases.contains_key(&object[0])
-                        || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
-                        || (self.bound_to_http_client(&object[0])
-                            && !self.is_shadowed(&object[0], call_node)));
+                let known_client = object.len() == 1 && self.is_client_name(&object[0], call_node);
                 if self.is_given_handlers(callee, &arg_nodes, known_client, call_node) {
                     return;
                 }
@@ -4120,7 +4121,7 @@ impl<'src> Walker<'src> {
             .child_by_field_name("property")
             .map(|p| self.text(p));
         let configs = self.config_arguments(property.as_deref(), false, &arg_nodes);
-        let Some((url, stated, url_node, config)) = self.request_config(configs) else {
+        let Some((url, stated, url_node, config)) = self.request_config(configs, false) else {
             return;
         };
         // `(service as any)({ url })` is still a request on `service`, and
@@ -4243,13 +4244,16 @@ impl<'src> Walker<'src> {
     fn request_config<'t>(
         &self,
         arguments: &[Node<'t>],
+        known: bool,
     ) -> Option<(UrlObservation, StatedMethod, Node<'t>, Node<'t>)> {
         for argument in arguments {
             if argument.kind() != "object" {
                 continue;
             }
             let url_node = self.literal_property(*argument, &["url", "endpoint"])?;
-            if !self.looks_like_path(url_node) {
+            let is_text = matches!(url_node.kind(), "string" | "template_string")
+                && self.slice(url_node).len() > 2;
+            if !(self.looks_like_path(url_node) || (known && is_text)) {
                 continue;
             }
             let url = match url_node.kind() {
@@ -4268,6 +4272,25 @@ impl<'src> Walker<'src> {
             ));
         }
         None
+    }
+
+    /// Whether a request on `callee` is one whatever its URL looks like, as a
+    /// call with the URL first is: `api.request({ url: 'orders' })` (#343).
+    fn is_known_client(&self, callee: &Callee, call: Node<'_>) -> bool {
+        match callee {
+            Callee::Identifier { .. } => self.is_axios_function(callee, call),
+            Callee::Member { object, property } => {
+                object.len() == 1
+                    && (property == "request" || HttpMethodHint::from_name(property).is_some())
+                    && self.is_client_name(&object[0], call)
+            }
+        }
+    }
+
+    fn is_client_name(&self, name: &str, call: Node<'_>) -> bool {
+        self.axios_bases.contains_key(name)
+            || HTTP_CLIENT_OBJECTS.contains(&name)
+            || (self.bound_to_http_client(name) && !self.is_shadowed(name, call))
     }
 
     /// Is this axios called as a function, `axios(url, config)`, by binding

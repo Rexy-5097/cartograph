@@ -200,9 +200,10 @@ pub enum NormalizationStatus {
 ///
 /// Notes describe **the transformation**, not how much to trust a
 /// cross-stack relationship. There is no confidence here; confidence attaches
-/// to edges, and M03 produces none. The one note added after normalisation,
-/// [`NormalizationNote::MountPrefixUnknown`], records what mount
-/// composition could not confirm about where the route is served.
+/// to edges, and M03 produces none. Two notes are added after normalisation:
+/// [`NormalizationNote::MountPrefixUnknown`] records what mount composition
+/// could not confirm about where the route is served, and
+/// [`NormalizationNote::ServedByFrontEnd`] which file answers a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -250,6 +251,9 @@ pub enum NormalizationNote {
     /// placed one. A request is never joined to it; it still rivals other
     /// routes where it is placed. Serialised as `mount-prefix-unknown`.
     MountPrefixUnknown,
+    /// This file of the front end's own framework answers the request, so it
+    /// does not reach the Python route with the same path (#325).
+    ServedByFrontEnd(String),
 }
 
 /// Where a canonical route came from.

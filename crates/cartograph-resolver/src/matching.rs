@@ -30,7 +30,9 @@
 //!   comparison is safe. That is [`MatchStatus::Unsupported`] until M05
 //!   evaluates the constant. So is a call that would be `Exact` or `Strong`
 //!   but whose best candidate is a route not known to be
-//!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]).
+//!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]), or
+//!   that the front end answers itself, which [`front_end`](crate::front_end)
+//!   decides on the result ([`UnsupportedReason::ServedByFrontEnd`]).
 //!
 //! # Not in this module
 //!
@@ -321,6 +323,11 @@ pub enum UnsupportedReason {
     /// (`NormalizationNote::SenderUnknown`, #300). The candidates are kept as
     /// the evidence: were it a request, it could reach them.
     SenderUnknown,
+    /// The front end's own framework serves the path, with the file that
+    /// [`NormalizationNote::ServedByFrontEnd`] names (#325). Set by
+    /// [`front_end`](crate::front_end), after matching. The candidates are kept
+    /// as the evidence: that file may pass the request on to them.
+    ServedByFrontEnd,
 }
 
 /// Uncalibrated starting priors for M04.

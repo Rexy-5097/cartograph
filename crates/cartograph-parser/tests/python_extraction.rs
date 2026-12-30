@@ -1613,6 +1613,34 @@ fn an_unread_binding_of_a_table_option_has_no_value() {
     );
 }
 
+/// `SQLAlchemy`'s `session.get(Order, 1)` was listed as a request that could not
+/// be read (#343). A class and an identity after it are no URL and its options.
+#[test]
+fn a_row_read_by_its_identity_is_not_a_request() {
+    for (call, requests) in [
+        ("session.get(Order, 1)", 0),
+        ("await self.session.get(models.Order, order_id)", 0),
+        ("db.session.get(Order, ident=1)", 0),
+        ("session.get(\n    Order,  # the model\n    1,\n)", 0),
+        // A URL held under some name, alone or with options.
+        ("session.get(url)", 1),
+        ("session.get(url, params)", 1),
+        ("session.get(ORDERS_URL, params)", 1),
+        ("session.get(ApiUrl)", 1),
+        ("session.get(ApiUrl,  # the service\n)", 1),
+        ("session.get(BaseUrl, params=p)", 1),
+        ("session.get(BaseUrl, **options)", 1),
+        ("session.get(Endpoints.ORDERS, timeout=5)", 1),
+        ("session.get(self.model, id)", 1),
+        ("session.delete(Order, 1)", 1),
+        // `requests.get(url, params)` takes two by position.
+        ("requests.get(Url, params)", 1),
+    ] {
+        let analysis = analyze_source(&format!("async def f(session):\n    x = {call}\n"));
+        assert_eq!(analysis.http_calls.len(), requests, "{call}");
+    }
+}
+
 /// #258: the process ended here, also where a guard that tracks brackets and
 /// strings would see no indentation at all.
 #[test]

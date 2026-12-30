@@ -148,7 +148,7 @@ fn render_text(analysis: &Analysis) -> String {
     );
     let _ = writeln!(
         out,
-        "  HTTP call sites       {:>7}   syntactically HTTP-looking calls",
+        "  HTTP call sites       {:>7}   calls read as HTTP requests",
         totals.http_observations
     );
     let _ = writeln!(

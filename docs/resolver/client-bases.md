@@ -10,6 +10,35 @@ Axios instances have rules of their own, which are asked first, in
 [Known limitations](README.md#known-limitations): their base can be changed
 through `defaults`, so every module that touches the instance is read.
 
+## What is not a request
+
+`cache.get("/api/orders")` on a `Map` reads a value (#324). When everything the
+receiver can be is known to send no request, the call is not listed, not counted
+and not linked, and the function around it is no client function. Known are:
+
+- what the language and the browser have: `Map`, `ReadonlyMap`, `WeakMap`, `Set`,
+  `ReadonlySet`, `WeakSet`, `URL` and its `searchParams`, `URLSearchParams`,
+  `Headers`, `FormData` and `caches`, and what Node's `url` module gives;
+- packages that store values: `lru-cache`, `quick-lru`, `node-cache`,
+  `cache-manager`, `@nestjs/cache-manager`, `keyv`, `ioredis`, `redis` (in Python
+  too), `@upstash/redis`, `@vercel/kv`, `js-cookie`, `immutable`, `swr`,
+  `next/headers`, `next/navigation` and Django's `django.core.cache`;
+- packages that answer requests: `express`, `fastify`, `hono`, `koa-router`,
+  `@koa/router`, `restify`, `polka`, `elysia` and `itty-router`. What
+  `hono/client` gives is a client.
+
+The receiver is followed as [below](#how-a-client-is-followed). A variable, field
+or parameter whose TypeScript type allows only these is one of them, whatever it
+is given. One held by React's `useRef` or `useMemo`, or by Vue's `ref`,
+`shallowRef`, `reactive`, `shallowReactive` or `computed`, is still one.
+
+Anything else stays a request, because it may be one: a class of a package that
+is not in the list, a parameter with neither a type nor a default that is one of
+these (also when a call that can be seen passes a `Map`), a `Map` on one way and an
+axios instance on another, a field that a class extending this one gives something
+else, and what is taken out of a `Map`, which may hold clients. A project's own
+class called `Map`, or its own module called `redis`, is what the name means there.
+
 ## What a base does to a request
 
 | The client | The request |
@@ -120,7 +149,22 @@ function returns as a string is known, and keeps the match.
   passes to a function, or that a function in it returns by way of a local
   variable, is not.
 - **`normalize` does not read these bases.** It prints each path as the call
-  wrote it; `match` and the graph use the base.
+  wrote it; `match` and the graph use the base. It and `parse` also show the calls
+  that [are not requests](#what-is-not-a-request).
+- **Some calls that send nothing are still listed, and linked when their key is
+  the path of a route.** These are not followed to a `Map` or its like: a class of
+  the project that keeps values in one, or extends it, and its interfaces and type
+  aliases; the state of `useState`, React Router's `[params] =
+  useSearchParams()` and other array destructuring; `useRef<Map<…> | null>(null)`;
+  what a function is declared to return, when its code does not show it; a `Map`
+  on `globalThis`, or taken from a list; `request.headers`; `new
+  Hono().basePath(…)`; the application that a Fastify plugin is given without a
+  type; and Python dictionaries and parameters.
+- **A `Map` that is replaced from elsewhere is still taken for one.** A field, a
+  property or a ref that starts as a `Map` in code without types, and is given a
+  client by another object's code or `ref.current = …`, sends requests that are not
+  listed. An assignment to the variable, or to `this.name` in the class or in one
+  that extends it, is seen.
 - **A project class's own request method is not read.** `self.get("/user")` on a
   class that joins a hard-coded base inside `get` is matched at `/user`.
 - **A base a constructor is given is not known.** `self.client =
@@ -129,8 +173,8 @@ function returns as a string is known, and keeps the match.
 - **Clients of `@hey-api` packages are read at the path of the specification**
   they are generated from, whatever `baseUrl` their configuration holds. An SDK
   whose axios client hey-api wrote into the project itself is refused.
-- **Which calls are requests is unchanged.** `client.request("GET", url)` and
-  `client.stream("GET", url)` are not observed, nor is a call made directly on
+- **Some requests are not observed.** `client.request("GET", url)` and
+  `client.stream("GET", url)` are not, nor is a call made directly on
   a constructor's result, and `billing.get("users")` on a ky client is observed
   only when the client is named `client`, `http`, `api` or `axios`, or the path
   starts with `/`.
