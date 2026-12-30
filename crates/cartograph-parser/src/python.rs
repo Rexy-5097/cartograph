@@ -31,6 +31,7 @@
 //! - **Exports** are [`ExportStatus::NotApplicable`] unless the module declares
 //!   `__all__`, which is Python's genuine export list.
 
+mod class_keys;
 mod indentation;
 mod query_calls;
 mod restx;
@@ -1061,6 +1062,7 @@ impl<'a> Walker<'a, '_> {
         if let Some(symbol) = self.analysis.symbols.last_mut() {
             symbol.other_bases = other_bases;
         }
+        self.keep_class_keys(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));

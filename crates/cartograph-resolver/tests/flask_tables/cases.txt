@@ -80,7 +80,7 @@ class Base(db.Model): #= ? `__abstract__ = True`, so it has no table
     __abstract__ = True
 class A(Base): #= a
     pass
-class B(A): #= ? it inherits from the model `A`
+class B(A): #= shares a
     pass
 class C(db.Model): #= c
     __abstract__ = False
@@ -93,7 +93,7 @@ class E(Middle): #= e
 class Unsure(db.Model): #= ? whether the class is abstract is not known
     if FLAG:
         __abstract__ = True
-class F(Unsure): #= ? it inherits from the model `Unsure`
+class F(Unsure): #= ? whether `Unsure` is abstract is not known
     pass
 
 ### mixins

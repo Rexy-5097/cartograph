@@ -77,6 +77,11 @@ pub struct BlastPayload {
     /// Always `"representative"`: one route per artefact, the best-supported
     /// one. Others may exist and are not enumerated.
     pub routes: &'static str,
+    /// That the target is a table more than one model names, and may stand for
+    /// different tables, or one a refused model names (#327), in the words the
+    /// CLI uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl BlastPayload {
@@ -148,5 +153,6 @@ pub fn radius(
             .collect(),
         calibrated: cartograph_core::confidence::CALIBRATED,
         routes: "representative",
+        note: session.table_note(node).map(str::to_owned),
     })
 }

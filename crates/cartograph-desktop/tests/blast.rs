@@ -18,6 +18,8 @@ use cartograph_core::{
 use cartograph_desktop::blast;
 use cartograph_desktop::error::DesktopErrorKind;
 use cartograph_desktop::evidence::{AnalysisId, AnalysisSession};
+use cartograph_desktop::repository::validate;
+use cartograph_desktop::session::analyze_as;
 use cartograph_graph::blast::blast_radius;
 use cartograph_graph::{ArchitectureGraph, EdgeSpec};
 use cartograph_testkit::fixed_clock;
@@ -378,4 +380,41 @@ fn on_a_pinned_corpus_the_desktop_answer_equals_the_core() {
         checked > 0,
         "no target matched; check CARTOGRAPH_BLAST_TARGETS"
     );
+}
+
+// ── A table several models name (#327) ──────────────────────────────────
+
+/// The graph has one `users` for two services, and only the analysis it came
+/// from can tell, so the session keeps the words.
+#[test]
+fn a_table_that_two_models_name_is_shown_with_the_note_and_nothing_else_is() {
+    let root = std::env::temp_dir().join(format!("cartograph-named-by-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for class in ["ShopUser", "CrmUser"] {
+        let folder = root.join(class);
+        std::fs::create_dir_all(&folder).expect("create");
+        let source = format!(
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class {class}(Base):\n    __tablename__ = 'users'\n"
+        );
+        std::fs::write(folder.join("models.py"), source).expect("write");
+    }
+    let id = AnalysisId::first();
+    let repository = validate(&root).expect("validates");
+    let (_, session) = analyze_as(&repository, id).expect("analyses");
+    let _ = std::fs::remove_dir_all(&root);
+
+    for node in session.graph().nodes() {
+        let payload = blast::radius(&session, id, node.id()).expect("present");
+        let sent = serde_json::to_value(&payload).expect("serialises");
+        if node.kind() == NodeKind::Table {
+            let note = sent["note"].as_str().expect("a note");
+            assert!(
+                note.starts_with("`users` is named by 2 models: CrmUser (CrmUser/models.py:3)"),
+                "{note}"
+            );
+        } else {
+            assert!(sent.get("note").is_none(), "{sent}");
+        }
+    }
 }
