@@ -168,7 +168,7 @@ needs it so clicking an eventual edge shows the original source position.
 
 ## Known limitations
 
-- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint prefixes,
+- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint and flask-restx prefixes,
   Django `include()`) are not applied here. They are composed into the declared
   path before it is normalised: see [router prefix composition](routers.md) and
   [Django URL confs](urlconf.md).

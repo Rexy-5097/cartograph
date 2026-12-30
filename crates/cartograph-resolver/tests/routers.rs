@@ -712,3 +712,77 @@ fn a_child_named_through_a_submodule_attribute_refuses_unmounted_routers() {
         Some("/v1/users")
     );
 }
+
+// ── flask-restx (#326) ──────────────────────────────────────────────
+
+/// Why a flask-restx object has no prefix, for each way there is to have none.
+#[test]
+fn a_restx_prefix_that_is_not_known_says_why() {
+    let head = "from flask import Flask\nfrom flask_restx import Api, Namespace\n\
+                app = Flask(__name__)\napi = Api(app)\n";
+    for (source, name, why) in [
+        (
+            "ns = Namespace('users')",
+            "ns",
+            "`ns` is added to no `Api` this analysis can see",
+        ),
+        (
+            "ns = Namespace('users')\nTABLE['x'].add_namespace(ns)",
+            "ns",
+            "`ns` is added to an `Api` this analysis cannot identify",
+        ),
+        (
+            "ns = Namespace('users')\napi.add_namespace(ns, path=PATH)",
+            "ns",
+            "`ns` is added with a path that is not a string literal",
+        ),
+        (
+            "ns = Namespace(NAME)\napi.add_namespace(ns)",
+            "ns",
+            "`ns` has a prefix that is not a string literal",
+        ),
+        (
+            "v1 = Api(blueprint_for('v1'))",
+            "v1",
+            "`v1` is made on an application or a blueprint this analysis cannot identify",
+        ),
+        (
+            "class OwnApi(Api):\n    def __init__(self): ...\nv1 = OwnApi()",
+            "v1",
+            "`v1` is built by a class of this project, which may set its prefix",
+        ),
+    ] {
+        let source = format!("{head}{source}\n");
+        match resolution(&[("app.py", &source)], "app.py", name) {
+            PrefixResolution::Unresolved { reason } => assert_eq!(reason, why, "{source}"),
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+}
+
+/// The routers a prefix came from are named, outermost first.
+#[test]
+fn a_restx_prefix_names_what_it_was_composed_from() {
+    let source = "from flask import Blueprint\nfrom flask_restx import Api, Namespace\n\
+                  bp = Blueprint('b', __name__, url_prefix='/api/')\n\
+                  api = Api(bp, prefix='/v1')\nns = Namespace('users')\n\
+                  api.add_namespace(ns, '/people/')\n";
+    let expected = PrefixResolution::Known {
+        prefix: "/api/v1/people/".to_owned(),
+        chain: vec!["bp".to_owned(), "api".to_owned(), "ns".to_owned()],
+    };
+    assert_eq!(resolution(&[("app.py", source)], "app.py", "ns"), expected);
+}
+
+/// `Api`, `Namespace` and `.namespace()` of a project that does not use
+/// flask-restx are not its routers.
+#[test]
+fn nothing_is_a_restx_object_without_the_library() {
+    let files = analyze(&[(
+        "app.py",
+        "from flask_smorest import Api\nfrom argparse import Namespace\nfrom kinds import OwnApi\n\
+         api = Api(app)\nargs = Namespace(a=1)\nown = OwnApi()\nns = store.namespace('x')\n",
+    )]);
+    let modules = ModuleIndex::build(&files);
+    assert!(RouterIndex::build(&files, &modules).is_empty());
+}

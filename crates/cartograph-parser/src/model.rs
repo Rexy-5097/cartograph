@@ -1501,7 +1501,8 @@ pub struct RouterDeclaration {
     /// innermost one around [`span`](Self::span).
     pub name: String,
     /// The `prefix=` argument, a blueprint's `url_prefix`, when it is a string
-    /// literal.
+    /// literal. For a flask-restx namespace it is the `path`, or `/` and the
+    /// name, which is what the library makes of one without a path.
     ///
     /// `None` covers both "no prefix" and "a prefix this analysis cannot
     /// read"; [`RouterDeclaration::prefix_is_literal`] separates them, because
@@ -1513,12 +1514,22 @@ pub struct RouterDeclaration {
     pub prefix_unresolved: bool,
     /// The constructor as written — `APIRouter`, `AirflowRouter`. A blueprint's
     /// or a Flask application's is named as its module declares it, whatever
-    /// it is imported as.
+    /// it is imported as. For a flask-restx object it is the class as written,
+    /// `rx.Api`, or `namespace` for what `api.namespace(...)` makes.
     pub constructor: String,
     /// Every name and attribute chain in the constructor's arguments. One may
     /// be a router this one wraps: `VersionedRouter(items.router)`.
     #[serde(skip)]
     pub arguments: Vec<String>,
+    /// Whether this may be a flask-restx or flask-restplus `Api` or `Namespace`
+    /// (#326). Its class is only known by name here: whose it is, the resolver
+    /// decides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flask_restx: bool,
+    /// What a flask-restx object is made on, as written: the `app` of
+    /// `Api(app)`, the `api` of `api.namespace("users")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_on: Option<String>,
     /// Where the declaration is.
     pub span: Span,
 }
@@ -1607,7 +1618,10 @@ pub enum IncludedUrlConf {
 }
 
 /// One router being mounted inside another: `parent.include_router(child)`,
-/// `parent.register_blueprint(child)` or `parent.add_router("/x", child)`.
+/// `parent.register_blueprint(child)`, `parent.add_router("/x", child)` or
+/// `parent.add_namespace(child)`.
+// Which of the four it is, and whether its prefix was read: not a state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
     /// The binding and field in a simple prefix reference like settings.BASE.
@@ -1623,7 +1637,8 @@ pub struct RouterInclusion {
     #[serde(skip)]
     pub child_value: RouterValue,
     /// A `prefix=` stated at the inclusion site, when it is a literal; the
-    /// `url_prefix=` of a blueprint's registration.
+    /// `url_prefix=` of a blueprint's registration, the `path=` of an
+    /// `add_namespace`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Whether a `prefix=` was present at the inclusion site but not literal.
@@ -1637,6 +1652,10 @@ pub struct RouterInclusion {
     /// object may have a method of that name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_ninja_router: bool,
+    /// Whether this is flask-restx's `add_namespace(child, path="/x")` (#326).
+    /// The path replaces the namespace's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds_namespace: bool,
     /// Where the inclusion is.
     pub span: Span,
 }
@@ -1725,6 +1744,22 @@ pub enum RouterValue {
     Expression(RouterNames),
 }
 
+impl RouterValue {
+    /// The value as it is written, shortened: a call to its callee,
+    /// `get_router()`, and what is neither a name nor a call to `(expression)`.
+    #[must_use]
+    pub fn written(&self) -> String {
+        match self {
+            Self::Name(name) | Self::ImportPath(name) => name.clone(),
+            Self::Call { callee, .. } => format!("{callee}()"),
+            Self::CallAttribute {
+                callee, attribute, ..
+            } => format!("{callee}().{attribute}"),
+            Self::Expression(_) => "(expression)".to_owned(),
+        }
+    }
+}
+
 impl Default for RouterValue {
     fn default() -> Self {
         Self::Expression(RouterNames::default())
@@ -1758,6 +1793,12 @@ pub struct RouterFacts {
     /// this file imports, and in the files the rest is kept for any name or
     /// attribute chain. A name that starts with a capital is left out.
     pub referenced: Vec<RouterReference>,
+    /// What [`RouterDeclaration::flask_restx`] marks, in a file that does not
+    /// import the library: `api = HttpsApi(app)`, where the class is another
+    /// file's. Kept apart from the routers because any `SomeAPI()` is among
+    /// them, and most are no such thing. One that `return Api(app)` hands out
+    /// is here too, named `return`.
+    pub restx: Vec<RouterDeclaration>,
 }
 
 /// A parameter; see [`RouterFacts`].

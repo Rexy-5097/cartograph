@@ -32,6 +32,7 @@
 //!   `__all__`, which is Python's genuine export list.
 
 mod query_calls;
+mod restx;
 
 use tree_sitter::{Node, Parser};
 
@@ -1217,6 +1218,7 @@ impl<'a> Walker<'a, '_> {
                 (statement, value.map(unwrap_python_value))
             })
             .collect();
+        let returns_restx = self.keep_returned_restx(&returned);
         let hands_out_router =
             |value: Node<'_>| match (value.kind(), value.child_by_field_name("function")) {
                 ("call", Some(function)) => {
@@ -1229,7 +1231,8 @@ impl<'a> Walker<'a, '_> {
                 }
                 _ => false,
             };
-        let uses_routers = !self.analysis.routers.is_empty()
+        let uses_routers = returns_restx
+            || !self.analysis.routers.is_empty()
             || !self.analysis.router_inclusions.is_empty()
             || self.analysis.routes.iter().any(|r| r.receiver.is_some())
             || returned
@@ -1998,11 +2001,21 @@ impl<'a> Walker<'a, '_> {
             let property = function
                 .child_by_field_name("attribute")
                 .map(|a| self.text(a))
-                .filter(|p| matches!(p.as_str(), "include_router" | "register_blueprint"));
+                .filter(|p| {
+                    matches!(
+                        p.as_str(),
+                        "include_router" | "register_blueprint" | "add_namespace"
+                    )
+                });
             if let Some(property) = property {
                 if let Some(object) = function.child_by_field_name("object") {
+                    let written = if property == "add_namespace" {
+                        self.router_value(object).written()
+                    } else {
+                        self.text(object)
+                    };
                     let callee = Callee::Member {
-                        object: vec![self.text(object)],
+                        object: vec![written],
                         property,
                     };
                     self.extract_router_inclusion(
@@ -2100,6 +2113,12 @@ impl<'a> Walker<'a, '_> {
         let Some(function) = right.child_by_field_name("function") else {
             return;
         };
+        let arguments = right.child_by_field_name("arguments");
+        let span = span_of(assignment, self.source);
+        if let Some(namespace) = self.namespace_of_an_api(name, function, arguments, span) {
+            self.keep_restx(namespace);
+            return;
+        }
         let constructor = match self.callee_shape(function) {
             Some(Callee::Identifier { name }) => name,
             Some(Callee::Member { property, .. }) => property,
@@ -2133,7 +2152,6 @@ impl<'a> Walker<'a, '_> {
                     }),
                 _ => false,
             };
-        let arguments = right.child_by_field_name("arguments");
         if let Some(constructor) = self.framework_class(function) {
             let declaration = RouterDeclaration {
                 name: name.to_owned(),
@@ -2142,12 +2160,14 @@ impl<'a> Walker<'a, '_> {
                 constructor,
                 // None is built around another router.
                 arguments: Vec::new(),
-                span: span_of(assignment, self.source),
+                flask_restx: false,
+                made_on: None,
+                span,
             };
             // Flask's own order: name, import name, static folder, static URL
             // path, template folder, URL prefix.
             let (prefix, prefix_unresolved) = if declaration.is_blueprint() {
-                self.url_prefix(arguments, Some(5))
+                self.path_argument(arguments, "url_prefix", Some(5))
             } else {
                 (None, false)
             };
@@ -2159,6 +2179,9 @@ impl<'a> Walker<'a, '_> {
             return;
         }
         if !application && !constructor.ends_with("Router") {
+            if let Some(declaration) = self.restx_object(name, function, arguments, span) {
+                self.keep_restx(declaration);
+            }
             return;
         }
         // An application takes no prefix, whatever `**settings` carries.
@@ -2173,7 +2196,9 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             constructor,
             arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a).to_vec()),
-            span: span_of(assignment, self.source),
+            flask_restx: false,
+            made_on: None,
+            span,
         });
     }
 
@@ -2184,6 +2209,21 @@ impl<'a> Walker<'a, '_> {
     /// Quart's follow Flask's rules, and so do the blueprints of the libraries
     /// built on either. Sanic's do not, and are left alone.
     fn framework_class(&self, function: Node<'_>) -> Option<String> {
+        let (library, class) = self.library_class(function)?;
+        let known = match class.as_str() {
+            "Flask" => library == "flask",
+            "Quart" => library == "quart",
+            "NinjaExtraAPI" => library == "ninja_extra",
+            _ if class.ends_with("NinjaAPI") => true,
+            _ => class.ends_with("Blueprint") && library != "sanic",
+        };
+        known.then_some(class)
+    }
+
+    /// The class `function` names, by the name it is declared under, and the
+    /// first part of the module it is imported from: `flask` and `Blueprint`
+    /// for `flask.Blueprint`. That is empty when no import binds the name.
+    fn library_class(&self, function: Node<'_>) -> Option<(&str, String)> {
         let (module, class) = match self.callee_shape(function)? {
             Callee::Identifier { name } => match self.imported_as(&name) {
                 Some((module, imported)) => (module, imported.to_owned()),
@@ -2198,15 +2238,7 @@ impl<'a> Walker<'a, '_> {
                 (module.map_or("", |i| i.specifier.as_str()), property)
             }
         };
-        let library = first_name(module);
-        let known = match class.as_str() {
-            "Flask" => library == "flask",
-            "Quart" => library == "quart",
-            "NinjaExtraAPI" => library == "ninja_extra",
-            _ if class.ends_with("NinjaAPI") => true,
-            _ => class.ends_with("Blueprint") && library != "sanic",
-        };
-        known.then_some(class)
+        Some((first_name(module), class))
     }
 
     /// Whether `word`, in an annotation, is a blueprint's class.
@@ -2226,12 +2258,14 @@ impl<'a> Walker<'a, '_> {
         })
     }
 
-    /// A blueprint's `url_prefix`, and whether there may be one that is not
-    /// read. `None` is Flask's default, and written out it means the same.
-    /// `position` is its place when it is passed without its name.
-    fn url_prefix(
+    /// The path a call is given as `keyword`, a blueprint's `url_prefix` say,
+    /// and whether there may be one that is not read. `None` is the libraries'
+    /// default, and written out it means the same. `position` is its place when
+    /// it is passed without its name.
+    fn path_argument(
         &self,
         arguments: Option<Node<'_>>,
+        keyword: &str,
         position: Option<usize>,
     ) -> (Option<String>, bool) {
         let Some(args) = arguments else {
@@ -2245,7 +2279,7 @@ impl<'a> Walker<'a, '_> {
         let named = given.iter().find(|n| {
             n.kind() == "keyword_argument"
                 && n.child_by_field_name("name")
-                    .is_some_and(|name| self.text(name) == "url_prefix")
+                    .is_some_and(|name| self.text(name) == keyword)
         });
         let value = match (named, position) {
             (Some(argument), _) => argument.child_by_field_name("value"),
@@ -2273,8 +2307,9 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// `parent.include_router(child, prefix="/x")`, and Flask's
-    /// `parent.register_blueprint(child, url_prefix="/x")` (#285).
+    /// `parent.include_router(child, prefix="/x")`, Flask's
+    /// `parent.register_blueprint(child, url_prefix="/x")` (#285) and
+    /// flask-restx's `parent.add_namespace(child, path="/x")` (#326).
     ///
     /// Records the mounting, not a resolved path. Which routers these names
     /// refer to, and what prefix the chain composes to, is the resolver's
@@ -2293,13 +2328,12 @@ impl<'a> Walker<'a, '_> {
             return;
         }
         let registers_blueprint = property == "register_blueprint";
-        if !registers_blueprint && property != "include_router" {
-            return;
-        }
-        let child_keyword = if registers_blueprint {
-            "blueprint"
-        } else {
-            "router"
+        let adds_namespace = property == "add_namespace";
+        let child_keyword = match property.as_str() {
+            "register_blueprint" => "blueprint",
+            "include_router" => "router",
+            "add_namespace" => "ns",
+            _ => return,
         };
         let Some(args) = arguments else { return };
         let mut cursor = args.walk();
@@ -2334,13 +2368,17 @@ impl<'a> Walker<'a, '_> {
         // `[app.register_blueprint(bp) for bp in blueprints]` registers each,
         // not what `bp` is outside.
         if let RouterValue::Name(name) = &child_value {
-            if registers_blueprint && self.expression_binding(first_name(name)).is_some() {
+            if (registers_blueprint || adds_namespace)
+                && self.expression_binding(first_name(name)).is_some()
+            {
                 child_value = RouterValue::Expression(vec![name.clone()].into());
             }
         }
-        let child = shown(&child_value);
+        let child = child_value.written();
         let (prefix, prefix_unresolved) = if registers_blueprint {
-            self.url_prefix(arguments, None)
+            self.path_argument(arguments, "url_prefix", None)
+        } else if adds_namespace {
+            self.path_argument(arguments, "path", Some(1))
         } else {
             self.keyword_string(arguments, "prefix")
         };
@@ -2369,6 +2407,7 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             registers_blueprint,
             adds_ninja_router: false,
+            adds_namespace,
             span: span_of(call, self.source),
         });
     }
@@ -2431,12 +2470,13 @@ impl<'a> Walker<'a, '_> {
         self.analysis.router_inclusions.push(RouterInclusion {
             prefix_attribute: None,
             parent: parent.join("."),
-            child: shown(&child_value),
+            child: child_value.written(),
             child_value,
             prefix_unresolved: prefix.is_none(),
             prefix,
             registers_blueprint: false,
             adds_ninja_router: true,
+            adds_namespace: false,
             span: span_of(call, self.source),
         });
     }
@@ -2531,6 +2571,11 @@ impl<'a> Walker<'a, '_> {
             return;
         };
         let arguments = call.child_by_field_name("arguments");
+        if property == "route"
+            && self.extract_restx_routes(&object, arguments, decorator, decorated)
+        {
+            return;
+        }
         let Some(path_node) = arguments.and_then(|a| {
             let mut c = a.walk();
             a.named_children(&mut c)
@@ -2540,13 +2585,7 @@ impl<'a> Walker<'a, '_> {
             return; // no path argument: nothing to observe
         };
 
-        // `@app.get`, `@router.post`, `@bp.route`, … — a single receiver whose
-        // name is a known route registrar.
-        let known_registrar = object.len() == 1
-            && (ROUTE_DECORATOR_OBJECTS.contains(&object[0].as_str())
-                || object[0].ends_with("_router")
-                || object[0].ends_with("_app")
-                || object[0] == "bp");
+        let known_registrar = is_known_registrar(&object);
         // A blueprint may be bound to any name at all. Superset registers four
         // routes on `health_blueprint`, and requiring the name to be on a list
         // lost every one of them at M07. The discriminating evidence is the
@@ -3205,16 +3244,16 @@ fn anchored_literal_prefix(pattern: &str) -> Option<String> {
     (!regex).then(|| rest.to_owned())
 }
 
-/// An included router as an inclusion names it.
-fn shown(value: &RouterValue) -> String {
-    match value {
-        RouterValue::Name(name) | RouterValue::ImportPath(name) => name.clone(),
-        RouterValue::Call { callee, .. } => format!("{callee}()"),
-        RouterValue::CallAttribute {
-            callee, attribute, ..
-        } => format!("{callee}().{attribute}"),
-        RouterValue::Expression(_) => "(expression)".to_owned(),
-    }
+/// Whether `object` is a single name a route registrar is known by: that of
+/// `@app.get`, `@router.post`, `@bp.route`.
+fn is_known_registrar(object: &[String]) -> bool {
+    let [name] = object else {
+        return false;
+    };
+    ROUTE_DECORATOR_OBJECTS.contains(&name.as_str())
+        || name.ends_with("_router")
+        || name.ends_with("_app")
+        || name == "bp"
 }
 
 /// The text of a string literal, or of adjacent literals (`"/api/" "x/"`),

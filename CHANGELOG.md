@@ -7,6 +7,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a flask-restx route is matched at the path the application serves
+
+The prefix of an `Api` and the path of a `Namespace` were not read. With
+`api = Api(app, prefix="/api")` and `api.add_namespace(users, path="/users")`, a
+request to `/me` was linked to `@users.route("/me")` with confidence, and one to
+`/api/users/me` matched nothing (#326). For flask-restx and flask-restplus:
+
+- The blueprint's prefix, the `Api`'s, the namespace's path and the route's are
+  now put together, also across modules, factories, `init_app` and classes
+  derived from `Api`.
+- Where one of them is not known, the route is refused as one whose mount is
+  unknown. That is so for a namespace that is added in a loop, or nowhere that
+  can be seen.
+- `@ns.route("/me", "/self")` declares both paths, and `@ns.route("")` the
+  namespace's own.
+
+`add_resource` is still not read, and neither is flask-restful. See
+[the rules](docs/resolver/routers.md#flask-restx).
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its

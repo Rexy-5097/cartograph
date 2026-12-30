@@ -1,0 +1,683 @@
+Where a flask-restx route is served (#326). Each case is a project: a line that
+starts with three hashes names it and the text after it is `app.py`, which has
+the usual imports before it: Flask, Blueprint, and Api, Namespace, Resource of
+flask-restx. `--- path` starts another file, which has only what is shown.
+
+`:: Me(get, post) = ns.route('/me')` stands for a `Resource` called `Me` with
+those methods, decorated with `@ns.route('/me')`.
+
+A line that starts with `?` is a request and the class it must be linked to. `-`
+is no link, and `refused` is none with a candidate whose mount is not known. The
+request is a `fetch` that states no method when none is given here.
+
+### the form of the issue
+app = Flask(__name__)
+api = Api(app, prefix='/api')
+users = Namespace('users')
+api.add_namespace(users, path='/users')
+:: Me(get) = users.route('/me')
+? /api/users/me Me
+? /me -
+? /users/me -
+
+### a namespace is served under its name
+app = Flask(__name__)
+api = Api(app)
+ns = Namespace('users')
+api.add_namespace(ns)
+:: Me(get) = ns.route('/me')
+? /users/me Me
+? /me -
+
+### or under its path
+app = Flask(__name__)
+api = Api(app)
+ns = Namespace('users', path='/u')
+api.add_namespace(ns)
+:: Me(get) = ns.route('/me')
+? /u/me Me
+? /users/me -
+
+### a namespace the Api makes
+app = Flask(__name__)
+api = Api(app)
+ns = api.namespace('todos', description='x')
+:: Me(get) = ns.route('/me')
+? /todos/me Me
+? /me -
+
+### the path stated where it is added replaces its own
+app = Flask(__name__)
+api = Api(app)
+ns = Namespace('users', path='/u')
+api.add_namespace(ns, '/x')
+:: Me(get) = ns.route('/me')
+? /x/me Me
+? /u/me -
+? /x/u/me -
+? /me -
+
+### an empty path and None there do not
+app = Flask(__name__)
+api = Api(app)
+a = Namespace('a')
+b = Namespace('b')
+api.add_namespace(a, path='')
+api.add_namespace(b, path=None)
+:: A(get) = a.route('/me')
+:: B(get) = b.route('/me')
+? /a/me A
+? /b/me B
+? /me -
+
+### a path of one slash is the root
+app = Flask(__name__)
+api = Api(app)
+a = api.namespace('a', path='/')
+b = Namespace('b')
+api.add_namespace(b, path='/')
+:: A(get) = a.route('/one')
+:: B(get) = b.route('/two')
+? /one A
+? /two B
+? /a/one -
+? /b/two -
+
+### a route on the Api itself
+app = Flask(__name__)
+api = Api(app, prefix='/v1')
+:: Me(get) = api.route('/me')
+? /v1/me Me
+? /me -
+
+### an Api on a blueprint
+bp = Blueprint('api', __name__, url_prefix='/api')
+api = Api(bp, doc='/doc')
+ns = api.namespace('users')
+:: Me(get) = ns.route('/me')
+app = Flask(__name__)
+app.register_blueprint(bp)
+? /api/users/me Me
+? /users/me -
+? /me -
+
+### whose registration states the prefix
+bp = Blueprint('api', __name__, url_prefix='/api')
+api = Api(bp, prefix='/x')
+ns = api.namespace('users')
+:: Me(get) = ns.route('/me')
+app = Flask(__name__)
+app.register_blueprint(bp, url_prefix='/v2')
+? /v2/x/users/me Me
+? /api/x/users/me -
+? /v2/users/me -
+
+### nested blueprints
+root = Blueprint('r', __name__, url_prefix='/r')
+bp = Blueprint('a', __name__, url_prefix='/a')
+api = Api(bp, prefix='/p')
+ns = api.namespace('users')
+:: Me(get) = ns.route('/me')
+root.register_blueprint(bp)
+app = Flask(__name__)
+app.register_blueprint(root)
+? /r/a/p/users/me Me
+? /a/p/users/me -
+
+### init_app on an application and on a blueprint
+app = Flask(__name__)
+bp = Blueprint('b', __name__, url_prefix='/b')
+one = Api(prefix='/one')
+two = Api(prefix='/two')
+one.init_app(app)
+two.init_app(bp, title='x')
+:: A(get) = one.route('/me')
+:: B(get) = two.route('/me')
+app.register_blueprint(bp)
+? /one/me A
+? /b/two/me B
+? /two/me -
+
+### the layout of the library's documentation
+from apis import api
+app = Flask(__name__)
+api.init_app(app)
+--- apis/__init__.py
+from flask_restx import Api
+from .cat import api as cat_ns
+from .dog import api as dog_ns
+api = Api(title='Zoo')
+api.add_namespace(cat_ns)
+api.add_namespace(dog_ns, path='/hounds')
+--- apis/cat.py
+from flask_restx import Namespace, Resource
+api = Namespace('cats', description='x')
+:: Cats(get) = api.route('/')
+:: Cat(get) = api.route('/<int:id>')
+--- apis/dog.py
+from flask_restx import Namespace, Resource
+api = Namespace('dogs', description='x')
+:: Dogs(get) = api.route('/list')
+? /cats/ Cats
+? /cats/3 Cat
+? /hounds/list Dogs
+? /dogs/list -
+? /list -
+
+### a package that its modules import from
+def create_app():
+    app = Flask(__name__)
+    from web.api import bp
+    app.register_blueprint(bp, url_prefix='/api')
+    return app
+--- web/__init__.py
+--- web/api/__init__.py
+from flask import Blueprint
+from flask_restx import Api
+bp = Blueprint('api', __name__)
+api = Api(bp)
+from . import users
+--- web/api/users.py
+from flask_restx import Resource
+from . import api
+ns = api.namespace('users')
+:: Me(get) = ns.route('/me')
+? /api/users/me Me
+? /users/me -
+
+### namespaces held by classes of one file
+from controller import api as user_ns
+from login import api as auth_ns
+app = Flask(__name__)
+api = Api(app)
+api.add_namespace(user_ns, path='/user')
+api.add_namespace(auth_ns)
+--- dto.py
+from flask_restx import Namespace
+class UserDto:
+    api = Namespace('users')
+    user = api.model('user', {})
+class AuthDto:
+    api = Namespace('auth')
+--- controller.py
+from flask_restx import Resource
+from dto import UserDto
+api = UserDto.api
+:: Users(get) = api.route('/')
+--- login.py
+from flask_restx import Resource
+import dto
+api = dto.AuthDto.api
+:: Login(post) = api.route('/login')
+? /user/ Users
+? POST /auth/login Login
+? POST /login -
+
+### everything in a factory
+def create_app():
+    app = Flask(__name__)
+    api = Api(app, prefix='/api')
+    ns = Namespace('users')
+    api.add_namespace(ns)
+    @ns.route('/me')
+    class Me(Resource):
+        def get(self): return {}
+    return app
+? /api/users/me Me
+? /me -
+
+### objects kept on self
+class Server:
+    def __init__(self):
+        self.app = Flask(__name__)
+        self.api = Api(self.app, prefix='/api')
+        self.api.add_namespace(ns)
+ns = Namespace('users')
+:: Me(get) = ns.route('/me')
+? /api/users/me Me
+? /me -
+
+### a function that adds, given the Api
+from users import register
+app = Flask(__name__)
+api = Api(app, prefix='/api')
+register(api)
+--- users.py
+from flask_restx import Namespace, Resource
+ns = Namespace('users')
+:: Me(get) = ns.route('/me')
+def register(api):
+    api.add_namespace(ns)
+? /api/users/me Me
+? /me -
+
+### and one that nothing calls
+app = Flask(__name__)
+api = Api(app, prefix='/api')
+ns = Namespace('users')
+:: Me(get) = ns.route('/me')
+def register(api):
+    api.add_namespace(ns)
+? /me refused
+? /api/users/me -
+
+### an Api that a function hands out
+def build(app):
+    return Api(app, prefix='/v1')
+def make(app):
+    api = Api(app, prefix='/v2')
+    return api
+app = Flask(__name__)
+one = build(app)
+two = make(app)
+ns = one.namespace('users')
+:: A(get) = one.route('/a')
+:: B(get) = two.route('/b')
+:: C(get) = ns.route('/c')
+? /v1/a A
+? /v2/b B
+? /v1/users/c C
+? /a -
+? /b -
+
+### an Api only its getter names
+app = Flask(__name__)
+api = Api(app, prefix='/v1')
+def get_api():
+    return api
+a = get_api().namespace('a')
+b = Namespace('b')
+get_api().add_namespace(b)
+:: A(get) = a.route('/me')
+:: B(get) = b.route('/me')
+? /v1/a/me A
+? /v1/b/me B
+? /me -
+
+### a function that adds routes to the namespace it is given
+from routes import add
+app = Flask(__name__)
+api = Api(app)
+add(api.namespace('unread'))
+--- other.py
+from flask_restx import Api, Namespace
+from more import grow
+api = Api()
+users = Namespace('users')
+api.add_namespace(users)
+grow(users)
+--- routes.py
+from flask_restx import Resource
+def add(ns):
+    @ns.route('/one')
+    class One(Resource):
+        def get(self): return {}
+--- more.py
+from flask_restx import Resource
+def grow(ns):
+    @ns.route('/two')
+    class Two(Resource):
+        def get(self): return {}
+? /one refused
+? /users/two Two
+? /two -
+
+### URLs of a resource
+app = Flask(__name__)
+api = Api(app)
+ns = api.namespace('users')
+:: Root(get) = ns.route('')
+:: Me(get) = ns.route('/me', '/self', endpoint='me')
+:: Word(get) = ns.route('word')
+? /users Root
+? /users/me Me
+? /users/self Me
+? /self -
+? /users/word -
+? /word -
+
+### slashes at both ends of a prefix
+app = Flask(__name__)
+api = Api(app, prefix='/api/')
+ns = Namespace('users', path='/users/')
+api.add_namespace(ns)
+other = Namespace('other')
+api.add_namespace(other, path='/other/')
+:: Me(get) = ns.route('/me')
+:: Other(get) = other.route('/me')
+? /api/users/me Me
+? /api/other/me Other
+? /me -
+
+### other names for the library
+--- app/one.py
+import flask, flask_restx as rx
+app = flask.Flask(__name__)
+api = rx.Api(app, prefix='/one')
+ns = rx.Namespace(name='users')
+api.add_namespace(ns=ns)
+@ns.route('/me')
+class One(rx.Resource):
+    def get(self): return {}
+--- app/two.py
+from flask import Flask
+from flask_restplus import Api, Namespace as NS, Resource
+app = Flask(__name__)
+api = Api(app=app, prefix='/two')
+ns = NS('users')
+api.add_namespace(ns)
+:: Two(get) = ns.route('/me')
+--- app/three.py
+from flask import Flask
+try:
+    from flask_restx import Api, Resource
+except ImportError:
+    from flask_restplus import Api, Resource
+api = Api(Flask(__name__), prefix='/three')
+ns = api.namespace('users')
+:: Three(get) = ns.route('/me')
+? /one/users/me One
+? /two/users/me Two
+? /three/users/me Three
+? /me -
+
+### a file that does not import the library
+from ext import api
+import users
+app = Flask(__name__)
+api.init_app(app)
+--- ext.py
+from flask_restx import Api, Resource
+api = Api(prefix='/api')
+class Base(Resource):
+    pass
+--- users.py
+from ext import api, Base
+ns = api.namespace('users')
+@ns.route('/me')
+class Me(Base):
+    def get(self): return {}
+? /api/users/me Me
+? POST /api/users/me Me
+? /me -
+
+### a class of the project derived from Api
+from kinds import HttpsApi
+app = Flask(__name__)
+api = HttpsApi(app, prefix='/v1')
+ns = api.namespace('users')
+:: Me(get) = ns.route('/me')
+class Rest(HttpsApi):
+    pass
+rest = Rest(app, prefix='/v3')
+:: Here(get) = rest.route('/here')
+--- kinds.py
+from flask_restx import Api, Namespace
+class HttpsApi(Api):
+    @property
+    def specs_url(self): return ''
+class OwnNamespace(Namespace):
+    pass
+--- web.py
+from flask import Flask
+from kinds import HttpsApi, OwnNamespace
+app = Flask(__name__)
+api = HttpsApi(app, prefix='/v2')
+own = OwnNamespace('own')
+api.add_namespace(own)
+--- ping.py
+from flask_restx import Resource
+from web import api, own
+:: Ping(get) = api.route('/ping')
+:: Own(get) = own.route('/me')
+? /v1/users/me Me
+? /v3/here Here
+? /v2/ping Ping
+? /v2/own/me Own
+? /ping -
+? /me -
+
+### which may set its prefix itself
+from kinds import OwnApi, OwnNamespace
+app = Flask(__name__)
+one = OwnApi(app)
+two = Api(app)
+ns = OwnNamespace('users')
+two.add_namespace(ns)
+:: A(get) = one.route('/a')
+:: B(get) = ns.route('/b')
+--- kinds.py
+from flask_restx import Api, Namespace
+class OwnApi(Api):
+    def __init__(self, app):
+        super().__init__(app, prefix='/v1')
+class OwnNamespace(Namespace):
+    @property
+    def path(self): return '/v2' + super().path
+? /a refused
+? /b refused
+? /users/b -
+
+### a name that is not read, and a path that is
+app = Flask(__name__)
+api = Api(app)
+ns = Namespace(__name__)
+api.add_namespace(ns, path='/users')
+:: Me(get) = ns.route('/me')
+? /users/me Me
+? /me -
+
+### a prefix of the Api that is not read
+import os
+app = Flask(__name__)
+one = Api(app, prefix=os.environ['P'])
+two = Api(app, **OPTIONS)
+ns = one.namespace('users')
+:: A(get) = one.route('/a')
+:: B(get) = two.route('/b')
+:: C(get) = ns.route('/c')
+? /a refused
+? /b refused
+? /c refused
+? /users/c -
+
+### a path of a namespace that is not read
+app = Flask(__name__)
+api = Api(app)
+a = Namespace('a', path=PATH)
+b = Namespace('b')
+c = Namespace(NAME)
+d = Namespace('d', **OPTIONS)
+api.add_namespace(a)
+api.add_namespace(b, path=PATH)
+api.add_namespace(c)
+api.add_namespace(d)
+:: A(get) = a.route('/a')
+:: B(get) = b.route('/b')
+:: C(get) = c.route('/c')
+:: D(get) = d.route('/d')
+? /a refused
+? /b refused
+? /b/b -
+? /c refused
+? /d refused
+? /d/d -
+
+### a namespace added nowhere, or in a loop
+app = Flask(__name__)
+api = Api(app)
+a = Namespace('a')
+b = Namespace('b')
+ns = Namespace('c')
+for ns in (b, other):
+    api.add_namespace(ns)
+[api.add_namespace(a) for a in (ns,)]
+:: A(get) = a.route('/a')
+:: B(get) = b.route('/b')
+? /a refused
+? /a/a -
+? /b refused
+? /b/b -
+
+### a namespace that cannot be followed
+import registry
+app = Flask(__name__)
+api = Api(app)
+known = api.namespace('known')
+users_ns = registry.of('users')
+:: Me(get) = users_ns.route('/me')
+--- registry.py
+def of(name):
+    return TABLE[name]
+? /me refused
+
+### a test's application says nothing of the deployed one
+from users import ns
+app = Flask(__name__)
+api = Api(app, prefix='/api')
+api.add_namespace(ns)
+--- users.py
+from flask_restx import Namespace, Resource
+ns = Namespace('users')
+only_tested = Namespace('tested')
+:: Me(get) = ns.route('/me')
+:: Tested(get) = only_tested.route('/tested')
+--- tests/test_users.py
+from flask import Flask
+from flask_restx import Api
+from users import ns, only_tested
+app = Flask(__name__)
+api = Api(app)
+api.add_namespace(ns, path='/t')
+api.add_namespace(only_tested)
+? /api/users/me Me
+? /t/me -
+? /tested refused
+? /tested/tested -
+
+### a namespace added to two Apis
+app = Flask(__name__)
+one = Blueprint('v1', __name__, url_prefix='/v1')
+two = Blueprint('v2', __name__, url_prefix='/v2')
+ns = Namespace('users')
+Api_1 = Api(one)
+Api_2 = Api(two)
+Api_1.add_namespace(ns)
+Api_2.add_namespace(ns)
+app.register_blueprint(one)
+app.register_blueprint(two)
+:: Me(get) = ns.route('/me')
+? /me refused
+? /v1/users/me -
+
+### one name for two namespaces
+app = Flask(__name__)
+api = Api(app)
+ns = api.namespace('users')
+:: A(get) = ns.route('/a')
+ns = api.namespace('orders')
+:: B(get) = ns.route('/b')
+? /a refused
+? /b refused
+? /users/b -
+
+### an Api on what cannot be identified
+import parts
+app = Flask(__name__)
+api = Api(parts.blueprint_for('x'))
+:: Me(get) = api.route('/me')
+--- parts.py
+def blueprint_for(name):
+    return TABLE[name]
+? /me refused
+
+### an Api with nothing before its routes, however it is given an application
+def make_app():
+    return Flask(__name__)
+web = make_app()
+a = Api(web)
+b = Api(app=web)
+c = Api()
+d = Api(None)
+def init_app(app):
+    c.init_app(app)
+for extension in (d,):
+    extension.init_app(web)
+:: A(get) = a.route('/a')
+:: B(get) = b.route('/b')
+:: C(get) = c.route('/c')
+:: D(get) = d.route('/d')
+? /a A
+? /b B
+? /c C
+? /d D
+
+### a parameter called api, and no call
+--- routes.py
+from flask_restx import Resource
+def routes(api):
+    @api.route('/ping')
+    class Ping(Resource):
+        def get(self): return {}
+? /ping Ping
+
+### the rest of a Flask application
+app = Flask(__name__)
+bp = Blueprint('b', __name__, url_prefix='/b')
+api = Api(app, prefix='/api')
+@app.route('/health')
+def health(): return 'ok'
+@bp.route('/plain')
+def plain(): return 'ok'
+app.register_blueprint(bp)
+? /health health
+? POST /health health
+? /b/plain plain
+? /api/health -
+
+### the Api of another library
+--- smorest.py
+from flask import Flask
+from flask.views import MethodView
+from flask_smorest import Api, Blueprint
+app = Flask(__name__)
+api = Api(app)
+blp = Blueprint('pets', __name__, url_prefix='/pets')
+@blp.route('/all')
+class Pets(MethodView):
+    def get(self): return []
+api.register_blueprint(blp)
+--- fast.py
+from argparse import Namespace
+from fastapi import FastAPI, APIRouter
+ns = Namespace(a=1)
+api = FastAPI()
+router = APIRouter(prefix='/x')
+@router.get('/me')
+def me(): ...
+@api.get('/ping')
+def ping(): ...
+api.include_router(router)
+? /pets/all Pets
+? POST /pets/all Pets
+? /x/me me
+? /ping ping
+
+### a route added by a call is not read
+app = Flask(__name__)
+api = Api(app)
+class Me(Resource):
+    def get(self): return {}
+api.add_resource(Me, '/me')
+? /me -
+
+### the methods the decorator states
+app = Flask(__name__)
+api = Api(app)
+:: Me(get, post) = api.route('/me', methods=['POST'])
+:: Any(get) = api.route('/any', methods=METHODS)
+:: Splat(get) = api.route('/splat', **OPTIONS)
+? POST /me Me
+? GET /me -
+? POST /any Any
+? POST /splat Splat
