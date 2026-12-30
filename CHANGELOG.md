@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — `SECURITY.md` describes the present code
+
+It still said that there is no network code, no AI integration and no released
+version (#343). It now says which parts use the network, what an AI explanation
+sends and where, and what the MCP server answers about. A test reads `Cargo.lock` and
+fails if the command line or the MCP server gets an HTTP client. The invariants, how
+to report a vulnerability, which versions get support and the scope are unchanged.
+
 ### Changed — the MCP server's `diff` names what changed, and unknown arguments are refused
 
 - `diff` answered only with counts, so an assistant could say that a relationship

@@ -13,7 +13,7 @@ makes it safe to run against an employer's monorepo.
 | **Credentials live in the OS keychain** | Never in configuration files, never in the repository. |
 | **Logs never carry secrets** | No source contents, tokens, credentials or environment variable values. Redaction happens at the tracing layer. |
 | **Telemetry is opt-in** | Off by default. |
-| **Minimum GitHub scopes** | The GitHub App (M14) requests the least it can function with. |
+| **Minimum GitHub scopes** | The least it can function with. There is no GitHub App; the pull-request review (M14) is a workflow with `contents: read` and `pull-requests: write`, and nothing else. |
 | **MCP is session-scoped** | The MCP server (M15) exposes only the repository authorised in the current session. |
 | **Temporary files are cleaned on exit** | |
 
@@ -25,19 +25,78 @@ are recorded in [ADR-0005](docs/adr/ADR-0005-local-first-privacy.md).
 Not by convention. Where possible, by construction:
 
 - `SourceLocation` **rejects absolute paths and `..` traversal** at
-  construction, so a local filesystem layout cannot enter the graph, a log line
-  or an exported artefact.
+  construction, so a local filesystem layout cannot enter the graph as the
+  location of anything.
 - `NodeKind::EnvVar` records an environment variable **name only**. There is no
   field for a value.
-- The CLI writes logs to stderr and structured output to stdout, and no code
-  path logs file contents.
+- The command line writes logs to stderr and structured output to stdout. Every
+  logged value passes a formatter that replaces home-directory and drive paths
+  and credential-shaped values. It knows a fixed list of shapes, so it is a
+  second line of defence and not a general secret scanner. The MCP server and
+  the desktop application do not turn logging on.
+- The AI key is held in a type that cannot be displayed or serialised, and whose
+  debug form is a placeholder.
+- The command line and the MCP server write no files, temporary ones included.
+  Cartograph's code in the desktop application writes one, the AI settings
+  described below.
+- There is no telemetry code.
 - Quality gate [QG-005](agentos/gates/QG-005-security-and-secrets.md) scans
   tracked files for credential patterns and machine-specific paths on every
   pull request.
 
-At M00 there is no network code, no credential storage and no AI integration —
-so most of the surface these invariants protect does not exist yet. They are
-written down now because retrofitting them later is how they get compromised.
+## What uses the network today
+
+| Part | Network |
+|---|---|
+| `cartograph` (command line) | None. It has no HTTP client among its dependencies, which a test checks, and no command that listens. |
+| `cartograph-mcp` | None of its own: it speaks over stdin and stdout, and the same test covers it. Its answers go to the assistant you connected, which may send them to its own provider. |
+| Desktop application | One kind of request, to one address, when you ask for an AI explanation in a repository where you switched AI on. |
+
+Two experiments under `experiment/`, which no release build contains, open a web
+server on `127.0.0.1` only: `browser-explorer` and `tui`. Both refuse a request
+whose `Host` is not their own address. `browser-explorer` can show lines of
+source, from files the analysis cites, and needs a token, new at each start, for
+all its data. `tui` has no token, so another program on the same computer can read
+the names and file paths of its map while it runs.
+
+### The AI request
+
+The HTTP client is in one crate, `cartograph-ask`, and of the parts above only the
+desktop application depends on it
+([ADR-0021](docs/adr/ADR-0021-ask-boundary-and-citation-contract.md)). A request
+is made only when the selection belongs to the current analysis, AI is switched on
+for the repository, and a key for it is in the OS keychain. Otherwise nothing is
+sent. With AI off, or without a key, the evidence is shown on its own.
+
+It goes to `https://api.groq.com`. Plain HTTP is refused, no redirect is followed,
+and a proxy set in your environment is used.
+
+- **Sent:** your question as you typed it, and the relationships that can be
+  followed from the part you selected. For each, that is the kind, name and
+  repository-relative file of both ends, the file and line it was seen at, how it
+  was found and with what confidence, and Cartograph's own sentence about it, which
+  can hold a route, a table name or a call such as `Order(...)`.
+- **Not sent:** source files, and where the repository is on your computer. If one
+  of those sentences holds a home-directory or drive path, or a credential-shaped
+  value, nothing is sent.
+
+The answer is shown only if every quotation in it matches the evidence that was
+sent. It cannot change the map.
+
+The key is read from the keychain for each request, under the service
+`cartograph-ask`. The application has no screen for storing one yet. Which
+repositories have AI switched on is kept in `Cartograph/ask-optin.json` in your
+user configuration folder: the folder's path, an identifier made on this computer,
+and on or off. It never holds a key.
+
+### The MCP server
+
+The command line that starts the server fixes which repository it answers about
+([ADR-0020](docs/adr/ADR-0020-mcp-boundary-and-authorization.md)). No request can
+add or change one, and a request for any other folder is refused before anything is
+read. Answers hold repository-relative paths only. When two folders are given, the
+assistant is told their folder names, or `tree-1` and `tree-2` when those are the
+same.
 
 ## Reporting a vulnerability
 
@@ -52,8 +111,9 @@ times reflect that and will be stated honestly rather than promised optimistical
 
 ## Supported versions
 
-Pre-alpha. No released version exists, so no version receives security support
-yet. This section will be replaced when v0.1.0 ships (M09).
+Version 0.1.0 is an early release ([changelog](CHANGELOG.md),
+[release notes](docs/releases/v0.1.0.md)). No version receives security support
+yet.
 
 ## Scope
 

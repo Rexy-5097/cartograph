@@ -4,7 +4,7 @@
 //!
 //! `SECURITY.md` states as an invariant that "Logs never carry secrets…
 //! Redaction happens at the tracing layer", and `docs/security/README.md`
-//! schedules the mechanical form for "the first LSP/network code". Until M16
+//! scheduled the mechanical form for "the first LSP/network code". Until M16
 //! there was none, so the invariant held by discipline: the CLI's
 //! `init_tracing` carries a comment saying nothing may log a file's text, and
 //! nothing enforced it.
