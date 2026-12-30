@@ -315,6 +315,8 @@ fn unsupported_keywords_are_not_silently_ignored() {
     walk(&schema(), "schema", &mut unsupported);
     walk(&schema_version_file("1.4"), "schema-1.4", &mut unsupported);
     walk(&schema_version_file("1.5"), "schema-1.5", &mut unsupported);
+    walk(&schema_version_file("1.6"), "schema-1.6", &mut unsupported);
+    walk(&schema_version_file("1.7"), "schema-1.7", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -616,19 +618,19 @@ fn documents_with_excluded_tests_conform_to_1_4() {
     for args in [
         vec![
             "trace",
-            "http.ts",
+            "loadOrders",
             "--json",
             "--exclude-tests",
             "--path",
-            "<fixtures>",
+            "<clean>",
         ],
         vec![
             "blast",
-            "http.ts",
+            "loadOrders",
             "--json",
             "--exclude-tests",
             "--path",
-            "<fixtures>",
+            "<clean>",
         ],
         vec!["diff", "<clean>", "<clean>", "--json", "--exclude-tests"],
         vec!["match", "--json", "--exclude-tests", "<fixtures>"],
@@ -651,8 +653,8 @@ fn documents_with_excluded_tests_conform_to_1_4() {
 #[test]
 fn documents_without_the_flag_still_declare_1_3_and_1_4_only_adds() {
     for args in [
-        vec!["trace", "http.ts", "--json", "--path", "<fixtures>"],
-        vec!["blast", "http.ts", "--json", "--path", "<fixtures>"],
+        vec!["trace", "loadOrders", "--json", "--path", "<clean>"],
+        vec!["blast", "loadOrders", "--json", "--path", "<clean>"],
         vec!["diff", "<clean>", "<clean>", "--json"],
     ] {
         let mut document = json_of(&args);
@@ -740,7 +742,7 @@ fn diff_documents_with_parse_problems_conform_to_1_5() {
         assert!(document["result"]["parsing"].is_object(), "{args:?}");
 
         // Read as 1.4 it does not conform, and the only thing wrong is the
-        // field 1.5 adds: without it, it is a 1.4 document.
+        // fields 1.5 adds: without them, it is a 1.4 document.
         let mut as_1_4 = document.clone();
         as_1_4["schema_version"] = Value::String("1.4".to_owned());
         let mut problems = Vec::new();
@@ -751,11 +753,10 @@ fn diff_documents_with_parse_problems_conform_to_1_5() {
             &mut problems,
         );
         assert!(!problems.is_empty(), "{args:?}: 1.5 validated as 1.4");
-        as_1_4["result"]
-            .as_object_mut()
-            .expect("result")
-            .remove("parsing");
-        assert_conforms_to("1.4", &format!("{args:?} without parsing"), &as_1_4);
+        let result = as_1_4["result"].as_object_mut().expect("result");
+        result.remove("parsing");
+        result.remove("incomplete");
+        assert_conforms_to("1.4", &format!("{args:?} without either"), &as_1_4);
     }
 }
 
@@ -799,11 +800,11 @@ fn each_side_of_parsing_has_the_envelope_shapes() {
     }
 }
 
-/// 1.5 is 1.4 with its two additions — the trace result's record of where it
-/// stopped looking (#197, #206) and each diff tree's parse problems (#179) —
-/// and nothing else.
+/// 1.5 is 1.4 with its three additions — the trace result's record of where
+/// it stopped looking (#197, #206), each diff tree's parse problems (#179) and
+/// the `incomplete` flag of all three results (#256, #270) — and nothing else.
 #[test]
-fn schema_1_5_is_1_4_plus_the_trace_cut_and_the_diff_parsing_and_nothing_else() {
+fn schema_1_5_is_1_4_plus_its_three_additions_and_nothing_else() {
     let mut newer = schema_version_file("1.5");
     let mut older = schema_version_file("1.4");
     for document in [&mut newer, &mut older] {
@@ -823,6 +824,14 @@ fn schema_1_5_is_1_4_plus_the_trace_cut_and_the_diff_parsing_and_nothing_else() 
             .remove("description");
     }
 
+    for (branch, name) in ["trace", "blast", "diff"].into_iter().enumerate() {
+        let flag = newer["properties"]["result"]["oneOf"][branch]["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove("incomplete")
+            .unwrap_or_else(|| panic!("1.5 adds the {name} result's incomplete"));
+        assert_eq!(flag["const"], true, "{name}: absent, never false");
+    }
     let trace = &mut newer["properties"]["result"]["oneOf"][0]["properties"];
     for added in ["truncated", "max_paths"] {
         trace
@@ -943,4 +952,293 @@ fn a_trace_cut_short_declares_1_5_and_conforms() {
             "{label}: a 1.5 document validated as 1.4: {problems:?}"
         );
     }
+}
+
+// ── 1.5: a result over a tree that was not read in full (#256, #270) ────
+
+/// `trace`, `blast` and `diff` over a tree holding a file that cannot be
+/// parsed say so in the result, declare 1.5 and conform to it. Over a tree
+/// that was read in full they carry no such key and declare what they did.
+#[test]
+fn an_incomplete_result_is_flagged_and_conforms_to_1_5() {
+    let cases: [&[&str]; 4] = [
+        &["trace", "http.ts", "--json", "--path", "<fixtures>"],
+        &["blast", "http.ts", "--json", "--path", "<fixtures>"],
+        &[
+            "blast",
+            "http.ts",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            "<fixtures>",
+        ],
+        &["diff", "<fixtures>", "<fixtures>", "--json"],
+    ];
+    for args in cases {
+        let document = json_of(args);
+        assert_eq!(document["result"]["incomplete"], true, "{args:?}");
+        assert_eq!(document["schema_version"], "1.5", "{args:?}");
+        assert_conforms_to("1.5", &format!("{args:?}"), &document);
+    }
+    let cases: [&[&str]; 3] = [
+        &["trace", "loadOrders", "--json", "--path", "<clean>"],
+        &["blast", "loadOrders", "--json", "--path", "<clean>"],
+        &["diff", "<clean>", "<clean>", "--json"],
+    ];
+    for args in cases {
+        let document = json_of(args);
+        assert!(document["result"].is_object(), "{args:?}: {document}");
+        assert!(document["result"].get("incomplete").is_none(), "{args:?}");
+        assert_eq!(document["schema_version"], "1.3", "{args:?}");
+    }
+}
+
+// ── 1.6: what was passed over, and `symbols` (#302, #303, #305) ─────────
+
+/// A tree with a model name two classes share and a Vue file.
+fn tree_with_gaps() -> throwaway::Dir {
+    let model = "from django.db import models\n\nclass Order(models.Model):\n    \
+                 class Meta:\n        db_table = 'orders'\n";
+    throwaway::Dir::with(&[
+        ("a/models.py", model),
+        ("b/models.py", model),
+        (
+            "app/models.py",
+            &model.replace("Order", "User").replace("orders", "users"),
+        ),
+        ("web/Page.vue", "<template></template>\n"),
+    ])
+}
+
+/// A throwaway directory, removed when dropped.
+mod throwaway {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Dir(pub PathBuf);
+
+    impl Dir {
+        pub fn with(files: &[(&str, &str)]) -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "cartograph-schema-gaps-{}-{}",
+                std::process::id(),
+                MADE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for (relative, contents) in files {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+                std::fs::write(path, contents).expect("write");
+            }
+            Self(root)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The documents that carry a gap declare 1.6 and conform to it, whatever
+/// else they carry. `match` and `diff` never do, and `match`'s is frozen.
+#[test]
+fn documents_that_say_what_was_passed_over_conform_to_1_6() {
+    let tree = tree_with_gaps();
+    let root = tree.0.to_str().expect("UTF-8 temp path");
+    for args in [
+        vec![root, "--json"],
+        vec!["trace", "User", "--json", "--path", root],
+        vec!["blast", "users", "--json", "--path", root],
+        vec![
+            "blast",
+            "users",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            root,
+        ],
+        vec!["symbols", root, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.6", "{args:?}");
+        assert_conforms_to("1.6", &format!("{args:?}"), &document);
+        assert_eq!(document["summary"]["orm_ambiguous"], 1, "{args:?}");
+        assert_eq!(
+            document["summary"]["unsupported_files"],
+            serde_json::json!({ "vue": 1 }),
+            "{args:?}"
+        );
+    }
+    for args in [
+        vec!["match", root, "--json"],
+        vec!["diff", root, root, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.3", "{args:?}");
+        assert!(
+            document["summary"].get("unsupported_files").is_none(),
+            "{args:?}"
+        );
+    }
+}
+
+/// `symbols` is new in 1.6, so every document of it declares 1.6, the error
+/// one included.
+#[test]
+fn every_symbols_document_conforms_to_1_6() {
+    for args in [
+        vec!["symbols", "<clean>", "--json"],
+        vec!["symbols", "<clean>", "--json", "--kind", "table"],
+        vec!["symbols", "<clean>", "--json", "--exclude-tests"],
+        vec!["symbols", "<fixtures>", "--json"],
+        vec!["symbols", "no/such/folder", "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.6", "{args:?}");
+        assert_eq!(document["command"], "symbols", "{args:?}");
+        assert_conforms_to("1.6", &format!("{args:?}"), &document);
+    }
+    let document = json_of(&["symbols", "<clean>", "--json"]);
+    assert_eq!(
+        document["result"]["symbols"].as_array().map(Vec::len),
+        document["nodes"].as_array().map(Vec::len),
+        "every node is a symbol"
+    );
+}
+
+/// 1.6 is 1.5 with two optional counts, one command and its result branch, and
+/// nothing else.
+#[test]
+fn schema_1_6_is_1_5_plus_its_additions_and_nothing_else() {
+    let mut newer = schema_version_file("1.6");
+    let mut older = schema_version_file("1.5");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    let summary = &mut newer["properties"]["summary"];
+    for added in ["orm_ambiguous", "unsupported_files"] {
+        summary["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.6 adds summary.{added}"));
+        assert!(
+            !summary["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|r| r == added),
+            "{added} is optional"
+        );
+    }
+    let commands = newer["properties"]["command"]["enum"]
+        .as_array_mut()
+        .expect("enum");
+    assert_eq!(commands.pop(), Some(Value::from("symbols")));
+    let branches = newer["properties"]["result"]["oneOf"]
+        .as_array_mut()
+        .expect("oneOf");
+    assert_eq!(branches.len(), 4);
+    branches.pop();
+    assert_eq!(newer, older);
+}
+
+// ── 1.7: what was held back (#317, #320, #322) ──────────────────────────
+
+/// A document that says what was held back declares 1.7 and conforms to it.
+#[test]
+fn documents_that_say_what_was_held_back_conform_to_1_7() {
+    let server = "from fastapi import FastAPI\nfrom rest_framework.routers import DefaultRouter\n\
+                  from models import Order\napp = FastAPI()\nrouter = DefaultRouter()\n\
+                  router.register('orders', Order)\n\n\
+                  @app.get('/api/orders')\ndef list_orders(session):\n    \
+                  return session.query(Order).all()\n";
+    let models = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+                  class Order(Base):\n    __tablename__ = 'orders'\n";
+    let refused = "export const load = () => fetch(`${process.env.API}/api/orders`);\n";
+    let linked = "export const load = () => fetch('/api/orders');\n";
+    let tree = |client: &str| {
+        throwaway::Dir::with(&[
+            ("main.py", server),
+            ("models.py", models),
+            ("web.ts", client),
+            ("web/Page.vue", "<template></template>\n"),
+        ])
+    };
+    let (before, after) = (tree(linked), tree(refused));
+    let (before, after) = (
+        before.0.to_str().expect("UTF-8 temp path"),
+        after.0.to_str().expect("UTF-8 temp path"),
+    );
+    for args in [
+        vec![after, "--json"],
+        vec!["trace", "list_orders", "--json", "--path", after],
+        vec!["blast", "list_orders", "--json", "--path", after],
+        vec![
+            "blast",
+            "orders",
+            "--json",
+            "--exclude-tests",
+            "--path",
+            after,
+        ],
+        vec!["symbols", after, "--json"],
+        vec!["diff", before, after, "--json"],
+    ] {
+        let document = json_of(&args);
+        assert_eq!(document["schema_version"], "1.7", "{args:?}");
+        assert_conforms_to("1.7", &format!("{args:?}"), &document);
+    }
+    // `match` is frozen, and a diff that removes nothing says nothing.
+    for args in [
+        vec!["match", after, "--json"],
+        vec!["diff", after, after, "--json"],
+    ] {
+        assert_eq!(json_of(&args)["schema_version"], "1.3", "{args:?}");
+    }
+}
+
+/// 1.7 is 1.6 with three optional keys, and nothing else.
+#[test]
+fn schema_1_7_is_1_6_plus_its_additions_and_nothing_else() {
+    let mut newer = schema_version_file("1.7");
+    let mut older = schema_version_file("1.6");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    for (place, added) in [
+        ("/properties/summary", "unread_routers"),
+        ("/properties/result/oneOf/1", "refused"),
+        (
+            "/properties/result/oneOf/2/properties/removed/items",
+            "unproved",
+        ),
+    ] {
+        let object = newer.pointer_mut(place).expect(place);
+        object["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.7 adds {place} {added}"));
+        let required = object["required"].as_array().expect("required");
+        assert!(!required.iter().any(|r| r == added), "{added} is optional");
+    }
+    assert_eq!(newer, older);
 }

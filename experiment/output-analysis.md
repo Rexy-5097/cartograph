@@ -4,7 +4,7 @@
 
 **Engine:** `cartograph.exe` built from `upstream/main` `9ee0dea`, the latest verified build (SHA-256 `496abda6ad80104a40647dfe4907d8adc465dd51c62b4ff817c49344a56327a7`).
 
-**Raw output:** `D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer/output/`. Nothing in it was edited.
+**Raw output:** `<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer/output/`. Nothing in it was edited.
 
 | File | Command |
 |---|---|

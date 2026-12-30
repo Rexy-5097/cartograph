@@ -68,8 +68,9 @@ impl std::fmt::Display for SourceLanguage {
 
 /// A region of source text.
 ///
-/// Lines and columns are 1-based, matching editors, language servers and the
-/// `file.tsx:34` rendering the product promises. `end_column` is exclusive:
+/// Lines and columns are 1-based, matching editors and the `file.tsx:34`
+/// rendering the product promises. A column counts characters (Unicode scalar
+/// values), and a UTF-8 byte order mark takes none. `end_column` is exclusive:
 /// a span covering the single character at line 1 column 1 has
 /// `start_column = 1, end_column = 2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,6 +173,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub axios: AxiosFacts,
+    /// TypeScript only: what its functions do with a request described to them
+    /// — see [`HandedOn`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub handed_on: HandedOn,
     /// What the file says about the clients its requests go through, for the
     /// base URL each is sent on — see [`crate::clients`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -192,8 +198,107 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub router_facts: RouterFacts,
+    /// Python only: the calls that may be given an ORM model; see
+    /// [`QueryFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub query_facts: QueryFacts,
+    /// TypeScript only: what each function does with a path it is given; see
+    /// [`PathFacts`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub path_facts: PathFacts,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What the functions of a `TypeScript` file do with a path they are given
+/// (#316), so that a request through the project's own client can be followed
+/// to where it is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathFacts {
+    /// The calls given a parameter of a function around them.
+    pub uses: Vec<PathUse>,
+    /// What each function that has a name gives back of a parameter.
+    pub returns: Vec<PathFlow>,
+    /// The module's constants, and properties of them, that are nothing before
+    /// a path: empty, `/`, or the page's origin. Each by its names, sorted.
+    pub nothing: Vec<Vec<String>>,
+}
+
+/// A function's parameter, and what became of it by some place in the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFlow {
+    /// The function whose parameter it is.
+    pub function: Span,
+    /// Which parameter, by position.
+    pub parameter: u32,
+    /// The property of that parameter: `path` for `({ path }) =>` and for
+    /// `options.path`.
+    pub field: Option<String>,
+    /// Whether something that is not nothing may stand before it:
+    /// `'/v2' + path`. What follows it does not count.
+    pub changed: bool,
+    /// What stands before it that the file alone does not decide. It is as it
+    /// was given when each of these is nothing.
+    pub before: Vec<PathBefore>,
+    /// The functions it was handed through, in order: `buildUrl` in
+    /// `fetch(buildUrl(path))`. It is as it was given when each gives it back.
+    pub through: Vec<PathStep>,
+}
+
+/// Something before a path; see [`PathFlow::before`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathBefore {
+    /// A name another file declares, or a property of one: nothing when that
+    /// file lists it in [`PathFacts::nothing`].
+    Constant(Vec<String>),
+    /// A parameter that is nothing when it is left out: nothing when every call
+    /// of the function, or `new` of the class, gives it no such argument.
+    Default {
+        /// The function's or the class's name.
+        of: String,
+        /// The parameter's position.
+        position: u32,
+    },
+}
+
+/// A call whose result goes on for a path; see [`PathFlow::through`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStep {
+    /// What is called, as a property chain.
+    pub callee: Vec<String>,
+    /// The function, when a plain name calls one written in this file.
+    pub called: Option<Span>,
+    /// The call.
+    pub at: Span,
+    /// Which argument the path is in.
+    pub position: u32,
+    /// The property of an object written in that argument.
+    pub into: Option<String>,
+}
+
+/// A call given a parameter of a function around it (#316): `fetch` in
+/// `get = (path) => fetch(BASE + path)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathUse {
+    /// The parameter, and what became of it.
+    pub path: PathFlow,
+    /// The call, by [`HttpCallObservation::span`] for one that is also taken
+    /// for a request.
+    pub call: Span,
+    /// What is called, as a property chain; empty when nothing can be told by
+    /// it. Of a member of a local, the member's name after an empty one.
+    pub callee: Vec<String>,
+    /// The function, when a plain name calls one written in this file.
+    pub called: Option<Span>,
+    /// Which argument of the call it is in.
+    pub position: u32,
+    /// The property of an object written in that argument: `url` for
+    /// `send({ url: path })`.
+    pub into: Option<String>,
+    /// Whether the call's options state a base: `$fetch(path, { baseURL })`.
+    pub rebased: bool,
 }
 
 /// What a Python module binds, asked by a module that imports from it (#252).
@@ -208,6 +313,28 @@ pub struct ModuleFacts {
     /// Whether [`FileAnalysis::dunder_all`] is all of `__all__`: the list or
     /// tuple assigned to it holds plain string literals and nothing else.
     pub dunder_all_is_whole: bool,
+    /// What the calls assigned to module-level names are told about the models
+    /// of a database object, in source order.
+    pub model_options: Vec<ModelOption>,
+    /// The first names of the handlers that a function, class body, lambda or
+    /// comprehension around a URL-conf entry binds itself: `index` in
+    /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
+    /// what the entry means by it.
+    pub inner_handlers: Vec<String>,
+}
+
+/// A keyword that decides what the models of a Flask-SQLAlchemy database
+/// object are, and whether they name their tables (#329):
+/// `db = SQLAlchemy(model_class=Base)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    /// The call it is given to.
+    pub call: Span,
+    /// `model_class`, `disable_autonaming`, or `**` for `**options`, which may
+    /// hold either.
+    pub name: String,
+    /// The value, when it is a name, a chain of names, `True` or `False`.
+    pub value: Option<String>,
 }
 
 /// What a file says about the values its module-scope names hold, so that a
@@ -397,6 +524,111 @@ pub struct ChainedCall {
     pub property: String,
 }
 
+/// The calls in a Python file that may be given an ORM model, and what tells
+/// whether they are an ORM's (#308, #309).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryFacts {
+    /// The calls, in source order.
+    pub calls: Vec<QueryCall>,
+    /// Every binding of a name [`calls`](Self::calls) start from, which
+    /// [`FileAnalysis::name_bindings`] keeps only for a name that is called.
+    pub bindings: Vec<NameBinding>,
+    /// For the span of such a binding, the names in the annotation of the
+    /// parameter, or in what makes the value: `Session` for `s: Session` and
+    /// for `with Session(engine) as s`.
+    pub held: Vec<(Span, Vec<String>)>,
+    /// The same for what the module's own assignments give a name that may be
+    /// a session's, `db = SQLAlchemy()`, in source order. Kept in a file
+    /// without calls too: another imports the name.
+    pub module_held: Vec<(String, Vec<String>)>,
+}
+
+/// A call given names by position: `select(Order)`,
+/// `session.query(Order.id)`, `get_object_or_404(Order, pk=pk)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryCall {
+    /// What is called, name by name. A part that is itself called ends in
+    /// `()`: `Session(engine).get` is `Session()`, `get`.
+    pub callee: Vec<String>,
+    /// Each argument that is a name or a chain of names. Of a `get`, only the
+    /// first argument.
+    pub given: Vec<Vec<String>>,
+    /// The whole call.
+    pub span: Span,
+}
+
+/// What a file's functions do with a request described to them (#300).
+///
+/// `load({ url: '/orders' })` is a request when `load` sends what it is given,
+/// and `load` may be anywhere in the project, reached in many ways. So a file
+/// says what each function of a name hands on, and to what; the resolver
+/// follows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandedOn {
+    /// The calls given a request's URL, or its whole description.
+    pub calls: Vec<Handing>,
+    /// The functions, by what they can be called by.
+    pub functions: Vec<NamedFunction>,
+    /// The names that hold something other than a function written there.
+    pub made: Vec<Made>,
+}
+
+/// A call given a request's URL or description: `request` in
+/// `load = ({ url }) => request({ url })`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handing {
+    /// The call; for one that is itself taken for a request, that request's
+    /// [`HttpCallObservation::span`].
+    pub span: Span,
+    /// The function that was given what the call hands on, and which of its
+    /// parameters, as bits. `None` when it is written in the call.
+    pub given: Option<(Span, u32)>,
+    /// Which argument of the call it is.
+    pub position: u32,
+    /// Whether the function called is known to send it, by what it is bound to
+    /// or by its name. Of any other, its own code may say so.
+    pub sends: bool,
+    /// What is called, as a property chain. Only its first and last names when
+    /// there is a call between them: `Transport.instance().send(…)`.
+    pub callee: Vec<String>,
+    /// What gives the function called when it has no name, as
+    /// [`Made::from`]: `makeSender('/api')({ url })`.
+    pub made_by: Vec<Vec<String>>,
+}
+
+/// A function and a name it is known by; see [`HandedOn::functions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedFunction {
+    /// Its own name, that of the variable or property that holds it, or
+    /// `default` for the module's default export. A function passed to a call
+    /// whose result a property holds has that name too:
+    /// `{ load: debounce(…) }`.
+    pub name: String,
+    /// The function.
+    pub span: Span,
+    /// Whether the name is a variable's, rather than a property's or a
+    /// method's.
+    pub bound: bool,
+    /// Whether it has a parameter.
+    pub takes: bool,
+}
+
+/// A name for what another expression gives; see [`HandedOn::made`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    /// The variable, or the name it is exported under.
+    pub name: String,
+    /// The property of the value it takes: `const { send } = useSender()`.
+    pub member: Option<String>,
+    /// Whether the value is what a call gives, rather than what a name holds.
+    pub called: bool,
+    /// The names in the value, as property chains: `withAuth` and `raw` for
+    /// `withAuth(raw)`. What is called comes first, empty when it has no name.
+    pub from: Vec<Vec<String>>,
+    /// The value.
+    pub span: Span,
+}
+
 /// What a file says about axios base URLs that another module can depend on
 /// (#175).
 ///
@@ -413,8 +645,8 @@ pub struct AxiosFacts {
     pub instances: Vec<AxiosInstance>,
     /// Module-scope names whose instance this file may change or hand to code
     /// that may: a write to its `defaults` base (`api.defaults.baseURL = …`,
-    /// `defaults` replaced, destructured or passed on), any use of its
-    /// `interceptors`, or the instance itself passed as an argument, stored,
+    /// `defaults` replaced, destructured or passed on), an interceptor that may
+    /// change where a request goes, or the instance itself passed as an argument, stored,
     /// returned or destructured. The library's own binding is
     /// [`library_unsettled`](Self::library_unsettled) instead.
     pub unsettled: Vec<String>,
@@ -1156,6 +1388,13 @@ pub enum RequestContext {
     ClientBase(String),
     /// Such a client is built with a base that is not known here.
     ClientBaseUnresolved,
+    /// The call is to the project's own client, which puts something before
+    /// the path it is given (#316). The extractor never states it.
+    WrapperRebases,
+    /// The call is given an object with a URL, `analytics.track({ url })`, and
+    /// nothing in the file says that the function sends it (#300). The
+    /// resolver may find that it does.
+    SenderUnknown,
 }
 
 /// A syntactically HTTP-looking call site.

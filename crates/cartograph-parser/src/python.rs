@@ -31,6 +31,8 @@
 //! - **Exports** are [`ExportStatus::NotApplicable`] unless the module declares
 //!   `__all__`, which is Python's genuine export list.
 
+mod query_calls;
+
 use tree_sitter::{Node, Parser};
 
 use crate::clients::KindsRead;
@@ -38,13 +40,13 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, NameBinding, NamedImport,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments, RouterBinding,
-    RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter, RouterReference,
-    RouterReturn, RouterValue, SourceLanguage, StringFact, Symbol, SymbolKind, TemplatePart,
-    TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
+    NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
+    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter,
+    RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact, Symbol,
+    SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
-use crate::syntax::{parent_of, request_span, span_of, text_of};
+use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
 /// Per-file cap on recorded diagnostics; matches the TypeScript extractor.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -57,12 +59,29 @@ const HTTP_CLIENT_OBJECTS: [&str; 6] =
 /// Decorator receivers that declare routes in FastAPI-style frameworks.
 const ROUTE_DECORATOR_OBJECTS: [&str; 4] = ["app", "router", "api", "blueprint"];
 
-/// Class-body names whose *value* decides what a Django `Meta` means
-/// (issue #161). A plain assignment records its value; any other binding in a
-/// class body — under `if`/`try`, a tuple target, `:=`, `|=` — is recorded
-/// with no value, so the option is refused as unknown rather than read as
-/// unset because no assignment was seen.
-const VALUE_DECIDED_OPTIONS: [&str; 2] = ["abstract", "proxy"];
+/// Class-body names whose *value* decides what the class means: the options
+/// that give a model its table, and a view's `queryset` and `model`.
+///
+/// A plain assignment in the class body records its value. Any other binding
+/// there (under `if`, `try`, `with` or `for`, `+=`, a tuple target, `:=`,
+/// `del`, an import) is recorded with no value, so that the name is refused as
+/// unknown rather than read as unset, or as an earlier assignment left it.
+const VALUE_DECIDED_NAMES: [&str; 10] = [
+    "abstract",
+    "proxy",
+    "db_table",
+    "app_label",
+    "__tablename__",
+    "__table__",
+    "__abstract__",
+    "Meta",
+    "queryset",
+    "model",
+];
+
+/// The same in a Django `apps.py`, whose `AppConfig` gives the app its label.
+/// Elsewhere the names are ordinary ones.
+const APP_CONFIG_NAMES: [&str; 2] = ["label", "name"];
 
 pub(crate) struct PythonExtractor {
     parser: Parser,
@@ -101,15 +120,18 @@ impl PythonExtractor {
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
+            path_facts: crate::model::PathFacts::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            handed_on: crate::model::HandedOn::default(),
             clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
+            query_facts: crate::model::QueryFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -125,6 +147,7 @@ impl PythonExtractor {
             return analysis;
         };
 
+        let source = &Source::new(source);
         let root = tree.root_node();
         let mut walker = Walker {
             source,
@@ -136,6 +159,9 @@ impl PythonExtractor {
             binders: std::collections::HashMap::new(),
             assigned: Vec::new(),
             returns: Vec::new(),
+            held: Vec::new(),
+            module_held: Vec::new(),
+            expression_names: std::collections::HashMap::new(),
             router_parameters: Vec::new(),
             parameters: Vec::new(),
             calls: Vec::new(),
@@ -147,6 +173,7 @@ impl PythonExtractor {
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
+        walker.keep_query_calls();
         walker.keep_router_facts();
         crate::clients::read_facts(
             nodes,
@@ -157,10 +184,11 @@ impl PythonExtractor {
                 builder.read_python(node, scope);
             },
         );
+        find_inner_handlers(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
-        collect_error_diagnostics(root, &mut analysis);
+        collect_error_diagnostics(root, source, &mut analysis);
 
         if analysis
             .diagnostics
@@ -292,6 +320,48 @@ struct Frame<'t> {
     deferred_below: bool,
 }
 
+/// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
+/// function or class around a URL-conf entry binds: a parameter, a local or a
+/// nested `def`. [`Walker`] has added what an expression does.
+fn find_inner_handlers(analysis: &mut FileAnalysis) {
+    let within = |inner: Span, outer: Span| {
+        (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+            && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+    };
+    let mut found: Vec<String> = Vec::new();
+    for route in &analysis.routes {
+        let Some(root) = route
+            .handler
+            .as_deref()
+            .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+            .and_then(|handler| handler.split('.').next())
+        else {
+            continue;
+        };
+        let around = |span: Span| {
+            analysis.symbols.iter().any(|holder| {
+                holder.kind != SymbolKind::Variable
+                    && holder.span != span
+                    && within(route.span, holder.span)
+                    && within(span, holder.span)
+            })
+        };
+        let bound = analysis.name_bindings.iter().any(|binding| {
+            binding.name == root
+                && (binding.function.is_some() || binding.class.is_some())
+                && around(binding.span)
+        });
+        let declared = analysis
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == root && symbol.enclosing.is_some() && around(symbol.span));
+        if bound || declared {
+            found.push(root.to_owned());
+        }
+    }
+    analysis.module_facts.inner_handlers.extend(found);
+}
+
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
 ///
@@ -372,6 +442,38 @@ fn url_identifiers(url: &UrlObservation) -> Vec<String> {
         .collect()
 }
 
+/// The names a binding target binds: `a`, `a, b`, `(a, [*b])`. An attribute
+/// or subscript target (`self.Part = …`) binds no name.
+fn target_names(target: Node<'_>) -> Vec<Node<'_>> {
+    let mut names = Vec::new();
+    let mut stack = vec![target];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" => names.push(node),
+            "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "tuple"
+            | "list"
+            | "expression_list"
+            | "parenthesized_expression"
+            | "list_splat_pattern"
+            | "list_splat"
+            | "as_pattern_target" => {
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// `node`'s parent, when it is of this kind.
+fn parent_if<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    parent_of(node).filter(|parent| parent.kind() == kind)
+}
+
 /// Where a name binding is visible from.
 enum Owner {
     /// Module scope, a `global` declaration, or a scope that could not be
@@ -384,7 +486,7 @@ enum Owner {
 }
 
 struct Walker<'a, 'm> {
-    source: &'a str,
+    source: &'a Source<'a>,
     analysis: &'m mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
     scope: Vec<String>,
@@ -400,6 +502,15 @@ struct Walker<'a, 'm> {
     /// The value each assignment to a plain name in a function gives it, by
     /// the span of that name; see [`Walker::keep_router_facts`].
     assigned: Vec<(crate::model::Span, Node<'a>)>,
+    /// What a parameter's annotation, or the value of `with … as name`, says
+    /// that name holds; see [`Walker::keep_query_calls`].
+    held: Vec<(crate::model::Span, Node<'a>)>,
+    /// The module's own assignments to a plain name: the name, and the
+    /// annotation or the value.
+    module_held: Vec<(Node<'a>, Node<'a>)>,
+    /// For a call in a `lambda` or a comprehension, by its node's number, the
+    /// names those bind.
+    expression_names: std::collections::HashMap<usize, Vec<String>>,
     /// Every `return` statement.
     returns: Vec<Node<'a>>,
     /// The parameters whose annotation names a router class.
@@ -629,7 +740,9 @@ impl<'a> Walker<'a, '_> {
     fn visit(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         match node.kind() {
             "import_statement" | "import_from_statement" => {
+                let before = self.analysis.imports.len();
                 self.extract_import(node);
+                self.record_imported_options(before..self.analysis.imports.len(), node);
                 return; // specifier strings belong to the Import, not to `strings`
             }
             "decorated_definition" => {
@@ -653,16 +766,20 @@ impl<'a> Walker<'a, '_> {
                 self.record_target_field(node, "left");
             }
             "for_statement" => self.record_target_field(node, "left"),
-            "as_pattern" | "except_clause" => self.record_target_field(node, "alias"),
-            "named_expression" => {
-                self.extract_named_expression(node);
-                self.record_target_field(node, "name");
+            "as_pattern" | "except_clause" => {
+                self.record_target_field(node, "alias");
+                self.hold_with_target(node);
             }
+            "named_expression" => self.record_target_field(node, "name"),
+            "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
             "return_statement" => self.returns.push(node),
             "if_statement" => self.record_type_checking_block(node),
             "case_clause" => self.record_case_captures(node),
-            "call" => self.extract_call(node),
+            "call" => {
+                self.extract_call(node);
+                self.note_expression_names(node);
+            }
             "string" => {
                 if self.concat_depth == 0 {
                     self.extract_string(node);
@@ -703,7 +820,7 @@ impl<'a> Walker<'a, '_> {
     }
 
     fn extract_import(&mut self, node: Node<'_>) {
-        let span = span_of(node);
+        let span = span_of(node, self.source);
 
         if node.kind() == "import_statement" {
             // `import a.b`, `import a as b`, `import a, b`
@@ -793,7 +910,7 @@ impl<'a> Walker<'a, '_> {
 
     // ── Symbols and decorators ───────────────────────────────────────
 
-    fn extract_decorated<'t>(&mut self, node: Node<'t>, next: &mut Vec<Step<'t>>) {
+    fn extract_decorated(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         let mut decorators = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -829,11 +946,11 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    fn extract_function<'t>(
+    fn extract_function(
         &mut self,
-        node: Node<'t>,
+        node: Node<'a>,
         decorators: Vec<String>,
-        next: &mut Vec<Step<'t>>,
+        next: &mut Vec<Step<'a>>,
     ) {
         let Some(name_node) = node.child_by_field_name("name") else {
             next.push(Step::Children(node));
@@ -869,6 +986,10 @@ impl<'a> Walker<'a, '_> {
             return;
         };
         let name = self.text(name_node);
+        // `class Meta` under `if`: which one the model has is not known.
+        if !Self::in_class_body(node) && !self.is_beside_a_checker_only_block(node) {
+            self.record_unread_name(&name, name_node);
+        }
         let bases = self.class_bases(node);
         self.push_symbol_with_bases(SymbolKind::Class, &name, false, decorators, bases, node);
         let other_bases = self.other_bases(node);
@@ -929,8 +1050,12 @@ impl<'a> Walker<'a, '_> {
                 name: name.clone(),
                 function: None,
                 class: None,
-                span: span_of(node),
+                span: span_of(node, self.source),
             });
+        }
+        // A parameter is bound while the method's own frame is not open yet.
+        if matches!(owner, Owner::Class(_)) {
+            self.record_unread_name(&name, node);
         }
         self.push_local_binding(name, owner, node);
     }
@@ -947,7 +1072,7 @@ impl<'a> Walker<'a, '_> {
             name,
             function,
             class,
-            span: span_of(node),
+            span: span_of(node, self.source),
         });
     }
 
@@ -959,18 +1084,26 @@ impl<'a> Walker<'a, '_> {
         };
         let owner = self.binding_owner();
         if left.kind() == "identifier" {
+            let says = node.child_by_field_name("type");
+            if self.scope.is_empty() {
+                let says = says.or_else(|| node.child_by_field_name("right"));
+                self.module_held.extend(says.map(|says| (left, says)));
+            } else {
+                self.hold(left, says);
+            }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);
                     if value != RouterValue::default() {
                         self.analysis.router_facts.bindings.push(RouterBinding {
                             name: self.text(left),
-                            span: span_of(left),
+                            span: span_of(left, self.source),
                             source: RouterBindingSource::Assigned(value),
                         });
                     }
                 } else {
-                    self.assigned.push((span_of(left), right));
+                    self.assigned.push((span_of(left, self.source), right));
                 }
             }
         }
@@ -979,6 +1112,38 @@ impl<'a> Walker<'a, '_> {
             && (self.scope.is_empty() || Self::is_class_attribute(node));
         if !already_a_variable {
             self.record_targets(left, &owner);
+        }
+    }
+
+    /// Keeps what the call a module-level name is assigned says about a
+    /// database object's models; see [`ModelOption`].
+    fn keep_model_options(&mut self, value: Node<'_>) {
+        let Some(arguments) = value
+            .child_by_field_name("arguments")
+            .filter(|_| value.kind() == "call")
+        else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            let field = |name| argument.child_by_field_name(name);
+            let (name, given) = match argument.kind() {
+                "dictionary_splat" => ("**", None),
+                "keyword_argument" => match field("name").map(|name| self.slice(name)) {
+                    Some(name @ ("model_class" | "disable_autonaming")) => (name, field("value")),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let given = given.and_then(|given| match given.kind() {
+                "true" | "false" => Some(self.text(given)),
+                _ => dotted_name(given, self.source),
+            });
+            self.analysis.module_facts.model_options.push(ModelOption {
+                call: span_of(value, self.source),
+                name: name.to_owned(),
+                value: given,
+            });
         }
     }
 
@@ -1049,7 +1214,7 @@ impl<'a> Walker<'a, '_> {
             .into_iter()
             .map(|(statement, value)| RouterReturn {
                 value: value.map_or_else(RouterValue::default, |v| self.router_value(v)),
-                span: span_of(statement),
+                span: span_of(statement, self.source),
             })
             .collect();
         let values: std::collections::HashMap<_, _> = self.assigned.iter().copied().collect();
@@ -1114,7 +1279,7 @@ impl<'a> Walker<'a, '_> {
             return None;
         }
         let mut passed = RouterArguments {
-            call: span_of(call),
+            call: span_of(call, self.source),
             positional: Vec::new(),
             keywords: Vec::new(),
             unpacked: false,
@@ -1168,7 +1333,7 @@ impl<'a> Walker<'a, '_> {
                 let last = name.rsplit('.').next().unwrap_or(&name);
                 (!last.starts_with(char::is_uppercase)).then(|| RouterReference {
                     name: name.clone(),
-                    span: span_of(*node),
+                    span: span_of(*node, self.source),
                 })
             })
             .collect()
@@ -1270,30 +1435,10 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// The names a binding target binds: `a`, `a, b`, `(a, [*b])`. An
-    /// attribute or subscript target (`self.Part = …`) binds no name.
+    /// Records the names a binding target binds.
     fn record_targets(&mut self, target: Node<'_>, owner: &Owner) {
-        let mut stack = vec![target];
-        while let Some(node) = stack.pop() {
-            match node.kind() {
-                "identifier" => {
-                    self.push_binding(self.text(node), owner, node);
-                }
-                "pattern_list"
-                | "tuple_pattern"
-                | "list_pattern"
-                | "tuple"
-                | "list"
-                | "expression_list"
-                | "parenthesized_expression"
-                | "list_splat_pattern"
-                | "list_splat"
-                | "as_pattern_target" => {
-                    let mut cursor = node.walk();
-                    stack.extend(node.named_children(&mut cursor));
-                }
-                _ => {}
-            }
+        for name in target_names(target) {
+            self.push_binding(self.text(name), owner, name);
         }
     }
 
@@ -1362,7 +1507,7 @@ impl<'a> Walker<'a, '_> {
 
     /// A function's parameters are locals of it: `x`, `x=1`, `x: int`,
     /// `x: int = 1`, `*x`, `**x`, `*x: int`.
-    fn record_parameters(&mut self, function: Node<'_>, name: &str) {
+    fn record_parameters(&mut self, function: Node<'a>, name: &str) {
         let Some(parameters) = function.child_by_field_name("parameters") else {
             return;
         };
@@ -1392,18 +1537,20 @@ impl<'a> Walker<'a, '_> {
             if let Some(identifier) = target.filter(|t| t.kind() == "identifier") {
                 if takes_one {
                     self.parameters.push(RouterParameter {
-                        span: span_of(identifier),
+                        span: span_of(identifier, self.source),
                         position: before,
                     });
                     before = before.map(|n| n + 1);
                 }
+                self.hold(identifier, parameter.child_by_field_name("type"));
                 // `r: APIRouter`, `r: "APIRouter"`, `r: APIRouter | None`.
                 if parameter.child_by_field_name("type").is_some_and(|t| {
                     self.text(t)
                         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .any(|word| word.ends_with("Router") || self.names_a_blueprint(word))
                 }) {
-                    self.router_parameters.push(span_of(identifier));
+                    self.router_parameters
+                        .push(span_of(identifier, self.source));
                 }
                 self.push_binding(
                     self.text(identifier),
@@ -1434,9 +1581,9 @@ impl<'a> Walker<'a, '_> {
         false
     }
 
-    /// Is the assignment being visited in a class body, below a compound
-    /// statement such as `if` or `try`, and not inside a function?
-    fn is_conditional_class_attribute(&self) -> bool {
+    /// Does the node being visited run in a class body, at any depth of `if`,
+    /// `try` and the like, and not in a function?
+    fn is_in_class_body(&self) -> bool {
         count_frame_read();
         self.frames
             .last()
@@ -1456,6 +1603,40 @@ impl<'a> Walker<'a, '_> {
         parent_of(current)
             .and_then(parent_of)
             .is_some_and(|p| p.kind() == "class_definition")
+    }
+
+    /// Is this class in the `else` of an `if TYPE_CHECKING:` that is itself
+    /// directly in a class body? That branch is the one that always runs.
+    fn is_beside_a_checker_only_block(&self, class: Node<'_>) -> bool {
+        let Some(statement) = parent_if(class, "block")
+            .and_then(|block| parent_if(block, "else_clause"))
+            .and_then(|clause| parent_if(clause, "if_statement"))
+        else {
+            return false;
+        };
+        let mut cursor = statement.walk();
+        let has_elif = statement
+            .named_children(&mut cursor)
+            .any(|c| c.kind() == "elif_clause");
+        let Some(guard) = self.type_checking_guard(statement).filter(|_| !has_elif) else {
+            return false;
+        };
+        let root = guard.split('.').next().unwrap_or(&guard);
+        let is_typings = self.analysis.imports.iter().any(|import| {
+            matches!(import.specifier.as_str(), "typing" | "typing_extensions")
+                && match import.namespace_name.as_deref() {
+                    Some(alias) => alias == root,
+                    None if import.named.is_empty() => import.specifier == root,
+                    None => import
+                        .named
+                        .iter()
+                        .any(|n| n.local.as_deref().unwrap_or(&n.imported) == root),
+                }
+        });
+        is_typings
+            && parent_if(statement, "block")
+                .and_then(|block| parent_if(block, "class_definition"))
+                .is_some()
     }
 
     fn extract_assignment(&mut self, node: Node<'_>) {
@@ -1485,35 +1666,13 @@ impl<'a> Walker<'a, '_> {
             {
                 self.extract_router_declaration(node, &name);
             }
-            // One exception: `queryset` assigned under an `if` or `try` in a
-            // class body. Its value is not read, but recording that the class
-            // may set it keeps a base class's queryset from being claimed for
-            // this one (issue #126). A value-decided option is recorded the
-            // same way, valueless, so it is refused rather than read as unset.
-            if self.is_conditional_class_attribute() {
-                if let Some(left) = node.child_by_field_name("left") {
-                    if left.kind() == "identifier" {
-                        let name = self.text(left);
-                        if name == "queryset" || VALUE_DECIDED_OPTIONS.contains(&name.as_str()) {
-                            self.push_symbol(SymbolKind::Variable, &name, false, Vec::new(), node);
-                        }
-                    } else {
-                        self.record_unread_options(left, node);
-                    }
-                }
-            }
             return;
         }
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
         if left.kind() != "identifier" {
-            // Tuple/attribute targets are not recorded in M02, except that a
-            // class body binding a value-decided option this way says so.
-            if !self.scope.is_empty() {
-                self.record_unread_options(left, node);
-            }
-            return;
+            return; // Tuple/attribute targets are not recorded in M02
         }
         let name = self.text(left);
 
@@ -1535,7 +1694,7 @@ impl<'a> Walker<'a, '_> {
             node.child_by_field_name("right"),
         ) {
             let value = unwrap_python_value(right);
-            symbol.value_span = Some(span_of(value));
+            symbol.value_span = Some(span_of(value, self.source));
             // The grammar's own boolean nodes, so `True` cannot be a rebound
             // name: Python 3 makes both keywords.
             symbol.value_bool = match value.kind() {
@@ -1547,55 +1706,54 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// Records, with no value, each value-decided option (`abstract`,
-    /// `proxy`) that `target` binds in a class body: a tuple or list target,
-    /// or a starred one. `x.abstract` and `x[abstract]` bind nothing of that
-    /// name and are skipped. The span is the whole binding statement.
-    fn record_unread_options(&mut self, target: Node<'_>, statement: Node<'_>) {
-        let mut found: Vec<String> = Vec::new();
-        let mut stack = vec![target];
-        while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "attribute" | "subscript") {
-                continue;
-            }
-            if node.kind() == "identifier" {
-                let name = self.text(node);
-                if VALUE_DECIDED_OPTIONS.contains(&name.as_str()) && !found.contains(&name) {
-                    found.push(name);
-                }
-                continue;
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
-        }
-        for name in found {
-            self.push_symbol(SymbolKind::Variable, &name, false, Vec::new(), statement);
+    /// Records, with no value, a value-decided name the node being visited
+    /// binds or deletes in a class body; see [`VALUE_DECIDED_NAMES`].
+    fn record_unread_name(&mut self, name: &str, node: Node<'_>) {
+        let decides = VALUE_DECIDED_NAMES.contains(&name)
+            || (APP_CONFIG_NAMES.contains(&name)
+                && self.analysis.path.rsplit('/').next() == Some("apps.py"));
+        if decides && self.is_in_class_body() {
+            self.push_symbol(SymbolKind::Variable, name, false, Vec::new(), node);
         }
     }
 
-    /// `(abstract := X)` in a class body binds the option; recorded with no
-    /// value, like [`Self::record_unread_options`]. Nothing else a walrus
-    /// binds is recorded.
-    fn extract_named_expression(&mut self, node: Node<'_>) {
-        if self.scope.is_empty() || !self.is_conditional_class_attribute() {
+    /// `del db_table` in a class body: what the class had bound is gone.
+    fn extract_deletion(&mut self, node: Node<'_>) {
+        if !self.is_in_class_body() {
             return;
         }
-        if let Some(name) = node.child_by_field_name("name") {
-            self.record_unread_options(name, node);
+        let mut cursor = node.walk();
+        let targets: Vec<_> = node.named_children(&mut cursor).collect();
+        for name in targets.into_iter().flat_map(target_names) {
+            self.record_unread_name(self.slice(name), name);
+        }
+    }
+
+    /// `from names import ORDERS as db_table` in a class body.
+    fn record_imported_options(&mut self, imports: std::ops::Range<usize>, node: Node<'_>) {
+        if !self.is_in_class_body() {
+            return;
+        }
+        let bound: Vec<String> = self.analysis.imports[imports]
+            .iter()
+            .flat_map(|import| {
+                let named = import.named.iter();
+                named
+                    .map(|n| n.local.as_ref().unwrap_or(&n.imported))
+                    .chain(&import.namespace_name)
+            })
+            .cloned()
+            .collect();
+        for name in bound {
+            self.record_unread_name(&name, node);
         }
     }
 
     /// `urlpatterns += [...]` or `urlpatterns += api_urls` at module scope.
-    /// Nothing else an augmented assignment does is recorded: it declares no
-    /// new name. In a class body, `abstract |= X` rebinds a value-decided
-    /// option and is recorded with no value.
+    /// Nothing else an augmented assignment does is recorded here: it declares
+    /// no new name.
     fn extract_augmented_assignment(&mut self, node: Node<'_>) {
         if !self.scope.is_empty() {
-            if self.is_conditional_class_attribute() {
-                if let Some(left) = node.child_by_field_name("left") {
-                    self.record_unread_options(left, node);
-                }
-            }
             return;
         }
         let is_urlpatterns = node
@@ -1701,7 +1859,7 @@ impl<'a> Walker<'a, '_> {
             export: ExportStatus::NotApplicable,
             decorators,
             bases,
-            span: span_of(node),
+            span: span_of(node, self.source),
             value_span: None,
             value_bool: None,
             assigned: None,
@@ -1711,17 +1869,12 @@ impl<'a> Walker<'a, '_> {
 
     // ── Calls ────────────────────────────────────────────────────────
 
-    /// Records the body of an `if TYPE_CHECKING:` or
-    /// `if <module>.TYPE_CHECKING:` block. Only that exact condition: under
-    /// `if not TYPE_CHECKING` or `if TYPE_CHECKING and x`, what runs is
+    /// The condition of an `if TYPE_CHECKING:` or
+    /// `if <module>.TYPE_CHECKING:`, as written. Only that exact condition:
+    /// under `if not TYPE_CHECKING` or `if TYPE_CHECKING and x`, what runs is
     /// another question.
-    fn record_type_checking_block(&mut self, node: Node<'_>) {
-        let (Some(condition), Some(body)) = (
-            node.child_by_field_name("condition"),
-            node.child_by_field_name("consequence"),
-        ) else {
-            return;
-        };
+    fn type_checking_guard(&self, statement: Node<'_>) -> Option<String> {
+        let condition = statement.child_by_field_name("condition")?;
         let guarded = match condition.kind() {
             "identifier" => self.text(condition) == "TYPE_CHECKING",
             "attribute" => {
@@ -1734,10 +1887,18 @@ impl<'a> Walker<'a, '_> {
             }
             _ => false,
         };
-        if guarded {
+        guarded.then(|| self.text(condition))
+    }
+
+    /// Records the body of a block [`Self::type_checking_guard`] guards.
+    fn record_type_checking_block(&mut self, node: Node<'_>) {
+        if let (Some(guard), Some(body)) = (
+            self.type_checking_guard(node),
+            node.child_by_field_name("consequence"),
+        ) {
             self.analysis.type_checking_blocks.push(TypeCheckingBlock {
-                guard: self.text(condition),
-                body: span_of(body),
+                guard,
+                body: span_of(body, self.source),
             });
         }
     }
@@ -1778,8 +1939,8 @@ impl<'a> Walker<'a, '_> {
                 ) {
                     if object.kind() == "call" {
                         self.analysis.chained_calls.push(ChainedCall {
-                            span: span_of(node),
-                            receiver: span_of(object),
+                            span: span_of(node, self.source),
+                            receiver: span_of(object, self.source),
                             property: self.text(attribute),
                         });
                     }
@@ -1803,7 +1964,7 @@ impl<'a> Walker<'a, '_> {
             // claiming otherwise would need to know what the name refers to.
             is_new: false,
             argument_count,
-            span: span_of(node),
+            span: span_of(node, self.source),
             enclosing: self.scope.last().cloned(),
         });
 
@@ -1898,7 +2059,7 @@ impl<'a> Walker<'a, '_> {
                 constructor,
                 // None is built around another router.
                 arguments: Vec::new(),
-                span: span_of(assignment),
+                span: span_of(assignment, self.source),
             };
             // Flask's own order: name, import name, static folder, static URL
             // path, template folder, URL prefix.
@@ -1929,7 +2090,7 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             constructor,
             arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a)),
-            span: span_of(assignment),
+            span: span_of(assignment, self.source),
         });
     }
 
@@ -2125,7 +2286,7 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             registers_blueprint,
             adds_ninja_router: false,
-            span: span_of(call),
+            span: span_of(call, self.source),
         });
     }
 
@@ -2193,7 +2354,7 @@ impl<'a> Walker<'a, '_> {
             prefix,
             registers_blueprint: false,
             adds_ninja_router: true,
-            span: span_of(call),
+            span: span_of(call, self.source),
         });
     }
 
@@ -2339,7 +2500,7 @@ impl<'a> Walker<'a, '_> {
             receiver: Some(object.join(".")),
             path: self.url_observation(path_node),
             handler,
-            span: span_of(decorator),
+            span: span_of(decorator, self.source),
         });
     }
 
@@ -2476,7 +2637,7 @@ impl<'a> Walker<'a, '_> {
                 prefix_unresolved: prefix.is_none(),
                 prefix,
                 target,
-                span: span_of(call),
+                span: span_of(call, self.source),
             });
             return;
         }
@@ -2501,6 +2662,12 @@ impl<'a> Walker<'a, '_> {
             _ => None,
         });
 
+        let root = handler.as_deref().and_then(|h| h.split('.').next());
+        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+            let root = root.to_owned();
+            self.analysis.module_facts.inner_handlers.push(root);
+        }
+
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,
             // A url-conf entry is not registered on a router object.
@@ -2509,7 +2676,7 @@ impl<'a> Walker<'a, '_> {
             methods: Vec::new(),
             path: self.url_observation(path_node),
             handler,
-            span: span_of(call),
+            span: span_of(call, self.source),
         });
     }
 
@@ -2561,7 +2728,7 @@ impl<'a> Walker<'a, '_> {
                 name: self.text(first),
             },
             (None, "list") => IncludedUrlConf::Inline {
-                span: span_of(first),
+                span: span_of(first, self.source),
             },
             _ => IncludedUrlConf::Other {
                 source: self.text(first),
@@ -2640,7 +2807,7 @@ impl<'a> Walker<'a, '_> {
             target: IncludedUrlConf::Name {
                 name: name.to_owned(),
             },
-            span: span_of(whole),
+            span: span_of(whole, self.source),
         });
     }
 
@@ -2691,6 +2858,7 @@ impl<'a> Walker<'a, '_> {
                 call.child_by_field_name("function")
                     .filter(|callee| callee.kind() == "attribute")
                     .and_then(|callee| callee.child_by_field_name("attribute")),
+                self.source,
             ),
         });
     }
@@ -2729,7 +2897,7 @@ impl<'a> Walker<'a, '_> {
                     binding = self.expression_binding(&name);
                 }
                 if let Some(binding) = binding {
-                    let span = span_of(binding);
+                    let span = span_of(binding, self.source);
                     if !self
                         .analysis
                         .name_bindings
@@ -2800,12 +2968,12 @@ impl<'a> Walker<'a, '_> {
             // An f-string: structure preserved, expressions never evaluated.
             StringFact::Template {
                 parts,
-                span: span_of(node),
+                span: span_of(node, self.source),
             }
         } else {
             StringFact::Literal {
                 value: string_content(node, self.source),
-                span: span_of(node),
+                span: span_of(node, self.source),
             }
         };
         self.analysis.strings.push(fact);
@@ -2824,7 +2992,7 @@ impl<'a> Walker<'a, '_> {
         }
         self.analysis.strings.push(StringFact::Concatenation {
             parts,
-            span: span_of(node),
+            span: span_of(node, self.source),
         });
         true
     }
@@ -2886,7 +3054,7 @@ impl<'a> Walker<'a, '_> {
 /// Adjacent literals are one string (#195): `"/api/a/" "b"` is the literal
 /// `/api/a/b`, and a piece that is an f-string makes the whole a template
 /// with that piece's substitutions, as one f-string would.
-pub(crate) fn url_observation(node: Node<'_>, source: &str) -> UrlObservation {
+pub(crate) fn url_observation(node: Node<'_>, source: &Source<'_>) -> UrlObservation {
     match node.kind() {
         "string" | "concatenated_string" => {
             let parts = template_parts(node, source);
@@ -3036,7 +3204,7 @@ fn push_content(content: Node<'_>, source: &str, out: &mut String) {
 /// Adjacent literals (`"/api/" f"{v}/"`) are one string to Python, so a
 /// `concatenated_string` yields one sequence of parts, text runs joined
 /// across the pieces (#195).
-fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
+fn template_parts(node: Node<'_>, source: &Source<'_>) -> Vec<TemplatePart> {
     let mut parts: Vec<TemplatePart> = Vec::new();
     if node.kind() == "concatenated_string" {
         let mut cursor = node.walk();
@@ -3053,7 +3221,7 @@ fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
 
 /// Appends one `string` node's parts to `parts`, joining its leading text to
 /// a text part already there.
-fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePart>) {
+fn push_template_parts(node: Node<'_>, source: &Source<'_>, parts: &mut Vec<TemplatePart>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -3092,7 +3260,7 @@ fn push_template_parts(node: Node<'_>, source: &str, parts: &mut Vec<TemplatePar
                     };
                     parts.push(TemplatePart::Expression {
                         source: text,
-                        span: span_of(*expr),
+                        span: span_of(*expr, source),
                     });
                 }
             }
@@ -3125,7 +3293,7 @@ fn apply_dunder_all(analysis: &mut FileAnalysis, exported: &[String]) {
 }
 
 /// Error and missing nodes become diagnostics; extraction of the rest continues.
-fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
+fn collect_error_diagnostics(root: Node<'_>, source: &Source<'_>, analysis: &mut FileAnalysis) {
     if !root.has_error() {
         return;
     }
@@ -3141,7 +3309,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 severity: Severity::Error,
                 kind: DiagnosticKind::SyntaxError,
                 message: "unparseable region".to_owned(),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             continue;
         }
@@ -3151,7 +3319,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 kind: DiagnosticKind::MissingToken,
                 // A grammar token name, never source text.
                 message: format!("missing `{}`", node.kind()),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             continue;
         }

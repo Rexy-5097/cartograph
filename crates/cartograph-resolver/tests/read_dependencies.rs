@@ -722,7 +722,7 @@ fn the_canonical_model_set_is_name_and_declaring_file() {
         &format!("{BASE_HDR}class Order(Base):\n    __tablename__ = 'orders'\n"),
     )]);
     assert!(
-        canonical.contains(&"Order@app/models.py".to_owned()),
+        canonical.contains(&"Order@app/models.py (SqlAlchemy)".to_owned()),
         "canonical set: {canonical:?}"
     );
     for entry in &canonical {

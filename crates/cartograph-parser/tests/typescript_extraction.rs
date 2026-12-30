@@ -531,6 +531,10 @@ fn analysis_round_trips_through_json() {
     analysis.clients = cartograph_parser::clients::ClientFacts::default();
     // So are the facts a member call is followed by (#252).
     analysis.receivers = cartograph_parser::model::ReceiverFacts::default();
+    // And those a described request is followed by (#300).
+    analysis.handed_on = cartograph_parser::model::HandedOn::default();
+    // And what a function does with a path it is given (#316).
+    analysis.path_facts = cartograph_parser::model::PathFacts::default();
     for call in &mut analysis.calls {
         call.local_binding = None;
     }
@@ -1844,7 +1848,7 @@ fixed.defaults.headers.common['X'] = 'y';
 function rebase(instance: any) { instance.defaults.baseURL = '/v4'; }
 rebase(passed);
 if (flag) { api.defaults.baseURL = '/v5'; }
-axios.interceptors.request.use((c) => c);
+axios.interceptors.request.use(rewrite);
 export const a = () => api.get('/orders');
 export const b = () => fixed.get('/orders', { params });
 export const c = () => client.get('/orders');
@@ -1968,4 +1972,44 @@ fn a_python_modules_own_bindings_are_not_serialised() {
     assert!(analysis.name_bindings.is_empty());
     let json = serde_json::to_string(&analysis).expect("serialises");
     assert!(!json.contains("client"), "{json}");
+}
+
+// ── Columns are characters (#263) ───────────────────────────────────
+
+/// The columns of the first call in `source` and of the request it is.
+fn call_columns(source: &str) -> [(u32, u32); 2] {
+    let mut analyzer = Analyzer::new().expect("grammars load");
+    let analysis = analyzer
+        .analyze_source("web/app.ts", source)
+        .expect("analyses");
+    [analysis.calls[0].span, analysis.http_calls[0].span]
+        .map(|span| (span.start_column, span.end_column))
+}
+
+#[test]
+fn a_column_counts_characters_and_not_bytes() {
+    assert_eq!(
+        call_columns("const label = \"Café ☕ 日本\"; fetch(\"/users\");\n"),
+        [(28, 43); 2],
+        "the column an editor shows"
+    );
+    assert_eq!(
+        call_columns("/* 😀 */ fetch(\"/😀\");\n"),
+        [(9, 20); 2],
+        "a character outside the Basic Multilingual Plane is one column"
+    );
+    assert_eq!(
+        call_columns("// é\nfetch(\"/users\");\n"),
+        [(1, 16); 2],
+        "a line above moves nothing"
+    );
+}
+
+#[test]
+fn a_byte_order_mark_takes_no_column() {
+    assert_eq!(call_columns("\u{feff}fetch(\"/bom\");\n"), [(1, 14); 2]);
+    assert_eq!(
+        call_columns("\u{feff}/* é */ fetch(\"/bom\");\n"),
+        [(9, 22); 2]
+    );
 }

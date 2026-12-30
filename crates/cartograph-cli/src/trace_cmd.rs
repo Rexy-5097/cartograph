@@ -39,12 +39,13 @@ use std::fmt::Write as _;
 use cartograph_core::{EdgeKind, NodeId, NodeKind, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::trace::{self, Stop, SymbolError, TraceStep};
-use cartograph_resolver::MatchStatus;
+use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use serde::{Serialize, Serializer};
 
 use crate::discovery;
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, Envelope, JsonEdge, JsonNode, Summary};
+use crate::output;
 use crate::pipeline::{self, Analysis};
 
 /// How deep a trace walks before stopping.
@@ -201,6 +202,12 @@ struct TraceResult {
     /// The path limit, present only when it cut the walk. Added in 1.5.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_paths: Option<usize>,
+    /// Whether something under the path was not read, so a hop may be missing
+    /// and a `chain-end` is only the end of what was read. Each path is in
+    /// the envelope's `diagnostics`. Present, as `true`, only then. Added in
+    /// 1.5 (#256).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
 }
 
 /// Traces `symbol` through the graph built from `path`.
@@ -244,20 +251,14 @@ pub fn run(
         max_depth: walk.max_depth,
         truncated: walk.truncated,
         max_paths: walk.truncated.then_some(walk.max_paths),
+        incomplete: analysis.is_partial(),
     };
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
         render_json(&analysis, &result, complaint.as_ref())?
     } else {
-        with_skipped(
-            with_exclusion(render_text(&analysis, &result), &analysis),
-            &analysis,
-        )
+        with_notes(render_text(&analysis, &result), &analysis)
     };
 
     Ok((text, crate::analysis_exit(complaint.as_ref(), as_json)))
@@ -279,13 +280,7 @@ pub(crate) fn resolve_symbol(
 ) -> Result<NodeId, CliError> {
     let graph = &analysis.graph;
     trace::resolve_symbol(graph, query).map_err(|error| match error {
-        SymbolError::NotFound { near } => not_found(
-            graph,
-            query,
-            &near,
-            &analysis.repository.skipped_directories,
-            analysis.test_exclusion.is_some(),
-        ),
+        SymbolError::NotFound { near } => not_found(analysis, query, &near),
         SymbolError::Ambiguous { matches } => CliError::new(
             ErrorCode::AmbiguousSymbol,
             format!("`{query}` matches {} symbols", matches.len()),
@@ -340,20 +335,15 @@ fn describe_all(graph: &ArchitectureGraph, ids: &[NodeId]) -> Vec<String> {
         .collect()
 }
 
-/// The not-found error, with near-misses when there are any, and the
-/// directories discovery skipped when it skipped any: the symbol may be in
-/// one of them (#123).
-fn not_found(
-    graph: &ArchitectureGraph,
-    query: &str,
-    near: &[NodeId],
-    skipped: &[String],
-    tests_excluded: bool,
-) -> CliError {
+/// The not-found error, with near-misses when there are any, why the symbol is
+/// absent when the source has it (#302, #305), and what was passed over, where
+/// it may be: what could not be read (#256), files in an unread language
+/// (#303) and the directories discovery skipped (#123).
+fn not_found(analysis: &Analysis, query: &str, near: &[NodeId]) -> CliError {
     // Sorted, de-duplicated and capped on the *rendered* description: two
     // nodes can describe identically, and the list a person reads is what must
     // not repeat itself.
-    let mut near: Vec<String> = describe_all(graph, near);
+    let mut near: Vec<String> = describe_all(&analysis.graph, near);
     near.sort();
     near.dedup();
     near.truncate(10);
@@ -363,19 +353,21 @@ fn not_found(
         format!("no symbol named `{query}` is in the graph"),
     );
 
-    let (error, mut hint) = if near.is_empty() {
-        (
-            error,
-            "the graph contains only symbols that participate in a resolved relationship; \
-             run `cartograph .` to see what was found, and note that an observation the \
-             resolver refused produces no node"
-                .to_owned(),
-        )
+    let listed = format!(
+        "`cartograph symbols {}` lists every symbol in it",
+        crate::symbols_cmd::path_argument(analysis)
+    );
+    let mut hint = match (near.is_empty(), analysis.why_absent(query)) {
+        (_, Some(why)) => format!("{why}. {listed}"),
+        (false, None) => format!("one of the above may be the symbol you meant; {listed}"),
+        (true, None) => format!(
+            "the graph contains only symbols that participate in a resolved relationship; {listed}"
+        ),
+    };
+    let error = if near.is_empty() {
+        error
     } else {
-        (
-            error.with_candidates(near),
-            "one of the above may be the symbol you meant".to_owned(),
-        )
+        error.with_candidates(near)
     };
     // `Table:Customer` was read as a file qualifier and matched no file.
     if let Some(token) = trace::miscased_kind(query) {
@@ -385,12 +377,24 @@ fn not_found(
             ". Kind tokens are lowercase: `{token}:{name}` qualifies the name by its kind"
         );
     }
-    if let Some(line) = discovery::describe_skipped(skipped) {
+    if let Some(line) = analysis.unread().describe() {
+        let _ = write!(
+            hint,
+            ". Not read, so a symbol in it is not in the graph: {line}"
+        );
+    }
+    if let Some(line) = analysis.unsupported.describe() {
+        let _ = write!(hint, ". Not read: {line}");
+    }
+    if analysis.no_backend_routes() {
+        let _ = write!(hint, ". {}", NO_BACKEND_ROUTES.trim_end_matches('.'));
+    }
+    if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = write!(hint, ". Skipped: {line}");
     }
     // Said as a possibility, not a finding: whether the symbol was one of the
     // artefacts left out would take the unfiltered analysis to know.
-    if tests_excluded {
+    if analysis.test_exclusion.is_some() {
         let _ = write!(
             hint,
             ". --exclude-tests left out every relationship whose source is in a test path, \
@@ -402,9 +406,49 @@ fn not_found(
     error.with_hint(hint)
 }
 
+/// Text output with everything a reader needs to know was left out of it
+/// stated at the end: what could not be read, that no back end was found,
+/// files in a language that is not read, what `--exclude-tests` left out, and
+/// the directories discovery skipped.
+pub(crate) fn with_notes(text: String, analysis: &Analysis) -> String {
+    with_skipped(
+        with_exclusion(with_gaps(with_unread(text, analysis), analysis), analysis),
+        analysis,
+    )
+}
+
+/// Text output with the two reasons a whole side of the stack can be missing
+/// from it: no backend route was found (#304), and source files in a language
+/// that is not read (#303).
+fn with_gaps(mut text: String, analysis: &Analysis) -> String {
+    if analysis.no_backend_routes() {
+        let _ = writeln!(text, "\n{}", output::wrapped(NO_BACKEND_ROUTES));
+    }
+    if let Some(line) = analysis.unread_routers.describe() {
+        let _ = writeln!(text, "\n{}", output::wrapped(&format!("Not read: {line}.")));
+    }
+    if let Some(line) = analysis.unsupported.describe() {
+        let _ = writeln!(text, "\nNot read: {line}.");
+    }
+    text
+}
+
+/// Text output with what was found and not read named at the end, when there
+/// is any (#256).
+fn with_unread(mut text: String, analysis: &Analysis) -> String {
+    if let Some(line) = analysis.unread().describe() {
+        let _ = writeln!(
+            text,
+            "\nIncomplete: {line}. What was not read is not in the graph, so a relationship \
+             may be missing above."
+        );
+    }
+    text
+}
+
 /// Text output with what `--exclude-tests` left out stated at the end, when
 /// it was given, so no answer reads as covering the test code it omits.
-pub(crate) fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
+fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
     if let Some(exclusion) = &analysis.test_exclusion {
         let _ = writeln!(
             text,
@@ -417,7 +461,7 @@ pub(crate) fn with_exclusion(mut text: String, analysis: &Analysis) -> String {
 
 /// Text output with the directories discovery skipped named at the end, when
 /// it skipped any, so no answer implies the whole tree was read (#123).
-pub(crate) fn with_skipped(mut text: String, analysis: &Analysis) -> String {
+fn with_skipped(mut text: String, analysis: &Analysis) -> String {
     if let Some(line) = discovery::describe_skipped(&analysis.repository.skipped_directories) {
         let _ = writeln!(text, "\nSkipped: {line}.");
     }
@@ -536,39 +580,16 @@ fn reaches_table_through_http(steps: &[Step], crossed: bool) -> bool {
 /// belongs to this symbol — it says something nearby was declined, which is
 /// the difference between an honest break and a silent one.
 fn refusals_near(analysis: &Analysis, node: NodeId) -> Vec<Refusal> {
-    let Some(file) = analysis
-        .graph
-        .node(node)
-        .and_then(cartograph_core::Node::location)
-        .map(|l| l.file().to_owned())
-    else {
-        return Vec::new();
-    };
-
-    let mut refusals: Vec<Refusal> = analysis
-        .results
-        .iter()
-        .filter(|result| result.client.provenance.file == file)
-        .filter_map(|result| {
-            let status = match result.status {
-                MatchStatus::Ambiguous => "ambiguous",
-                MatchStatus::NoMatch => "no-match",
-                MatchStatus::Unsupported => "unsupported",
-                _ => return None,
-            };
-            Some(Refusal {
-                file: result.client.provenance.file.clone(),
-                line: result.client.provenance.span.start_line,
-                observation: result.client.to_string(),
-                status,
-                reason: result.unsupported_reason.map(|r| format!("{r:?}")),
-            })
+    let refused = analysis.refused_beside(node, 3).into_iter();
+    refused
+        .map(|refused| Refusal {
+            file: refused.file,
+            line: refused.line,
+            observation: refused.observation,
+            status: refused.status,
+            reason: refused.reason,
         })
-        .collect();
-
-    refusals.sort_by_key(|refusal| refusal.line);
-    refusals.truncate(3);
-    refusals
+        .collect()
 }
 
 // ── rendering ───────────────────────────────────────────────────────
@@ -579,17 +600,19 @@ fn render_json(
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
     // Only a document carrying what 1.5 added declares it, as 1.4 did.
-    let schema_version = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
+    let otherwise = if result.truncated || stopped_by_exclusion(result.stop, &result.steps) {
         json::SCHEMA_VERSION_TRACE_CUT
+    } else if result.incomplete {
+        json::SCHEMA_VERSION_INCOMPLETE
     } else {
         json::schema_version(analysis.test_exclusion.as_ref())
     };
     let envelope = Envelope {
-        schema_version,
+        schema_version: json::schema_version_with_gaps(analysis, otherwise),
         command: "trace",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::of(analysis),
+        summary: Summary::with_gaps(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
@@ -613,10 +636,10 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 
     let excluded = analysis.test_exclusion.is_some();
     let _ = writeln!(out, "{}", render_node(&result.from));
-    render_steps(&mut out, &result.steps, "");
+    render_steps(&mut out, analysis, &result.steps, "");
 
     if let Some(stop) = result.stop {
-        let _ = writeln!(out, "  ⊘ {}", stop.describe());
+        let _ = writeln!(out, "  ⊘ {}", why_it_ends(analysis, stop, &result.from));
         render_refusals(&mut out, &result.refusals, "  ");
     }
     if let Some(max_paths) = result.max_paths {
@@ -654,8 +677,9 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             let _ = writeln!(out, "walk stopped at --max-paths: a path not shown may.");
         }
     } else if stopped_at_depth(result.stop, &result.steps) {
-        // The walk was cut short, so "a missing hop was refused" would be
-        // untrue: the table may be one hop past the limit (review R-14).
+        // The walk was cut short, so the closing sentence for a finished one
+        // would be untrue: the table may be one hop past the limit (review
+        // R-14).
         let _ = writeln!(
             out,
             "No path within --max-depth was found to cross the HTTP boundary and reach a"
@@ -670,24 +694,14 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
             "This path reaches a database table without crossing the HTTP boundary:"
         );
         let _ = writeln!(out, "no HTTP-call edge is on it.");
-    } else {
+    } else if result.steps.is_empty() && matches!(result.from.kind, NodeKind::Table) {
         let _ = writeln!(
             out,
-            "This path does not reach a database table. Every hop shown is an"
+            "A trace follows what a symbol uses, and a table uses nothing. To see what\n\
+             reaches it, run `cartograph blast` on it."
         );
-        if excluded {
-            // The filter hides hops on purpose, so "not hidden" would be false.
-            let _ = writeln!(
-                out,
-                "edge the resolver produced; a missing hop was refused, or left out by"
-            );
-            let _ = writeln!(out, "--exclude-tests because its source is in a test path.");
-        } else {
-            let _ = writeln!(
-                out,
-                "edge the resolver produced; a missing hop was refused, not hidden."
-            );
-        }
+    } else {
+        render_no_table(&mut out, result.incomplete, excluded);
     }
     let _ = writeln!(
         out,
@@ -703,6 +717,34 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
     out
 }
 
+/// The closing sentence for a finished walk that met no table.
+///
+/// It says what was established: none was reached. Why a hop is missing is not
+/// known here. A use in a form no extractor reads leaves neither an edge nor a
+/// refusal, so "refused, not hidden" was false for it (#299), and it is always
+/// one of the reasons given. `--exclude-tests`, and a file or directory that
+/// was not read, are the others when they apply.
+fn render_no_table(out: &mut String, incomplete: bool, excluded: bool) {
+    let mut reasons = vec!["was refused"];
+    if excluded {
+        reasons.push("was left out by --exclude-tests because its source is in a test path");
+    }
+    if incomplete {
+        reasons.push("is in what was not read (named below)");
+    }
+    let sentence = format!(
+        "No database table was reached{}. Every hop shown is an edge the resolver produced. A \
+         hop that is missing {}, or is written in a form Cartograph does not read.",
+        if incomplete {
+            ", but the analysis is incomplete"
+        } else {
+            ""
+        },
+        reasons.join(", ")
+    );
+    let _ = writeln!(out, "{}", output::wrapped(&sentence));
+}
+
 /// Renders the hops below a node.
 ///
 /// # Why branches are labelled
@@ -716,7 +758,7 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
 /// `pad` is the column the *node* on this level starts at; the edge that leads
 /// to it is drawn two columns further in, so the arrow always sits under the
 /// node it leaves.
-fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
+fn render_steps(out: &mut String, analysis: &Analysis, steps: &[Step], pad: &str) {
     let branching = steps.len() > 1;
 
     for (index, step) in steps.iter().enumerate() {
@@ -749,12 +791,30 @@ fn render_steps(out: &mut String, steps: &[Step], pad: &str) {
             // A chain that ends at a table has arrived, not stalled.
             if !(stop == StepStop::Graph(Stop::ChainEnd) && matches!(step.to.kind, NodeKind::Table))
             {
-                let _ = writeln!(out, "{inner}  ⊘ {}", stop.describe());
+                let why = why_it_ends(analysis, stop, &step.to);
+                let _ = writeln!(out, "{inner}  ⊘ {why}");
             }
             render_refusals(out, &step.refusals, &format!("{inner}  "));
         }
 
-        render_steps(out, &step.next, &inner);
+        render_steps(out, analysis, &step.next, &inner);
+    }
+}
+
+/// The sentence for a stop at `node`. A walk that ends at a model says that the
+/// name of its table is what is missing (#329), which `match --json` lists as
+/// the model's `table_evidence`.
+fn why_it_ends(analysis: &Analysis, stop: StepStop, node: &JsonNode) -> String {
+    let model = analysis.orm.models.get(&node.name).filter(|model| {
+        node.kind == NodeKind::Class
+            && node.file.as_ref() == Some(&model.file)
+            && stop == StepStop::Graph(Stop::ChainEnd)
+    });
+    match model.map(|model| &model.table) {
+        Some(cartograph_resolver::TableName::Unresolved { reason }) => {
+            format!("chain ends here — this is an ORM model whose table is not known: {reason}")
+        }
+        _ => stop.describe().to_owned(),
     }
 }
 

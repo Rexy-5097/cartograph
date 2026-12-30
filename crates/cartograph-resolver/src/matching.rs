@@ -304,7 +304,9 @@ pub enum UnsupportedReason {
     /// [`Self::ClientPathNotCanonical`]). M05's constant propagation is what
     /// unlocks these. Also a written path sent on an axios base that is not
     /// known for the call (`NormalizationNote::AxiosBaseUnresolved`, #218),
-    /// or on another client's (`NormalizationNote::ClientBaseUnresolved`).
+    /// on another client's (`NormalizationNote::ClientBaseUnresolved`), or
+    /// through the project's own client, which puts something before it
+    /// (`NormalizationNote::WrapperRebases`, #316).
     ClientPrefixUnresolved,
     /// The client URL names an absolute host, so there is no evidence it
     /// addresses this repository's service rather than a third party.
@@ -314,6 +316,11 @@ pub enum UnsupportedReason {
     /// where it is placed (`NormalizationNote::MountPrefixUnknown`). The
     /// candidates are kept as the evidence.
     RoutePrefixUnknown,
+    /// The URL is in an object given to a function that nothing shows to send
+    /// requests: `analytics.track({ url })`, `items.push({ url })`
+    /// (`NormalizationNote::SenderUnknown`, #300). The candidates are kept as
+    /// the evidence: were it a request, it could reach them.
+    SenderUnknown,
 }
 
 /// Uncalibrated starting priors for M04.
@@ -404,6 +411,11 @@ impl RouteIndex {
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// The routes indexed, in the order they were given.
+    pub fn routes(&self) -> impl Iterator<Item = &CanonicalRoute> {
+        self.routes.iter()
     }
 
     /// Whether the index holds no routes.
@@ -504,6 +516,18 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             unsupported_reason: None,
         };
     }
+    // The URL is one a route serves, in a call that may only log it or link to
+    // it (#300). Refused here rather than before the comparison, so one that
+    // fits no route stays a plain `NoMatch`: whether it is sent matters to
+    // nothing then.
+    if status != MatchStatus::NoMatch && client.notes.contains(&NormalizationNote::SenderUnknown) {
+        return MatchResult {
+            client: client.clone(),
+            status: MatchStatus::Unsupported,
+            candidates,
+            unsupported_reason: Some(UnsupportedReason::SenderUnknown),
+        };
+    }
     // A route not known to be served where it is placed (issue #122). It
     // stays a rival — a tie it causes is still `Ambiguous`, and when it ranks
     // first the route behind it is not promoted — but a request is never
@@ -555,7 +579,9 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     if client.notes.iter().any(|note| {
         matches!(
             note,
-            NormalizationNote::AxiosBaseUnresolved | NormalizationNote::ClientBaseUnresolved
+            NormalizationNote::AxiosBaseUnresolved
+                | NormalizationNote::ClientBaseUnresolved
+                | NormalizationNote::WrapperRebases
         )
     }) {
         return Some(UnsupportedReason::ClientPrefixUnresolved);

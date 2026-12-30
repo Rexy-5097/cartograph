@@ -39,6 +39,7 @@
 //! the name is left as a wart rather than paid for during a move. See
 //! ADR-0016.
 
+pub mod absence;
 pub mod authorization;
 pub mod discovery;
 pub mod error;
@@ -48,4 +49,8 @@ pub mod map;
 pub mod overview;
 pub mod pipeline;
 pub mod redaction;
+pub mod refused;
 pub mod test_path;
+pub mod unproved;
+pub mod unread;
+pub mod unsupported;

@@ -26,19 +26,25 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
-    HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig, RouteIndex,
-    RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
-    add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
-    normalize_route_declaration, resolve_url, scope_for_file_in, with_composed_prefix,
-    with_resolved_url,
+    AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
+    RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with,
+    add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
+    normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file_in,
+    with_composed_prefix, with_resolved_url,
 };
 use serde::Serialize;
 
+use crate::absence::{Declarations, UnreadRouters};
 use crate::discovery;
 use crate::error::{CliError, ErrorCode};
+use crate::exclude_tests::is_test;
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
+use crate::refused::Endpoint;
 use crate::test_path::{self, TestClass};
+use crate::unproved::ClassUses;
+use crate::unread::Unread;
+use crate::unsupported::UnsupportedFiles;
 
 /// Progress is reported once every this many files.
 ///
@@ -54,7 +60,7 @@ const PROGRESS_THRESHOLD: usize = 500;
 /// What was analysed, named without leaking where it lives on this machine.
 ///
 /// The absolute path is deliberately absent from every serialised form. A
-/// graph is a set of facts about a repository, and `/Volumes/T7 Shield/...`
+/// graph is a set of facts about a repository, and `/Volumes/<name>/...`
 /// is a fact about the laptop that ran the analysis (PART 12, RULE 015).
 #[derive(Debug, Clone, Serialize)]
 pub struct Repository {
@@ -298,6 +304,9 @@ pub struct Analysis {
     pub languages: Languages,
     /// Every match decision, including the refusals.
     pub results: Vec<MatchResult>,
+    /// Every backend route a request can be compared with, and the node one to
+    /// it ends at. Read through [`Analysis::refused_where`].
+    pub endpoints: Vec<Endpoint>,
     /// The ORM layer.
     pub orm: OrmAnalysis,
     /// The graph itself. The deliverable; the decisions above are the
@@ -332,17 +341,51 @@ pub struct Analysis {
     /// [`UNLISTABLE_DIRECTORY`] diagnostic, and `--strict` fails on them as
     /// it does on a file that could not be read.
     pub unlistable_directories: Vec<String>,
+    /// Repository-relative paths of the source files, and of the directories
+    /// that hold or may hold one, whose own name is not valid UTF-8, sorted
+    /// (#271); see [`discovery::Sources::non_utf8`]. Nothing in them was read,
+    /// each is also a [`NON_UTF8_NAME`] diagnostic, and `--strict` fails on
+    /// them.
+    pub non_utf8_names: Vec<String>,
+    /// How many files in a language Cartograph does not read were found, by
+    /// extension (#303). Not a partial analysis: `--strict` passes them.
+    pub unsupported: UnsupportedFiles,
+    /// The names the source declares, in the graph or not. Read through
+    /// [`Analysis::why_absent`].
+    pub declarations: Declarations,
+    /// Where a Django REST Framework router is given views (#320). Its routes
+    /// are not read, so a request to one is a `no-match`.
+    pub unread_routers: UnreadRouters,
+    /// Which functions name a class no access resolves to. Read through
+    /// [`Analysis::why_unproved`].
+    pub class_uses: ClassUses,
 }
 
 impl Analysis {
-    /// Whether any file failed to parse.
+    /// Whether something found under the path was not read: a file that could
+    /// not be parsed at all, a directory that could not be listed, or source
+    /// under a name that is not valid UTF-8.
     ///
-    /// This is what `--strict` turns into a non-zero exit: a file the analyser
-    /// could not read at all means the graph is missing whatever that file
-    /// contained, and a caller may reasonably want to know.
+    /// The graph is then missing whatever that held, so a result that finds
+    /// nothing is not a finding, and `--strict` exits non-zero.
     #[must_use]
     pub fn is_partial(&self) -> bool {
-        self.totals.files_failed > 0
+        !self.unread().is_empty()
+    }
+
+    /// What was found under the path and not read, by path.
+    #[must_use]
+    pub fn unread(&self) -> Unread {
+        Unread {
+            files: self
+                .read_files
+                .iter()
+                .filter(|file| file.status == ParseStatus::Failed)
+                .map(|file| file.path.clone())
+                .collect(),
+            unlistable: self.unlistable_directories.clone(),
+            non_utf8: self.non_utf8_names.clone(),
+        }
     }
 }
 
@@ -403,6 +446,33 @@ pub fn run_with_cache(
     analyse(path, options, state, false)
 }
 
+fn load_grammars() -> Result<Analyzer, CliError> {
+    Analyzer::new().map_err(|error| {
+        CliError::new(
+            ErrorCode::AnalysisFailed,
+            "the TypeScript, TSX and Python grammars could not be loaded",
+        )
+        .with_hint(format!("underlying cause: {error}"))
+    })
+}
+
+/// How much of the last run the cache saved.
+fn log_cache_use(state: &IncrementalState) {
+    // M10 instrumentation. Counts only — never a file's contents, and never a
+    // path beyond the repository-relative ones already in the fact model. Not
+    // a CLI contract: this is behind `-v` for correctness and performance work
+    // on the cache, and nothing parses it.
+    let parse_stats = state.facts.stats();
+    tracing::debug!(
+        files_seen = parse_stats.seen,
+        files_reused = parse_stats.reused,
+        files_parsed = parse_stats.parsed,
+        entries_evicted = parse_stats.evicted,
+        cached_entries = state.facts.len(),
+        "parse cache"
+    );
+}
+
 fn analyse(
     path: &Path,
     options: Options,
@@ -416,29 +486,25 @@ fn analyse(
         files,
         manifests,
         unlistable,
+        non_utf8,
         javascript,
         module_config,
+        unsupported,
         ..
     } = sources;
+    let unsupported = UnsupportedFiles::count(&unsupported, &files);
 
+    // The files that fail to parse are known only once they are read.
+    let passed_over = Unread {
+        files: Vec::new(),
+        unlistable,
+        non_utf8,
+    };
     if files.is_empty() {
-        return Err(CliError::new(
-            ErrorCode::NoSupportedSources,
-            format!(
-                "no TypeScript, TSX or Python source files were found under `{}`",
-                repository.requested
-            ),
-        )
-        .with_hint(discovery::no_sources_hint(&repository.skipped_directories)));
+        return Err(no_sources(&repository, &passed_over, &unsupported));
     }
 
-    let mut analyzer = Analyzer::new().map_err(|error| {
-        CliError::new(
-            ErrorCode::AnalysisFailed,
-            "the TypeScript, TSX and Python grammars could not be loaded",
-        )
-        .with_hint(format!("underlying cause: {error}"))
-    })?;
+    let mut analyzer = load_grammars()?;
 
     let started = std::time::Instant::now();
     let progress =
@@ -468,23 +534,12 @@ fn analyse(
         eprintln!("  analysing… {total}/{total} files");
     }
 
-    // M10 instrumentation. Counts only — never a file's contents, and never a
-    // path beyond the repository-relative ones already in the fact model. Not
-    // a CLI contract: this is behind `-v` for correctness and performance work
-    // on the cache, and nothing parses it.
-    let parse_stats = state.facts.stats();
-    tracing::debug!(
-        files_seen = parse_stats.seen,
-        files_reused = parse_stats.reused,
-        files_parsed = parse_stats.parsed,
-        entries_evicted = parse_stats.evicted,
-        cached_entries = state.facts.len(),
-        "parse cache"
-    );
+    log_cache_use(state);
 
     let Resolved {
         mut graph,
         mut results,
+        endpoints,
         mut orm,
         mut totals,
         url_evaluations,
@@ -496,7 +551,7 @@ fn analyse(
         Some(state),
     )?;
     let (languages, mut diagnostics) = tally_files(&analyses, &mut totals);
-    unlistable_diagnostics(&unlistable, &mut diagnostics, &mut totals);
+    unread_diagnostics(&passed_over, &mut diagnostics, &mut totals);
     // After the tally, which counts every observation read, so the filter can
     // take back the ones it leaves out; before `finish_totals`, which then
     // counts the filtered graph exactly as it counts a full one.
@@ -512,12 +567,16 @@ fn analyse(
     });
     finish_totals(&mut totals, &graph, &analyses);
     let read = read_files(&analyses);
+    let declarations = Declarations::of(&analyses);
+    let unread_routers = UnreadRouters::of(&analyses, exclude_tests);
+    let class_uses = ClassUses::of(&analyses, &orm);
 
     Ok(Analysis {
         repository,
         totals,
         languages,
         results,
+        endpoints,
         orm,
         graph,
         diagnostics,
@@ -526,8 +585,33 @@ fn analyse(
         manifests,
         elapsed: started.elapsed(),
         test_exclusion,
-        unlistable_directories: unlistable,
+        unlistable_directories: passed_over.unlistable,
+        non_utf8_names: passed_over.non_utf8,
+        unsupported,
+        declarations,
+        unread_routers,
+        class_uses,
     })
+}
+
+/// The error for a path that holds nothing to analyse.
+fn no_sources(
+    repository: &Repository,
+    passed_over: &Unread,
+    unsupported: &UnsupportedFiles,
+) -> CliError {
+    CliError::new(
+        ErrorCode::NoSupportedSources,
+        format!(
+            "no TypeScript, TSX or Python source files were found under `{}`",
+            repository.requested
+        ),
+    )
+    .with_hint(discovery::no_sources_hint(
+        &repository.skipped_directories,
+        passed_over,
+        unsupported,
+    ))
 }
 
 /// Applies `--exclude-tests` to a resolved analysis.
@@ -648,9 +732,11 @@ fn collect_routes(
 fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
-    (axios, bases): (
-        &cartograph_resolver::AxiosBases<'a>,
+    (axios, bases, senders, wrappers): (
+        &AxiosBases<'a>,
         &cartograph_resolver::ClientBases<'_>,
+        &cartograph_resolver::Senders,
+        &cartograph_resolver::Wrappers,
     ),
     scope: &cartograph_resolver::Scope,
     clients: &mut Vec<cartograph_resolver::CanonicalRoute>,
@@ -679,10 +765,24 @@ fn collect_clients<'a>(
         // one some module may change (#175). What that says of a request, that
         // it has no base included, is final. What nothing axios says may be
         // on any other client's base (#247, #248).
+        if effective.request_context
+            == Some(cartograph_parser::model::RequestContext::SenderUnknown)
+            && !senders.is_unknown(&analysis.path, call)
+        {
+            effective.request_context = None;
+        }
         if let Some(context) = axios.context(analysis, call) {
             effective.request_context = context;
         } else if effective.request_context.is_none() {
-            effective.request_context = bases.context(analysis, call, &effective.url);
+            effective.request_context = bases
+                .context(analysis, call, &effective.url)
+                // The project's own client says nothing of a base, and may
+                // still put one before the path (#316).
+                .or_else(|| {
+                    wrappers
+                        .rebase(&analysis.path, call)
+                        .then_some(cartograph_parser::model::RequestContext::WrapperRebases)
+                });
         }
         let mut normalized = normalize_client_call(&effective, &analysis.path, analysis.language);
         if enum_path {
@@ -692,6 +792,71 @@ fn collect_clients<'a>(
         }
         clients.push(normalized);
     }
+}
+
+/// The axios bases of the application's requests, and of those tests make.
+///
+/// What a test does to an instance, such as wrapping it in a mock, holds when
+/// the tests run, and changes no request of the application's (#310). A file
+/// the application imports is not one of them, whatever its folder is called.
+struct AxiosOf<'a> {
+    in_tests: HashSet<&'a str>,
+    application: AxiosBases<'a>,
+    /// `None` when no test changes anything.
+    tests: Option<AxiosBases<'a>>,
+}
+
+impl<'a> AxiosOf<'a> {
+    fn build(analyses: &'a [FileAnalysis], modules: &'a ModuleIndex<'a>) -> Self {
+        let changes_one = |file: &FileAnalysis| {
+            !file.axios.unsettled.is_empty()
+                || file.axios.library_unsettled
+                || !file.receivers.writes.is_empty()
+        };
+        let in_tests = in_tests_only(analyses, modules);
+        let mut files = analyses.iter();
+        Self {
+            application: AxiosBases::build_without(analyses, modules, &|path| {
+                in_tests.contains(path)
+            }),
+            tests: files
+                .any(|file| changes_one(file) && in_tests.contains(file.path.as_str()))
+                .then(|| AxiosBases::build(analyses, modules)),
+            in_tests,
+        }
+    }
+
+    /// The bases that hold for requests in the file at `path`.
+    fn of(&self, path: &str) -> &AxiosBases<'a> {
+        match &self.tests {
+            Some(tests) if self.in_tests.contains(path) => tests,
+            _ => &self.application,
+        }
+    }
+}
+
+/// The TypeScript test files no other file leads to by its imports.
+fn in_tests_only<'a>(analyses: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> HashSet<&'a str> {
+    let is_script = |file: &&FileAnalysis| !cartograph_resolver::imports::is_python(file);
+    let (tests, mut leading): (Vec<_>, Vec<_>) = analyses
+        .iter()
+        .filter(is_script)
+        .partition(|file| is_test(&file.path));
+    let mut in_tests: HashSet<&str> = tests.iter().map(|file| file.path.as_str()).collect();
+    while let Some(file) = leading.pop() {
+        if in_tests.is_empty() {
+            break;
+        }
+        for import in &file.imports {
+            let Some(imported) = modules.imported_module(file, &import.specifier) else {
+                continue;
+            };
+            if in_tests.remove(imported.path.as_str()) {
+                leading.push(imported);
+            }
+        }
+    }
+    in_tests
 }
 
 /// The read-file inventory: one entry per analysed file.
@@ -728,6 +893,7 @@ enum UrlEvaluation {
 struct Resolved {
     graph: ArchitectureGraph,
     results: Vec<MatchResult>,
+    endpoints: Vec<Endpoint>,
     orm: OrmAnalysis,
     totals: Totals,
     /// One per client observation, in the order of `results`.
@@ -787,10 +953,16 @@ fn resolve(
     let handlers = HandlerIndex::build(analyses, &modules);
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
-    let axios = cartograph_resolver::AxiosBases::build(analyses, &modules);
+    let axios = AxiosOf::build(analyses, &modules);
     // And so may any other client's: `httpx.Client(base_url=…)` in a factory
     // or a fixture, `createClient({ baseUrl })` in a shared module.
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
+    // A request described to a function that is not known to send it, until
+    // the function's own code shows that it does (#300).
+    let senders = cartograph_resolver::Senders::build(analyses, &axios.application);
+    // And one on the project's own client may be sent to another path than it
+    // states (#316).
+    let wrappers = cartograph_resolver::Wrappers::build(analyses, &modules);
 
     let mut backend = Vec::new();
     let mut clients = Vec::new();
@@ -803,7 +975,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            (&axios, &bases),
+            (axios.of(&analysis.path), &bases, &senders, &wrappers),
             &scope,
             &mut clients,
             &mut url_evaluations,
@@ -812,6 +984,10 @@ fn resolve(
     }
 
     let index = RouteIndex::build(backend);
+    let endpoints = index
+        .routes()
+        .map(|route| Endpoint::of(route, &handlers))
+        .collect();
     let results: Vec<MatchResult> = clients.iter().map(|c| match_client(c, &index)).collect();
 
     // Edges are built only from accepted matches; the graph is the product of
@@ -839,8 +1015,9 @@ fn resolve(
     // The client wrapper stays on the path: a component calls a generated
     // client function, and that function issues the request (ADR-0012).
     let before: HashSet<EdgeId> = graph.edges().map(cartograph_core::Edge::id).collect();
-    totals.client_call_edges = add_client_call_edges(&mut graph, analyses, &modules, None)
-        .map_err(|e| graph_failure(&e))?;
+    totals.client_call_edges =
+        add_client_call_edges(&mut graph, analyses, &modules, &senders, None)
+            .map_err(|e| graph_failure(&e))?;
     let client_call_edges: HashSet<EdgeId> = graph
         .edges()
         .map(cartograph_core::Edge::id)
@@ -890,6 +1067,7 @@ fn resolve(
     Ok(Resolved {
         graph,
         results,
+        endpoints,
         orm,
         totals,
         url_evaluations,
@@ -956,7 +1134,13 @@ fn tally_files(analyses: &[FileAnalysis], totals: &mut Totals) -> (Languages, Ve
 /// file in it reached the parser.
 pub const UNLISTABLE_DIRECTORY: &str = "UnlistableDirectory";
 
-/// One warning diagnostic per directory that could not be listed, after the
+/// The diagnostic `kind` of a source file, or a directory that holds or may
+/// hold one, whose name is not valid UTF-8 (#271). Not the parser's `NotUtf8`,
+/// which is about what a file holds. The diagnostic's `file` has U+FFFD in
+/// place of what is not UTF-8.
+pub const NON_UTF8_NAME: &str = "NonUtf8Name";
+
+/// One warning diagnostic per path discovery found and did not read, after the
 /// parse diagnostics, and counted with them.
 ///
 /// The stderr warning `discover` logs is not enough: a `--json` consumer, or
@@ -965,19 +1149,34 @@ pub const UNLISTABLE_DIRECTORY: &str = "UnlistableDirectory";
 /// readable part of the tree shows. The diagnostic travels in the document
 /// itself, in the array every success document already has, so no field is
 /// added. Counted in `totals.diagnostics`, which then stays the length of
-/// that array; not in `files_with_diagnostics`, because it is no file.
-fn unlistable_diagnostics(
-    unlistable: &[String],
+/// that array; not in `files_with_diagnostics` or `files_failed`, which count
+/// among the files that were opened.
+fn unread_diagnostics(
+    passed_over: &Unread,
     diagnostics: &mut Vec<FileDiagnostic>,
     totals: &mut Totals,
 ) {
-    for directory in unlistable {
+    let unlistable = passed_over.unlistable.iter().map(|path| {
+        (
+            path,
+            UNLISTABLE_DIRECTORY,
+            "directory could not be listed, so nothing in it was analysed",
+        )
+    });
+    let non_utf8 = passed_over.non_utf8.iter().map(|path| {
+        (
+            path,
+            NON_UTF8_NAME,
+            "name is not valid UTF-8, so what it holds was not analysed",
+        )
+    });
+    for (path, kind, message) in unlistable.chain(non_utf8) {
         totals.diagnostics += 1;
         diagnostics.push(FileDiagnostic {
-            file: directory.clone(),
+            file: path.clone(),
             severity: "warning".to_owned(),
-            kind: UNLISTABLE_DIRECTORY.to_owned(),
-            message: "directory could not be listed, so nothing in it was analysed".to_owned(),
+            kind: kind.to_owned(),
+            message: message.to_owned(),
             line: None,
         });
     }

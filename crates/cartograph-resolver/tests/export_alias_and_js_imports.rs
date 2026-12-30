@@ -6,7 +6,7 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{
-    ModuleIndex, Resolution, Scope, add_client_call_edges, collect_exported_constants,
+    ModuleIndex, Resolution, Scope, Senders, add_client_call_edges, collect_exported_constants,
     evaluate_expression, resolve_url, scope_for_file, scope_for_file_in,
 };
 
@@ -23,7 +23,8 @@ fn call_edges(files: &[(&str, &str)]) -> Vec<(String, String)> {
     let parsed = analyze(files);
     let modules = ModuleIndex::build(&parsed);
     let mut graph = ArchitectureGraph::new();
-    add_client_call_edges(&mut graph, &parsed, &modules, None).expect("endpoints exist");
+    add_client_call_edges(&mut graph, &parsed, &modules, &Senders::default(), None)
+        .expect("endpoints exist");
     let mut out: Vec<(String, String)> = graph
         .edges()
         .filter(|e| e.kind() == EdgeKind::Call)

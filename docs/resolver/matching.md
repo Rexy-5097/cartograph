@@ -128,7 +128,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable, or the one route it would be joined to is not known to be served where it is placed | no |
+| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -173,7 +173,7 @@ Clients are refused outright when:
 | Reason | Why |
 |---|---|
 | `ClientPathNotCanonical` | A dynamic expression or regex; no structure to compare. This includes a URL of which no text is determined: a variable (`axios.get(url)`, `row.url`) or a call Cartograph does not follow (`apiUrl(endpoint)`, where `endpoint` is not a string-enum member). `normalize` notes these `dynamic-path-not-interpreted`, and the text output of `match` names the expression. It also includes a URL with no path (`''`, `?page=2`, `#top`), which resolves against the page that issues it rather than `/`; the text output of `match` says the URL has no path. And it includes a URL with a `.` or `..` segment (`./orders`, `/a/../orders`), which the client resolves before sending; the text output of `match` names the segment. So does a URL with no leading `/` (`orders`, `api/orders`), which resolves against the page in the same way (#265); the text output of `match` says so. In Python, where there is no page, `orders` is read as `/orders` |
-| `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these**. Also a written path sent on an axios `baseURL` that is not known for the call — not a literal, or an instance some module may change (#175) or reached through a wrapper, a factory or an import that cannot be followed (#246, #249): it prints behind an unknown prefix (`GET /{*}/api/orders`), `normalize` notes it `axios-base-unresolved`, and the text output of `match` says the base was not resolved (#218). So is a path sent on any other client whose base is not known, which `normalize` does not note ([client-bases.md](client-bases.md)) |
+| `ClientPrefixUnresolved` | `` `${BASE}/orders` ``, or `BASE + "/orders"` where the leading identifier or property is unknown — text after an unknown leading part is known, so the path's own length is unknown and no alignment is safe. A chain led by anything else (`buildBase() + "/orders"`) is not read as a chain and is `ClientPathNotCanonical`. **M05's constant propagation unlocks these**. Also a written path sent on an axios `baseURL` that is not known for the call — not a literal, or an instance some module may change (#175) or reached through a wrapper, a factory or an import that cannot be followed (#246, #249): it prints behind an unknown prefix (`GET /{*}/api/orders`), `normalize` notes it `axios-base-unresolved`, and the text output of `match` says the base was not resolved (#218). So is a path sent on any other client whose base is not known, which `normalize` does not note ([client-bases.md](client-bases.md)), or through the project's own client when that puts something before it ([README](README.md#known-limitations), #316) |
 | `ClientTargetsAbsoluteHost` | `https://api.stripe.com/...` is not evidence about this repository's service. Nor is `/v1/charges` on a client whose base is that host ([client-bases.md](client-bases.md)). Nor is a network-path URL, `//two.example/orders`, which keeps the page's scheme but names its own host |
 
 A call is also refused **after ranking**, with `RoutePrefixUnknown`, when its
@@ -186,6 +186,13 @@ route is joined as before. Refusing after classification can only ever remove
 an edge. The candidates are kept, as the evidence for the refusal.
 
 The same refusal applies to unresolved [router mounts](routers.md).
+
+A call whose URL is in an object given to a function that nothing shows to send
+requests is refused after ranking too, with `SenderUnknown`, whenever a route
+fits it, an ambiguous one included (#300): `analytics.track({ url:
+'/api/orders' })` may name the address without calling it
+([client-tracing.md](client-tracing.md#what-is-recorded)). The candidates are
+kept. A URL that fits no route stays `NoMatch`.
 
 ## Confidence
 

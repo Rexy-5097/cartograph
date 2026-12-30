@@ -66,8 +66,8 @@
 //! supplied and this crate never interprets it, so choosing a derivation later
 //! changes the granter and not this boundary.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::CliError;
@@ -229,8 +229,16 @@ impl std::error::Error for AuthorizationError {}
 /// - because nothing is resolved against the filesystem, there is no
 ///   time-of-check-to-time-of-use window in the authorization decision itself.
 ///
-/// Slice 3's grant mechanism decides what paths it hands out, and a client
-/// echoes back what it was given.
+/// # When a client cannot know the spelling
+///
+/// An MCP client is not told the granted path (ADR-0020, Amendment 2: it is
+/// never an MCP response), so it cannot echo it back.
+/// [`AuthorizedRepository::select`] is for such a client: it takes a short name
+/// for a granted tree, or an absolute and a relative spelling of the same path,
+/// and gives back **the tree as it was granted**. What a client wrote chooses
+/// among the granted trees and is never itself opened, so a mistake there could
+/// pick the wrong granted tree and could not reach another one.
+/// [`AuthorizedRepository::authorize`] stays exact.
 #[derive(Debug, Clone)]
 pub struct AuthorizedRepository {
     identity: RepositoryIdentity,
@@ -268,6 +276,89 @@ impl AuthorizedRepository {
     #[must_use]
     pub fn tree_count(&self) -> usize {
         self.trees.len()
+    }
+
+    /// The granted tree, when there is exactly one, so a question that names
+    /// none can only be about it.
+    ///
+    /// The path is the grant's. It is for [`AuthorizedRepository::authorize`],
+    /// and must not reach an answer, an error or a log (RULE 015).
+    #[must_use]
+    pub fn only_tree(&self) -> Option<&Path> {
+        match self.trees.as_slice() {
+            [tree] => Some(tree),
+            _ => None,
+        }
+    }
+
+    /// A name for each granted tree, in the order of the grant, that can be
+    /// shown to a client and that [`AuthorizedRepository::select`] accepts.
+    ///
+    /// The name is the tree's own folder name, which says nothing of where the
+    /// folder is. When two trees share one, or one has none that can be shown,
+    /// every tree is `tree-1`, `tree-2` and so on instead: telling them apart
+    /// by their parents would show part of the path. No name is ever the path
+    /// of another granted tree, so a folder really called `tree-1` changes the
+    /// numbered names to `granted-tree-1` and so on.
+    #[must_use]
+    pub fn tree_names(&self) -> Vec<String> {
+        let names: Vec<String> = self.trees.iter().filter_map(|t| folder_name(t)).collect();
+        let distinct = names.iter().collect::<HashSet<_>>().len();
+        if distinct == self.trees.len() {
+            names
+        } else {
+            let mut prefix = "tree-".to_owned();
+            while self.trees.iter().any(|tree| {
+                tree.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            }) {
+                prefix.insert_str(0, "granted-");
+            }
+            (1..=self.trees.len())
+                .map(|n| format!("{prefix}{n}"))
+                .collect()
+        }
+    }
+
+    /// The name of `tree` in [`AuthorizedRepository::tree_names`], for a
+    /// message about it.
+    #[must_use]
+    pub fn name_of(&self, tree: &Path) -> Option<String> {
+        let index = self.trees.iter().position(|granted| granted == tree)?;
+        self.tree_names().into_iter().nth(index)
+    }
+
+    /// The granted tree a client means by `named`, or a refusal.
+    ///
+    /// Three things select a tree: its name in
+    /// [`AuthorizedRepository::tree_names`], the granted path under the
+    /// equality of [`AuthorizedRepository::authorize`], and a path that is the
+    /// same once both are made absolute (`.` for the working directory's
+    /// absolute path, and the reverse). Making a path absolute reads the
+    /// process's working directory and **not the filesystem**, so a refusal
+    /// still touches nothing. A path with `..` in it is compared only as
+    /// written, since what `..` leads to depends on symlinks. A symlink, a
+    /// different case and a `\\\\?\\` form stay refused, as there.
+    ///
+    /// The path returned is the one granted, never the one asked for. As with
+    /// [`AuthorizedRepository::only_tree`], it must not be shown.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorizationError::NotAuthorized`] when it selects no granted tree.
+    pub fn select(&self, named: &str) -> Result<&Path, AuthorizationError> {
+        let path = Path::new(named);
+        let by_name = self.tree_names().iter().position(|name| name == named);
+        by_name
+            .or_else(|| self.trees.iter().position(|granted| granted == path))
+            .or_else(|| {
+                let asked = absolute(path)?;
+                self.trees
+                    .iter()
+                    .position(|granted| absolute(granted).is_some_and(|g| g == asked))
+            })
+            .map(|index| self.trees[index].as_path())
+            .ok_or(AuthorizationError::NotAuthorized)
     }
 
     /// Admits one tree, or refuses.
@@ -312,6 +403,30 @@ impl AuthorizedRepository {
         }
         Ok((before, after))
     }
+}
+
+/// `path` made absolute without looking at the disk, or nothing when it has a
+/// `..`, whose meaning only the disk can settle.
+fn absolute(path: &Path) -> Option<PathBuf> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    std::path::absolute(path).ok()
+}
+
+/// The last part of a tree's path, when it can be shown on one line inside
+/// backticks. `.` is named after the working directory.
+fn folder_name(tree: &Path) -> Option<String> {
+    const LONGEST: usize = 80;
+
+    let tree = tree
+        .file_name()
+        .map_or_else(|| absolute(tree), |_| Some(tree.to_path_buf()))?;
+    let name = tree.file_name()?.to_str()?;
+    let showable = name.chars().count() <= LONGEST
+        && !name.trim().is_empty()
+        && !name.chars().any(|c| c.is_control() || c == '`');
+    showable.then(|| name.to_owned())
 }
 
 /// Proof that a tree was admitted for a session's authorized identity.
@@ -616,6 +731,105 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    // ── a client that was not told the path (#306) ──────────────────
+
+    /// An absolute path and `.` name one folder, whichever was granted, and
+    /// what comes back is the grant's own spelling.
+    #[test]
+    fn a_tree_is_selected_by_another_spelling_of_the_same_path() {
+        let here = std::env::current_dir().expect("a working directory");
+        let absolute = here.to_str().expect("UTF-8");
+        let slashes = absolute.replace('\\', "/");
+
+        for (granted, others) in [
+            (".", vec![absolute, slashes.as_str(), "./", "."]),
+            (absolute, vec![".", "./", slashes.as_str()]),
+            ("src", vec!["./src", "src/", "./src/."]),
+        ] {
+            let session = session(&[granted]);
+            for other in others {
+                assert_eq!(
+                    session.select(other).expect("the same folder").as_os_str(),
+                    granted,
+                    "{other:?} for {granted:?}"
+                );
+            }
+        }
+    }
+
+    /// Everything that is not the same path stays refused, and so does what
+    /// only the disk could equate.
+    #[test]
+    fn a_path_that_is_not_granted_selects_nothing() {
+        let here = std::env::current_dir().expect("a working directory");
+        let parent = here.parent().expect("a parent").to_str().expect("UTF-8");
+        let back = format!("src/../../{}", here.file_name().unwrap().to_str().unwrap());
+        let session = session(&["."]);
+        for other in [
+            "",
+            " ",
+            "..",
+            "src",
+            "./src",
+            "src/..",
+            back.as_str(),
+            parent,
+            "granted-repository",
+            "no/such/directory/anywhere",
+            "tree-1",
+            "/",
+        ] {
+            assert_eq!(
+                session.select(other).unwrap_err(),
+                AuthorizationError::NotAuthorized,
+                "{other:?}"
+            );
+        }
+        // A granted path that has `..` is selected as written, or by its name.
+        let session = self::session(&["../some/app"]);
+        assert!(session.select("../some/app/").is_ok());
+        assert!(session.select("app").is_ok());
+        assert!(session.select("../app").is_err());
+    }
+
+    #[test]
+    fn a_tree_is_named_by_its_folder_and_never_by_where_that_is() {
+        let names = |trees: &[&str]| session(trees).tree_names();
+        assert_eq!(names(&["/srv/acme/base", "work/head/"]), ["base", "head"]);
+        // Two with one name would need a parent to tell them apart.
+        assert_eq!(names(&["a/repo", "b/repo"]), ["tree-1", "tree-2"]);
+        assert_eq!(names(&["/"]), ["tree-1"]);
+        assert_eq!(names(&["a/x`y", "b"]), ["tree-1", "tree-2"]);
+        assert_eq!(names(&["a/x\ny"]), ["tree-1"]);
+        let here = std::env::current_dir().expect("a working directory");
+        assert_eq!(names(&["."]), [here.file_name().unwrap().to_str().unwrap()]);
+    }
+
+    /// The names a client was given always select the tree they stand for, also
+    /// when a granted path is spelled like another tree's name.
+    #[test]
+    fn a_shown_name_always_selects_its_own_tree() {
+        for trees in [
+            vec!["work/base", "work/head"],
+            vec!["a/repo", "b/repo"],
+            vec!["x/tree-1", "tree-1"],
+        ] {
+            let session = session(&trees);
+            for (name, tree) in session.tree_names().iter().zip(&trees) {
+                assert_eq!(session.select(name).expect("granted"), Path::new(tree));
+                assert_eq!(session.name_of(Path::new(tree)).as_ref(), Some(name));
+                // The granted path itself still means what it always did.
+                assert_eq!(session.select(tree).expect("granted"), Path::new(tree));
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_may_leave_the_tree_out_only_when_one_was_granted() {
+        assert_eq!(session(&["a"]).only_tree(), Some(Path::new("a")));
+        assert_eq!(session(&["a", "b"]).only_tree(), None);
     }
 
     /// The session holds one identity, and it is the one every admitted tree

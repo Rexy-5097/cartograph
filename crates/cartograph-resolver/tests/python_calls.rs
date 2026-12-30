@@ -370,6 +370,22 @@ fn a_helper_re_exported_by_a_star_import_in_its_package_is_followed() {
         edges,
         ["app/views.py:orders_view -> app/services/orders.py:load_orders"]
     );
+    // #335: the same by the package's name.
+    let edges = calls_with(
+        &[
+            ("app/services/__init__.py", "from .orders import *\n"),
+            ("app/services/orders.py", HELPERS),
+            (
+                "app/views.py",
+                "from app import services\n\ndef orders_view(request):\n    return services.load_orders()\n",
+            ),
+        ],
+        false,
+    );
+    assert_eq!(
+        edges,
+        ["app/views.py:orders_view -> app/services/orders.py:load_orders"]
+    );
 }
 
 #[test]
