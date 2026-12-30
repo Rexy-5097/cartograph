@@ -33,6 +33,13 @@ is read from a file is unchanged.
 
 See [the resolver's ORM page](docs/resolver/orm.md).
 
+### Fixed — very deep folders no longer end the process
+
+Finding the source files used stack for every folder level, so on Windows
+`cartograph` stopped with a stack overflow at about 350 levels, and analysis on a
+2 MiB thread at about 700. The folders still to visit are now kept in a list.
+What is found, skipped and reported is unchanged.
+
 ### Fixed — a request through the project's own client is not linked to the path it states
 
 `api.get('/orders')` was read as a request to `/orders` even when the project's

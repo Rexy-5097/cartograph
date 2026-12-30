@@ -245,6 +245,10 @@ jobs:
       - name: Deep syntax through the binary
         run: cargo test -p cartograph-cli --test deep_syntax
 
+      # Folder depth used to cost the same stack, one call a level.
+      - name: Deep folders through the binary
+        run: cargo test -p cartograph-cli --test deep_directories -- --include-ignored
+
   # How the one network client classifies a failure depends on what the
   # platform's std reports, and a name that does not resolve reports
   # differently on Windows (a Winsock code) than elsewhere (a getaddrinfo

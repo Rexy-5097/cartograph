@@ -527,7 +527,7 @@ pub fn discover(path: &Path) -> Result<Sources, CliError> {
         module_config: Vec::new(),
         unsupported: Vec::new(),
     };
-    walk(path, path, &mut sources)?;
+    walk(path, &mut sources)?;
     sources.sort();
     for directory in &sources.unlistable {
         tracing::warn!(
@@ -584,7 +584,28 @@ fn display(path: &Path) -> String {
     }
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
+/// Records what is under `root`, one directory at a time.
+///
+/// The directories still to list are kept in a list, not on the call stack: a
+/// call per level overflowed Windows' 1 MiB main-thread stack at about 350
+/// levels, which ends the process. A directory is also closed before any below
+/// it is opened, so depth does not use up open files either.
+///
+/// Directories are listed in the order a recursive walk enters them.
+fn walk(root: &Path, out: &mut Sources) -> Result<(), CliError> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let mut below = list(root, &dir, out)?;
+        // The last is listed first.
+        below.reverse();
+        pending.append(&mut below);
+    }
+    Ok(())
+}
+
+/// Records what is directly in `dir`, and returns the directories in it to
+/// walk, in the order they are listed.
+fn list(root: &Path, dir: &Path, out: &mut Sources) -> Result<Vec<PathBuf>, CliError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         // The path the user named: nothing can be analysed, so it fails.
@@ -604,14 +625,15 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
                 tracing::debug!(directory = %rel, cause = %error, "directory cannot be listed");
                 out.unlistable.push(rel);
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
 
+    let mut below = Vec::new();
     for entry in entries {
         // An entry that cannot be read, or whose type cannot be, is passed
         // over and the walk goes on. A directory that cannot be listed is
-        // skipped by the recursive call, above, and recorded. Two kinds are
+        // skipped when its turn comes, above, and recorded. Two kinds are
         // never listed by the walk at all: an always-skipped directory, which
         // is not entered, and a build-named one, which `holds_source` cannot
         // list and so counts as holding no source: it is skipped and reported
@@ -653,7 +675,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
                                 .push(rel.to_string_lossy().replace('\\', "/"));
                         }
                     }
-                    walk(root, &path, out)?;
+                    below.push(path.clone());
                 }
             }
         } else if SourceLanguage::from_path(name).is_some() {
@@ -689,7 +711,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Sources) -> Result<(), CliError> {
             }
         }
     }
-    Ok(())
+    Ok(below)
 }
 
 /// Whether passing over the entry at `path`, whose name is not valid UTF-8,
@@ -1756,5 +1778,105 @@ mod tests {
             !no_sources_hint(&[], &Unread::default(), &UnsupportedFiles::default())
                 .contains("Not read")
         );
+    }
+
+    /// A folder in a folder, `depth` times, with a source file at the bottom.
+    struct Deep {
+        root: PathBuf,
+        /// Every folder, from the outermost.
+        levels: Vec<PathBuf>,
+    }
+
+    impl Deep {
+        /// As deep as asked, or as the system lets a path be.
+        fn new(depth: usize) -> Self {
+            let root = std::env::temp_dir()
+                .join("cartograph-discovery")
+                .join(format!("deep-{}", std::process::id()));
+            std::fs::create_dir_all(&root).expect("fixture root");
+            let mut deep = Self {
+                levels: Vec::new(),
+                root,
+            };
+            let mut dir = deep.root.clone();
+            for _ in 0..depth {
+                dir.push("d");
+                if std::fs::create_dir(&dir).is_err() {
+                    break;
+                }
+                deep.levels.push(dir.clone());
+            }
+            // The file's own path is longer than its folder's.
+            while let Some(bottom) = deep.levels.last() {
+                if std::fs::write(bottom.join("a.py"), "").is_ok() {
+                    break;
+                }
+                std::fs::remove_dir(bottom).expect("fixture directory");
+                deep.levels.pop();
+            }
+            deep
+        }
+    }
+
+    impl Drop for Deep {
+        /// From the bottom up: `remove_dir_all` may recurse.
+        fn drop(&mut self) {
+            if let Some(bottom) = self.levels.last() {
+                let _ = std::fs::remove_file(bottom.join("a.py"));
+            }
+            for dir in self.levels.iter().rev().chain([&self.root]) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    /// One call per level overflowed the stack at about 350 levels on a thread
+    /// sized like Windows' main thread, which aborts the process. The binary's
+    /// `deep_directories` test goes on to 4,000.
+    #[test]
+    fn folder_depth_costs_no_stack() {
+        const WINDOWS_MAIN_THREAD_STACK: usize = 1024 * 1024;
+        let tree = Deep::new(1_500);
+        let made = tree.levels.len();
+        assert!(made >= 350, "only {made} levels could be made");
+        for depth in [350, 700, 1_500] {
+            if depth > made {
+                // The system's limit on a path's length, not the walk's.
+                eprintln!("{depth} levels: not checked, the system allows {made}");
+                continue;
+            }
+            // The folder with `depth` levels at and below it.
+            let from = tree.levels[made - depth].clone();
+            let sources = std::thread::Builder::new()
+                .stack_size(WINDOWS_MAIN_THREAD_STACK)
+                .spawn(move || discover(&from))
+                .expect("thread spawns")
+                .join()
+                .expect("the walk finishes")
+                .expect("discoverable");
+            assert_eq!(sources.files, [format!("{}a.py", "d/".repeat(depth - 1))]);
+            assert!(sources.unlistable.is_empty(), "{depth} levels");
+        }
+    }
+
+    /// The order a recursive walk enters them in, which the log shows.
+    #[test]
+    fn a_folder_is_listed_with_all_below_it_before_the_next() {
+        let tree = Tree::new(
+            "order",
+            &["a/b/c/x.py", "a/d/x.py", "e/f/x.py", "g/x.py", "y.py"],
+        );
+        let mut out = discover(&tree.0).expect("discoverable");
+        out.files.clear();
+        walk(&tree.0, &mut out).expect("walks");
+        let folders: Vec<&str> = out
+            .files
+            .iter()
+            .filter_map(|f| f.rsplit_once('/').map(|(folder, _)| folder))
+            .collect();
+        // Which of two siblings is first is the file system's to say.
+        let place = |folder: &str| folders.iter().position(|f| *f == folder).expect(folder);
+        assert_eq!(folders.len(), 4);
+        assert_eq!(place("a/b/c").abs_diff(place("a/d")), 1, "{folders:?}");
     }
 }
