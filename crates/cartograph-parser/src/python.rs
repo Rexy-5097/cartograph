@@ -15,7 +15,8 @@
 //!   observed when `<obj>` is a known client (`requests`, `httpx`, `session`,
 //!   `client`, `http`, `aiohttp`) *or* the first argument looks like a path
 //!   (`/…`, `http://`, `https://`). So `config.get("timeout")` and
-//!   `os.environ.get("HOME")` are not HTTP; `api.post("/orders")` is.
+//!   `os.environ.get("HOME")` are not HTTP; `api.post("/orders")` is. Nor is
+//!   `session.get(Order, 1)`, which reads a row (#343).
 //! - **Routes** are recognised from verb decorators (`@app.get`), method-list
 //!   decorators (`@app.route`) and URL-conf entries (`path(...)`). The
 //!   observation records the *syntax* matched, not a framework: Flask 2.x and
@@ -2926,6 +2927,12 @@ impl<'a> Walker<'a, '_> {
         if known_client && self.is_bare_word_literal(first) {
             return;
         }
+        if object.last().is_some_and(|name| name == "session")
+            && property == "get"
+            && self.reads_a_row(args, first)
+        {
+            return;
+        }
         self.record_expression_bindings(first);
 
         self.analysis.http_calls.push(HttpCallObservation {
@@ -3025,6 +3032,33 @@ impl<'a> Walker<'a, '_> {
             _ => return false,
         };
         head.starts_with('/') || head.starts_with("http://") || head.starts_with("https://")
+    }
+
+    /// Whether a session is asked for a row, `session.get(Order, 1)`, and not a
+    /// URL (#343): `SQLAlchemy`'s `get` takes a class and the row's identity,
+    /// while that of `requests`, httpx and aiohttp takes one argument by position.
+    fn reads_a_row(&self, arguments: Node<'_>, first: Node<'_>) -> bool {
+        let name = match first.kind() {
+            "identifier" => Some(first),
+            "attribute" => first.child_by_field_name("attribute"),
+            _ => None,
+        };
+        let is_a_class = name.is_some_and(|name| {
+            let name = self.text(name);
+            name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
+        });
+        let mut cursor = arguments.walk();
+        is_a_class
+            && arguments
+                .named_children(&mut cursor)
+                .filter(|argument| argument.start_byte() > first.start_byte())
+                .any(|argument| match argument.kind() {
+                    "comment" | "dictionary_splat" | "list_splat" => false,
+                    "keyword_argument" => argument
+                        .child_by_field_name("name")
+                        .is_some_and(|name| self.text(name) == "ident"),
+                    _ => true,
+                })
     }
 
     /// A plain string literal containing no `/`: `"chat_ids"`, `""`.

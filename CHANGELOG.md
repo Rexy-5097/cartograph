@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a row read from a database session is not listed as a request
+
+SQLAlchemy's `session.get(Order, 1)` was also listed as an HTTP request whose URL
+could not be read (#343). `get` on an object called `session` is no request when a
+class name and an identity are what it is given. The model it reads is found as
+before.
+
 ### Fixed — a relative URL in a request's config is read
 
 With `const api = axios.create({ baseURL: "/api" })`, `api.get("orders")` was

@@ -2,7 +2,8 @@
 //! no request, through the real binary (#324).
 //!
 //! `cache.get("/api/orders")` on a `Map` was linked to the route with full
-//! confidence. What is not known to send nothing stays a request.
+//! confidence. What is not known to send nothing stays a request. Nor is a row
+//! that a database session reads one (#343).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -147,4 +148,23 @@ fn a_map_in_a_test_file_is_not_taken_off_the_total() {
     for options in [&[][..], &["--exclude-tests"]] {
         assert_eq!(tree.report(options)["totals"]["client_calls"], 1);
     }
+}
+
+/// A row that a SQLAlchemy session reads was also listed as a refused request
+/// (#343). What the handler uses is found as before.
+#[test]
+fn a_row_that_a_session_reads_is_no_request() {
+    let shop = "from fastapi import FastAPI\nfrom sqlalchemy.orm import DeclarativeBase\n\n\n\
+        class Base(DeclarativeBase): pass\n\n\n\
+        class Order(Base):\n    __tablename__ = 'orders'\n\n\n\
+        app = FastAPI()\n\n\n\
+        @app.get('/api/orders/{id}')\ndef read_order(id: int, session):\n    \
+        return session.get(Order, id)\n";
+    let tree = Tree::new(shop, &[]);
+    assert_eq!(tree.requests(), "none");
+    let trace = tree.run(&["trace", "read_order", "--path"]);
+    assert!(trace.contains("orders"), "{trace}");
+    let session = "import requests\n\nsession = requests.Session()\nsession.get('/api/orders')\n";
+    let tree = Tree::new(LIST, &[("jobs/a.py", session)]);
+    assert_eq!(tree.requests(), "GET /api/orders exact");
 }

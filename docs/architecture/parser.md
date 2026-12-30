@@ -201,7 +201,10 @@ never source text (RULE 015).
 - A receiver named like a client (`session`, `client`, `http`, …) is evidence
   of a request only when its argument could be a URL. A string literal with no
   `/` (`request.session.get("uid")`) is a dictionary key or a path relative to
-  an unseen base URL, and is not observed.
+  an unseen base URL, and is not observed. Nor is the row that SQLAlchemy's
+  `session.get(Order, 1)` reads: a class name with an identity after it (#343).
+  `session.get(self.model, id)`, `session.delete(order)` and `client.get(Order, 1)`
+  are still observed, because their first argument may be a URL in a variable.
 - Any other receiver is observed when its literal argument starts with `/` or
   a scheme, which a dictionary key can also do (`stream.get("/Subtype")` in a
   PDF dictionary). The parser records it, because one file does not say what
