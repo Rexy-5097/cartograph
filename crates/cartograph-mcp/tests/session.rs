@@ -1382,3 +1382,30 @@ fn a_blast_says_that_several_models_name_the_table() {
         "{one}"
     );
 }
+
+/// One that names it alone and was refused is said too, and not advised.
+#[test]
+fn a_blast_says_that_the_model_that_names_the_table_was_refused() {
+    let fixture = Fixture::new("named-by-refused");
+    let tree = fixture.root.join("tree");
+    let user = |table: &str| {
+        format!(
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class User(Base):\n    __tablename__ = '{table}'\n"
+        )
+    };
+    for (folder, source) in [
+        ("crm", user("users") + "class Admin(User): pass\n"),
+        ("shop", user("accounts")),
+    ] {
+        std::fs::create_dir_all(tree.join(folder)).expect("create");
+        std::fs::write(tree.join(folder).join("models.py"), source).expect("write");
+    }
+    let session = session(vec![tree.clone()]);
+    let blast = as_json(&session.blast(&tree, "table:users").expect("answers"));
+    assert_eq!(
+        notes(&blast)[0],
+        "`users` is named by the model User (crm/models.py:3), which was refused because another \
+         model class has the same name, so what uses it is not listed."
+    );
+}

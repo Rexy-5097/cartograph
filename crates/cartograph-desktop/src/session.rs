@@ -147,7 +147,8 @@ pub fn analyze_report_as(
     Ok((payload, report, session))
 }
 
-/// What is said of each table that more than one model names (#327).
+/// What is said of each table that more than one model names, or a refused one
+/// (#327).
 fn table_notes(analysis: &Analysis) -> BTreeMap<NodeId, String> {
     let nodes = analysis.graph.nodes();
     nodes

@@ -8,7 +8,7 @@
 
 use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_pipeline::pipeline::Analysis;
-use cartograph_pipeline::table_names::{NamedBy, describe};
+use cartograph_pipeline::table_names::{NamedBy, describe, one_to_ask};
 use cartograph_pipeline::unproved::Unproved;
 
 /// Said beside an empty list of dependents, with how many requests were
@@ -35,12 +35,15 @@ pub(crate) fn may_be_reached(refused: usize) -> String {
     )
 }
 
-/// Said when several models name the table a blast is about (#327).
+/// Said when several models name the table a blast is about, or one that was
+/// refused (#327).
 pub(crate) fn named_by(table: &str, models: &[NamedBy]) -> String {
-    format!(
-        "{} To ask about one of them, ask `blast` about its model.",
-        describe(table, models)
-    )
+    let mut said = describe(table, models);
+    // The name of a refused model is not in the graph.
+    if one_to_ask(models).is_some() {
+        said.push_str(" To ask about one of them, ask `blast` about its model.");
+    }
+    said
 }
 
 /// Why a diff's removed relationships may still be there, one note a reason.

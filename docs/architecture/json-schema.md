@@ -166,7 +166,7 @@ alone is not taken for the whole of it:
     "status": "unsupported", "reason": "ClientPrefixUnresolved",
     "may_reach": ["list_orders"] }
 ]
-// blast: the models that name the target table, when more than one does (#327)
+// blast: the models that name the target table, when more than one does or the only one was refused (#327)
 "named_by": [
   { "model": "CrmUser", "file": "crm/models.py", "line": 6 },
   { "model": "ShopUser", "file": "shop/models.py", "line": 6 }
@@ -183,7 +183,7 @@ fits the route, and at least one segment written in both is the same.
 `named_by` says that `reached` may hold what depends on several tables: a table
 is one artefact per name, and whether the models share a database is not read.
 An entry with `"refused": true` is a model whose class name is not unique, so
-what uses it is not in `reached`. `removed`
+what uses it is not in `reached`; it may be the only entry. `removed`
 still holds every relationship only the earlier tree asserts; an entry with
 `unproved` is one the text and Markdown forms list apart. Each key is present
 only when there is something to say, and **only a document that carries one

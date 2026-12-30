@@ -95,8 +95,9 @@ pub struct BlastJson {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Refused>,
     /// The models that name the target, when it is a table and two or more do:
-    /// they may be different tables of one name. Present only then. Added in
-    /// 1.7 (#327).
+    /// they may be different tables of one name. Also when the only one was
+    /// refused, so that what uses it is not in `reached`. Present only then.
+    /// Added in 1.7 (#327).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_by: Vec<NamedBy>,
 }
@@ -274,13 +275,8 @@ fn render_text(
         radius.max_depth(),
         if radius.max_depth() == 1 { "" } else { "s" }
     );
-    if let (Some(node), Some(one)) = (graph.node(target), named_by.iter().find(|m| !m.refused)) {
-        let said = format!(
-            "{} To ask about one of them, name its model: `cartograph blast {}`.",
-            table_names::describe(node.name(), named_by),
-            one.model
-        );
-        let _ = writeln!(out, "\n  {}", output::wrapped(&said).replace('\n', "\n  "));
+    if let Some(node) = graph.node(target).filter(|_| !named_by.is_empty()) {
+        out.push_str(&render_named_by(node.name(), named_by));
     }
     let _ = writeln!(
         out,
@@ -328,6 +324,18 @@ fn render_text(
         "  one representative route is shown per artefact; others may exist"
     );
     out
+}
+
+/// Which models name the target table (#327).
+fn render_named_by(table: &str, named_by: &[NamedBy]) -> String {
+    let mut said = table_names::describe(table, named_by);
+    // The name of a refused model is not in the graph.
+    if let Some(one) = table_names::one_to_ask(named_by) {
+        said.push_str(" To ask about one of them, name its model: `cartograph blast ");
+        said.push_str(&one.model);
+        said.push_str("`.");
+    }
+    format!("\n  {}\n", output::wrapped(&said).replace('\n', "\n  "))
 }
 
 /// The refused requests that may add a dependent (#317), empty when there is

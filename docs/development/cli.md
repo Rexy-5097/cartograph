@@ -242,9 +242,12 @@ blast radius of Table users
   `cartograph blast CrmUser`.
 ```
 
-`--json` has them as `named_by`, and the MCP tool says it in `notes`. When every
-model that names the table was refused, because two classes share a name, there is
-no table in the graph, and the error says which models they are.
+`--json` has them as `named_by`, and the MCP tool says it in `notes`.
+
+A model is refused when two classes share its name, and what uses it is then not
+listed. `blast` says so of every refused model that names the table, also when the
+table is in the graph only by a subclass that shares it. When nothing puts the
+table in the graph, the error says which models were refused.
 
 Over a tree that was not read in full, `blast` ends with the same `Incomplete:`
 line and `"incomplete": true` as `trace`, and an empty result reads `no

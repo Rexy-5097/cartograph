@@ -1517,3 +1517,32 @@ fn issue_343_the_model_of_anything_else_is_no_base() {
     assert!(a.models.is_empty(), "{:?}", a.models);
     assert_eq!(a.unresolved_candidates.len(), 1);
 }
+
+/// Two services with a `User` each: which one a query means is not known,
+/// however the base is spelled, so neither is a model (#343).
+#[test]
+fn issue_343_a_model_of_any_database_object_is_the_rival_of_its_namesake() {
+    let plain = "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase): pass\n\n\
+                 class User(Base):\n    __tablename__ = \"users\"\n";
+    let django = "from django.db import models\n\nclass User(models.Model): pass\n";
+    let query = "from svc.models import User\n\ndef listed(session):\n    \
+                 return session.query(User).all()\n";
+    for object in ["db", "database"] {
+        let web = format!(
+            "from flask_sqlalchemy import SQLAlchemy\n{object} = SQLAlchemy()\n\n\
+             class User({object}.Model): pass\n"
+        );
+        for other in [plain, django] {
+            let a = orm(&[
+                ("svc/models.py", other),
+                ("svc/api.py", query),
+                ("web/models.py", &web),
+            ]);
+            let mut rivals: Vec<_> = a.rivals.iter().map(|m| m.file.as_str()).collect();
+            rivals.sort_unstable();
+            assert_eq!(rivals, ["svc/models.py", "web/models.py"], "{object}");
+            assert_eq!(a.ambiguous, ["User"], "{object}");
+            assert!(a.models.is_empty() && a.accesses.is_empty(), "{object}");
+        }
+    }
+}

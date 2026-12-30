@@ -78,7 +78,8 @@ pub struct BlastPayload {
     /// one. Others may exist and are not enumerated.
     pub routes: &'static str,
     /// That the target is a table more than one model names, and may stand for
-    /// different tables (#327), in the words the CLI uses.
+    /// different tables, or one a refused model names (#327), in the words the
+    /// CLI uses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }

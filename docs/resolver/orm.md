@@ -468,7 +468,9 @@ has no `objects`.
 
 **Ambiguous names resolve to nothing.** Two classes claiming one name are
 removed from the model set entirely and listed in `ambiguous` — 25 such names
-in SQLAlchemy's own repository, 158 in Django's.
+in SQLAlchemy's own repository, 158 in Django's. The framework makes no
+difference, nor does the spelling of the base: `class User(database.Model)` in
+one service and `class User(Base)` in another are both refused.
 
 ## Class-based views: `queryset` (#126) and `model` (#333)
 

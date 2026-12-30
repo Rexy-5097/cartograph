@@ -1235,6 +1235,17 @@ fn a_blast_of_a_table_several_models_name_conforms_to_1_7() {
     let one = json_of(&["blast", "ShopUser", "--json", "--path", path]);
     assert_ne!(one["schema_version"], "1.7");
     assert!(one["result"].get("named_by").is_none(), "{one:#}");
+
+    // One entry, when a subclass has the table of a refused model.
+    let shared = model("User") + "class Admin(User): pass\n";
+    let other = model("User").replace("'users'", "'accounts'");
+    let tree = throwaway::Dir::with(&[("a/models.py", &shared), ("b/models.py", &other)]);
+    let path = tree.0.to_str().expect("UTF-8 temp path");
+    let document = json_of(&["blast", "table:users", "--json", "--path", path]);
+    assert_eq!(document["schema_version"], "1.7");
+    assert_conforms_to("1.7", "blast of a refused model's table", &document);
+    let named = document["result"]["named_by"].as_array().expect("named_by");
+    assert_eq!(named.len(), 1, "{document:#}");
 }
 
 /// 1.7 is 1.6 with four optional keys, and nothing else.

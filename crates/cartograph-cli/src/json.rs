@@ -121,8 +121,8 @@ pub const SCHEMA_VERSION_GAPS: &str = "1.6";
 /// The version a document declares when it says what was held back: refused
 /// requests that may reach the target of a `blast` (#317), registrations on a
 /// router that is not read (#320), and a removed relationship the later tree
-/// may still have (#322). Also when a `blast` document says that several models
-/// name the target table (#327).
+/// may still have (#322). Also when a `blast` document says that several models,
+/// or a refused one, name the target table (#327).
 ///
 /// One minor above 1.6, whose optional fields it keeps.
 pub const SCHEMA_VERSION_HELD_BACK: &str = "1.7";

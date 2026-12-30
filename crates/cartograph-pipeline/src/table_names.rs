@@ -1,4 +1,5 @@
-//! Which models name a table, when more than one does (#327).
+//! Which models name a table, when more than one does, or one that was refused
+//! (#327).
 //!
 //! A table is one node per name. That a model maps to a table called `users` is
 //! proved; that the `users` of another service is a different table is not,
@@ -51,8 +52,10 @@ fn names(model: &OrmModel, table: &str) -> bool {
 }
 
 impl Analysis {
-    /// The models that name `table`, by file and line, when there are two or
-    /// more. Empty for one, and for a node that is no table.
+    /// The models that name `table`, by file and line, when there is something
+    /// to say of them: there are two or more, or the only one was refused, and
+    /// the table is there by a subclass that shares it. Empty for a table one
+    /// model in the graph names, and for a node that is no table.
     #[must_use]
     pub fn named_by(&self, table: NodeId) -> Vec<NamedBy> {
         let Some(node) = self.graph.node(table) else {
@@ -73,7 +76,7 @@ impl Analysis {
             .collect();
         named.extend(self.refused_models_of(node.name()));
         named.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-        if named.len() < 2 {
+        if named.len() < 2 && !named.iter().any(|model| model.refused) {
             named.clear();
         }
         named
@@ -112,15 +115,36 @@ impl Analysis {
     }
 }
 
-/// That several models name `table`, and what it means for a list of what
-/// depends on it.
+/// The model to ask about instead of the table: one that is in the graph.
+#[must_use]
+pub fn one_to_ask(named: &[NamedBy]) -> Option<&NamedBy> {
+    named.iter().find(|model| !model.refused)
+}
+
+/// Which models name `table`, as [`Analysis::named_by`] gives them, and what it
+/// means for a list of what depends on it.
 #[must_use]
 pub fn describe(table: &str, named: &[NamedBy]) -> String {
+    if let [only] = named
+        && only.refused
+    {
+        return format!(
+            "`{table}` is named by the model {}, which was refused because another model class \
+             has the same name, so what uses it is not listed.",
+            only.describe()
+        );
+    }
     let places = |refused_only: bool| {
         let named = named.iter().filter(|one| one.refused || !refused_only);
         named.map(NamedBy::describe).collect::<Vec<_>>()
     };
     let refused = places(true);
+    // What uses a refused model is not listed, so one other model mixes nothing.
+    let mixed = if named.len() - refused.len() > 1 {
+        format!(", and some of what is listed depends on another `{table}`")
+    } else {
+        String::new()
+    };
     let held_back = match refused.len() {
         0 => String::new(),
         count => format!(
@@ -133,8 +157,7 @@ pub fn describe(table: &str, named: &[NamedBy]) -> String {
     };
     format!(
         "`{table}` is named by {} models: {}. Whether they share one Base, one database and one \
-         schema is not read. If they do not, these are different tables, and some of what is \
-         listed depends on another `{table}`.{held_back}",
+         schema is not read. If they do not, these are different tables{mixed}.{held_back}",
         named.len(),
         name_some(&places(false), str::to_owned)
     )

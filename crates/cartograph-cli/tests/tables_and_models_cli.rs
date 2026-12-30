@@ -251,4 +251,104 @@ fn a_table_of_refused_models_is_explained_and_not_called_unknown() {
         ),
         "{blast}"
     );
+    // Only what uses Account is listed.
+    assert!(
+        blast.contains("these are different tables. User (crm/models.py:5)"),
+        "{blast}"
+    );
+}
+
+/// `AdminUser`, which shares the table of the `User` of `package`.
+fn admin(package: &str) -> String {
+    format!(
+        "from {package}.models import User\n\nclass AdminUser(User):\n    \
+         __mapper_args__ = {{\"polymorphic_identity\": \"admin\"}}\n"
+    )
+}
+
+/// The table is in the graph by the subclass, and what uses the parent is not
+/// in the list.
+#[test]
+fn blast_names_the_refused_model_of_a_table_that_only_a_subclass_reaches() {
+    let users = model("User", "users");
+    let accounts = model("User", "accounts");
+    let admin = admin("crm");
+    let staff = job("crm.staff", "AdminUser", "staff");
+    let list = job("crm.models", "User", "list_users");
+    let tree = |label: &str, other: &str| {
+        Tree::new(
+            label,
+            &[
+                ("crm/models.py", users.as_str()),
+                ("shop/models.py", other),
+                ("crm/staff.py", admin.as_str()),
+                ("crm/jobs.py", staff.as_str()),
+                ("crm/list.py", list.as_str()),
+            ],
+        )
+    };
+
+    let one = tree("one-refused", &accounts);
+    let blast = one.text(&["blast", "table:users"]);
+    assert!(
+        blast.contains(
+            "2 artefacts depend on it, up to 2 hops away `users` is named by the model User \
+             (crm/models.py:5), which was refused because another model class has the same name, \
+             so what uses it is not listed. depth"
+        ),
+        "{blast}"
+    );
+    assert!(!blast.contains("list_users"), "{blast}");
+    let json = one.text(&["blast", "table:users", "--json"]);
+    assert!(json.contains("\"schema_version\": \"1.7\""), "{json}");
+    assert!(
+        json.contains(
+            "\"named_by\": [ { \"model\": \"User\", \"file\": \"crm/models.py\", \"line\": 5, \
+             \"refused\": true } ]"
+        ),
+        "{json}"
+    );
+
+    // Both name it. No advice: `blast User` finds nothing.
+    let two = tree("two-refused", &users);
+    let blast = two.text(&["blast", "table:users"]);
+    assert!(
+        blast.contains(
+            "`users` is named by 2 models: User (crm/models.py:5), User (shop/models.py:5). \
+             Whether they share one Base, one database and one schema is not read. If they do \
+             not, these are different tables. User (crm/models.py:5), User (shop/models.py:5) \
+             were refused because another model class has the same name, so what uses them is \
+             not listed. depth"
+        ),
+        "{blast}"
+    );
+}
+
+/// A handler is often named after what it lists.
+#[test]
+fn a_table_of_refused_models_is_explained_beside_a_function_of_its_name() {
+    let user = model("User", "users");
+    let handler = "def users():\n    return []\n";
+    let tree = Tree::new(
+        "refused-and-a-function",
+        &[
+            ("shop/models.py", user.as_str()),
+            ("crm/models.py", user.as_str()),
+            ("shop/api.py", handler),
+        ],
+    );
+    let table = "`users` is the table of 2 models, which were each refused";
+    let function = "`users` is declared in the source (shop/api.py:1), but no relationship in \
+                    this analysis touches it";
+    for command in ["blast", "trace"] {
+        let (said, code) = tree.run(&[command, "users"]);
+        assert_eq!(code, 5, "{said}");
+        assert!(said.contains(&format!("{function}. {table}")), "{said}");
+        let (said, _) = tree.run(&[command, "table:users"]);
+        assert!(said.contains(table) && !said.contains(function), "{said}");
+        for other in ["function:users", "shop/api.py:users"] {
+            let (said, _) = tree.run(&[command, other]);
+            assert!(said.contains(function) && !said.contains(table), "{said}");
+        }
+    }
 }
