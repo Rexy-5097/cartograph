@@ -535,6 +535,8 @@ fn analysis_round_trips_through_json() {
     analysis.handed_on = cartograph_parser::model::HandedOn::default();
     // And what a function does with a path it is given (#316).
     analysis.path_facts = cartograph_parser::model::PathFacts::default();
+    // And what a request's URL is made of (#343).
+    analysis.url_values = cartograph_parser::url_values::UrlValues::default();
     for call in &mut analysis.calls {
         call.local_binding = None;
     }

@@ -7,6 +7,55 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request whose URL a helper builds is read
+
+`` const itemsUrl = (id) => `/api/orders/${id}/items` `` and
+`fetch(itemsUrl(id))` was refused (#343). In TypeScript, a call of a project
+function with one `return` at its end is now what that function returns, with
+the arguments in place of its parameters, or a parameter's default when the call
+leaves the argument out. The function may be an arrow, a
+declaration or a member of an object, `urls.orders.items(id)`, and may be
+imported.
+
+A function that may give two addresses, is `async`, is replaced somewhere, or is
+a parameter, a `let` or a method of a class is refused as before.
+
+### Fixed — a request whose URL is a member of an object is read
+
+`fetch(URLS.orders)` was refused (#343). In TypeScript, a member of a
+module-level `const` object of addresses is now the text its literal gives it,
+also nested, spread from another object, `as const` or frozen, and also when the
+object is imported by an alias, through a barrel, `import * as urls` or a Vite
+alias. A member of a string enum is read the same way in every URL.
+
+A member that a TypeScript file may change is refused: one that is written to, or
+whose object is handed to other code or given another name. So are a computed key, a getter, a spread of
+something unknown after it, and a choice between two values.
+
+**A constant of another file is no longer read with this file's names.** With
+`` export const ORDERS = `${BASE}/orders` `` in `urls.ts`, a request that
+imports `ORDERS` used the `BASE` of its own file when it had one, and could be
+linked to the wrong route. A constant is now also found through a barrel or a
+Vite alias.
+
+### Fixed — a request whose URL is in a local constant is read
+
+`const url = "/api/orders"; fetch(url)` was refused, and so was every chain with
+a call in it (#343). Read now, in TypeScript:
+
+- a **local `const`** in scope at the request, also inside a longer URL and
+  through several constants;
+- a **`+` chain** that starts with text, `"/api/orders?" + query.toString()`:
+  what is not read in it is unknown, as in a template;
+- a **query that may be empty** at the end, `` `/api/orders${q ? `?q=${q}` : ""}` ``.
+
+A `let`, a parameter, a choice between two paths and an unknown prefix are
+refused as before.
+
+**`fetch(ORDERS)` without a method is a GET** when the constant is known text, as
+`fetch("/api/orders")` already was. It is no longer linked to a route that only
+takes POST, and no longer ambiguous between the GET and the POST of one path.
+
 ### Fixed — a request that a Next.js route file answers is not linked to Python
 
 With an `app/api/orders/route.ts`, `fetch("/api/orders")` in a page is answered by

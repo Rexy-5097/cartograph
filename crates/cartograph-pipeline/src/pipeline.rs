@@ -27,10 +27,10 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
     AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
-    RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with,
-    add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
-    normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file_in,
-    with_composed_prefix, with_resolved_url,
+    RouteIndex, RouterIndex, UrlConfIndex, UrlValueIndex, add_client_call_edges,
+    add_edge_for_match_with, add_orm_edges, add_python_call_edges, collect_exported_constants,
+    match_client, normalize_client_call, normalize_route_declaration, resolve_url,
+    scope_for_file_in, with_composed_prefix, with_resolved_url,
 };
 use serde::Serialize;
 
@@ -732,8 +732,9 @@ fn collect_routes(
 fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
-    (axios, bases, senders, wrappers): (
-        &AxiosBases<'a>,
+    (axios, urls, bases, senders, wrappers): (
+        &AxiosOf<'a>,
+        &UrlValueIndex<'a>,
         &cartograph_resolver::ClientBases<'_>,
         &cartograph_resolver::Senders,
         &cartograph_resolver::Wrappers,
@@ -743,13 +744,17 @@ fn collect_clients<'a>(
     url_evaluations: &mut Vec<UrlEvaluation>,
     totals: &mut Totals,
 ) {
+    let in_tests = axios.in_tests.contains(analysis.path.as_str());
+    let axios = axios.of(&analysis.path);
     for call in &analysis.http_calls {
         if bases.is_no_request(analysis, call) {
             continue;
         }
         let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
         let enum_path = from_enum.is_some();
-        let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
+        let resolved = from_enum
+            .or_else(|| urls.resolve(call, analysis, scope, in_tests))
+            .or_else(|| resolve_url(call, analysis, scope));
         let evaluation = match &resolved {
             Some(r) if r.is_fully_known() => UrlEvaluation::Full,
             Some(_) => UrlEvaluation::Partial,
@@ -764,6 +769,15 @@ fn collect_clients<'a>(
         let mut effective = resolved
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
+        // The global `fetch` sends a GET unless it is told otherwise, and a URL
+        // read as text is a string, however the call writes it (#343).
+        if effective.request_context.is_none()
+            && analysis.url_values.sends_get(call.span)
+            && cartograph_resolver::url_values::is_text(&effective.url)
+        {
+            effective.request_context =
+                Some(cartograph_parser::model::RequestContext::FetchWithoutMethod);
+        }
         // An axios base another module decides: an imported instance's, or
         // one some module may change (#175). What that says of a request, that
         // it has no base included, is final. What nothing axios says may be
@@ -927,6 +941,17 @@ fn read_project_config(
     }
 }
 
+fn count_decision(totals: &mut Totals, result: &MatchResult) {
+    match result.status {
+        MatchStatus::Exact => totals.exact += 1,
+        MatchStatus::Strong => totals.strong += 1,
+        MatchStatus::Ambiguous => totals.ambiguous += 1,
+        MatchStatus::NoMatch => totals.no_match += 1,
+        MatchStatus::Unsupported => totals.unsupported += 1,
+        _ => {}
+    }
+}
+
 /// Resolution and graph construction — the part that decides nothing itself.
 ///
 /// `javascript` is the JavaScript files discovery passed, which are never
@@ -959,6 +984,9 @@ fn resolve(
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
     let axios = AxiosOf::build(analyses, &modules);
+    // A URL may be a constant or a member of an object another module declares,
+    // and may change (#343).
+    let urls = UrlValueIndex::build(analyses, &modules, &|path| axios.in_tests.contains(path));
     // And so may any other client's: `httpx.Client(base_url=…)` in a factory
     // or a fixture, `createClient({ baseUrl })` in a shared module.
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
@@ -980,7 +1008,7 @@ fn resolve(
         collect_clients(
             analysis,
             &modules,
-            (axios.of(&analysis.path), &bases, &senders, &wrappers),
+            (&axios, &urls, &bases, &senders, &wrappers),
             &scope,
             &mut clients,
             &mut url_evaluations,
@@ -1001,14 +1029,7 @@ fn resolve(
     // the decisions, never an input to them.
     let mut graph = ArchitectureGraph::new();
     for result in &results {
-        match result.status {
-            MatchStatus::Exact => totals.exact += 1,
-            MatchStatus::Strong => totals.strong += 1,
-            MatchStatus::Ambiguous => totals.ambiguous += 1,
-            MatchStatus::NoMatch => totals.no_match += 1,
-            MatchStatus::Unsupported => totals.unsupported += 1,
-            _ => {}
-        }
+        count_decision(&mut totals, result);
         if add_edge_for_match_with(&mut graph, result, None, &handlers)
             .map_err(|e| graph_failure(&e))?
             .is_some()

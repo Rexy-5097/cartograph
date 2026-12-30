@@ -38,6 +38,9 @@ mod interceptors;
 mod outline;
 mod path_uses;
 mod senders;
+mod url_changes;
+mod url_helpers;
+mod url_values;
 
 use axios_through::Target;
 use outline::Outline;
@@ -170,6 +173,7 @@ impl TypeScriptExtractor {
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
             path_facts: crate::model::PathFacts::default(),
+            url_values: crate::url_values::UrlValues::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
@@ -385,7 +389,19 @@ enum Step<'t> {
 /// The value inside parentheses and type assertions: `('/api' as const)` is
 /// the string.
 pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
-    while matches!(
+    loop {
+        let inner = unwrap_once(node);
+        if inner == node {
+            return node;
+        }
+        node = inner;
+    }
+}
+
+/// [`unwrap_typescript_value`], by one level; the node itself when nothing is
+/// around it.
+fn unwrap_once(node: Node<'_>) -> Node<'_> {
+    if !matches!(
         node.kind(),
         "parenthesized_expression"
             | "as_expression"
@@ -393,23 +409,20 @@ pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
             | "non_null_expression"
             | "type_assertion"
     ) {
-        // Comments are named children too: `(/* base */ '/api')` (V-10).
-        let mut cursor = node.walk();
-        let mut children = node
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() != "comment");
-        let inner = if node.kind() == "type_assertion" {
-            // `<string>'/api'`: the expression follows the type.
-            children.last()
-        } else {
-            children.next()
-        };
-        let Some(inner) = inner else {
-            break;
-        };
-        node = inner;
+        return node;
     }
-    node
+    // Comments are named children too: `(/* base */ '/api')` (V-10).
+    let mut cursor = node.walk();
+    let mut children = node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let inner = if node.kind() == "type_assertion" {
+        // `<string>'/api'`: the expression follows the type.
+        children.last()
+    } else {
+        children.next()
+    };
+    inner.unwrap_or(node)
 }
 
 /// The scope questions [`Walker::is_shadowed`] asks, answered once per
@@ -430,6 +443,8 @@ struct ScopeIndex<'t> {
     bindings: std::cell::RefCell<
         std::collections::HashMap<String, std::collections::HashMap<usize, Option<Node<'t>>>>,
     >,
+    /// Every name the file assigns to, once asked.
+    assigned: std::cell::OnceCell<std::collections::HashSet<String>>,
 }
 
 impl<'t> ScopeIndex<'t> {
@@ -438,6 +453,7 @@ impl<'t> ScopeIndex<'t> {
             root,
             parents: std::cell::OnceCell::new(),
             bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
+            assigned: std::cell::OnceCell::new(),
         }
     }
 
@@ -526,11 +542,18 @@ fn binding_at<'t>(ancestor: Node<'t>, name: &str, source: &str) -> Option<Node<'
             "statement_block" | "class_body" | "switch_case" | "switch_default" => {
                 declaration_of(ancestor, name, source)
             }
+            // The cases of a `switch` are one scope.
+            "switch_body" => {
+                let mut cursor = ancestor.walk();
+                let cases: Vec<Node<'t>> = ancestor.named_children(&mut cursor).collect();
+                let mut cases = cases.into_iter();
+                cases.find_map(|case| declaration_of(case, name, source))
+            }
             _ => None,
         })
         // `var` anywhere in a function body binds for the whole function.
         .or_else(|| {
-            is_function_like(ancestor.kind())
+            (is_function_like(ancestor.kind()) || ancestor.kind() == "generator_function")
                 .then(|| ancestor.child_by_field_name("body"))
                 .flatten()
                 .and_then(|body| hoisted_var(body, name, source))
@@ -931,6 +954,13 @@ fn declaration_of<'t>(container: Node<'t>, name: &str, source: &str) -> Option<N
         .into_iter()
         .find_map(|statement| match statement.kind() {
             "lexical_declaration" | "variable_declaration" => binding_of(statement, name, source),
+            // `export const x = …` in a `namespace`, whose body is a block.
+            "export_statement" => statement
+                .child_by_field_name("declaration")
+                .filter(|inner| {
+                    matches!(inner.kind(), "lexical_declaration" | "variable_declaration")
+                })
+                .and_then(|inner| binding_of(inner, name, source)),
             // `using x = …` and `await using x = …`, which the grammar reads
             // as an assignment with a leading `using` (#172 review).
             "expression_statement" => {
@@ -944,11 +974,13 @@ fn declaration_of<'t>(container: Node<'t>, name: &str, source: &str) -> Option<N
                 .flatten()
                 .and_then(|left| binding_of(left, name, source))
             }
-            "function_declaration" | "class_declaration" | "generator_function_declaration" => {
-                statement
-                    .child_by_field_name("name")
-                    .filter(|n| n.utf8_text(source.as_bytes()).unwrap_or_default() == name)
-            }
+            "function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "generator_function_declaration" => statement
+                .child_by_field_name("name")
+                .filter(|n| n.utf8_text(source.as_bytes()).unwrap_or_default() == name),
             _ => None,
         })
 }
@@ -1474,6 +1506,7 @@ impl<'src> Walker<'src> {
         self.walk(root);
         self.index_handed_on(outline);
         self.read_receivers(root);
+        self.index_url_values(root, outline);
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
@@ -3649,6 +3682,7 @@ impl<'src> Walker<'src> {
                 return;
             }
             self.note_url_shadows(url_node);
+            self.note_url_value(url_node, call_node, false);
             let span = request_location(call_node, self.source);
             if config != first {
                 self.analysis.handed_on.described_second.push(span);
@@ -3724,12 +3758,7 @@ impl<'src> Walker<'src> {
             },
         };
 
-        let request_context = (global_fetch
-            && matches!(first.kind(), "string" | "template_string")
-            && !call_node.has_error()
-            && (arg_nodes.len() == 1
-                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1]))))
-        .then_some(crate::model::RequestContext::FetchWithoutMethod);
+        let request_context = self.positional_url(global_fetch, &arg_nodes, call_node);
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: request_context.or(axios_context),
             callee: callee.to_string(),
@@ -4132,6 +4161,7 @@ impl<'src> Walker<'src> {
             return;
         }
         self.note_url_shadows(url_node);
+        self.note_url_value(url_node, call_node, false);
         let method = config_method(stated, property.as_deref());
         let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         let mut request_context = None;
@@ -5275,6 +5305,10 @@ mod tests {
                      function go(d) {\n  const e = f(d);\n  for (const g of e) { g.h = a; }\n  \
                      c = 3;\n  e.i = c;\n}\n";
         assert_eq!(built(plain), 0);
+        // Nor does a helper that may build an address ask one (#343).
+        let helper = "const base = '/api';\nexport const url = (id) => {\n  const at = `${base}/${id}`;\n  \
+                      return at + '/items';\n};\n";
+        assert_eq!(built(helper), 0);
         assert_eq!(built("var a = 1;\nfunction go() { var b = 2; }\n"), 1);
     }
 

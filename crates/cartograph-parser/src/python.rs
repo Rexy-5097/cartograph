@@ -125,6 +125,7 @@ impl PythonExtractor {
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
             path_facts: crate::model::PathFacts::default(),
+            url_values: crate::url_values::UrlValues::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
@@ -141,25 +142,13 @@ impl PythonExtractor {
         };
 
         if indentation::may_overflow_the_scanner(source) {
-            analysis.status = ParseStatus::Failed;
-            analysis.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                kind: DiagnosticKind::IndentedTooDeeply,
-                message: "not parsed: indented too deeply for the Python grammar".to_owned(),
-                span: None,
-            });
-            return analysis;
+            let message = "not parsed: indented too deeply for the Python grammar";
+            return failed(analysis, DiagnosticKind::IndentedTooDeeply, message);
         }
 
         let Some(tree) = self.parser.parse(source, None) else {
-            analysis.status = ParseStatus::Failed;
-            analysis.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                kind: DiagnosticKind::SyntaxError,
-                message: "parser returned no tree".to_owned(),
-                span: None,
-            });
-            return analysis;
+            let message = "parser returned no tree";
+            return failed(analysis, DiagnosticKind::SyntaxError, message);
         };
 
         let source = &Source::new(source);
@@ -215,6 +204,18 @@ impl PythonExtractor {
         }
         analysis
     }
+}
+
+/// The analysis of a file that nothing was read from, and why.
+fn failed(mut analysis: FileAnalysis, kind: DiagnosticKind, message: &str) -> FileAnalysis {
+    analysis.status = ParseStatus::Failed;
+    analysis.diagnostics.push(Diagnostic {
+        severity: Severity::Error,
+        kind,
+        message: message.to_owned(),
+        span: None,
+    });
+    analysis
 }
 
 /// Whether a node of this kind is one of the [`Walker::frames`]: an enclosing
