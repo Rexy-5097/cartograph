@@ -176,6 +176,79 @@ fn a_view_re_exported_by_a_views_package_resolves_to_its_real_file() {
     );
 }
 
+/// #335: `views/__init__.py: from .orders import *`.
+#[test]
+fn a_view_passed_on_by_a_star_import_resolves_to_its_real_file() {
+    let orders = (
+        "shop/views/orders.py",
+        "def list_orders(request):\n    return None\n",
+    );
+    let hidden = (
+        "shop/views/orders.py",
+        "__all__ = ['other']\ndef list_orders(request):\n    return None\n",
+    );
+    let by_module = "from django.urls import path\nfrom shop import views\n\n\
+                     urlpatterns = [path('orders/', views.list_orders)]\n";
+    let by_star = "from django.urls import path\nfrom shop.views import *\n\n\
+                   urlpatterns = [path('orders/', list_orders)]\n";
+    for (init, orders, expected) in [
+        ("from .orders import *\n", orders, true),
+        (
+            "from .orders import *\nfrom .legacy import other\n",
+            orders,
+            true,
+        ),
+        // Which one it is depends on the order, or on a module not read.
+        (
+            "from .orders import *\nfrom .legacy import *\n",
+            orders,
+            false,
+        ),
+        (
+            "from .orders import *\nfrom vendor.views import *\n",
+            orders,
+            false,
+        ),
+        // `__all__` leaves it out.
+        ("from .orders import *\n", hidden, false),
+        // The package gives the name another value.
+        (
+            "from .orders import *\nlist_orders = cached(list_orders)\n",
+            orders,
+            false,
+        ),
+        (
+            "from .orders import *\nimport json as list_orders\n",
+            orders,
+            false,
+        ),
+        (
+            "from .orders import *\nlist_orders, x = make()\n",
+            orders,
+            false,
+        ),
+        ("", orders, false),
+    ] {
+        for (urls, reference) in [(by_module, "views.list_orders"), (by_star, "list_orders")] {
+            let files = [
+                ("shop/__init__.py", ""),
+                ("shop/views/__init__.py", init),
+                (
+                    "shop/views/legacy.py",
+                    "def other(request): pass\ndef list_orders(request):\n    return 1\n",
+                ),
+                orders,
+                ("shop/urls.py", urls),
+            ];
+            assert_eq!(
+                declared(&files, "shop/urls.py", reference),
+                expected.then(|| function("list_orders", "shop/views/orders.py")),
+                "{reference} with {init}"
+            );
+        }
+    }
+}
+
 // ── class-based views ───────────────────────────────────────────────
 
 #[test]
@@ -741,9 +814,52 @@ fn a_star_module_that_imports_the_name_may_rebind_it() {
     }
 }
 
+/// #335: the star import is not what a name means where a parameter, a local
+/// or a loop binds it.
+#[test]
+fn a_name_bound_around_the_entry_is_not_the_star_imports() {
+    for (body, expected) in [
+        ("urlpatterns = [path('orders/', list_orders)]\n", true),
+        (
+            "def urls():\n    return [path('orders/', list_orders)]\n",
+            true,
+        ),
+        (
+            "def urls(list_orders):\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "def urls():\n    list_orders = make()\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "def urls():\n    def list_orders(request): ...\n    return [path('orders/', list_orders)]\n",
+            false,
+        ),
+        (
+            "urlpatterns = [path('orders/', list_orders) for list_orders in VIEWS]\n",
+            false,
+        ),
+        (
+            "urls = lambda list_orders: path('orders/', list_orders)\n",
+            false,
+        ),
+        // Another function's parameter hides nothing here.
+        (
+            "def other(list_orders):\n    return list_orders\n\nurlpatterns = [path('orders/', list_orders)]\n",
+            true,
+        ),
+    ] {
+        let urls = format!("from django.urls import path\nfrom .views import *\n\n{body}");
+        let files = star_files(&urls);
+        let found = declared(&files, "shop/urls.py", "list_orders");
+        assert_eq!(found.is_some(), expected, "{body}");
+    }
+}
+
 // ── Fifth review ─────────────────────────────────────────────────────────
 
-fn star_files(urls: &'static str) -> [(&'static str, &'static str); 2] {
+fn star_files(urls: &str) -> [(&str, &str); 2] {
     [
         (
             "shop/views.py",

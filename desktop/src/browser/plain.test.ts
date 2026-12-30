@@ -163,6 +163,15 @@ describe("findings", () => {
     expect(screens?.body).toContain("1 use an address that cannot be read");
   });
 
+  it("counts an address given to a function not known to send requests apart from an unreadable one", () => {
+    const named = { ...decision("web/a.ts", "unsupported"), unsupportedReason: "SenderUnknown" };
+    const unreadable = { ...decision("web/b.ts", "unsupported"), unsupportedReason: "ClientPathNotCanonical" };
+    const out = findings(report([named, unreadable], { unsupported: 2 }), scene, isTest);
+    const screens = out.find((f) => f.title.startsWith("The screens"));
+    expect(screens?.body).toContain("1 may only name an address, not send a request to it");
+    expect(screens?.body).toContain("1 use an address that cannot be read");
+  });
+
   it("says the screens are linked when a frontend request was accepted, and omits absent findings", () => {
     const out = findings(report([decision("web/a.ts", "strong")]), { ...scene, edges: [] }, isTest);
     expect(out.map((f) => f.title)).toEqual(["The screens are linked to the server."]);

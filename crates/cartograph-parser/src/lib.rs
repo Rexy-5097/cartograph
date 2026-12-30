@@ -147,6 +147,8 @@ impl Analyzer {
     /// The single place languages are dispatched; each extractor is handed a
     /// flavor type it can actually parse.
     fn dispatch(&mut self, path: &str, language: SourceLanguage, source: &str) -> FileAnalysis {
+        // A UTF-8 byte order mark is not part of the text it announces.
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         match language {
             SourceLanguage::TypeScript => {
                 self.typescript
@@ -191,15 +193,18 @@ fn failed_analysis(
         router_inclusions: Vec::new(),
         url_inclusions: Vec::new(),
         url_facts: Vec::new(),
+        path_facts: crate::model::PathFacts::default(),
         name_bindings: Vec::new(),
         type_checking_blocks: Vec::new(),
         dunder_all: Vec::new(),
         chained_calls: Vec::new(),
         axios: crate::model::AxiosFacts::default(),
+        handed_on: crate::model::HandedOn::default(),
         clients: clients::ClientFacts::default(),
         receivers: crate::model::ReceiverFacts::default(),
         module_facts: crate::model::ModuleFacts::default(),
         router_facts: crate::model::RouterFacts::default(),
+        query_facts: crate::model::QueryFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,

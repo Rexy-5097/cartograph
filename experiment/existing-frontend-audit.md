@@ -2,7 +2,7 @@
 
 **Scope.** A read-only audit at `upstream/main` `9ee0dea`, which includes PR #111, before any experiment code was written. CLI samples were run on in-repo fixtures only.
 
-The full working notes (677 lines, with JSON samples and line references) are in `D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer/audit/existing-frontend-audit-notes.md`. This file answers the brief's 13 questions and states what the experiment did about each.
+The full working notes (677 lines, with JSON samples and line references) are in `<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer/audit/existing-frontend-audit-notes.md`. This file answers the brief's 13 questions and states what the experiment did about each.
 
 ## Answers
 

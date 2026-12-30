@@ -22,12 +22,14 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_resolver::matching::AmbiguityReason;
 use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, UnsupportedReason};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
 use crate::json::{self, JsonEdge, JsonNode};
+use crate::output;
 use crate::pipeline::{self, Analysis};
 use cartograph_pipeline::exclude_tests::TestExclusion;
 
@@ -199,11 +201,7 @@ pub fn run(
 ) -> Result<(String, ExitCode), CliError> {
     let analysis = tests.analyse(path, pipeline::Options { quiet: json })?;
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if json {
         render_json(&analysis, complaint.as_ref())?
     } else {
@@ -234,8 +232,10 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
                 .filter_map(|a| {
                     a.handler.as_ref().map(|h| {
                         format!(
-                            "{h} via {}() at {}:{}",
-                            a.expression, a.file, a.span.start_line
+                            "{h} via {} at {}:{}",
+                            a.call("()"),
+                            a.file,
+                            a.span.start_line
                         )
                     })
                 })
@@ -337,12 +337,13 @@ fn render_text(analysis: &Analysis) -> String {
     if !analysis.diagnostics.is_empty() {
         crate::summary_cmd::render_diagnostics(&mut out, analysis);
     }
-    render_totals(
-        &mut out,
-        &totals,
-        analysis.orm.unresolved_candidates.len(),
-        analysis.elapsed,
-    );
+    render_totals(&mut out, &totals, analysis);
+    if analysis.no_backend_routes() {
+        let _ = writeln!(out, "\n{}", output::wrapped(NO_BACKEND_ROUTES));
+    }
+    if let Some(line) = analysis.unread_routers.describe() {
+        let _ = writeln!(out, "\n{}", output::wrapped(&format!("Not read: {line}.")));
+    }
     out
 }
 
@@ -458,13 +459,11 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
-                // The client was compared; the route it fits is what is in
-                // doubt, so name it.
-                if result.unsupported_reason == Some(UnsupportedReason::RoutePrefixUnknown) {
+                if let Some(doubt) = route_doubt(result) {
                     if let Some(best) = result.candidates.first() {
                         let _ = writeln!(
                             out,
-                            "      route {}:{}  {}{}  (not known to be served at this path)",
+                            "      route {}:{}  {}{}  ({doubt})",
                             best.route.provenance.file,
                             best.route.provenance.span.start_line,
                             best.route,
@@ -490,6 +489,16 @@ fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What is in doubt about the route a refused client was compared with and
+/// fits: whether it is served there, or whether the call is a request.
+fn route_doubt(result: &MatchResult) -> Option<&'static str> {
+    match result.unsupported_reason? {
+        UnsupportedReason::RoutePrefixUnknown => Some("not known to be served at this path"),
+        UnsupportedReason::SenderUnknown => Some("fits, if it is a request"),
+        _ => None,
+    }
+}
+
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was
 /// refused: it has no path (`''`, `?page=2`, `#top`), which the issuing page
 /// supplies; a `.` or `..` segment (`./orders`, `/a/../orders`), which the
@@ -500,6 +509,9 @@ fn one_line(source: &str) -> String {
 /// an unknown `{*}` prefix, whatever its refusal: say whose, as `normalize`
 /// does with its note (#218).
 fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
+    if result.unsupported_reason == Some(UnsupportedReason::SenderUnknown) {
+        return Some("is given to a function that is not known to send requests");
+    }
     if result
         .client
         .notes
@@ -513,6 +525,13 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
         .contains(&NormalizationNote::ClientBaseUnresolved)
     {
         return Some("is sent on a client whose base URL Cartograph did not resolve");
+    }
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::WrapperRebases)
+    {
+        return Some("goes through a function that puts something before it");
     }
     if result.unsupported_reason != Some(UnsupportedReason::ClientPathNotCanonical)
         || result
@@ -531,16 +550,15 @@ fn unresolved_text(result: &MatchResult) -> Option<&'static str> {
     }
 }
 
-/// The run's aggregate counts. `candidates` is how many classes may be models
-/// but have a base outside the analysed tree (issue #162).
-fn render_totals(
-    out: &mut String,
-    totals: &Totals,
-    candidates: usize,
-    elapsed: std::time::Duration,
-) {
+/// The run's aggregate counts.
+#[allow(clippy::too_many_lines)] // One report; splitting it would hide its shape.
+fn render_totals(out: &mut String, totals: &Totals, analysis: &Analysis) {
     let _ = writeln!(out);
     let _ = writeln!(out, "Files              {}", totals.files);
+    // The `--json` payload is frozen, so only the text says it (#303).
+    if let Some(unsupported) = analysis.unsupported.describe() {
+        let _ = writeln!(out, "Not read           {unsupported}");
+    }
     let _ = writeln!(out, "Backend routes     {}", totals.backend_routes);
     let _ = writeln!(out, "Client calls       {}", totals.client_calls);
     let _ = writeln!(
@@ -589,7 +607,22 @@ fn render_totals(
             "                   {} model name(s) claimed by more than one class — no edge",
             totals.orm_ambiguous
         );
+        for classes in analysis.orm.rivals.chunk_by(|a, b| a.name == b.name) {
+            let places: Vec<String> = classes
+                .iter()
+                .map(|model| format!("{}:{}", model.file, model.span.start_line))
+                .collect();
+            let _ = writeln!(
+                out,
+                "                     {}: {}",
+                classes[0].name,
+                places.join(", ")
+            );
+        }
     }
+    // Classes that may be models but have a base outside the analysed tree
+    // (issue #162).
+    let candidates = analysis.orm.unresolved_candidates.len();
     if candidates > 0 {
         let _ = writeln!(
             out,
@@ -604,7 +637,7 @@ fn render_totals(
             json::describe_exclusion(exclusion)
         );
     }
-    let _ = writeln!(out, "Completed in       {elapsed:.2?}");
+    let _ = writeln!(out, "Completed in       {:.2?}", analysis.elapsed);
     let _ = writeln!(out);
     let _ = writeln!(
         out,

@@ -6,6 +6,9 @@
 //! from the root. Here a node is an index in source order: its descendants are
 //! the range after it, and its parent is a lookup.
 
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
 use tree_sitter::Node;
 
 use super::{collect_identifiers, has_keyword_child};
@@ -25,6 +28,11 @@ pub(super) struct Outline<'t, 's> {
     binds: Vec<(usize, String)>,
     /// The JSX elements.
     elements: Vec<usize>,
+    /// The names an assignment gives another value.
+    reassigned: HashSet<String>,
+    /// The functions and variables the module declares, by name, `None` for a
+    /// name declared twice. Read when first asked for.
+    declared: OnceCell<HashMap<String, Option<usize>>>,
 }
 
 /// The entries of a list sorted by node that are in `range`.
@@ -48,6 +56,8 @@ impl<'t, 's> Outline<'t, 's> {
             reads: Vec::new(),
             binds: Vec::new(),
             elements: Vec::new(),
+            reassigned: HashSet::new(),
+            declared: OnceCell::new(),
         };
         let mut cursor = root.walk();
         let mut open: Vec<usize> = Vec::new();
@@ -79,6 +89,19 @@ impl<'t, 's> Outline<'t, 's> {
         self.kinds.push(kind);
         self.parents.push(parent);
         self.ends.push(at + 1);
+        if kind == "assignment_expression" {
+            let target = node.child_by_field_name("left");
+            if let Some(target) = target.filter(|target| {
+                matches!(
+                    target.kind(),
+                    "identifier" | "object_pattern" | "array_pattern"
+                )
+            }) {
+                let mut names = Vec::new();
+                collect_identifiers(target, source, &mut names);
+                self.reassigned.extend(names);
+            }
+        }
         let pattern = match kind {
             "identifier" | "shorthand_property_identifier" => {
                 let name = node.utf8_text(source.as_bytes()).unwrap_or_default();
@@ -109,6 +132,41 @@ impl<'t, 's> Outline<'t, 's> {
             collect_identifiers(pattern, source, &mut names);
             self.binds.extend(names.into_iter().map(|name| (at, name)));
         }
+    }
+
+    /// Whether an assignment gives `name` another value, anywhere in the file.
+    pub(super) fn is_reassigned(&self, name: &str) -> bool {
+        self.reassigned.contains(name)
+    }
+
+    /// The function or variable the module itself declares as `name`, unless it
+    /// declares two.
+    pub(super) fn declared_once(&self, name: &str, source: &str) -> Option<usize> {
+        let declared = self.declared.get_or_init(|| {
+            let mut declared = HashMap::new();
+            let mut pending = vec![0];
+            while let Some(at) = pending.pop() {
+                match self.kinds[at] {
+                    "program"
+                    | "export_statement"
+                    | "lexical_declaration"
+                    | "variable_declaration" => pending.extend(self.children(at)),
+                    "function_declaration" | "variable_declarator" => {
+                        let name = self.nodes[at].child_by_field_name("name");
+                        let name = name.and_then(|name| name.utf8_text(source.as_bytes()).ok());
+                        if let Some(name) = name {
+                            declared
+                                .entry(name.to_owned())
+                                .and_modify(|only| *only = None)
+                                .or_insert(Some(at));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            declared
+        });
+        declared.get(name).copied().flatten()
     }
 
     pub(super) fn len(&self) -> usize {

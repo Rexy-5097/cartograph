@@ -148,12 +148,12 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   not extracted as routes.
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
-- **ORM: SQLAlchemy and Django only**, and only direct accesses inside a handler —
-  `Model(...)` and `Model.objects.…` — or a class-based view's `queryset`,
-  its own or inherited. An access made through a service or
-  repository layer is not followed; `session.query(Model)` and `select(Model)`
-  are not recognised; raw SQL is not linked to models; SQLModel and other ORMs
-  are not recognised ([orm.md](orm.md)).
+- **ORM: SQLAlchemy and Django only**, and only accesses that name the model
+  inside a handler — `Model(...)`, `Model.objects.…`, `session.query(Model)`,
+  `select(Model)`, `get_object_or_404(Model)` — or a class-based view's
+  `queryset`, its own or inherited. An access made through a service or
+  repository layer is not followed; raw SQL is not linked to models; SQLModel
+  and other ORMs are not recognised ([orm.md](orm.md)).
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
   match. A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
@@ -178,9 +178,17 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   workspace package ([imports.md](imports.md)), and may be called itself,
   `request({ url })`, as well as through its methods (#246). A module unsettles it by
   writing its `defaults` base (`api.defaults.baseURL = …`, anywhere and under
-  any condition), replacing, destructuring or passing on `defaults`, using
-  its `interceptors`, or passing, storing, returning or destructuring the
-  instance itself. The config may be a `const` object literal, or spread one,
+  any condition), replacing, destructuring or passing on `defaults`, giving it
+  an interceptor that may change where a request goes, or passing, storing,
+  returning or destructuring the instance itself. A response interceptor
+  changes nothing about the request. A request interceptor is read when it is
+  written in place or declared in the same file, and leaves the base known when
+  all it does with the config is read it, change something other than `url`,
+  `baseURL`, `method`, `adapter` and the like, and give it back
+  (`config.headers.Authorization = …; return config`). One that passes the
+  config on, copies it to a name or gives back another object is not (#310).
+  What a test file does (`path-test/1`, the rule of `--exclude-tests`) counts
+  only for the requests in test files, unless the application imports that file. The config may be a `const` object literal, or spread one,
   of the same file or imported from another: its `baseURL` is used, and it has
   none when every entry can be read and none is a `baseURL`. A constant that
   any file writes to, passes on or copies to another name is not read, nor is
@@ -223,9 +231,23 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   nothing that shows a URL, such as a parameter (`service(config)`) or
   `service(error.config)`, is not recorded as a request. An instance held
   below module scope, by a local or a class member (`this.http`), is never
-  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on. What
-  a wrapper does with the URL itself, such as putting a prefix before it, is
-  not read.
+  composed either; it is refused unless it is created without a `baseURL` and the file does not change or pass it on.
+- **The project's own client is followed to see whether it changes the path**
+  (#316). `api.get('/orders')` on an object or a class of the project is refused
+  when its `get`, or a function that one calls, puts anything before the path
+  that is not known to be nothing: `fetch(BASE + path)`, `new URL(path, BASE)`,
+  `$fetch(path, { baseURL })`. The prefix is not composed, not even a literal
+  one. Nothing are `''`, `/` and the page's own origin, also by way of a
+  constant, imported or not, a field of the class, or a parameter whose default
+  is one of them and that no call gives. What follows the path, its parameters
+  and its slashes change nothing (`path.replace(':id', id)`,
+  `path.replace(/\/?$/, '/')`).
+  A function the path goes through is read, in any file: `fetch(this.buildUrl(path))`
+  is sent to the path when `buildUrl` gives it back with nothing before it. One
+  that cannot be read, a package's, counts as changing it, but for `String`,
+  `encodeURI`, `withQuery`, `generatePath` and `stringifyUrl`. A client whose own
+  function cannot be found keeps its match: a parameter, a hook's result, or a
+  function that a call makes, `{ get: make('/v2') }`.
 - **Other clients' bases are read where the client can be followed.** The base
   of an httpx, aiohttp, openapi-fetch, ky, got or wretch client is composed
   when it is a literal, and the request refused when it is not. A client that

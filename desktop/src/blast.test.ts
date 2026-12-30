@@ -256,9 +256,9 @@ describe("summary", () => {
     );
   });
 
-  it("says plainly when nothing depends on the artefact", () => {
+  it("claims only what was found when no dependent is", () => {
     expect(describeBlast(result({ reached: [] }))).toBe(
-      "Nothing depends on this artefact.",
+      "No other code is proven to depend on this.",
     );
   });
 

@@ -6,7 +6,7 @@
 it passed the fitness check stated before the draw.
 
 Full working files, outside this repository:
-`D:/WorkSpace/Projects/cartograph-reviews/2026-11-25-m18-browser-explorer/selection/`
+`<projects>/cartograph-reviews/2026-11-25-m18-browser-explorer/selection/`
 (`candidate-pool.md`, `eligible.json`, `draw-procedure.md`).
 
 ## 1. Exclusions applied before building the pool
