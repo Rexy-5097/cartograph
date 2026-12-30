@@ -941,6 +941,17 @@ fn read_project_config(
     }
 }
 
+fn count_decision(totals: &mut Totals, result: &MatchResult) {
+    match result.status {
+        MatchStatus::Exact => totals.exact += 1,
+        MatchStatus::Strong => totals.strong += 1,
+        MatchStatus::Ambiguous => totals.ambiguous += 1,
+        MatchStatus::NoMatch => totals.no_match += 1,
+        MatchStatus::Unsupported => totals.unsupported += 1,
+        _ => {}
+    }
+}
+
 /// Resolution and graph construction — the part that decides nothing itself.
 ///
 /// `javascript` is the JavaScript files discovery passed, which are never
@@ -1018,14 +1029,7 @@ fn resolve(
     // the decisions, never an input to them.
     let mut graph = ArchitectureGraph::new();
     for result in &results {
-        match result.status {
-            MatchStatus::Exact => totals.exact += 1,
-            MatchStatus::Strong => totals.strong += 1,
-            MatchStatus::Ambiguous => totals.ambiguous += 1,
-            MatchStatus::NoMatch => totals.no_match += 1,
-            MatchStatus::Unsupported => totals.unsupported += 1,
-            _ => {}
-        }
+        count_decision(&mut totals, result);
         if add_edge_for_match_with(&mut graph, result, None, &handlers)
             .map_err(|e| graph_failure(&e))?
             .is_some()
