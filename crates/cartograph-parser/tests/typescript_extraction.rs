@@ -2052,3 +2052,26 @@ fn a_type_is_recorded_when_each_part_of_it_has_a_name() {
         assert_eq!(allowed(annotation), None, "{annotation}");
     }
 }
+
+/// The URL in a config is read as one given by position is: whatever it looks
+/// like on a client known by its name or binding (#343).
+#[test]
+fn a_config_given_to_a_known_client_may_hold_a_relative_url() {
+    for (call, requests) in [
+        ("api.request({ url: 'orders', method: 'post' })", 1),
+        ("api.getUri({ url: 'orders' })", 0),
+        ("analytics.track({ url: 'orders' })", 0),
+        ("send({ url: 'orders' })", 0),
+        ("api.request({ url: '' })", 0),
+        ("api.request({ url })", 0),
+    ] {
+        let source = format!(
+            "import axios from 'axios';\nconst api = axios.create({{ baseURL: '/api' }});\n{call};\n"
+        );
+        let analysis = Analyzer::new()
+            .unwrap()
+            .analyze_source("web/a.ts", &source)
+            .unwrap();
+        assert_eq!(analysis.http_calls.len(), requests, "{call}");
+    }
+}

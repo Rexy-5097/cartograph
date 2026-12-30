@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a relative URL in a request's config is read
+
+With `const api = axios.create({ baseURL: "/api" })`, `api.get("orders")` was
+linked and `api.request({ url: "orders" })` was not listed at all (#343). The `url`
+of a config now needs no leading slash on a client whose name or binding says that
+it is one. It is joined to the client's base, or refused where there is none, as
+the URL of `api.get("orders")` is.
+
 ### Fixed — a value read from a Map is not a request
 
 `cache.get("/api/orders")` on a `Map` was linked to the route with confidence

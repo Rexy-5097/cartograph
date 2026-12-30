@@ -34,7 +34,9 @@ Router, Vue Router and every routing table in the corpus describe screens with
 table into outbound requests — a larger false-positive class than the true
 positives this finds.
 
-The value must be a literal or template whose text begins a URL path. A method
+The value must be a literal or template whose text begins a URL path. On a client
+known by its name or binding, as `api` is in `api.request({ url: 'orders' })`, it
+may be any that is not empty (#343). A method
 comes from a literal `method` property, or failing that from a callee named for
 a verb; `.get({url})` is a GET because that is what it says.
 

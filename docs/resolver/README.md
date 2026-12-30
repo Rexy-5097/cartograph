@@ -63,7 +63,10 @@ observations. On the client side, in TypeScript and TSX:
   `request({ url })`, it is;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
-  read, because frontend router tables use it. Only a config-first call is
+  read, because frontend router tables use it. On an object of one of the names
+  above, or an axios instance the file creates, the `url` may be relative,
+  `api.request({ url: 'orders' })`, as in `api.get('orders')`; a `url` held in a
+  variable is not read. Only a config-first call is
   read: a positional URL, literal or not, is never replaced by an object's
   `url` (`axios.post(url, data, config)`, `fetch(url, init)`, #173), and a
   `method` is the object's last effective value, or none when a later spread
