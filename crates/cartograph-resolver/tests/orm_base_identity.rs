@@ -253,23 +253,118 @@ fn issue_202_declarative_base_imported_from_another_project_module_is_sqlalchemy
     }
 }
 
-#[test]
-fn issue_202_the_declarative_base_itself_is_reported_as_before() {
-    // `class Base(DeclarativeBase)` is recognised by its own base, as before;
-    // a `Base = declarative_base()` variable is not a class and never was.
-    let a = orm(&[(
-        "app/models.py",
-        "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
-    )]);
-    assert_eq!(a.models["Base"].flavor, OrmFlavor::SqlAlchemy);
-    assert_eq!(a.models["Base"].table.name(), None);
-    assert_eq!(a.models["Order"].table.name(), Some("orders"));
+// ── #343: the declarative base is not a model ──────────────────────────
 
-    let b = orm(&[(
-        "app/models.py",
-        "from sqlalchemy.orm import declarative_base\n\nBase = declarative_base()\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
-    )]);
-    assert!(!b.models.contains_key("Base"), "{:?}", b.models);
+/// The models of a file, sorted, each with its table.
+fn tables(a: &OrmAnalysis) -> Vec<String> {
+    let mut out: Vec<String> = a
+        .models
+        .values()
+        .map(|m| format!("{} {}", m.name, m.table.name().unwrap_or("-")))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn issue_343_the_base_that_models_are_built_on_is_not_counted_as_one() {
+    const NAMED: &str = "    @declared_attr\n    def __tablename__(cls): return cls.__name__\n";
+    for (base, order, expected) in [
+        // Every way to declare it.
+        ("class Base(DeclarativeBase): pass", "Base", "Order orders"),
+        ("class Root(DeclarativeBase): pass", "Root", "Order orders"),
+        (
+            "class Base(DeclarativeBaseNoMeta): pass",
+            "Base",
+            // Not a base this analysis reads, before or now.
+            "",
+        ),
+        (
+            "class Base(AsyncAttrs, DeclarativeBase): pass",
+            "Base",
+            "Order orders",
+        ),
+        (
+            "class Base(MappedAsDataclass, DeclarativeBase): pass",
+            "Base",
+            "Order orders",
+        ),
+        (
+            &format!("class Base(DeclarativeBase):\n{NAMED}"),
+            "Base",
+            "Order orders",
+        ),
+        ("Base = declarative_base()", "Base", "Order orders"),
+        (
+            "@as_declarative()\nclass Base: pass",
+            "Base",
+            "Order orders",
+        ),
+        // An abstract model is declared as one, and says why it has no table.
+        (
+            "class Base(DeclarativeBase): pass\nclass Stamped(Base):\n    __abstract__ = True",
+            "Stamped",
+            "Order orders,Stamped -",
+        ),
+        // One that names a table is written as a model.
+        (
+            "class Ledger(DeclarativeBase):\n    __tablename__ = \"ledger\"",
+            "Ledger",
+            "Ledger ledger,Order orders",
+        ),
+    ] {
+        let a = orm(&[(
+            "app/models.py",
+            &format!(
+                "from sqlalchemy.ext.asyncio import AsyncAttrs\n\
+                 from sqlalchemy.orm import DeclarativeBase, DeclarativeBaseNoMeta, \
+                 MappedAsDataclass, as_declarative, declarative_base, declared_attr\n\
+                 {base}\nclass Order({order}):\n    __tablename__ = \"orders\"\n"
+            ),
+        )]);
+        assert_eq!(tables(&a).join(","), expected, "{base}");
+    }
+}
+
+#[test]
+fn issue_343_two_services_with_a_base_each_have_no_model_name_in_common() {
+    let models = |class: &str, table: &str| {
+        format!(
+            "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    \
+             pass\n\nclass {class}(Base):\n    __tablename__ = \"{table}\"\n"
+        )
+    };
+    let a = orm(&[
+        ("crm/models.py", &models("Contact", "contacts")),
+        ("shop/models.py", &models("Order", "orders")),
+    ]);
+    assert!(a.ambiguous.is_empty(), "{:?}", a.ambiguous);
+    assert!(a.rivals.is_empty(), "{:?}", a.rivals);
+    assert_eq!(tables(&a), ["Contact contacts", "Order orders"]);
+}
+
+/// The base used to be a second class of the name, which left out the model.
+#[test]
+fn issue_343_a_model_called_base_is_kept_beside_a_declarative_base() {
+    let a = orm(&[
+        (
+            "army/models.py",
+            "from django.db import models\n\nclass Base(models.Model):\n    class Meta:\n        \
+             db_table = \"bases\"\n",
+        ),
+        (
+            "army/views.py",
+            "from army.models import Base\n\ndef bases():\n    return Base.objects.all()\n",
+        ),
+        (
+            "shop/models.py",
+            "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    \
+             pass\n\nclass Order(Base):\n    __tablename__ = \"orders\"\n",
+        ),
+    ]);
+    assert!(a.ambiguous.is_empty(), "{:?}", a.ambiguous);
+    assert_eq!(tables(&a), ["Base bases", "Order orders"]);
+    assert_eq!(accessed(&a), ["bases -> Base"]);
 }
 
 // ── #199: a `.pyi` stub declares no model ──────────────────────────────

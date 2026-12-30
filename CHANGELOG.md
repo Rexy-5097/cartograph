@@ -49,6 +49,67 @@ A class of a package that is not known may be the client of a service, and stays
 request. So does a class of the project that keeps values in a `Map`
 ([the rule and the list](docs/resolver/client-bases.md#what-is-not-a-request)).
 
+### Fixed — models and the tables they share
+
+- SQLAlchemy's **`class Base(DeclarativeBase)`** is no longer counted as a model
+  (#343). Two services with a `Base` each no longer report the name as claimed by
+  two classes, and a real model called `Base` keeps its table and its links beside
+  one.
+- A SQLAlchemy model that names no table and **inherits from another model** has
+  that one's table, so a query on `Manager` reaches `employees` (#343). Under
+  Flask-SQLAlchemy it has it unless a primary key of its own gives it a table of
+  its own. Where that cannot be read, `trace` says what is in the way.
+- A Flask-SQLAlchemy model is recognised whatever its database object is called:
+  `class Order(database.Model)` and `class Order(extensions.db.Model)`, when the
+  object is traced to `SQLAlchemy(...)` (#343). A project written that way had no
+  model at all. As with `db.Model`, such a model and any other model of the same
+  class name, SQLAlchemy's or Django's, are now both refused as ambiguous, so a
+  link to the other one that was found before is no longer drawn.
+- `blast` of a table that **more than one model names** says so and lists them,
+  in text, in JSON (`named_by`, schema 1.7), in the MCP tool and in the desktop
+  application: two services with a `users` table each have one `users` in the
+  graph, and what depends on either was listed with no word about it (#327). When
+  all the models that name a table were refused for sharing a class name, `blast`
+  and `trace` say that instead of only that nothing has the name, and `blast` says
+  it above the list when a subclass keeps the table in the graph.
+
+### Fixed — a flask-restx route is matched at the path the application serves
+
+The prefix of an `Api` and the path of a `Namespace` were not read. With
+`api = Api(app, prefix="/api")` and `api.add_namespace(users, path="/users")`, a
+request to `/me` was linked to `@users.route("/me")` with confidence, and one to
+`/api/users/me` matched nothing (#326). For flask-restx and flask-restplus:
+
+- The blueprint's prefix, the `Api`'s, the namespace's path and the route's are
+  now put together, also across modules, factories, `init_app` and classes
+  derived from `Api`.
+- Where one of them is not known, the route is refused as one whose mount is
+  unknown. That is so for a namespace that is added in a loop, or nowhere that
+  can be seen.
+- `@ns.route("/me", "/self")` declares both paths, and `@ns.route("")` the
+  namespace's own.
+- A resource serves the methods it defines functions for: a `POST` is no longer
+  linked to a class that only has `def get`. Where the class may have other
+  methods, from a base of the project say, any method still is.
+
+`add_resource` is still not read, and neither is flask-restful. See
+[the rules](docs/resolver/routers.md#flask-restx).
+
+### Fixed — a deeply indented Python file no longer ends the process
+
+With a string inside 511 nested blocks the Python grammar's scanner overflowed
+its state and the process ended with no output (#258). Such a file is now a
+failed file with a diagnostic, `IndentedTooDeeply`, and the rest is analysed.
+
+### Fixed — the architecture gate finds a dependency however it is declared
+
+QG-006 read manifests line by line and knew only `name = ...`. A prohibited crate
+passed when it was declared as `[dependencies.sqlx]`, `db = { package = "diesel" }`
+or `redis.workspace = true`, and so did `petgraph` in a table outside
+`cartograph-graph` (#275). The manifests are now parsed, with names given in the
+workspace's manifest followed. The gate needs Python 3.11 or newer. Nothing in the
+repository was in breach.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its

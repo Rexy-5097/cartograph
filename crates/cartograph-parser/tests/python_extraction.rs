@@ -1640,3 +1640,43 @@ fn a_row_read_by_its_identity_is_not_a_request() {
         assert_eq!(analysis.http_calls.len(), requests, "{call}");
     }
 }
+
+/// #258: the process ended here, also where a guard that tracks brackets and
+/// strings would see no indentation at all.
+#[test]
+fn deeply_indented_python_fails_as_a_file_and_not_as_a_process() {
+    let nested = |unit: &str, between: &str| -> String {
+        let lines = (0..520).map(|n| format!("{}if x:\n{between}", unit.repeat(n)));
+        lines.collect::<String>() + &unit.repeat(520) + "x = 'a'\n"
+    };
+    let plain = nested(" ", "");
+    for source in [
+        plain.clone(),
+        nested("\t", ""),
+        plain.replace('\n', "\r\n"),
+        nested(" ", "# note\n"),
+        nested(" ", "\n"),
+        // What the parser recovers from.
+        format!("x = (\n{plain}"),
+        format!("def f(:\n  d = {{'a': [1, 2\n{plain}"),
+        format!("x = 'abc\n{plain}"),
+        format!("x = \"\"\"abc\n{plain}"),
+        format!("x = f'{{a!r:{{w}}'\n{plain}"),
+    ] {
+        let mut analyzer = Analyzer::new().expect("grammars load");
+        let analysis = analyzer.analyze_source("deep.py", &source).expect("read");
+        assert_eq!(analysis.status, ParseStatus::Failed);
+        let kinds: Vec<_> = analysis.diagnostics.iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, [DiagnosticKind::IndentedTooDeeply]);
+    }
+    // A list or a docstring of many widths is ordinary, and is read.
+    let widths: String = (0..300).map(|n| " ".repeat(n) + "1,\n").collect();
+    for source in [
+        format!("x = [\n{widths}]\ny = 'a'\n"),
+        format!("def f():\n    \"\"\"\n{widths}    \"\"\"\n"),
+    ] {
+        let mut analyzer = Analyzer::new().expect("grammars load");
+        let analysis = analyzer.analyze_source("wide.py", &source).expect("read");
+        assert_eq!(analysis.status, ParseStatus::Complete);
+    }
+}

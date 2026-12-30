@@ -1352,3 +1352,60 @@ fn answers_say_which_refused_requests_may_add_to_them() {
 fn as_json(answer: &impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(answer).expect("serialises")
 }
+
+/// Two services with a `users` table each have one in the graph (#327).
+#[test]
+fn a_blast_says_that_several_models_name_the_table() {
+    let fixture = Fixture::new("named-by");
+    let tree = fixture.root.join("tree");
+    for class in ["ShopUser", "CrmUser"] {
+        let folder = tree.join(class);
+        std::fs::create_dir_all(&folder).expect("create");
+        let source = format!(
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class {class}(Base):\n    __tablename__ = 'users'\n"
+        );
+        std::fs::write(folder.join("models.py"), source).expect("write");
+    }
+    let session = session(vec![tree.clone()]);
+    let blast = as_json(&session.blast(&tree, "table:users").expect("answers"));
+    let said = notes(&blast)[0];
+    assert!(
+        said.starts_with("`users` is named by 2 models: CrmUser (CrmUser/models.py:3), ShopUser"),
+        "{said}"
+    );
+    assert!(said.ends_with("ask `blast` about its model."), "{said}");
+    assert_eq!(blast["dependents"].as_array().map(Vec::len), Some(2));
+    let one = as_json(&session.blast(&tree, "ShopUser").expect("answers"));
+    assert!(
+        notes(&one).iter().all(|note| !note.contains("is named by")),
+        "{one}"
+    );
+}
+
+/// One that names it alone and was refused is said too, and not advised.
+#[test]
+fn a_blast_says_that_the_model_that_names_the_table_was_refused() {
+    let fixture = Fixture::new("named-by-refused");
+    let tree = fixture.root.join("tree");
+    let user = |table: &str| {
+        format!(
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class User(Base):\n    __tablename__ = '{table}'\n"
+        )
+    };
+    for (folder, source) in [
+        ("crm", user("users") + "class Admin(User): pass\n"),
+        ("shop", user("accounts")),
+    ] {
+        std::fs::create_dir_all(tree.join(folder)).expect("create");
+        std::fs::write(tree.join(folder).join("models.py"), source).expect("write");
+    }
+    let session = session(vec![tree.clone()]);
+    let blast = as_json(&session.blast(&tree, "table:users").expect("answers"));
+    assert_eq!(
+        notes(&blast)[0],
+        "`users` is named by the model User (crm/models.py:3), which was refused because another \
+         model class has the same name, so what uses it is not listed."
+    );
+}

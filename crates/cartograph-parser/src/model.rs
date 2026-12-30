@@ -316,6 +316,9 @@ pub struct ModuleFacts {
     /// What the calls assigned to module-level names are told about the models
     /// of a database object, in source order.
     pub model_options: Vec<ModelOption>,
+    /// What each class body says about a primary key, for the classes that say
+    /// anything: one that is not here declares none.
+    pub class_keys: Vec<ClassKeys>,
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
@@ -335,6 +338,29 @@ pub struct ModelOption {
     pub name: String,
     /// The value, when it is a name, a chain of names, `True` or `False`.
     pub value: Option<String>,
+}
+
+/// What a class body says about a primary key, which decides whether a
+/// Flask-SQLAlchemy model has a table of its own or its parent's (#343).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassKeys {
+    /// The class.
+    pub class: Span,
+    /// The members that are one for certain:
+    /// `id = db.Column(db.Integer, primary_key=True)`, or `__table_args__`
+    /// for a `PrimaryKeyConstraint` in it.
+    pub keys: Vec<String>,
+    /// The first member that may be one and is not read: `id = make_id()`.
+    pub unread: Option<String>,
+    /// The names in the `Mapped[...]` annotations of the columns. One that
+    /// stands for `Annotated[int, mapped_column(primary_key=True)]` makes its
+    /// column a primary key.
+    pub types: Vec<String>,
+    /// Whether something here may give one to the subclasses of a model too: a
+    /// `declared_attr.cascading`, or a `__table_args__` that is a method.
+    pub reaches_subclasses: bool,
+    /// Whether `__table_args__` may hold a `PrimaryKeyConstraint`.
+    pub args_may_hold_one: bool,
 }
 
 /// What a file says about the values its module-scope names hold, so that a
@@ -1504,7 +1530,8 @@ pub struct RouterDeclaration {
     /// innermost one around [`span`](Self::span).
     pub name: String,
     /// The `prefix=` argument, a blueprint's `url_prefix`, when it is a string
-    /// literal.
+    /// literal. For a flask-restx namespace it is the `path`, or `/` and the
+    /// name, which is what the library makes of one without a path.
     ///
     /// `None` covers both "no prefix" and "a prefix this analysis cannot
     /// read"; [`RouterDeclaration::prefix_is_literal`] separates them, because
@@ -1516,12 +1543,22 @@ pub struct RouterDeclaration {
     pub prefix_unresolved: bool,
     /// The constructor as written — `APIRouter`, `AirflowRouter`. A blueprint's
     /// or a Flask application's is named as its module declares it, whatever
-    /// it is imported as.
+    /// it is imported as. For a flask-restx object it is the class as written,
+    /// `rx.Api`, or `namespace` for what `api.namespace(...)` makes.
     pub constructor: String,
     /// Every name and attribute chain in the constructor's arguments. One may
     /// be a router this one wraps: `VersionedRouter(items.router)`.
     #[serde(skip)]
     pub arguments: Vec<String>,
+    /// Whether this may be a flask-restx or flask-restplus `Api` or `Namespace`
+    /// (#326). Its class is only known by name here: whose it is, the resolver
+    /// decides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flask_restx: bool,
+    /// What a flask-restx object is made on, as written: the `app` of
+    /// `Api(app)`, the `api` of `api.namespace("users")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_on: Option<String>,
     /// Where the declaration is.
     pub span: Span,
 }
@@ -1610,7 +1647,10 @@ pub enum IncludedUrlConf {
 }
 
 /// One router being mounted inside another: `parent.include_router(child)`,
-/// `parent.register_blueprint(child)` or `parent.add_router("/x", child)`.
+/// `parent.register_blueprint(child)`, `parent.add_router("/x", child)` or
+/// `parent.add_namespace(child)`.
+// Which of the four it is, and whether its prefix was read: not a state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
     /// The binding and field in a simple prefix reference like settings.BASE.
@@ -1626,7 +1666,8 @@ pub struct RouterInclusion {
     #[serde(skip)]
     pub child_value: RouterValue,
     /// A `prefix=` stated at the inclusion site, when it is a literal; the
-    /// `url_prefix=` of a blueprint's registration.
+    /// `url_prefix=` of a blueprint's registration, the `path=` of an
+    /// `add_namespace`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Whether a `prefix=` was present at the inclusion site but not literal.
@@ -1640,6 +1681,10 @@ pub struct RouterInclusion {
     /// object may have a method of that name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_ninja_router: bool,
+    /// Whether this is flask-restx's `add_namespace(child, path="/x")` (#326).
+    /// The path replaces the namespace's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds_namespace: bool,
     /// Where the inclusion is.
     pub span: Span,
 }
@@ -1728,6 +1773,22 @@ pub enum RouterValue {
     Expression(RouterNames),
 }
 
+impl RouterValue {
+    /// The value as it is written, shortened: a call to its callee,
+    /// `get_router()`, and what is neither a name nor a call to `(expression)`.
+    #[must_use]
+    pub fn written(&self) -> String {
+        match self {
+            Self::Name(name) | Self::ImportPath(name) => name.clone(),
+            Self::Call { callee, .. } => format!("{callee}()"),
+            Self::CallAttribute {
+                callee, attribute, ..
+            } => format!("{callee}().{attribute}"),
+            Self::Expression(_) => "(expression)".to_owned(),
+        }
+    }
+}
+
 impl Default for RouterValue {
     fn default() -> Self {
         Self::Expression(RouterNames::default())
@@ -1754,13 +1815,19 @@ pub struct RouterFacts {
     pub parameters: Vec<RouterParameter>,
     /// What calls pass. All of them in the files the rest is kept for; in
     /// others, those passing something named as a router or an application, or
-    /// passing one imported name to another. A file with one of these has the
-    /// rest kept too.
+    /// passing one imported name to another, and those of an `init_app`. A file
+    /// with one of these has the rest kept too.
     pub passed: Vec<RouterArguments>,
     /// Functions named other than to call them, `HOOKS = [register]`: names
     /// this file imports, and in the files the rest is kept for any name or
     /// attribute chain. A name that starts with a capital is left out.
     pub referenced: Vec<RouterReference>,
+    /// What [`RouterDeclaration::flask_restx`] marks, in a file that does not
+    /// import the library: `api = HttpsApi(app)`, where the class is another
+    /// file's. Kept apart from the routers because any `SomeAPI()` is among
+    /// them, and most are no such thing. One that `return Api(app)` hands out
+    /// is here too, named `return`.
+    pub restx: Vec<RouterDeclaration>,
 }
 
 /// A parameter; see [`RouterFacts`].
@@ -1856,7 +1923,8 @@ pub struct RouteObservation {
     /// Flask's `@app.route("/x")` implies GET only through framework
     /// semantics, which is inference, not observation (RULE 009). A Flask
     /// `methods=["GET", "POST"]` list yields both entries, which is why this
-    /// is a list rather than an `Option`.
+    /// is a list rather than an `Option`. A flask-restx `Resource` states them
+    /// by the functions its class defines, `def get`, `def post` (#326).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<HttpMethodHint>,
     /// The declared path, exactly as written — `{id}`, `<int:id>` and regex

@@ -268,6 +268,13 @@ describe("summary", () => {
     ).toBe("1 artefact depends on this, up to 1 hop away.");
   });
 
+  it("passes on what the analysis says of the target", () => {
+    const note = "`users` is named by 2 models: CrmUser, ShopUser.";
+    expect(describeBlast(result({ note }))).toBe(
+      `2 artefacts depend on this, up to 2 hops away. ${note}`,
+    );
+  });
+
   it("has nothing to say without a result", () => {
     expect(describeBlast(null)).toBeNull();
   });
