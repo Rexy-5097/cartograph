@@ -1612,6 +1612,8 @@ pub enum IncludedUrlConf {
 
 /// One router being mounted inside another: `parent.include_router(child)`,
 /// `parent.register_blueprint(child)` or `parent.add_router("/x", child)`.
+// The kinds are printed by `parse --json` as they were added.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
     /// The binding and field in a simple prefix reference like settings.BASE.
@@ -1641,6 +1643,11 @@ pub struct RouterInclusion {
     /// object may have a method of that name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_ninja_router: bool,
+    /// Whether this is `parent.mount("/x", child)` (#343). It says something
+    /// only of a child that is an application: what else is mounted, a folder of
+    /// static files say, is no router.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mounts_application: bool,
     /// Where the inclusion is.
     pub span: Span,
 }

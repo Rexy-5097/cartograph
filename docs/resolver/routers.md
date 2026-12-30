@@ -119,10 +119,14 @@ variable they name does (`ROUTERS = [items.router]`, then `merge(ROUTERS)`). A
 list filled later, by `ROUTERS.append(items.router)`, is not followed, so that
 router is still taken for one mounted nowhere.
 
-This closes the wrong-path class for `include_router` only. A sub-application
-mounted with `app.mount("/api/v1", sub)` is not followed: a router included in
-`sub` is still matched at `sub`'s own path, without the `/api/v1` mount (see
-[What is out of scope](#what-is-out-of-scope)).
+A sub-application is mounted with `app.mount("/api/v1", sub)` (#343). It
+composes as an inclusion does, whether `sub` is a name, an attribute of a
+module (`v1.app`) or what a function of the project returns (`create_v1()`):
+its routes, and those of the routers included in it, are served under
+`/api/v1` and not at their own path. One mounted at two paths, at a path that
+is not written out, or on a parent that cannot be identified is refused as a
+router is. Anything else that is mounted, such as `StaticFiles(...)` or
+`make_asgi_app()`, is no application of the project and changes nothing.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
 It cannot produce an edge. For a simple attribute on a settings instance,
@@ -237,7 +241,10 @@ refused if one that is read passes a router served under a prefix or an unknown
 one.
 
 Prefixes contributed by a framework at startup through anything other than
-`include_router`, including a sub-application mounted with `app.mount()`.
+`include_router`, `register_blueprint` and `mount`. A `Mount(...)` in a list of
+routes, and an application mounted inside a wrapper,
+`app.mount("/v1", WSGIMiddleware(flask_app))`, are not followed: the routes of
+such an application are matched at its own path.
 Onyx's `include_router_with_global_prefix_prepended` is a
 project-local helper, and its global prefix is not composed. Deployment-time
 rewriting, such as a Next.js `rewrites()` mapping `/api/*` onto a backend, is a

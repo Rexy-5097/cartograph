@@ -318,3 +318,139 @@ def orders(): ...
 app.add_url_rule(*RULE, view_func=orders)
 app.add_url_rule(view_func=orders)
 => GET /api/orders = no-match
+
+### a mounted application
+--- main.py
+from fastapi import APIRouter, FastAPI
+app = FastAPI()
+v1 = FastAPI()
+admin = FastAPI()
+items = APIRouter(prefix='/items')
+@v1.get('/orders')
+def orders(): ...
+@admin.get('/users')
+def users(): ...
+@items.get('/{number}')
+def item(number): ...
+@app.get('/health')
+def health(): ...
+v1.include_router(items)
+v1.mount('/admin/', admin)
+app.mount('/api/v1', v1)
+=> GET /api/v1/orders = exact orders
+=> GET /orders = no-match
+=> GET /api/v1/admin/users = exact users
+=> GET /admin/users = no-match
+=> GET /api/v1/items/7 = strong item
+=> GET /health = exact health
+
+### and one of another module, by name, by attribute, or made by a function
+--- main.py
+from fastapi import FastAPI
+import second
+from first import app as first
+from third import create_app as create_third
+def create_app():
+    app = FastAPI()
+    app.mount('/one', first)
+    app.mount(path='/two', app=second.app)
+    app.mount('/three', create_third())
+    return app
+--- first.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_one(): ...
+--- second.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_two(): ...
+--- third.py
+from fastapi import FastAPI
+def create_app():
+    app = FastAPI()
+    @app.get('/orders')
+    def orders_three(): ...
+    return app
+=> GET /one/orders = exact orders_one
+=> GET /two/orders = exact orders_two
+=> GET /three/orders = exact orders_three
+=> GET /orders = no-match
+
+### an application mounted at the root stays where it is
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+v1 = FastAPI()
+@v1.get('/orders')
+def orders(): ...
+app.mount('/', v1)
+=> GET /orders = exact orders
+
+### an application mounted at an unknown path, or at two
+--- main.py
+from fastapi import FastAPI
+from settings import settings
+app = FastAPI()
+one = FastAPI()
+two = FastAPI()
+@one.get('/orders')
+def orders(): ...
+@two.get('/items')
+def items(): ...
+app.mount(settings.API, one)
+app.mount('/a', two)
+app.mount('/b', two)
+=> GET /orders = RoutePrefixUnknown
+=> GET /items = RoutePrefixUnknown
+
+### what is mounted and is no application says nothing of any route
+--- main.py
+import requests
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from flask import Flask
+from requests.adapters import HTTPAdapter
+from starlette.middleware.wsgi import WSGIMiddleware
+from prometheus_client import make_asgi_app
+import socketio
+from routes import router
+app = FastAPI()
+legacy = Flask(__name__)
+sio = socketio.AsyncServer()
+app.mount('/static', StaticFiles(directory='static'))
+app.mount('/metrics', make_asgi_app())
+app.mount('/', socketio.ASGIApp(sio))
+app.mount('/legacy', WSGIMiddleware(legacy))
+session = requests.Session()
+session.mount('https://', HTTPAdapter())
+@app.get('/orders')
+def orders(): ...
+@legacy.route('/old')
+def old(): ...
+--- routes.py
+from fastapi import APIRouter
+router = APIRouter()
+lonely = APIRouter()
+@router.get('/items')
+def items(): ...
+@lonely.get('/lonely')
+def alone(): ...
+=> GET /orders = exact orders
+=> GET /items = exact items
+=> GET /lonely = exact alone
+=> GET /old = strong old
+
+### a mount in a test does not move the application
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders(): ...
+--- tests/test_main.py
+from fastapi import FastAPI
+from main import app
+outer = FastAPI()
+outer.mount('/api', app)
+=> GET /orders = exact orders

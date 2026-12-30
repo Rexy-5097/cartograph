@@ -16,6 +16,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call, FastAPI's `add_api_route` and Flask's `add_url_rule`. Before, a request
   to one was refused, or linked to a route such as `/orders/{id}` beside it
   (part of #323).
+- An application mounted in another, `app.mount("/api/v1", v1)`, is served
+  **under that path**. Before, a request to `/api/v1/orders` found nothing and
+  one to `/orders` was linked (part of #343).
 
 See [route matching](docs/resolver/matching.md).
 

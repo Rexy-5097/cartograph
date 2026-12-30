@@ -2005,7 +2005,12 @@ impl<'a> Walker<'a, '_> {
             let property = function
                 .child_by_field_name("attribute")
                 .map(|a| self.text(a))
-                .filter(|p| matches!(p.as_str(), "include_router" | "register_blueprint"));
+                .filter(|p| {
+                    matches!(
+                        p.as_str(),
+                        "include_router" | "register_blueprint" | "mount"
+                    )
+                });
             if let Some(property) = property {
                 if let Some(object) = function.child_by_field_name("object") {
                     let callee = Callee::Member {
@@ -2300,6 +2305,10 @@ impl<'a> Walker<'a, '_> {
             self.extract_ninja_router(object, arguments, call);
             return;
         }
+        if property == "mount" {
+            self.extract_mounted_application(object, arguments, call);
+            return;
+        }
         let registers_blueprint = property == "register_blueprint";
         if !registers_blueprint && property != "include_router" {
             return;
@@ -2377,6 +2386,49 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             registers_blueprint,
             adds_ninja_router: false,
+            mounts_application: false,
+            span: span_of(call, self.source),
+        });
+    }
+
+    /// `parent.mount("/x", child)`, `FastAPI`'s way to serve another application
+    /// under a path (#343). Other things have a method of that name, and other
+    /// things are mounted: whether `child` is an application is resolution's
+    /// question.
+    fn extract_mounted_application(
+        &mut self,
+        parent: &[String],
+        arguments: Option<Node<'_>>,
+        call: Node<'_>,
+    ) {
+        let Some(args) = arguments else { return };
+        let (Some(path), Some(child)) = (
+            self.argument_at(args, 0, "path").map(unwrap_python_value),
+            self.argument_at(args, 1, "app").map(unwrap_python_value),
+        ) else {
+            return;
+        };
+        let prefix = match self.url_observation(path) {
+            UrlObservation::Literal { value } => {
+                // `session.mount("https://", HTTPAdapter())` of `requests`.
+                if !value.is_empty() && !value.starts_with('/') {
+                    return;
+                }
+                Some(value.trim_end_matches('/').to_owned())
+            }
+            _ => None,
+        };
+        let child_value = self.router_value(child);
+        self.analysis.router_inclusions.push(RouterInclusion {
+            prefix_attribute: None,
+            parent: parent.join("."),
+            child: shown(&child_value),
+            child_value,
+            prefix_unresolved: prefix.is_none(),
+            prefix,
+            registers_blueprint: false,
+            adds_ninja_router: false,
+            mounts_application: true,
             span: span_of(call, self.source),
         });
     }
@@ -2445,6 +2497,7 @@ impl<'a> Walker<'a, '_> {
             prefix,
             registers_blueprint: false,
             adds_ninja_router: true,
+            mounts_application: false,
             span: span_of(call, self.source),
         });
     }
@@ -2616,28 +2669,7 @@ impl<'a> Walker<'a, '_> {
             _ => return,
         };
         let Some(args) = arguments else { return };
-        let mut cursor = args.walk();
-        let given: Vec<_> = args
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() != "comment")
-            .collect();
-        let argument = |place: usize, keyword: &str| {
-            let named = given.iter().find(|n| {
-                n.kind() == "keyword_argument"
-                    && n.child_by_field_name("name")
-                        .is_some_and(|name| self.text(name) == keyword)
-            });
-            match named {
-                Some(argument) => argument.child_by_field_name("value"),
-                // What follows `*args` is at a place that is not known.
-                None => given
-                    .iter()
-                    .take_while(|n| n.kind() != "list_splat")
-                    .filter(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
-                    .nth(place)
-                    .copied(),
-            }
-        };
+        let argument = |place, keyword| self.argument_at(args, place, keyword);
         let Some(path_node) = argument(0, path_name).map(unwrap_python_value) else {
             return;
         };
@@ -2653,6 +2685,30 @@ impl<'a> Walker<'a, '_> {
             handler,
             span: span_of(call, self.source),
         });
+    }
+
+    /// The argument a call gives by `keyword`, or at `place` among those without
+    /// one. What follows `*args` is at a place that is not known.
+    fn argument_at<'t>(&self, args: Node<'t>, place: usize, keyword: &str) -> Option<Node<'t>> {
+        let mut cursor = args.walk();
+        let given: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let named = given.iter().find(|n| {
+            n.kind() == "keyword_argument"
+                && n.child_by_field_name("name")
+                    .is_some_and(|name| self.text(name) == keyword)
+        });
+        match named {
+            Some(argument) => argument.child_by_field_name("value"),
+            None => given
+                .iter()
+                .take_while(|n| n.kind() != "list_splat")
+                .filter(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
+                .nth(place)
+                .copied(),
+        }
     }
 
     /// The path passed by keyword, when it is not passed positionally (#196):

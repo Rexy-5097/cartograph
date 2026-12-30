@@ -309,6 +309,9 @@ impl RouterIndex {
                 .filter(|i| !i.adds_ninja_router)
             {
                 let child = names.child(file, inclusion);
+                if inclusion.mounts_application && !names.is_mounted_application(&child) {
+                    continue;
+                }
                 let in_test = is_test_path(&file.path);
                 // A test app mounting a production router is not evidence
                 // about its deployed path. Do not mix these two contexts.
@@ -1316,6 +1319,14 @@ impl<'a> Names<'a> {
         self.declared.get(id).is_some_and(|d| d.application)
     }
 
+    /// Whether what `mount` is given is an application of this project (#343).
+    fn is_mounted_application(&self, child: &Located) -> bool {
+        match child {
+            Located::At(id) | Located::Returned { router: id, .. } => self.is_application(id),
+            _ => false,
+        }
+    }
+
     /// The router an included expression at `at` refers to. `variable` is the
     /// name the expression's value is bound to, when that is what is followed.
     fn value(
@@ -1673,6 +1684,9 @@ impl<'a> Names<'a> {
             let included = file
                 .router_inclusions
                 .iter()
+                // `WSGIMiddleware(flask_app)` is mounted at a known path, but
+                // what it does with that application is not read.
+                .filter(|i| !i.mounts_application)
                 .map(|i| self.handed(file, &i.child_value, i.span));
             for search in built.chain(included) {
                 for router in search.found.into_iter().filter(counts) {
