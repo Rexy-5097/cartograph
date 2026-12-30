@@ -11,6 +11,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A route that **only a test declares** no longer makes the application's own
   route ambiguous, nor takes its request (part of #343).
+- A path written with **constants** is read: `@app.get(STATS)`,
+  `path(f"{API}orders/", view)`, `PREFIX + "/orders"`. So are routes added by a
+  call, FastAPI's `add_api_route` and Flask's `add_url_rule`. Before, a request
+  to one was refused, or linked to a route such as `/orders/{id}` beside it
+  (part of #323).
 
 See [route matching](docs/resolver/matching.md).
 

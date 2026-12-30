@@ -150,8 +150,8 @@ pub use dependencies::{
 };
 pub use dispatch::{Dispatch, test_only_files};
 pub use dynamic::{
-    ExportedConstants, ResolvedUrl, collect_exported_constants, resolve_url, scope_for_file,
-    scope_for_file_in, with_resolved_url,
+    ExportedConstants, ResolvedUrl, collect_exported_constants, read_route_path, resolve_url,
+    scope_for_file, scope_for_file_in, with_resolved_url,
 };
 pub use edge::{add_edge_for_match, add_edge_for_match_with};
 pub use evaluator::{Scope, evaluate_expression, evaluate_string_fact};

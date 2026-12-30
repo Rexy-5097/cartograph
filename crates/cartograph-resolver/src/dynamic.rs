@@ -34,7 +34,8 @@
 use std::collections::HashMap;
 
 use cartograph_parser::model::{
-    FileAnalysis, HttpCallObservation, Span, StringFact, TemplatePart, UrlObservation,
+    FileAnalysis, HttpCallObservation, RouteObservation, Span, StringFact, TemplatePart,
+    UrlObservation,
 };
 
 use crate::evaluator::{Scope, evaluate_expression, evaluate_string_fact};
@@ -378,6 +379,31 @@ pub fn resolve_url(
         value,
         observation,
         derivation,
+    })
+}
+
+/// A route whose path is written with constants, `@app.get(STATS)` or
+/// `path(f"{API}/orders/", view)`, with what is known of it read (#323).
+///
+/// `None` when nothing of the path becomes known, and for a path that is
+/// written out. The constants are those a request's URL may name.
+#[must_use]
+pub fn read_route_path(route: &RouteObservation, scope: &Scope) -> Option<RouteObservation> {
+    let scope = &*scope.at_line(route.span.start_line);
+    let value = match &route.path {
+        UrlObservation::Literal { .. } => return None,
+        UrlObservation::Template { parts } => evaluate_string_fact(
+            &StringFact::Template {
+                parts: parts.clone(),
+                span: route.span,
+            },
+            scope,
+        ),
+        UrlObservation::Dynamic { source } => evaluate_expression(source, scope),
+    };
+    has_determined_text(&value).then(|| RouteObservation {
+        path: to_observation(&value, route.span),
+        ..route.clone()
     })
 }
 

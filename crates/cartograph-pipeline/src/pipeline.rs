@@ -908,7 +908,7 @@ fn resolve(
     for analysis in analyses {
         let scope = scope_for_file_in(analysis, &exported, &modules);
 
-        serving.collect_routes(analysis, &mut backend, &mut totals);
+        serving.collect_routes(analysis, &scope, &mut backend, &mut totals);
         collect_clients(
             analysis,
             &modules,

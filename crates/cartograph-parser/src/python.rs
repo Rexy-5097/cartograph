@@ -334,7 +334,12 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
         let Some(root) = route
             .handler
             .as_deref()
-            .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+            .filter(|_| {
+                matches!(
+                    route.style,
+                    RouteDeclarationStyle::UrlConfEntry | RouteDeclarationStyle::Registration
+                )
+            })
             .and_then(|handler| handler.split('.').next())
         else {
             continue;
@@ -366,7 +371,7 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
 ///
-/// A binding of a name a request's URL reads is kept too when a module-level
+/// A binding of a name a request's URL or a route's path reads is kept too when a module-level
 /// variable or an import also binds that name: the resolver would otherwise
 /// read the URL with the module's value where the binding shadows it (#172).
 ///
@@ -395,7 +400,9 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     let url_names: std::collections::HashSet<String> = analysis
         .http_calls
         .iter()
-        .flat_map(|call| url_identifiers(&call.url))
+        .map(|call| &call.url)
+        .chain(analysis.routes.iter().map(|route| &route.path))
+        .flat_map(url_identifiers)
         .filter(|name| module_names.contains(name.as_str()))
         .collect();
     let roots: std::collections::HashSet<&str> = analysis
@@ -2052,6 +2059,7 @@ impl<'a> Walker<'a, '_> {
         });
 
         self.extract_django_route(&callee, arguments, node);
+        self.extract_route_registration(&callee, arguments, node);
         self.extract_router_inclusion(&callee, arguments, node);
         self.extract_urlpatterns_extend(&callee, arguments);
         self.observe_http(&callee, arguments, node);
@@ -2516,7 +2524,7 @@ impl<'a> Walker<'a, '_> {
 
     /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`,
     /// `@router.api_route("/x", methods=[…])`.
-    fn extract_route_decorator(&mut self, decorator: Node<'_>, decorated: Node<'_>) {
+    fn extract_route_decorator(&mut self, decorator: Node<'a>, decorated: Node<'_>) {
         let mut cursor = decorator.walk();
         let Some(call) = decorator.named_children(&mut cursor).next() else {
             return;
@@ -2577,6 +2585,7 @@ impl<'a> Walker<'a, '_> {
             .and_then(|d| d.child_by_field_name("name"))
             .map(|n| self.text(n));
 
+        self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
             style,
             methods,
@@ -2584,6 +2593,65 @@ impl<'a> Walker<'a, '_> {
             path: self.url_observation(path_node),
             handler,
             span: span_of(decorator, self.source),
+        });
+    }
+
+    /// Flask's `app.add_url_rule("/x", "name", view)` and `FastAPI`'s
+    /// `router.add_api_route("/x", view, methods=[…])` (#323).
+    ///
+    /// The two names are evidence enough for any receiver and any path: what is
+    /// not read is recorded as such.
+    fn extract_route_registration(
+        &mut self,
+        callee: &Callee,
+        arguments: Option<Node<'a>>,
+        call: Node<'_>,
+    ) {
+        let Callee::Member { object, property } = callee else {
+            return;
+        };
+        let (path_name, handler_name, handler_place) = match property.as_str() {
+            "add_url_rule" => ("rule", "view_func", 2),
+            "add_api_route" => ("path", "endpoint", 1),
+            _ => return,
+        };
+        let Some(args) = arguments else { return };
+        let mut cursor = args.walk();
+        let given: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let argument = |place: usize, keyword: &str| {
+            let named = given.iter().find(|n| {
+                n.kind() == "keyword_argument"
+                    && n.child_by_field_name("name")
+                        .is_some_and(|name| self.text(name) == keyword)
+            });
+            match named {
+                Some(argument) => argument.child_by_field_name("value"),
+                // What follows `*args` is at a place that is not known.
+                None => given
+                    .iter()
+                    .take_while(|n| n.kind() != "list_splat")
+                    .filter(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
+                    .nth(place)
+                    .copied(),
+            }
+        };
+        let Some(path_node) = argument(0, path_name).map(unwrap_python_value) else {
+            return;
+        };
+        let handler = argument(handler_place, handler_name)
+            .and_then(|handler| self.handler_reference(handler));
+        self.keep_inner_handler(handler.as_deref());
+        self.record_expression_bindings(path_node);
+        self.analysis.routes.push(RouteObservation {
+            style: RouteDeclarationStyle::Registration,
+            methods: self.route_decorator_methods(arguments),
+            receiver: Some(object.join(".")),
+            path: self.url_observation(path_node),
+            handler,
+            span: span_of(call, self.source),
         });
     }
 
@@ -2682,7 +2750,7 @@ impl<'a> Walker<'a, '_> {
     fn extract_django_route(
         &mut self,
         callee: &Callee,
-        arguments: Option<Node<'_>>,
+        arguments: Option<Node<'a>>,
         call: Node<'_>,
     ) {
         let name = match callee {
@@ -2725,32 +2793,19 @@ impl<'a> Walker<'a, '_> {
             return;
         }
 
-        // A route needs a string-ish pattern; `path(x, y)` with a variable
-        // pattern is too weak to be worth recording as a route observation.
-        if !matches!(path_node.kind(), "string" | "concatenated_string") {
+        // A route needs a string-ish pattern, or Django's own `path`: in
+        // `path(STATS, view)` the name alone could be any function's (#323).
+        if !matches!(path_node.kind(), "string" | "concatenated_string")
+            && (positional.len() < 2
+                || path_node.kind() == "list_splat"
+                || !self.is_djangos_path(callee))
+        {
             return;
         }
 
-        let handler = positional.get(1).and_then(|h| match h.kind() {
-            // `create_order` or `views.create_order`, kept as written.
-            "identifier" | "attribute" => Some(self.text(*h)),
-            // `LegacyView.as_view()` — record the callable being invoked.
-            // Any other call (`login_required(views.orders)`) names a wrapper,
-            // not the view: what it returns is not known here, so the entry
-            // names no handler rather than the wrong one (T-002).
-            "call" => h
-                .child_by_field_name("function")
-                .map(|f| text_of(f, self.source))
-                .filter(|callee| callee.ends_with(".as_view")),
-            _ => None,
-        });
-
-        let root = handler.as_deref().and_then(|h| h.split('.').next());
-        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
-            let root = root.to_owned();
-            self.analysis.module_facts.inner_handlers.push(root);
-        }
-
+        let handler = positional.get(1).and_then(|h| self.handler_reference(*h));
+        self.keep_inner_handler(handler.as_deref());
+        self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,
             // A url-conf entry is not registered on a router object.
@@ -2761,6 +2816,50 @@ impl<'a> Walker<'a, '_> {
             handler,
             span: span_of(call, self.source),
         });
+    }
+
+    /// Whether `path` or `re_path` is Django's: imported from it by name, or
+    /// `django.urls.path` and `urls.path` written out.
+    fn is_djangos_path(&self, callee: &Callee) -> bool {
+        let is_djangos = |module: &str| matches!(module, "django.urls" | "django.conf.urls");
+        match callee {
+            Callee::Identifier { name } => self
+                .imported_as(name)
+                .is_some_and(|(module, _)| is_djangos(module)),
+            Callee::Member { object, .. } => {
+                let object = object.join(".");
+                is_djangos(&object)
+                    || self
+                        .imported_as(&object)
+                        .is_some_and(|(module, name)| is_djangos(&format!("{module}.{name}")))
+            }
+        }
+    }
+
+    /// The handler a URL-conf entry or a registration is given, as written.
+    fn handler_reference(&self, handler: Node<'_>) -> Option<String> {
+        match handler.kind() {
+            // `create_order` or `views.create_order`, kept as written.
+            "identifier" | "attribute" => Some(self.text(handler)),
+            // `LegacyView.as_view()` — record the callable being invoked.
+            // Any other call (`login_required(views.orders)`) names a wrapper,
+            // not the view: what it returns is not known here, so the entry
+            // names no handler rather than the wrong one (T-002).
+            "call" => handler
+                .child_by_field_name("function")
+                .map(|f| text_of(f, self.source))
+                .filter(|callee| callee.ends_with(".as_view")),
+            _ => None,
+        }
+    }
+
+    /// Notes a handler whose name a lambda or comprehension around it binds.
+    fn keep_inner_handler(&mut self, handler: Option<&str>) {
+        let root = handler.and_then(|h| h.split('.').next());
+        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+            let root = root.to_owned();
+            self.analysis.module_facts.inner_handlers.push(root);
+        }
     }
 
     /// What `include(...)` mounts, when `node` is a call to it.

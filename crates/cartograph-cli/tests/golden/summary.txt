@@ -7,7 +7,7 @@ Cartograph 0.1.0 — fixtures
   duration        <duration>
 
 OBSERVED — what the source says
-  routes                     15   route declarations found in source
+  routes                     16   route declarations found in source
   HTTP call sites            18   syntactically HTTP-looking calls
   ORM models                  0   classes recognised as ORM models
 

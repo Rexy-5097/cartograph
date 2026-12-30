@@ -183,8 +183,7 @@ differences:
 A blueprint no registration is seen for is taken to be served at its own
 prefix, one built in a function too. Not read, so that the route stays at the blueprint's own prefix: one
 set later (`bp.url_prefix = "/x"`), and a registration made through a value
-(`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
-no route here.
+(`partial(app.register_blueprint, url_prefix="/x")`).
 
 ## django-ninja
 
@@ -224,8 +223,12 @@ routes are refused.
 
 ## What is out of scope
 
-Only decorators declare a route. One added by a call, such as
-`router.add_api_route("/me", read_me)`, is not read and matches nothing.
+A route is declared by a decorator, by `FastAPI`'s `add_api_route` or by
+Flask's `add_url_rule` (#323), and each is served where its router is. The
+handler given to a call is a reference and is followed as in a
+[URL conf](urlconf.md#where-the-handler-is-declared); `self.read_me` is the method of the
+class around the call. Starlette's `add_route` and `Route(...)` lists, and
+aiohttp's `add_get`, are not read.
 
 A route on a parameter that is neither annotated as a router nor named like
 one is taken for a route on the application when the function's calls are not

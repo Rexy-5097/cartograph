@@ -319,7 +319,8 @@ pub struct ModuleFacts {
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
-    /// what the entry means by it.
+    /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
+    /// too.
     pub inner_handlers: Vec<String>,
 }
 
@@ -1467,6 +1468,9 @@ pub enum RouteDeclarationStyle {
     ///
     /// Django's form.
     UrlConfEntry,
+    /// A call that names the handler: Flask's `app.add_url_rule("/x",
+    /// view_func=f)` and `FastAPI`'s `router.add_api_route("/x", f)` (#323).
+    Registration,
 }
 
 /// A module alias declared by a build configuration.

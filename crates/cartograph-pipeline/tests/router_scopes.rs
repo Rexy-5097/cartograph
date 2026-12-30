@@ -1332,18 +1332,16 @@ fn a_router_reaching_a_call_through_a_list_filled_later_is_not_seen() {
     );
 }
 
-// ── Documented limits (docs/resolver/routers.md) ────────────────────
-
-/// A route added by a call is not read, so nothing is claimed for it.
+/// A route added by a call gets the mounts of its router (#323).
 #[test]
-fn a_route_added_by_a_call_is_not_observed() {
+fn a_route_added_by_a_call_is_composed() {
     check(
         "add_api_route",
         &[(
             "app/main.py",
             "from fastapi import APIRouter, FastAPI\n\ndef read_me(): ...\n\ndef create_app():\n    app = FastAPI()\n    users = APIRouter(prefix='/users')\n    users.add_api_route('/me', read_me)\n    app.include_router(users, prefix='/api')\n    return app\n",
         )],
-        &[("/api/users/me", Nothing), ("/me", Nothing)],
+        &[("/api/users/me", Edge("read_me")), ("/me", Nothing)],
     );
 }
 

@@ -589,15 +589,18 @@ fn django_class_based_view_handler_is_captured() {
     );
 }
 
+/// The entry is there and its path is not known: resolution may read it from a
+/// constant (#323), and claims nothing when it cannot.
 #[test]
-fn django_path_with_a_non_literal_pattern_is_not_recorded() {
+fn django_path_with_a_non_literal_pattern_is_recorded_as_unread() {
     let analysis = analyze("django_urls.py");
-    assert!(
-        !analysis
-            .routes
-            .iter()
-            .any(|r| r.handler.as_deref() == Some("views.dynamic")),
-        "`path(prefix, ...)` gives no observable pattern; recording it would be a guess"
+    let route = route_for(&analysis, "views.dynamic");
+    assert_eq!(route.style, RouteDeclarationStyle::UrlConfEntry);
+    assert_eq!(
+        route.path,
+        UrlObservation::Dynamic {
+            source: "prefix".to_owned()
+        }
     );
 }
 

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{
-    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, RouterIndex, UrlConfIndex,
-    normalize_route_declaration, test_only_files, with_composed_prefix,
+    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, RouterIndex, Scope, UrlConfIndex,
+    normalize_route_declaration, read_route_path, test_only_files, with_composed_prefix,
 };
 
 use crate::pipeline::Totals;
@@ -37,6 +37,7 @@ impl<'a> Serving<'a> {
     pub(crate) fn collect_routes(
         &self,
         analysis: &FileAnalysis,
+        scope: &Scope,
         backend: &mut Vec<CanonicalRoute>,
         totals: &mut Totals,
     ) {
@@ -53,7 +54,9 @@ impl<'a> Serving<'a> {
             let first = mounts.next();
             std::iter::once((route, first)).chain(mounts.map(move |mount| (route, Some(mount))))
         });
-        for (route, mount) in served {
+        for (written, mount) in served {
+            let read = read_route_path(written, scope);
+            let route = read.as_ref().unwrap_or(written);
             let placed = |composed: Option<&_>| {
                 let mut placed = normalize_route_declaration(
                     composed.unwrap_or(route),

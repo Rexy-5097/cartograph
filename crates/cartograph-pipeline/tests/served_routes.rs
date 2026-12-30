@@ -120,3 +120,60 @@ fn every_request_comes_to_what_the_table_says() {
     assert!(count > 10, "only {count} requests were read");
     assert!(wrong.is_empty(), "\n{wrong}");
 }
+
+/// The node a request to a registered route ends at: the declaration that the
+/// call names, or the route when it is not known which that is.
+#[test]
+fn a_registered_handler_is_followed_to_its_declaration() {
+    let files = [
+        (
+            "main.py",
+            "from fastapi import FastAPI\nimport handlers\nfrom handlers import latest\n\
+             app = FastAPI()\ndef stats(): ...\ndef twice(): ...\ndef twice(): ...\n\
+             def add(app, given):\n    app.add_api_route('/given', given)\n\
+             def given(): ...\n\
+             app.add_api_route('/stats', stats)\napp.add_api_route('/latest', latest)\n\
+             app.add_api_route('/first', handlers.first)\napp.add_api_route('/twice', twice)\n\
+             app.add_url_rule('/view', view_func=handlers.View.as_view('view'))\n\
+             class Own:\n    def __init__(self):\n        app.add_api_route('/own', self.mine)\n    def mine(self): ...\n",
+        ),
+        (
+            "handlers.py",
+            "def latest(): ...\ndef first(): ...\nclass View: ...\n",
+        ),
+        (
+            "web/client.ts",
+            "export const a = () => [fetch('/given'), fetch('/stats'), fetch('/latest'), fetch('/first'), fetch('/twice'), fetch('/view'), fetch('/own')];\n",
+        ),
+    ];
+    let root = std::env::temp_dir().join(format!("cartograph-registered-{}", std::process::id()));
+    for (path, source) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("a folder is made");
+        std::fs::write(path, source).expect("a file is written");
+    }
+    let analysis = pipeline::run(&root, Options { quiet: true }).expect("the project analyses");
+    let _ = std::fs::remove_dir_all(&root);
+    let mut targets: Vec<String> = analysis
+        .graph
+        .edges()
+        .filter_map(|edge| analysis.graph.node(edge.target()))
+        .map(|node| {
+            let file = node.location().map_or("", |location| location.file());
+            format!("{:?} {} {file}", node.kind(), node.name())
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        [
+            "Class View handlers.py",
+            "Function first handlers.py",
+            "Function latest handlers.py",
+            "Function mine main.py",
+            "Function stats main.py",
+            "Route UNKNOWN /given main.py",
+            "Route UNKNOWN /twice main.py",
+        ]
+    );
+}
