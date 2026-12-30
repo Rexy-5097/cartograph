@@ -319,9 +319,10 @@ impl Analysis {
             .collect();
         if places.is_empty() {
             let may_be_a_table = kind.is_none_or(|kind| kind == NodeKind::Table);
-            return Some(name)
-                .filter(|_| may_be_a_table && file_hint.is_none())
-                .and_then(|name| self.why_no_table(name));
+            if may_be_a_table && file_hint.is_none() {
+                return self.why_no_table(name);
+            }
+            return None;
         }
         // Its callers may be known and refused (#317).
         let refused: Vec<String> = self
