@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a comprehension or lambda variable named like a model is not the model
+
+`[Order(1) for Order in kinds]`, `lambda Order: Order.objects.count()` and the
+like were drawn as accesses to the model `Order`; they reach the variable (#343).
+What Python evaluates outside the comprehension still reaches the model, so
+`[Order.id for Order in Order.objects.all()]` keeps its access, and
+`[Order.id for Order in s.query(Order).all()]`, which was missed, has one.
+
 ### Fixed — a deeply indented Python file no longer ends the process
 
 With a string inside 511 nested blocks the Python grammar's scanner overflowed

@@ -285,7 +285,8 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Notes, for a call in a `lambda` or a comprehension, what names those
-    /// bind around it.
+    /// bind around it: not for one in a first iterable or a default, which is
+    /// evaluated outside.
     pub(super) fn note_expression_names(&mut self, call: Node<'a>) {
         let innermost = self.frames.iter().rev().take_while(|frame| {
             !matches!(
@@ -294,6 +295,7 @@ impl<'a> Walker<'a, '_> {
             )
         });
         let names: Vec<String> = innermost
+            .filter(|frame| !frame.outside.contains(&call.start_byte()))
             .flat_map(|frame| &frame.binders)
             .map(|(name, _)| name.clone())
             .collect();

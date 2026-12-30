@@ -2322,7 +2322,10 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
     let queries = Queries::new(file, models, index);
     let mut accesses: Vec<(Span, Access)> = Vec::new();
     for call in &file.calls {
-        if claimed.contains(&(call.span.start_line, call.span.start_column)) {
+        // `[Order(1) for Order in kinds]` calls what `kinds` holds (#343).
+        if call.bound_in_expression
+            || claimed.contains(&(call.span.start_line, call.span.start_column))
+        {
             continue;
         }
         let Some(access) = queries.on_a_model(&call.callee, call.span, deps) else {

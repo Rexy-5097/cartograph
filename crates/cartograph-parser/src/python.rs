@@ -255,8 +255,8 @@ fn frame_opened_by(node: Node<'_>) -> Option<Node<'_>> {
 /// entry with a name is the identifier that binds it there (issue #163).
 ///
 /// A parameter's default value binds nothing. Every `for` clause of a
-/// comprehension counts, the first one's iterable included, which can only
-/// refuse more. Any other frame binds nothing here.
+/// comprehension counts. Any other frame binds nothing here. What is written
+/// in the frame but evaluated outside it is [`evaluated_outside`]'s question.
 fn frame_binders<'t>(frame: Node<'t>, source: &str) -> Vec<(String, Node<'t>)> {
     let targets: Vec<Node<'t>> = match frame.kind() {
         "lambda" => frame
@@ -294,6 +294,31 @@ fn frame_binders<'t>(frame: Node<'t>, source: &str) -> Vec<(String, Node<'t>)> {
     binders
 }
 
+/// The bytes of `frame` that Python evaluates where the frame stands, before
+/// anything it binds exists: a comprehension's first iterable and a
+/// `lambda`'s defaults (#343). `[Order.id for Order in Order.query.all()]` queries
+/// the model.
+fn evaluated_outside(frame: Node<'_>) -> std::ops::Range<usize> {
+    let outside = match frame.kind() {
+        "lambda" => frame.child_by_field_name("parameters"),
+        "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
+        | "generator_expression" => first_iterable(frame),
+        _ => None,
+    };
+    outside.map_or(0..0, |node| node.byte_range())
+}
+
+/// What a comprehension's first `for` goes through.
+fn first_iterable(comprehension: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = comprehension.walk();
+    comprehension
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "for_in_clause")
+        .and_then(|clause| clause.child_by_field_name("right"))
+}
+
 /// Whether `frame` itself decides that what it holds at `at` runs later
 /// (`Some(true)`), at once (`Some(false)`), or leaves it to the frames
 /// around it (`None`); see [`Walker::deferred`].
@@ -308,13 +333,7 @@ fn defers(frame: Node<'_>, at: Node<'_>) -> Option<bool> {
     match frame.kind() {
         "function_definition" | "class_definition" => Some(false),
         "lambda" if within(frame.child_by_field_name("body")) => Some(true),
-        "generator_expression" => {
-            let mut cursor = frame.walk();
-            let first = frame
-                .named_children(&mut cursor)
-                .find(|n| n.kind() == "for_in_clause");
-            (!within(first.and_then(|clause| clause.child_by_field_name("right")))).then_some(true)
-        }
+        "generator_expression" => (!within(first_iterable(frame))).then_some(true),
         _ => None,
     }
 }
@@ -325,6 +344,8 @@ struct Frame<'t> {
     node: Node<'t>,
     /// What this frame binds; see [`frame_binders`].
     binders: Vec<(String, Node<'t>)>,
+    /// What of it those do not reach; see [`evaluated_outside`].
+    outside: std::ops::Range<usize>,
     /// The nearest `def` or `class` frame, this one included.
     definition: Option<usize>,
     /// The nearest `def`, `class` or `lambda` frame, this one included.
@@ -510,8 +531,11 @@ struct Walker<'a, 'm> {
     /// The ancestors of the node being visited that [`is_frame`] accepts,
     /// outermost first: every ancestor a scope question reads (#214).
     frames: Vec<Frame<'a>>,
-    /// For each name, the frames that bind it, by index, innermost last.
-    binders: std::collections::HashMap<String, Vec<usize>>,
+    /// For each name, the frames that bind it, by index, innermost last. With
+    /// each, the frame whose binding the name reaches where that frame stands,
+    /// which is what it means in the frame's [`Frame::outside`]: known when
+    /// the frame opens, so that no question walks the frames (#214).
+    binders: std::collections::HashMap<String, Vec<(usize, Option<usize>)>>,
     /// The value each assignment to a plain name in a function gives it, by
     /// the span of that name; see [`Walker::keep_router_facts`].
     assigned: Vec<(crate::model::Span, Node<'a>)>,
@@ -718,14 +742,16 @@ impl<'a> Walker<'a, '_> {
             below.is_some_and(|f| defers(f.node, node).unwrap_or(f.deferred_below));
         let binders = frame_binders(node, self.source);
         for (name, _) in &binders {
+            let around = self.binding_frame(name, node.start_byte());
             let frames = self.binders.entry(name.clone()).or_default();
-            if frames.last() != Some(&index) {
-                frames.push(index);
+            if frames.last().is_none_or(|(last, _)| *last != index) {
+                frames.push((index, around));
             }
         }
         self.frames.push(Frame {
             node,
             binders,
+            outside: evaluated_outside(node),
             definition,
             boundary,
             deferred_below,
@@ -739,7 +765,7 @@ impl<'a> Walker<'a, '_> {
         let index = self.frames.len();
         for (name, _) in &frame.binders {
             if let Some(frames) = self.binders.get_mut(name) {
-                if frames.last() == Some(&index) {
+                if frames.last().is_some_and(|(last, _)| *last == index) {
                     frames.pop();
                 }
                 if frames.is_empty() {
@@ -749,17 +775,30 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
+    /// The open frame whose binding `name` reaches at the byte `at`, at or
+    /// below the node being visited.
+    fn binding_frame(&self, name: &str, at: usize) -> Option<usize> {
+        let (index, around) = *self.binders.get(name)?.last()?;
+        // Not yet open: `name` is bound twice by the frame being opened.
+        let frame = self.frames.get(index)?;
+        if frame.outside.contains(&at) {
+            around
+        } else {
+            Some(index)
+        }
+    }
+
     /// The identifier by which a `lambda` parameter or a comprehension
     /// target around the node being visited, inside its nearest `def` or
-    /// `class`, binds `root` (issue #163).
+    /// `class`, binds `root` at the byte `at` (issue #163).
     ///
     /// `[f() for f in handlers]` and `lambda f: f()` call whatever `f` is
     /// bound to there, not a function of that name declared elsewhere. What
     /// binds the name beyond the nearest `def` or `class` is a
     /// [`NameBinding`]'s question.
-    fn expression_binding(&self, root: &str) -> Option<Node<'a>> {
+    fn expression_binding(&self, root: &str, at: usize) -> Option<Node<'a>> {
         count_frame_read();
-        let index = *self.binders.get(root)?.last()?;
+        let index = self.binding_frame(root, at)?;
         let definition = self.frames.last().and_then(|f| f.definition);
         if definition.is_some_and(|d| d > index) {
             return None;
@@ -772,9 +811,9 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Whether the callee's name, or the root of its chain, is bound by a
-    /// `lambda` or comprehension around the call; see
-    /// [`Self::expression_binding`].
-    fn bound_in_expression(&self, callee: &Callee) -> bool {
+    /// `lambda` or comprehension around the call, which starts at the byte
+    /// `at`; see [`Self::expression_binding`].
+    fn bound_in_expression(&self, callee: &Callee, at: usize) -> bool {
         let root = match callee {
             Callee::Identifier { name } => name.as_str(),
             Callee::Member { object, .. } => match object.first() {
@@ -782,7 +821,7 @@ impl<'a> Walker<'a, '_> {
                 None => return false,
             },
         };
-        self.expression_binding(root).is_some()
+        self.expression_binding(root, at).is_some()
     }
 
     /// Whether a `lambda` body or a generator expression around `call`,
@@ -2051,7 +2090,7 @@ impl<'a> Walker<'a, '_> {
         });
 
         self.analysis.calls.push(CallSite {
-            bound_in_expression: self.bound_in_expression(&callee),
+            bound_in_expression: self.bound_in_expression(&callee, node.start_byte()),
             deferred: self.deferred(node),
             local_binding: None, // `name_bindings` answers this for Python
             callee: callee.clone(),
@@ -2342,11 +2381,13 @@ impl<'a> Walker<'a, '_> {
             return;
         };
         let child = unwrap_python_value(child);
+        let child_start = child.start_byte();
         let mut child_value = self.router_value(child);
         // `[app.register_blueprint(bp) for bp in blueprints]` registers each,
         // not what `bp` is outside.
         if let RouterValue::Name(name) = &child_value {
-            if registers_blueprint && self.expression_binding(first_name(name)).is_some() {
+            let bound = self.expression_binding(first_name(name), child_start);
+            if registers_blueprint && bound.is_some() {
                 child_value = RouterValue::Expression(vec![name.clone()].into());
             }
         }
@@ -2434,7 +2475,9 @@ impl<'a> Walker<'a, '_> {
             (Some(path), _) => RouterValue::ImportPath(path),
             // Each of a comprehension's, not what the name is outside.
             (None, RouterValue::Name(name))
-                if self.expression_binding(first_name(&name)).is_some() =>
+                if self
+                    .expression_binding(first_name(&name), child.start_byte())
+                    .is_some() =>
             {
                 RouterValue::Expression(vec![name].into())
             }
@@ -2758,7 +2801,9 @@ impl<'a> Walker<'a, '_> {
         });
 
         let root = handler.as_deref().and_then(|h| h.split('.').next());
-        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+        if let Some(root) =
+            root.filter(|root| self.expression_binding(root, call.start_byte()).is_some())
+        {
             let root = root.to_owned();
             self.analysis.module_facts.inner_handlers.push(root);
         }
@@ -2989,7 +3034,7 @@ impl<'a> Walker<'a, '_> {
                     }
                 }
                 if definition.is_none() && binding.is_none() {
-                    binding = self.expression_binding(&name);
+                    binding = self.expression_binding(&name, node.start_byte());
                 }
                 if let Some(binding) = binding {
                     let span = span_of(binding, self.source);
@@ -3748,6 +3793,27 @@ mod tests {
         );
     }
 
+    /// `n` comprehensions, each the first iterable of the next, that all bind
+    /// the name they call: every call but one is written outside a frame that
+    /// binds its name.
+    #[test]
+    fn a_name_every_nested_frame_binds_is_not_looked_for_in_each() {
+        let nested = |n: usize| {
+            let mut source = String::from("i()");
+            for _ in 0..n {
+                source = format!("[i() for i in {source}]");
+            }
+            source
+        };
+        let (small, small_calls, _) = work(&nested(200));
+        let (large, large_calls, _) = work(&nested(400));
+        assert_eq!((small_calls, large_calls), (201, 401));
+        assert!(
+            large * 10 <= small * 25,
+            "{small} frames read at depth 200, {large} at depth 400"
+        );
+    }
+
     /// Each call as `callee@line bound deferred`, each name binding as
     /// `name@line function class`, and each module or class variable.
     fn scope_facts(source: &str) -> Vec<String> {
@@ -3803,7 +3869,8 @@ f()
             "call g@7 true false",
             "call h@8 false true",
             "call load@8 false false",
-            "call k@9 true false",
+            // A default is evaluated outside the lambda (#343).
+            "call k@9 false false",
             "call run@11 false false",
             "call e@14 false false",
             "call requests.get@17 false false",
