@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — deeply nested Python calls no longer take memory with the square of their depth
+
+In a file that uses routers, every call kept its own copy of each name in its
+arguments, so `q(q(q(...)))` 3,000 deep took hundreds of megabytes, and nested
+`include_router` calls more than one gigabyte. The names are now held once. What
+is read from a file is unchanged.
+
 ### Added — more of an ordinary Django or Flask project reaches its tables
 
 - A **Flask-SQLAlchemy** model without `__tablename__` has the table the library

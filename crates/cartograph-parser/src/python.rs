@@ -42,9 +42,9 @@ use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
     HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
     NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
-    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterParameter,
-    RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact, Symbol,
-    SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterNames,
+    RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact,
+    Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -170,6 +170,7 @@ impl PythonExtractor {
                 .map(|kind| root.language().id_for_node_kind(kind, true)),
             call_kind: root.language().id_for_node_kind("call", true),
             keyword_kind: root.language().id_for_node_kind("keyword_argument", true),
+            names_read: std::cell::RefCell::default(),
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
@@ -529,6 +530,57 @@ struct Walker<'a, 'm> {
     call_kind: u16,
     /// Likewise for `keyword_argument`.
     keyword_kind: u16,
+    /// The names already read; see [`Walker::names_in`].
+    names_read: std::cell::RefCell<NamesRead>,
+}
+
+/// The names of the expressions read so far, by where each starts: none is
+/// inside another.
+type NamesRead = std::collections::BTreeMap<usize, NamesOf>;
+
+/// The names in one expression, last first.
+struct NamesOf {
+    /// Where the expression ends.
+    end: usize,
+    /// Where each name starts.
+    starts: Vec<usize>,
+    /// Where the empty ones are, which the parser supplied for missing ones.
+    missing: std::collections::HashSet<usize>,
+    names: std::sync::Arc<[String]>,
+}
+
+impl NamesOf {
+    /// Of an expression that ends at `end`, from its names in source order.
+    fn new(end: usize, names: Vec<(usize, String)>) -> Self {
+        let missing = names.iter().filter(|(_, name)| name.is_empty());
+        let missing = missing.map(|(at, _)| *at).collect();
+        let (starts, names): (Vec<_>, Vec<_>) = names.into_iter().rev().unzip();
+        Self {
+            end,
+            starts,
+            missing,
+            names: names.into(),
+        }
+    }
+
+    /// Those between `start` and `end`. `None` when a missing name is at
+    /// either: it has no width, so its place does not say whether it is inside.
+    fn within(&self, start: usize, end: usize) -> Option<RouterNames> {
+        if self.missing.contains(&start) || self.missing.contains(&end) {
+            return None;
+        }
+        let first = self.starts.partition_point(|at| *at >= end);
+        let last = self.starts.partition_point(|at| *at >= start);
+        Some(self.part(first..last))
+    }
+
+    fn all(&self) -> RouterNames {
+        self.part(0..self.names.len())
+    }
+
+    fn part(&self, range: std::ops::Range<usize>) -> RouterNames {
+        RouterNames::new(std::sync::Arc::clone(&self.names), range)
+    }
 }
 
 /// One unit of pending work for [`Walker::walk`].
@@ -1367,7 +1419,7 @@ impl<'a> Walker<'a, '_> {
     /// The dotted callee of a call and the names in its arguments. A generic
     /// class is called through a subscript, `FastAPIUsers[User, int](...)`,
     /// and is named without it.
-    fn call_parts(&self, node: Node<'_>) -> Option<(String, Vec<String>)> {
+    fn call_parts(&self, node: Node<'_>) -> Option<(String, RouterNames)> {
         if node.kind() != "call" {
             return None;
         }
@@ -1378,13 +1430,42 @@ impl<'a> Walker<'a, '_> {
         let arguments = node.child_by_field_name("arguments");
         Some((
             self.dotted(callee)?,
-            arguments.map_or_else(Vec::new, |a| self.names_in(a)),
+            arguments.map_or_else(RouterNames::default, |a| self.names_in(a)),
         ))
     }
 
     /// Every name and unbroken attribute chain under `node`, last first. A
     /// keyword argument's keyword is not one.
-    fn names_in(&self, node: Node<'_>) -> Vec<String> {
+    ///
+    /// Each stretch of the source is read once, but for one a missing name is
+    /// at the edge of. What is inside an expression already read is a part of
+    /// its names, because an expression comes before those in it and nothing is
+    /// left out between the two: only a name is not looked into, and no
+    /// expression is inside a name. Reading each of
+    /// `q(q(q(…)))` by itself takes time and memory with the square of the
+    /// depth.
+    fn names_in(&self, node: Node<'_>) -> RouterNames {
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let mut read = self.names_read.borrow_mut();
+        if let Some((_, around)) = read.range(..=start).next_back() {
+            if end <= around.end {
+                return around
+                    .within(start, end)
+                    .unwrap_or_else(|| self.read_names(node).all());
+            }
+        }
+        // What was read of its parts is not needed beside the whole.
+        while let Some((&part, _)) = read.range(start..end).next() {
+            read.remove(&part);
+        }
+        let names = self.read_names(node);
+        let all = names.all();
+        read.insert(start, names);
+        all
+    }
+
+    /// Reads every name and unbroken attribute chain under `node`.
+    fn read_names(&self, node: Node<'_>) -> NamesOf {
         let mut names = Vec::new();
         // One cursor for the whole subtree: asking each node for its children
         // costs several times as much.
@@ -1392,7 +1473,10 @@ impl<'a> Walker<'a, '_> {
         loop {
             let name = self.dotted(cursor.node());
             let looked_into = name.is_none();
-            names.extend(name);
+            if let Some(name) = name {
+                count_name_read();
+                names.push((cursor.node().start_byte(), name));
+            }
             if looked_into {
                 let keyword = cursor.node().kind_id() == self.keyword_kind;
                 if cursor.goto_first_child() {
@@ -1405,8 +1489,7 @@ impl<'a> Walker<'a, '_> {
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
-                    names.reverse();
-                    return names;
+                    return NamesOf::new(node.end_byte(), names);
                 }
             }
         }
@@ -2089,7 +2172,7 @@ impl<'a> Walker<'a, '_> {
             prefix,
             prefix_unresolved,
             constructor,
-            arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a)),
+            arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a).to_vec()),
             span: span_of(assignment, self.source),
         });
     }
@@ -2252,7 +2335,7 @@ impl<'a> Walker<'a, '_> {
         // not what `bp` is outside.
         if let RouterValue::Name(name) = &child_value {
             if registers_blueprint && self.expression_binding(first_name(name)).is_some() {
-                child_value = RouterValue::Expression(vec![name.clone()]);
+                child_value = RouterValue::Expression(vec![name.clone()].into());
             }
         }
         let child = shown(&child_value);
@@ -2341,7 +2424,7 @@ impl<'a> Walker<'a, '_> {
             (None, RouterValue::Name(name))
                 if self.expression_binding(first_name(&name)).is_some() =>
             {
-                RouterValue::Expression(vec![name])
+                RouterValue::Expression(vec![name].into())
             }
             (None, value) => value,
         };
@@ -3493,9 +3576,110 @@ fn count_frame_read() {
     FRAMES_READ.with(|v| v.set(v.get() + 1));
 }
 
+// Counts the names read out of expressions, so a test can check that nested
+// calls do not each read what is below them. Nothing outside tests.
+#[cfg(test)]
+thread_local! {
+    static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_name_read() {
+    #[cfg(test)]
+    NAMES_READ.with(|v| v.set(v.get() + 1));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names read out of expressions while extracting `source`, with what
+    /// was extracted.
+    fn names_read(source: &str) -> (usize, FileAnalysis) {
+        let mut extractor = PythonExtractor::new().expect("grammar loads");
+        NAMES_READ.with(|v| v.set(0));
+        let analysis = extractor.extract("nested.py", source);
+        assert_eq!(analysis.status, ParseStatus::Complete);
+        (NAMES_READ.with(std::cell::Cell::get), analysis)
+    }
+
+    #[test]
+    fn nested_calls_in_a_file_with_a_router_read_each_name_once() {
+        // An 18 KB file nested like this took 1.6 GB: each call held its own
+        // copy of every name in the calls it is passed.
+        const DEPTH: usize = 3_000;
+        let nested =
+            |open: &str, close: &str| format!("{}x{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let route = "app = FastAPI()\n@app.get('/i')\ndef z():\n    return ";
+        for (shape, body) in [
+            ("one argument", nested("q(", ")")),
+            ("a call beside it", nested("q(", ", f(y))")),
+            ("a call before it", nested("q(f(y), ", ")")),
+            ("a keyword", nested("q(k=", ")")),
+            ("a list", nested("q([", "])")),
+            ("a mounted router", nested("app.include_router(", ")")),
+            (
+                "a mounted router after a call",
+                nested("app.include_router(prefix=f(y), router=", ")"),
+            ),
+        ] {
+            let (read, analysis) = names_read(&format!("{route}{body}\n"));
+            // At most `q`, `f` and `y`, or two chains more, at each level; and
+            // once more where a `return` holds what was already read.
+            assert!(read <= 8 * DEPTH, "{shape}: {read} names read");
+            assert!(analysis.router_facts.passed.len() >= DEPTH, "{shape}");
+        }
+        let chain = format!("{route}1\n{}q(x)\n", "a = ".repeat(DEPTH));
+        let (read, _) = names_read(&chain);
+        assert!(
+            read <= 8 * DEPTH,
+            "a chain of assignments: {read} names read"
+        );
+    }
+
+    #[test]
+    fn a_nested_call_has_the_names_in_it_and_shares_them() {
+        let (_, analysis) = names_read(
+            "from fastapi import FastAPI\napp = FastAPI()\n\
+             def z():\n    \
+             outer(a.b, mid(c, k=inner(d . e, *f), g=[h]), i(j), (l))\n",
+        );
+        let arguments = |callee: &str| {
+            let passed = &analysis.router_facts.passed;
+            passed
+                .iter()
+                .flat_map(|p| p.positional.iter().chain(p.keywords.iter().map(|(_, v)| v)))
+                .find_map(|value| match value {
+                    RouterValue::Call {
+                        callee: c,
+                        arguments,
+                    } if c == callee => Some(arguments),
+                    _ => None,
+                })
+                .expect("the call is passed")
+        };
+        // Last first, without the keywords.
+        assert_eq!(arguments("mid")[..], ["h", "f", "d.e", "inner", "c"]);
+        assert_eq!(arguments("inner")[..], ["f", "d.e"]);
+        assert_eq!(arguments("i")[..], ["j"]);
+        assert!(arguments("mid").shares_with(arguments("inner")));
+        assert!(!arguments("mid").shares_with(arguments("i")));
+    }
+
+    #[test]
+    fn a_name_missing_at_the_end_of_an_expression_is_in_it() {
+        // The parser supplies an empty name after `else`. It has no width, so
+        // it starts where the expression ends.
+        let mut extractor = PythonExtractor::new().expect("grammar loads");
+        let analysis = extractor.extract("broken.py", "app.include_router(1 if x else)\n");
+        let [passed] = &analysis.router_facts.passed[..] else {
+            panic!("one call is passed something");
+        };
+        let [RouterValue::Expression(names)] = &passed.positional[..] else {
+            panic!("it is passed an expression");
+        };
+        assert_eq!(names[..], ["", "x"]);
+    }
 
     /// Frames and parents read, calls recorded and deferred calls
     /// extracting `source`.

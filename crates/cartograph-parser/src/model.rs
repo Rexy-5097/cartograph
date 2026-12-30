@@ -1641,6 +1641,60 @@ pub struct RouterInclusion {
     pub span: Span,
 }
 
+/// The names in an expression, last first.
+///
+/// Read as a slice. An expression inside another shares the outer one's list:
+/// nested calls that each held a copy of every name below them took memory
+/// with the square of the depth, over a gigabyte for an 18 KB file.
+#[derive(Clone, Default)]
+pub struct RouterNames {
+    list: std::sync::Arc<[String]>,
+    range: std::ops::Range<usize>,
+}
+
+impl RouterNames {
+    /// The names of `list` in `range`, which must be within it.
+    pub(crate) fn new(list: std::sync::Arc<[String]>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(range.start <= range.end && range.end <= list.len());
+        Self { list, range }
+    }
+
+    /// Whether both are parts of one list, held once.
+    #[must_use]
+    pub fn shares_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.list, &other.list)
+    }
+}
+
+impl From<Vec<String>> for RouterNames {
+    fn from(names: Vec<String>) -> Self {
+        let range = 0..names.len();
+        Self::new(names.into(), range)
+    }
+}
+
+impl std::ops::Deref for RouterNames {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.list[self.range.clone()]
+    }
+}
+
+impl std::fmt::Debug for RouterNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for RouterNames {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for RouterNames {}
+
 /// An expression that may produce a router, as far as its syntax says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterValue {
@@ -1652,14 +1706,14 @@ pub enum RouterValue {
         callee: String,
         /// Every name and attribute chain in the arguments, which the result
         /// may be or hold (`versioned(items.router)`).
-        arguments: Vec<String>,
+        arguments: RouterNames,
     },
     /// An attribute of a call's result: `ItemController().router`.
     CallAttribute {
         /// The callee, dotted.
         callee: String,
         /// The names in the call's arguments, as for [`Call`](Self::Call).
-        arguments: Vec<String>,
+        arguments: RouterNames,
         /// The attribute.
         attribute: String,
     },
@@ -1668,12 +1722,12 @@ pub enum RouterValue {
     ImportPath(String),
     /// Anything else, with every name and attribute chain in it: a list, a
     /// subscript, a conditional, a literal.
-    Expression(Vec<String>),
+    Expression(RouterNames),
 }
 
 impl Default for RouterValue {
     fn default() -> Self {
-        Self::Expression(Vec::new())
+        Self::Expression(RouterNames::default())
     }
 }
 
