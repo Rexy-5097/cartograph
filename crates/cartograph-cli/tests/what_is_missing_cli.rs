@@ -314,7 +314,12 @@ fn directories_named_migrations_are_named_in_text_only() {
     let commands: [&[&str]; 3] = [&["."], &["match", "."], &["blast", "orders"]];
     let before = commands.map(|args| tree.text(args));
     let hint = tree.hint(&["trace", "load"]);
-    let document = tree.run(&["match", ".", "--json"]).0;
+    let document = || {
+        let mut document = tree.json(&["match", ".", "--json"]);
+        document["elapsed_ms"] = Value::Null;
+        document
+    };
+    let document_before = document();
     for text in before.iter().chain([&hint]) {
         assert!(!text.contains("migrations"), "{text}");
     }
@@ -332,7 +337,7 @@ fn directories_named_migrations_are_named_in_text_only() {
     assert_eq!(tree.text(commands[2]), before[2]);
     let hint = tree.hint(&["trace", "load"]);
     assert!(hint.contains(&format!("Skipped: {line}")), "{hint}");
-    assert_eq!(tree.run(&["match", ".", "--json"]).0, document);
+    assert_eq!(document(), document_before);
 }
 
 #[test]
