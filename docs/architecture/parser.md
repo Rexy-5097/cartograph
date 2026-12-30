@@ -65,7 +65,9 @@ concatenation chains · HTTP-shaped calls (`requests`/`httpx`/`session`/
 route declarations (verb decorators, `@app.route` and FastAPI's
 `@router.api_route` with `methods=[…]`, the path positional or by its own
 keyword — `rule=` for `route`, `path=` for a verb decorator or `api_route` —
-`path()`/`re_path()` URL-conf entries).
+`path()`/`re_path()` URL-conf entries). In a file that imports flask-restx, a
+`@ns.route` on a class is one route for each URL it states, with the methods the
+class defines functions for (#326).
 
 Where a route path, URL-conf pattern, router or mount prefix, or request URL
 is read, adjacent literals (`"/api/a/" "b"`) are the one string Python joins

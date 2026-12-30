@@ -77,7 +77,8 @@ function outside the tests.
 `app.router`, an application's own router, is the application.
 
 A `register_blueprint` follows Flask's rules instead: see
-[Flask blueprints](#flask-blueprints).
+[Flask blueprints](#flask-blueprints). So does a namespace added to a
+flask-restx `Api`: see [flask-restx](#flask-restx).
 
 A parent that is a parameter or a variable this analysis cannot follow is
 still taken as the application when the same file builds a `FastAPI()` under
@@ -92,7 +93,7 @@ prefix, so which one it is changes no path.
 | `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
-| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
+| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. So does a flask-restx namespace, by the names `ns`, `*_ns` and `*namespace`, at module scope too. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
 | `Unresolved` | the inclusion chain cycles, or is deeper than twelve |
 | `Ambiguous` | a router is mounted more than once, or the helper that builds it is called for more than one mount |
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
@@ -186,6 +187,75 @@ set later (`bp.url_prefix = "/x"`), and a registration made through a value
 (`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
 no route here.
 
+## flask-restx
+
+```text
+api = Api(blueprint, prefix="/v1")
+users = Namespace("users")                    its own path is "/users"
+api.add_namespace(users, path="/people")      this one replaces it
+@users.route("/me")
+class Me(Resource):
+    def get(self): ...
+app.register_blueprint(blueprint, url_prefix="/api")
+                                              ─► GET /api/v1/people/me
+```
+
+An `Api` and a `Namespace` are routers too (#326), of flask-restx and of
+flask-restplus, its former name. The rules below are the library's as they are
+known from its source. They were not checked against a running copy; what Flask
+makes of the resulting URLs was.
+
+- **A route is served at** the blueprint's prefix, the `Api`'s `prefix`, the
+  namespace's path and the URL in the decorator, one after the other. Several
+  slashes together count as one.
+- **A namespace's path** is the one stated in `add_namespace`, else its own
+  `path`, else `/` and its name. An empty one counts as not stated. `path="/"`
+  adds nothing. `api.namespace("users")` makes a namespace and adds it.
+- **An `Api` is made on** an application or a blueprint, by `Api(app)` or by
+  `api.init_app(app)`. Which one is found as for `register_blueprint`. An `Api`
+  that is never seen to be given one is taken to be on an application. One that
+  is given something that cannot be identified is refused: `init_app(service)`,
+  where `service` is a parameter and no call that passes it is read.
+- **A decorator on a class may state several URLs**, `@ns.route("/me", "/self")`,
+  each a route. `@ns.route("")` is served at the namespace's path. This is read
+  in files that import the library.
+- **A class of the project derived from `Api` or `Namespace`** counts, when its
+  name ends in `Api`, `API` or `Namespace`, or when it is used in the file that
+  declares it. What another class of the kind builds is refused. One that
+  defines `__init__`, or another member that decides the path, may set a prefix
+  there.
+- **A namespace held by a class** is followed: `api = UserDto.api` after
+  `class UserDto: api = Namespace("user")`.
+
+A route is `Unresolved` when a prefix or a path that counts is not a string
+literal, or may be in `**options`; when what the `Api` is made on, or what the
+namespace is added to, is not identified; when its namespace is added nowhere
+that can be seen; and when one name is given to two namespaces with different
+paths in one file. A namespace added at two different paths is `Ambiguous`.
+
+**Methods.** A resource serves the methods it defines functions for, `def get`,
+`def post`, unless the decorator states `methods=`. They are known only when
+`Resource` is the class's one base and everything else in its body is a plain
+definition or assignment. With a base of the project, a mixin, `post = get` or a
+function under an `if`, they are not known, and the route may answer any.
+Flask also answers `HEAD` and `OPTIONS` where there is a `get`; neither is
+listed, as for `methods=["GET"]`.
+
+Not read:
+
+- `for ns in namespaces: api.add_namespace(ns)`. The namespaces are refused, one
+  with `path="/"` too.
+- A namespace that a helper returns, `ns = make_ns()`: routes added to `ns`
+  are refused.
+- `api.add_resource(Me, "/me")`, which declares no route here, as in
+  flask-restful.
+- `app.register_blueprint(api.blueprint)`, which is the registration of a
+  blueprint that is not identified.
+- A prefix that is set later, `api.prefix = "/v1"`: the route stays at the one
+  the `Api` was built with.
+- The order of the statements. The library leaves out the `Api`'s prefix for a
+  route that is added after its blueprint is registered.
+
 ## django-ninja
 
 ```text
@@ -225,7 +295,8 @@ routes are refused.
 ## What is out of scope
 
 Only decorators declare a route. One added by a call, such as
-`router.add_api_route("/me", read_me)`, is not read and matches nothing.
+`router.add_api_route("/me", read_me)` or `api.add_resource(Me, "/me")`, is not
+read and matches nothing.
 
 A route on a parameter that is neither annotated as a router nor named like
 one is taken for a route on the application when the function's calls are not
