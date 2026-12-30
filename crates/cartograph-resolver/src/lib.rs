@@ -126,6 +126,7 @@ pub mod packages;
 pub mod python_calls;
 pub mod routers;
 pub mod symbolic;
+pub mod url_values;
 pub mod urlconf;
 
 mod receivers;
@@ -168,5 +169,6 @@ pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use senders::Senders;
 pub use symbolic::SymbolicValue;
+pub use url_values::resolve_url_value;
 pub use urlconf::UrlConfIndex;
 pub use wrappers::Wrappers;

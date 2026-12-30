@@ -208,6 +208,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub path_facts: PathFacts,
+    /// TypeScript only: what the URLs of its requests are made of; see
+    /// [`crate::url_values`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub url_values: crate::url_values::UrlValues,
     /// Parse problems, capped per file.
     pub diagnostics: Vec<Diagnostic>,
 }

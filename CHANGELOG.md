@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request whose URL is in a local constant is read
+
+`const url = "/api/orders"; fetch(url)` was refused, and so was every chain with
+a call in it (#343). Read now, in TypeScript:
+
+- a **local `const`** in scope at the request, also inside a longer URL and
+  through several constants;
+- a **`+` chain** that starts with text, `"/api/orders?" + query.toString()`:
+  what is not read in it is unknown, as in a template;
+- a **query that may be empty** at the end, `` `/api/orders${q ? `?q=${q}` : ""}` ``.
+
+A `let`, a parameter, a choice between two paths and an unknown prefix are
+refused as before.
+
+**`fetch(ORDERS)` without a method is a GET** when the constant is known text, as
+`fetch("/api/orders")` already was. It is no longer linked to a route that only
+takes POST, and no longer ambiguous between the GET and the POST of one path.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its

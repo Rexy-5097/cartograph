@@ -29,8 +29,8 @@ use cartograph_resolver::{
     AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
     RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with,
     add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
-    normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file_in,
-    with_composed_prefix, with_resolved_url,
+    normalize_client_call, normalize_route_declaration, resolve_url, resolve_url_value,
+    scope_for_file_in, with_composed_prefix, with_resolved_url,
 };
 use serde::Serialize;
 
@@ -746,7 +746,9 @@ fn collect_clients<'a>(
     for call in &analysis.http_calls {
         let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
         let enum_path = from_enum.is_some();
-        let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
+        let resolved = from_enum
+            .or_else(|| resolve_url_value(call, analysis, scope))
+            .or_else(|| resolve_url(call, analysis, scope));
         let evaluation = match &resolved {
             Some(r) if r.is_fully_known() => UrlEvaluation::Full,
             Some(_) => UrlEvaluation::Partial,
@@ -761,6 +763,15 @@ fn collect_clients<'a>(
         let mut effective = resolved
             .as_ref()
             .map_or_else(|| call.clone(), |r| with_resolved_url(call, r));
+        // The global `fetch` sends a GET unless it is told otherwise, and a URL
+        // read as text is a string, however the call writes it (#343).
+        if effective.request_context.is_none()
+            && analysis.url_values.sends_get(call.span)
+            && cartograph_resolver::url_values::is_text(&effective.url)
+        {
+            effective.request_context =
+                Some(cartograph_parser::model::RequestContext::FetchWithoutMethod);
+        }
         // An axios base another module decides: an imported instance's, or
         // one some module may change (#175). What that says of a request, that
         // it has no base included, is final. What nothing axios says may be

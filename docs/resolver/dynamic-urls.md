@@ -46,9 +46,11 @@ a plausible-looking URL into the graph.
 | `` `text ${expr} text` `` / f-string | `Concat` of parts |
 | `a + b`, as a constant's value or written directly as the request argument | `Concat` of the operands, each a literal or one of the forms in this table |
 | a bound module constant | that constant's value, resolved transitively |
+| a local `const` in scope at the request, in TypeScript | the value it is declared as (below) |
+| `q ? "?q=" + q : ""` at the end of a TypeScript request's URL | a query; the path is unchanged (below) |
 | `process.env.NAME`, `import.meta.env.NAME`, `os.environ["NAME"]` | `EnvVar` |
 | an unbound identifier, `a.b` | `Unknown` |
-| a call, an index, parentheses, any other operator | `Unsupported` |
+| a call, an index, parentheses, any other operator | `Unsupported`; in a TypeScript request's URL that starts with text, one unknown piece |
 
 Everything else is `Unsupported`. **This is not a JavaScript engine**: it does
 not execute code, call functions, index objects, read the environment, touch
@@ -56,10 +58,11 @@ the network, or consult a model. An interpreter that handled "most"
 expressions by approximating the rest would produce URLs that look right and
 are not.
 
-Only **module-scope** constants bind: a local's value depends on control flow
-this analysis does not model, and a local of the same name hides the constant
-(below). Constant chains resolve transitively through a
-depth limit, so a cycle terminates as `Unknown`.
+Besides **module-scope** constants, only a TypeScript local `const` is read
+([below](#local-constants-and-chains-in-a-typescript-request)): any other
+local's value depends on control flow this analysis does not model, and a local
+of the same name hides the constant. Constant chains resolve transitively
+through a depth limit, so a cycle terminates as `Unknown`.
 
 A constant binds only when it is a top-level TypeScript `const` or a Python
 assignment at module level, and its value *is* one of the forms above, and
@@ -122,12 +125,50 @@ binding belongs to, functions nested in it included; a class body, but not the
 methods and classes nested in it, which do not see its attributes; or, for a
 binding outside any function or class (a module-level `for` target or tuple
 assignment, `global`, a module-level callback's parameter), the whole file.
-The local's own value is not read, so such a request is left unresolved rather
-than resolved with either value. In TypeScript only a binding in scope at the
+Of these only a TypeScript `const` is read as its own value, `/public/orders`
+here; any other leaves the request unresolved rather than resolved with either
+value. In TypeScript only a binding in scope at the
 request counts: a `const` in a block the request is not in leaves the constant
 in force. A module-level rebinding is seen only by requests whose URL names
 the constant itself; another constant built from it, and a file importing it,
 still read the assigned value.
+
+## Local constants and chains in a TypeScript request
+
+The URL a TypeScript request is given is also read from its syntax tree (#343,
+`typescript/url_values.rs` in the parser, `url_values.rs` in the resolver):
+
+```ts
+async function load(id: string, q: string) {
+  const url = `/api/orders/${id}/items`;
+  await fetch(url);                                      // /api/orders/{*}/items
+  await fetch("/api/orders?" + new URLSearchParams({ q }));       // /api/orders
+  await fetch("/api/orders/" + encodeURIComponent(id) + "/items");
+  await fetch(`/api/orders${q ? `?q=${q}` : ""}`);                // /api/orders
+}
+```
+
+- **A local `const`** has one value, so it is read as the expression it is
+  declared as. Names in that expression are looked up where the constant is
+  declared, not where the request is. A `let`, a `var`, a parameter, a loop or
+  `catch` variable and a destructured name are not read, even when nothing
+  writes to them again.
+- **An operand of a `+` chain that is not read**, such as a call, is one unknown
+  piece, as a template's substitution is.
+- **A choice between a query and nothing** at the end of the URL leaves the path
+  as it is: every outcome is empty or starts with `?` or `#`. Every other
+  choice, `q && "?q=" + q` included, is not read.
+
+The result is used only when it **starts with text**. Otherwise the URL is
+handled as the call writes it, and refused for the same reason as before. A URL
+the call does not write as a template is refused too when something that is not
+read follows a letter or digit, `"/api/orders" + suffix(id)`: it may be a
+query, more of the path, or the rest of the word. At most 64 values, 16 deep,
+are read for one URL; past that nothing is.
+
+A URL that starts with text is a string, so the global `fetch` sends a GET when
+it is given no method, however the URL is written
+([matching.md](matching.md#method)).
 
 ## Cross-file constants
 
@@ -272,9 +313,13 @@ reason for each gap — never a value that was not determined.
   them needs object tracking.
 - No `tsconfig` path aliases, no `node_modules` resolution, no index-file
   resolution beyond the common extensions.
-- Local variables and function parameters are never bound.
+- Local variables other than a TypeScript `const`, and function parameters, are
+  never bound.
 - Conditional expressions (`a ?? b`, `a ? b : c`) are `Unsupported` rather than
-  explored as alternatives.
+  explored as alternatives, except a TypeScript choice between a query and
+  nothing at the end of the URL.
+- `new URL(…)` and `new Request(…)` are not read, nor is a variable in a
+  request's configuration object, `axios({ url })`.
 - A URL helper's second argument is assumed truthy when supplied (see
   [URL helpers over string enums](#url-helpers-over-string-enums)). A key that
   is falsy at runtime, such as an id of `0` or an unset variable, requests the

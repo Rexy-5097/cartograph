@@ -391,7 +391,7 @@ fn has_determined_text(value: &SymbolicValue) -> bool {
 }
 
 /// Notes which substitutions resolved and which did not.
-fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> {
+pub(crate) fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> {
     parts
         .iter()
         .filter_map(|part| match part {
@@ -413,7 +413,7 @@ fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> 
 /// determined value becomes a literal; a partially determined one becomes a
 /// template whose unresolved parts are expressions, which canonicalisation
 /// turns into `{*}` positions. Nothing is flattened into text.
-fn to_observation(value: &SymbolicValue, span: Span) -> UrlObservation {
+pub(crate) fn to_observation(value: &SymbolicValue, span: Span) -> UrlObservation {
     if let Some(literal) = value.as_literal() {
         return UrlObservation::Literal { value: literal };
     }

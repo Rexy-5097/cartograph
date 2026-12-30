@@ -121,6 +121,7 @@ impl PythonExtractor {
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
             path_facts: crate::model::PathFacts::default(),
+            url_values: crate::url_values::UrlValues::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
