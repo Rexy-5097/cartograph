@@ -437,8 +437,8 @@ named in the summary, in `match` text, in the not-found hint of `trace` and
   skipped         1 directory named migrations not analysed: web/migrations; nothing in a directory of that name is read
 ```
 
-No JSON document carries it, and the text of a `trace` or `blast` that found its
-symbol does not repeat it.
+With `--json`, only an error document carries it, in its `hint`; no result does. The
+text of a `trace` or `blast` that found its symbol does not repeat it.
 
 Source in another language is not read, and the output says how much of it
 there is, because a front end in plain JavaScript or Vue otherwise gives an

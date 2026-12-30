@@ -349,7 +349,7 @@ pub struct Analysis {
     pub non_utf8_names: Vec<String>,
     /// Repository-relative directories named `migrations` that hold or may hold
     /// source, sorted (#343); see [`discovery::Sources::migrations`]. For the
-    /// text of a result: no document carries them.
+    /// text of a result, and the hint of an error; no result document has them.
     pub skipped_migrations: Vec<String>,
     /// How many files in a language Cartograph does not read were found, by
     /// extension (#303). Not a partial analysis: `--strict` passes them.

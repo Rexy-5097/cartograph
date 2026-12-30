@@ -38,8 +38,9 @@ to report a vulnerability, which versions get support and the scope are unchange
 
 A directory called `migrations` is never read, and nothing said so, although a
 request or a model in it is then missing (#343). The summary, `match` text and the
-hint for a name that was not found now list those that hold source. What is read,
-and every JSON document, is unchanged.
+hint for a name that was not found or a path with nothing to analyse now list those
+that hold source. What is read, and every JSON result, is unchanged; the `hint` of
+a JSON error document has the line too.
 
 ### Fixed — `diff` no longer reports the removal of a request that is still there
 

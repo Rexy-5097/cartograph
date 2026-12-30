@@ -84,10 +84,12 @@ The answer is shown only if every quotation in it matches the evidence that was
 sent. It cannot change the map.
 
 The key is read from the keychain for each request, under the service
-`cartograph-ask`. The application has no screen for storing one yet. Which
-repositories have AI switched on is kept in `Cartograph/ask-optin.json` in your
-user configuration folder: the folder's path, an identifier made on this computer,
-and on or off. It never holds a key.
+`cartograph-ask`. The application has no screen for storing one yet.
+
+Every folder you analyse in the desktop application is recorded in
+`Cartograph/ask-optin.json` in your user configuration folder, whether or not you
+use AI: the folder's full path, an identifier made on this computer, and whether AI
+is on, which it is not until you switch it on. The file never holds a key.
 
 ### The MCP server
 
