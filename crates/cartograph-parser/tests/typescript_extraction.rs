@@ -2013,3 +2013,42 @@ fn a_byte_order_mark_takes_no_column() {
         [(9, 22); 2]
     );
 }
+
+/// All that the annotation of `m`, a parameter, allows (#324).
+fn allowed(annotation: &str) -> Option<Vec<String>> {
+    use cartograph_parser::clients::ClientExpr;
+    let source = format!("export const f = (m: {annotation}) => m.get('/orders');\n");
+    let analysis = Analyzer::new()
+        .unwrap()
+        .analyze_source("web/a.ts", &source)
+        .unwrap();
+    let mut params = analysis.clients.scopes.iter().flat_map(|s| &s.params);
+    let types = &params.next().expect("a parameter").types;
+    types.iter().find_map(|stated| match stated {
+        ClientExpr::OfType(names) => Some(names.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_type_is_recorded_when_each_part_of_it_has_a_name() {
+    for (annotation, names) in [
+        ("Map<string, X>", vec!["Map"]),
+        ("Map<string, X> | null | undefined", vec!["Map"]),
+        ("Readonly<Map<string, X>>", vec!["Map"]),
+        ("(cache.Store)", vec!["cache.Store"]),
+    ] {
+        let expected = names.into_iter().map(str::to_owned).collect();
+        assert_eq!(allowed(annotation), Some(expected), "{annotation}");
+    }
+    let mut both = allowed("Map<string, X> | Client").expect("two names");
+    both.sort();
+    assert_eq!(both, ["Client", "Map"]);
+    for annotation in [
+        "any",
+        "Map<string, X> | { get(): void }",
+        "Map<string, X>[]",
+    ] {
+        assert_eq!(allowed(annotation), None, "{annotation}");
+    }
+}

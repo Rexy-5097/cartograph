@@ -744,6 +744,9 @@ fn collect_clients<'a>(
     totals: &mut Totals,
 ) {
     for call in &analysis.http_calls {
+        if bases.is_no_request(analysis, call) {
+            continue;
+        }
         let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
         let enum_path = from_enum.is_some();
         let resolved = from_enum.or_else(|| resolve_url(call, analysis, scope));
@@ -959,7 +962,7 @@ fn resolve(
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
     // A request described to a function that is not known to send it, until
     // the function's own code shows that it does (#300).
-    let senders = cartograph_resolver::Senders::build(analyses, &axios.application);
+    let senders = cartograph_resolver::Senders::build(analyses, &axios.application, &bases);
     // And one on the project's own client may be sent to another path than it
     // states (#316).
     let wrappers = cartograph_resolver::Wrappers::build(analyses, &modules);
@@ -982,6 +985,8 @@ fn resolve(
             &mut totals,
         );
     }
+
+    totals.http_observations = clients.len();
 
     let index = RouteIndex::build(backend);
     let endpoints = index
@@ -1094,7 +1099,6 @@ fn tally_files(analyses: &[FileAnalysis], totals: &mut Totals) -> (Languages, Ve
         totals.files += 1;
         totals.symbols += analysis.symbols.len();
         totals.routes += analysis.routes.len();
-        totals.http_observations += analysis.http_calls.len();
 
         match analysis.language {
             SourceLanguage::TypeScript => languages.typescript += 1,

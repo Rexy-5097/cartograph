@@ -53,6 +53,9 @@ observations. On the client side, in TypeScript and TSX:
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
+- those methods on any other object, when the URL they are given starts with `/`,
+  `http://` or `https://`. A call on something known to send no request, a `Map`
+  or a router, is left out ([client-bases.md](client-bases.md#what-is-not-a-request));
 - axios called as a function, `axios(url, config)`, under any import name, and
   an instance the same file creates, `service(url, config)`. An imported
   instance called with a URL first is not observed, because where the call is

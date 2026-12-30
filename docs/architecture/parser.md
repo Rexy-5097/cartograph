@@ -204,8 +204,10 @@ never source text (RULE 015).
   an unseen base URL, and is not observed.
 - Any other receiver is observed when its literal argument starts with `/` or
   a scheme, which a dictionary key can also do (`stream.get("/Subtype")` in a
-  PDF dictionary). That case is known and not yet distinguished: the parser
-  has no type or binding evidence for the receiver.
+  PDF dictionary). The parser records it, because one file does not say what
+  the receiver is. The resolver leaves it out when it can follow the receiver to
+  something known to send no request, such as a `Map`
+  ([client-bases.md](../resolver/client-bases.md#what-is-not-a-request)).
 - Decorator arguments other than the route path are not extracted.
 - Tuple/attribute assignment targets are not recorded as symbols.
 - `async` is detected on the definition; `functools.wraps`-style indirection is

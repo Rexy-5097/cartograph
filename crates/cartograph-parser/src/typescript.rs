@@ -22,7 +22,8 @@
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
 //!   `http://` or `https://`. `map.get("key")` is therefore not observed unless its
-//!   argument looks like a path. A call given a request's description instead,
+//!   argument looks like a path, and when it does the resolver leaves it out if
+//!   `map` is known to send no request (#324). A call given a request's description instead,
 //!   `request({ url: '/orders' })`, is one when the function is known to send
 //!   it ([`senders`]), and what a mock library is told to answer never is (#300).
 //! - **Variables** are extracted at module scope only (what M05's constant

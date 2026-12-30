@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a value read from a Map is not a request
+
+`cache.get("/api/orders")` on a `Map` was linked to the route with confidence
+0.98, and so were the functions that call it (#324). A call of `get`, `post`,
+`delete` and the like is now left out when its receiver is known to send no
+request: a `Map`, `Set`, `URLSearchParams`, `Headers` or `FormData`, by its value
+or its TypeScript type, a cache or store of a known package such as `lru-cache`,
+`redis` or `django.core.cache`, or a router of Express, Fastify, Hono and others.
+A class of a package that is not known may be the client of a service, and stays a
+request. So does a class of the project that keeps values in a `Map`
+([the rule and the list](docs/resolver/client-bases.md#what-is-not-a-request)).
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its
