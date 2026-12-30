@@ -55,9 +55,9 @@ pub enum Segment {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// A declared type constraint — Flask/Django converters such as
-        /// `int`, `uuid`, `slug`. Preserved; matching interprets only `int`:
-        /// a call is never joined to an `int` parameter that faces a literal
-        /// with no digit in it.
+        /// `int`, `uuid`, `slug`. Preserved; matching interprets `int` and
+        /// `uuid`: a call is never joined to such a parameter that faces a
+        /// literal with no digit in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         constraint: Option<String>,
     },

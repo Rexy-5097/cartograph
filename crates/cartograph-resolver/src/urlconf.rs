@@ -284,7 +284,7 @@ impl UrlConfIndex {
                 [] => {
                     steps.reverse();
                     return Some(dispatch::Place {
-                        choice: Choice::FirstDeclared,
+                        choice: Choice::FirstPath,
                         root: file.to_owned(),
                         is_application: self.roots.contains(file),
                         steps,

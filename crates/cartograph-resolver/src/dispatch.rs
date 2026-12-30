@@ -13,6 +13,7 @@ use cartograph_parser::model::{
 
 use crate::imports::{ModuleIndex, PythonModule, is_python};
 use crate::routers::is_test_path;
+use crate::urlconf::contains;
 
 /// What is known of how the framework reaches a route.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -25,6 +26,8 @@ pub struct Dispatch {
     pub unread: Option<Unread>,
     /// The methods it serves, when the framework says so and the route does not.
     pub allowed: Option<Allowed>,
+    /// Whether it, or what mounts it, is in an `if`, and so may not be there.
+    pub is_conditional: bool,
 }
 
 /// The methods a route serves that does not state them (#343). They only rule
@@ -109,7 +112,10 @@ impl Unread {
 /// How a framework chooses between the routes that fit a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
-    /// The first declared: Django, and Starlette with `FastAPI`.
+    /// The first declared whose path fits, whatever its methods: Django.
+    FirstPath,
+    /// The first declared that fits, its methods included: Starlette, and
+    /// `FastAPI` with it.
     FirstDeclared,
     /// The most specific, wherever it is declared: Flask and Quart.
     MostSpecific,
@@ -126,6 +132,14 @@ pub struct Step {
     pub scope: Option<Span>,
     /// Where it is.
     pub at: Span,
+}
+
+impl Step {
+    /// Whether it is in the statement at `span` of its file.
+    #[must_use]
+    pub fn is_in(&self, span: Span) -> bool {
+        contains(span, self.at)
+    }
 }
 
 /// Where a route stands among the others of its application.
@@ -153,7 +167,7 @@ impl Place {
         if self.root != other.root || self.choice != other.choice {
             return None;
         }
-        if self.choice != Choice::FirstDeclared {
+        if self.choice == Choice::MostSpecific {
             return None;
         }
         let mut steps = self.steps.iter().zip(&other.steps);

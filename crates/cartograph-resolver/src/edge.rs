@@ -336,6 +336,9 @@ fn describe(reasons: &[MatchReason], method: MethodCompatibility) -> String {
             MatchReason::WildcardConsumedSuffix(n) => {
                 parts.push(format!("route wildcard consumed {n} trailing segment(s)"));
             }
+            MatchReason::DeclaredFirst => {
+                parts.push("declared before the other routes that fit".into());
+            }
             MatchReason::TrailingSlashDiffers => parts.push("trailing slash differs".into()),
             MatchReason::NoDiscriminatingStaticSegment => {
                 parts.push("no shared static segment".into());

@@ -59,7 +59,8 @@ is weaker for it.
 
 - A function under `@app.route("/x")` or `@router.api_route("/x")`, or given to
   `add_url_rule` or `add_api_route`, serves `GET` when it is given no methods.
-  This is used for an object of Flask's, Quart's or FastAPI's own classes. A
+  This is used for an object of a class imported from Flask, Quart or FastAPI,
+  and not for a function whose `methods` are set (`index.methods = […]`). A
   request with another method goes on to the next route that fits, as it does
   there: beside `@app.route("/orders/<id>", methods=["DELETE"])`, a `DELETE` of
   `/orders/latest` is that route's.
@@ -171,6 +172,25 @@ otherwise capture it. Before 2026-11-01 the prior alone ranked, so a static
 route with no declared method (0.98 × 0.8) lost to a parameter route with one
 (0.90), and Flask's `GET /orders/latest` was joined to `/orders/<order_id>`.
 A tie means equal specificity *and* equal prior.
+
+**In Django and FastAPI the route that is declared first takes the request**
+(#343), and where that is known it decides instead: with
+`@app.get("/users/{user_id}")` above `@app.get("/users/me")`, `/users/me` is
+served by the first, and with `<int:pk>/` above `<slug:name>/`, `/users/7/` is.
+The candidate then has the reason `DeclaredFirst`, and the others stay listed.
+All of this has to hold:
+
+- the order is known, as [below](#a-route-that-was-not-read), against every other
+  candidate;
+- the request is written in full, and the route is certain to take it: it is not
+  in an `if`, its parameters have no converter, or `str`, `int` or `slug` with a
+  value that fits, and it ends in a slash when the request does;
+- in FastAPI both state the same method. Django chooses by the path alone;
+- no other candidate is declared for the same paths: that is more likely the
+  other branch of an `if`.
+
+Flask goes by the path, whatever the order, so nothing changes there. An
+annotation (`user_id: int`) does not change which route is taken.
 
 **A trailing slash separates routes that differ only by it.** When two
 candidates are declared in the same file with the same methods and the same

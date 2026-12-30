@@ -332,6 +332,11 @@ pub struct ModuleFacts {
     /// The functions that a decorator of Django's or of Django REST Framework's
     /// restricts to some methods: `@require_POST`, `@api_view(["GET"])`.
     pub view_methods: Vec<ViewMethods>,
+    /// The functions whose attribute `methods` is set, by the last name:
+    /// `index.methods = ["GET", "POST"]`. `add_url_rule` serves these.
+    pub methods_set_on: Vec<String>,
+    /// The `if` and `match` statements. What is in one may never run.
+    pub choices: Vec<Span>,
 }
 
 /// The methods the decorators of a view function let through.

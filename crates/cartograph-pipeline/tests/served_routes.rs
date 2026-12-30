@@ -117,7 +117,7 @@ fn every_request_comes_to_what_the_table_says() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
-    assert!(count > 10, "only {count} requests were read");
+    assert!(count > 100, "only {count} requests were read");
     assert!(wrong.is_empty(), "\n{wrong}");
 }
 

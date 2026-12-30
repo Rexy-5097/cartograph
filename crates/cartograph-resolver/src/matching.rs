@@ -49,6 +49,7 @@ use crate::canonical::{
     CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind,
     RouteProvenance, Segment,
 };
+use crate::declared_first;
 use crate::dispatch::{Allowed, is_named_as_a_test};
 use crate::unread::{self, UnreadRoute};
 
@@ -184,6 +185,9 @@ pub enum MatchReason {
     WildcardConsumedSuffix(usize),
     /// Client and server disagree about a trailing slash.
     TrailingSlashDiffers,
+    /// The framework takes the first route that fits, and this one is declared
+    /// before the others (#343).
+    DeclaredFirst,
     /// No static segment is shared, so nothing distinguishes this route from
     /// any other of the same shape.
     NoDiscriminatingStaticSegment,
@@ -518,9 +522,15 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             .then_with(|| a_shadowed.cmp(b_shadowed))
             .then_with(|| a.route.path.to_string().cmp(&b.route.path.to_string()))
     });
-    let candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
+    let mut candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
 
-    let status = classify(client, &candidates);
+    // Django and Starlette go by the order of declaration instead, where that
+    // is known.
+    let status = if declared_first::put_in_front(client, &mut candidates) {
+        classify(client, &candidates[..1])
+    } else {
+        classify(client, &candidates)
+    };
     // The route ranked first has a converter that refuses the literal, and all
     // that remains is a wildcard, which `leave_out_refused` does not promote.
     if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
@@ -970,7 +980,8 @@ fn shadowed_by_slash_twin(
 /// concrete value, which beats an alignment with an unknown value, which beats
 /// a wildcard tail. Werkzeug ranks Flask rules this way, and it is the order in
 /// which a developer must declare Starlette and Django routes for the static
-/// one to be reachable at all.
+/// one to be reachable at all. Where they are seen to be declared otherwise,
+/// [`declared_first`] decides.
 fn specificity(path: PathCompatibility) -> u8 {
     match path {
         PathCompatibility::ExactStatic => 4,

@@ -32,6 +32,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a `POST` to a bare `@app.route("/x")` of Flask or `api_route` of FastAPI, which
   serve `GET`, or to a Django view under `@require_GET` or `@api_view(["GET"])`
   (part of #343).
+- In Django and FastAPI **the route declared first** gets the request, where the
+  order is known: `/users/me` goes to `/users/{user_id}` when that stands above
+  it, and `/users/7/` to the first of `<int:pk>/` and `<slug:name>/` instead of
+  being ambiguous (part of #343).
 
 See [route matching](docs/resolver/matching.md).
 

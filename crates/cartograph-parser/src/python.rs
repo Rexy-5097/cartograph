@@ -845,6 +845,7 @@ impl<'a> Walker<'a, '_> {
             }
             "assignment" => {
                 self.extract_assignment(node);
+                self.note_methods_set(node);
                 self.record_assignment_bindings(node);
             }
             "augmented_assignment" => {
@@ -860,7 +861,11 @@ impl<'a> Walker<'a, '_> {
             "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
             "return_statement" => self.returns.push(node),
-            "if_statement" => self.record_type_checking_block(node),
+            "if_statement" => {
+                self.record_type_checking_block(node);
+                self.note_choice(node);
+            }
+            "match_statement" => self.note_choice(node),
             "case_clause" => self.record_case_captures(node),
             "call" => {
                 self.extract_call(node);
@@ -1761,6 +1766,16 @@ impl<'a> Walker<'a, '_> {
                 .is_some()
     }
 
+    /// `index.methods = ["GET", "POST"]`, which Flask reads (#343).
+    fn note_methods_set(&mut self, assignment: Node<'_>) {
+        let target = assignment.child_by_field_name("left");
+        let target = target.and_then(|target| self.dotted(target));
+        if let Some(function) = target.as_ref().and_then(|t| t.strip_suffix(".methods")) {
+            let name = function.rsplit('.').next().unwrap_or(function).to_owned();
+            self.analysis.module_facts.methods_set_on.push(name);
+        }
+    }
+
     fn extract_assignment(&mut self, node: Node<'_>) {
         // Module scope, or a class body. A class-body assignment is
         // declarative metadata — `__tablename__ = "orders"`, Django's
@@ -2069,6 +2084,11 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Records the body of a block [`Self::type_checking_guard`] guards.
+    fn note_choice(&mut self, node: Node<'_>) {
+        let span = span_of(node, self.source);
+        self.analysis.module_facts.choices.push(span);
+    }
+
     fn record_type_checking_block(&mut self, node: Node<'_>) {
         if let (Some(guard), Some(body)) = (
             self.type_checking_guard(node),

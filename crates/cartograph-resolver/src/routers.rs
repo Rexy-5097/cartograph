@@ -66,9 +66,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cartograph_parser::model::{
-    CallSite, Callee, FileAnalysis, RouteDeclarationStyle, RouteObservation, RouterArguments,
-    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterReturn,
-    RouterValue, Span, Symbol, SymbolKind, UrlObservation,
+    CallSite, Callee, FileAnalysis, NamedImport, RouteDeclarationStyle, RouteObservation,
+    RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
+    RouterReturn, RouterValue, Span, Symbol, SymbolKind, UrlObservation,
 };
 
 use crate::dispatch::{Choice, Place, Step};
@@ -1251,11 +1251,7 @@ impl<'a> Names<'a> {
                     blueprint: router.is_blueprint(),
                     application,
                     choice: choice_of(router),
-                    plain: !sets_its_own
-                        && matches!(
-                            router.constructor.as_str(),
-                            "FastAPI" | "APIRouter" | "Flask" | "Quart" | "Blueprint"
-                        ),
+                    plain: names.is_built_by_the_framework(file, router),
                     ninja: if router.is_ninja_api() {
                         Some(Ninja::Api)
                     } else {
@@ -1283,18 +1279,7 @@ impl<'a> Names<'a> {
     /// `super().__init__(name, __name__, url_prefix="/api")` gives what it
     /// builds a prefix its caller does not state.
     fn has_own_constructor(&self, file: &'a FileAnalysis, router: &RouterDeclaration) -> bool {
-        // As the file calls it: `kinds.ApiBlueprint`.
-        let assigned = self
-            .scopes(file)
-            .bindings(self.function_of(file, router.span), &router.name)
-            .iter()
-            .find(|b| start(b.span) == start(router.span))
-            .and_then(|b| assigned(b));
-        let class = match assigned {
-            Some((RouterValue::Call { callee, .. }, _)) => callee,
-            _ => &router.constructor,
-        };
-        self.class_named(file, class, router.span)
+        self.class_named(file, self.constructor_of(file, router), router.span)
             .is_some_and(|(module, class)| {
                 self.ancestry(module, class).iter().any(|(module, class)| {
                     module.symbols.iter().any(|s| {
@@ -1302,6 +1287,49 @@ impl<'a> Names<'a> {
                     })
                 })
             })
+    }
+
+    /// The class of `router` as the file calls it: `kinds.ApiBlueprint`.
+    fn constructor_of<'r>(&self, file: &'a FileAnalysis, router: &'r RouterDeclaration) -> &'r str
+    where
+        'a: 'r,
+    {
+        let assigned = self
+            .scopes(file)
+            .bindings(self.function_of(file, router.span), &router.name)
+            .iter()
+            .find(|b| start(b.span) == start(router.span))
+            .and_then(|b| assigned(b));
+        match assigned {
+            Some((RouterValue::Call { callee, .. }, _)) => callee,
+            _ => &router.constructor,
+        }
+    }
+
+    /// Whether the class of `router` is seen to come from Flask, Quart or
+    /// `FastAPI`. The name does not say so: a project has its own `Blueprint`,
+    /// and Azure Functions has one whose routes take every method.
+    fn is_built_by_the_framework(
+        &self,
+        file: &'a FileAnalysis,
+        router: &RouterDeclaration,
+    ) -> bool {
+        let called = self.constructor_of(file, router);
+        let (object, class) = called.rsplit_once('.').unwrap_or(("", called));
+        let module = file.imports.iter().find_map(|import| {
+            if object.is_empty() {
+                let bound = |n: &&NamedImport| n.local.as_ref().unwrap_or(&n.imported) == class;
+                import.named.iter().find(bound)?;
+            } else if import.namespace_name.as_ref().unwrap_or(&import.specifier) != object {
+                return None;
+            }
+            import.specifier.split('.').next()
+        });
+        matches!(module, Some("flask" | "quart" | "fastapi"))
+            && matches!(
+                router.constructor.as_str(),
+                "FastAPI" | "APIRouter" | "Flask" | "Quart" | "Blueprint"
+            )
     }
 
     /// `class` and every class of the project it inherits from.

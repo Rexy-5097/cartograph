@@ -1,9 +1,9 @@
 //! Where each route the project declares is served.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
-use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation};
+use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation, Span};
 use cartograph_resolver::{
     Allowed, CanonicalRoute, Dispatch, HandlerIndex, ModuleIndex, NormalizationNote, Place,
     PrefixResolution, RouterIndex, Scope, Unread, UrlConfIndex, normalize_route_declaration,
@@ -24,6 +24,10 @@ pub(crate) struct Serving<'a> {
     urlconfs: UrlConfIndex,
     /// The files whose routes only tests declare (#343).
     in_tests: HashSet<&'a str>,
+    /// The `if` and `match` statements of each file that has any.
+    choices: HashMap<&'a str, &'a [Span]>,
+    /// The functions that have an attribute `methods`.
+    with_methods: HashSet<&'a str>,
     /// The views that the entries of a URL conf name.
     handlers: &'a HandlerIndex,
 }
@@ -38,6 +42,16 @@ impl<'a> Serving<'a> {
             routers: RouterIndex::build(analyses, modules),
             urlconfs: UrlConfIndex::build(analyses, modules),
             in_tests: test_only_files(analyses, modules),
+            choices: analyses
+                .iter()
+                .filter(|file| !file.module_facts.choices.is_empty())
+                .map(|file| (file.path.as_str(), file.module_facts.choices.as_slice()))
+                .collect(),
+            with_methods: analyses
+                .iter()
+                .flat_map(|file| file.module_facts.methods_set_on.iter())
+                .map(String::as_str)
+                .collect(),
             handlers,
         }
     }
@@ -48,6 +62,14 @@ impl<'a> Serving<'a> {
         } else {
             self.routers.place_of(&file.path, route).cloned()
         }
+    }
+
+    /// Whether a statement on the way to a route is in an `if`.
+    fn is_conditional(&self, place: &Place) -> bool {
+        place.steps.iter().any(|step| {
+            let choices = self.choices.get(step.file.as_str());
+            choices.is_some_and(|choices| choices.iter().any(|choice| step.is_in(*choice)))
+        })
     }
 
     /// The methods of a route that does not state them (#343).
@@ -66,7 +88,10 @@ impl<'a> Serving<'a> {
             || self
                 .handlers
                 .declaration(&file.path, handler?)
-                .is_some_and(|view| view.kind == NodeKind::Function);
+                .is_some_and(|view| {
+                    let has_methods = self.with_methods.contains(view.name.as_str());
+                    view.kind == NodeKind::Function && !has_methods
+                });
         let unstated = &file.module_facts.routes_without_methods;
         (is_function
             && unstated.contains(&route.span)
@@ -120,6 +145,7 @@ impl<'a> Serving<'a> {
         for (written, mount) in served {
             let read = read_route_path(written, scope);
             let route = read.as_ref().unwrap_or(written);
+            let place = self.place_of(analysis, route);
             let placed = |composed: Option<&_>| {
                 let mut placed = normalize_route_declaration(
                     composed.unwrap_or(route),
@@ -128,7 +154,8 @@ impl<'a> Serving<'a> {
                 );
                 placed.dispatch = Dispatch {
                     in_tests: self.in_tests.contains(analysis.path.as_str()),
-                    place: self.place_of(analysis, route),
+                    is_conditional: place.as_ref().is_some_and(|p| self.is_conditional(p)),
+                    place: place.clone(),
                     unread: None,
                     allowed: self.allowed(analysis, route),
                 };

@@ -844,3 +844,209 @@ def item(request, number): ...
 => GET /items/latest/ = strong views.latest
 => DELETE /items/latest/ = no-match
 => DELETE /items/7/ = strong views.item
+
+### FastAPI takes the first route that fits
+--- main.py
+from fastapi import APIRouter, FastAPI
+import late, early
+app = FastAPI()
+@app.get('/users/{user_id}')
+def read_user(user_id: int): ...
+@app.get('/users/me')
+def me(): ...
+@app.get('/items/latest')
+def latest(): ...
+@app.get('/items/{number}')
+def item(number): ...
+@app.get('/orders/{number:int}')
+def order(number): ...
+@app.get('/orders/new')
+def new(): ...
+@app.delete('/shops/{name}')
+def remove(name): ...
+@app.get('/shops/near')
+def near(): ...
+@app.get('/files/{rest:path}')
+def file(rest): ...
+@app.get('/files/readme')
+def readme(): ...
+app.include_router(late.router)
+app.include_router(early.router)
+--- early.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/routed')
+@router.get('/fixed')
+def fixed(): ...
+--- late.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/routed')
+@router.get('/{name}')
+def named(name): ...
+=> GET /users/me = strong read_user
+=> GET /users/7 = strong read_user
+=> GET /users/${id} = ambiguous
+=> GET /items/latest = exact latest
+=> GET /items/7 = strong item
+=> GET /orders/new = exact new
+=> GET /shops/near = exact near
+=> GET /files/readme = strong file
+=> GET /routed/fixed = strong named
+
+### unless the order is not known, or it is the other branch
+--- main.py
+from fastapi import APIRouter, FastAPI
+import a, b
+app = FastAPI()
+def one():
+    app.include_router(a.router)
+def two():
+    app.include_router(b.router)
+if DEBUG:
+    @app.get('/x/{name}')
+    def x_debug(name): ...
+else:
+    @app.get('/x/{name}')
+    def x_real(name): ...
+--- a.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/users')
+@router.get('/{name}')
+def named(name): ...
+--- b.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/users')
+@router.get('/me')
+def me(): ...
+=> GET /users/me = exact me
+=> GET /x/y = ambiguous
+
+### a route that takes everything, in front
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/{rest:path}')
+def page(rest): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = ambiguous
+
+### Flask takes the most specific
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.get('/users/<name>')
+def user(name): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = exact me
+
+### Django takes the first path that fits
+--- shop/urls.py
+from django.urls import include, path
+from . import views
+urlpatterns = [
+    path('users/<str:name>/', views.user),
+    path('users/me/', views.me),
+    path('items/<int:pk>/', views.item),
+    path('items/new/', views.new_item),
+    path('items/<slug:name>/', views.named_item),
+    path('codes/<code:c>/', views.code),
+    path('codes/new/', views.new_code),
+    path('', include('shop.more')),
+    path('more/<str:name>/', views.other),
+]
+--- shop/more.py
+from django.urls import path
+from . import views
+urlpatterns = [path('more/new/', views.new_more)]
+--- shop/views.py
+from django.views.decorators.http import require_POST
+@require_POST
+def user(request, name): ...
+def me(request): ...
+def item(request, pk): ...
+def new_item(request): ...
+def named_item(request, name): ...
+def code(request, c): ...
+def new_code(request): ...
+def new_more(request): ...
+def other(request, name): ...
+=> POST /users/me/ = strong views.user
+=> GET /users/me/ = no-match
+=> GET /items/7/ = strong views.item
+=> GET /items/new/ = strong views.new_item
+=> GET /items/old/ = strong views.named_item
+=> GET /codes/new/ = strong views.new_code
+=> GET /more/new/ = strong views.new_more
+=> GET /more/7/ = strong views.other
+
+### a class that only has the name of Flask's, and methods set on a function
+--- app.py
+import azure.functions as func
+import flask
+import views
+from ours import Blueprint
+app = flask.Flask(__name__)
+azure = func.Blueprint()
+bp = Blueprint('a', __name__)
+@azure.route('/api/azure')
+def on_azure(req): ...
+@bp.route('/api/ours')
+def ours(): ...
+@app.route('/api/theirs')
+def theirs(): ...
+def index(): ...
+index.methods = ['GET', 'POST']
+app.add_url_rule('/api/index', view_func=index)
+app.add_url_rule('/api/other', view_func=views.other)
+app.register_blueprint(bp)
+--- ours.py
+import flask
+class Blueprint(flask.Blueprint):
+    def route(self, rule, **options):
+        options.setdefault('methods', ['GET', 'POST'])
+        return super().route(rule, **options)
+--- views.py
+def other(): ...
+other.methods = ['PUT']
+=> POST /api/azure = strong on_azure
+=> POST /api/ours = strong ours
+=> POST /api/theirs = no-match
+=> POST /api/index = strong index
+=> PUT /api/other = strong views.other
+
+### one name in two classes is two handlers
+--- server.py
+class Orders:
+    def __init__(self, app):
+        app.add_url_rule('/api/orders', view_func=self.all, methods=['GET'])
+    def all(self): ...
+class Items:
+    def __init__(self, app):
+        app.add_url_rule('/api/items', view_func=self.all, methods=['GET'])
+    def all(self): ...
+=> GET /api/orders = exact self.all
+=> GET /api/items = exact self.all
+
+### a route in an if may not be there
+--- shop/urls.py
+from django.conf import settings
+from django.urls import path
+from . import views
+urlpatterns = []
+if settings.DEBUG:
+    urlpatterns += [path('api/<str:any>/', views.debug)]
+urlpatterns += [path('api/tail/', views.tail)]
+--- shop/views.py
+def debug(request, any): ...
+def tail(request): ...
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+if DEV:
+    @app.get('/users/{name}')
+    def fake(name): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /api/tail/ = strong views.tail
+=> GET /users/me = exact me

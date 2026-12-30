@@ -126,6 +126,8 @@ export function explainMatchReason(code: string): Explained {
     }
     case "TrailingSlashDiffers":
       return known("the paths differ by a trailing slash");
+    case "DeclaredFirst":
+      return known("this route is declared before the others that fit, and the framework takes the first");
     case "NoDiscriminatingStaticSegment":
       return known(
         "no fixed path part is shared, so nothing distinguishes this route from any other of the same shape",
