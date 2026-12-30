@@ -459,6 +459,13 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         one_line(&result.client.provenance.raw_path)
                     );
                 }
+                if let Some(file) = served_by(result) {
+                    let _ = writeln!(
+                        out,
+                        "      url `{}` is served by the front end itself, in {file}",
+                        one_line(&result.client.provenance.raw_path)
+                    );
+                }
                 if let Some(doubt) = route_doubt(result) {
                     if let Some(best) = result.candidates.first() {
                         let _ = writeln!(
@@ -490,13 +497,25 @@ fn one_line(source: &str) -> String {
 }
 
 /// What is in doubt about the route a refused client was compared with and
-/// fits: whether it is served there, or whether the call is a request.
+/// fits: whether it is served there, whether the call is a request, or whether
+/// the request gets that far.
 fn route_doubt(result: &MatchResult) -> Option<&'static str> {
     match result.unsupported_reason? {
         UnsupportedReason::RoutePrefixUnknown => Some("not known to be served at this path"),
         UnsupportedReason::SenderUnknown => Some("fits, if it is a request"),
+        UnsupportedReason::ServedByFrontEnd => {
+            Some("same path, reached only if that file passes the request on")
+        }
         _ => None,
     }
+}
+
+/// The file of the front end that answers the request itself (#325).
+fn served_by(result: &MatchResult) -> Option<&str> {
+    result.client.notes.iter().find_map(|note| match note {
+        NormalizationNote::ServedByFrontEnd(file) => Some(file.as_str()),
+        _ => None,
+    })
 }
 
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was

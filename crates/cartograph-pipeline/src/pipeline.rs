@@ -906,8 +906,8 @@ struct Resolved {
     client_call_edges: HashSet<EdgeId>,
 }
 
-/// Reads the files that say what the project's imports name (#249), when
-/// called.
+/// Reads the files that say what the project's imports name (#249) and what its
+/// Next.js applications serve (#325), when called.
 ///
 /// Read again on every run that needs them, like the list of files itself: they decide only
 /// resolution, which no cache holds. One that cannot be read is passed on as
@@ -931,8 +931,10 @@ fn read_project_config(
 ///
 /// `javascript` is the JavaScript files discovery passed, which are never
 /// analysed but decide whether an import naming one reaches its `TypeScript`
-/// source (#221). `config` is what the project's module configuration says of
-/// an import that is not relative (#249), read only if one has to be followed.
+/// source (#221) and may be route files of a Next.js application (#325).
+/// `config` is what the project's module configuration says of an import that is
+/// not relative (#249) and of such an application, read only when one of the two
+/// has to be decided.
 fn resolve(
     analyses: &[FileAnalysis],
     javascript: &[String],
@@ -993,7 +995,13 @@ fn resolve(
         .routes()
         .map(|route| Endpoint::of(route, &handlers))
         .collect();
-    let results: Vec<MatchResult> = clients.iter().map(|c| match_client(c, &index)).collect();
+    // What a Next.js application answers itself does not reach a Python route
+    // with the same path (#325).
+    let front_end = cartograph_resolver::FrontEndRoutes::build(&modules);
+    let results: Vec<MatchResult> = clients
+        .iter()
+        .map(|c| front_end.refuse(match_client(c, &index)))
+        .collect();
 
     // Edges are built only from accepted matches; the graph is the product of
     // the decisions, never an input to them.

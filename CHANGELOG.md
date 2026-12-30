@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request that a Next.js route file answers is not linked to Python
+
+With an `app/api/orders/route.ts`, `fetch("/api/orders")` in a page is answered by
+the Next.js application, and was linked to a Python route with the same path (#325).
+It is now refused with the new reason `ServedByFrontEnd`, and `match` names the file.
+A catch-all file such as `app/api/[...path]/route.ts`, rewrites in `next.config.*`
+that come before the file, and a request of another application in the repository
+keep their link
+([what counts](docs/resolver/matching.md#requests-that-the-front-end-answers)).
+
+When a route file passes the request on to Python at the same path, the page loses
+its direct link to the handler. `blast` on the handler lists the page's request among
+the refused ones.
+
 ### Fixed — a row read from a database session is not listed as a request
 
 SQLAlchemy's `session.get(Order, 1)` was also listed as an HTTP request whose URL

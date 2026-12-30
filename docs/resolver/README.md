@@ -33,6 +33,7 @@ produces no edge.
 | Canonical routes | `canonical.rs`, `normalize.rs` | [canonical-routes.md](canonical-routes.md) |
 | Dynamic URL evaluation | `symbolic.rs`, `evaluator.rs`, `dynamic.rs` | [dynamic-urls.md](dynamic-urls.md) |
 | Cross-language matching, and the `HttpCall` edge | `matching.rs`, `edge.rs` | [matching.md](matching.md) |
+| Requests that a Next.js application answers itself | `front_end.rs`, `next_config.rs` | [matching.md](matching.md#requests-that-the-front-end-answers) |
 | Router prefix composition | `routers.rs` | [routers.md](routers.md) |
 | Import resolution | `imports.rs` | [imports.md](imports.md) |
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
@@ -151,7 +152,10 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 
 - **TypeScript, TSX and Python only.** No other language is parsed.
 - **No JavaScript backends.** Express, Hono and similar route registrations are
-  not extracted as routes.
+  not extracted as routes. Of a Next.js route file only the path it serves is
+  known, from its place, and a request to it is not linked to a Python route with
+  the same path ([matching.md](matching.md#requests-that-the-front-end-answers),
+  #325). What the file requests in turn is not joined to that request.
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
 - **ORM: SQLAlchemy and Django only**, and only accesses that name the model
@@ -176,7 +180,9 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **DRF routers are not modelled.** `router.register(...)`, view sets,
   `@action` and `include(router.urls)` produce no route, so a request served
   only through a router is reported as having no matching route.
-- **Deployment-time URL rewrites are not modelled.** An axios `baseURL` is
+- **Deployment-time URL rewrites are not modelled.** The rewrites of
+  `next.config.*` are read only to tell whether a request gets to a route file
+  before them; a path is never rewritten. An axios `baseURL` is
   composed only when it is provable for the call: a literal (or no
   `baseURL`) on an instance created once with `axios.create(…)` and bound by
   `const`, which no module unsettles. The instance may be imported, under any

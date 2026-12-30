@@ -238,4 +238,6 @@ Prefixes contributed by a framework at startup through anything other than
 Onyx's `include_router_with_global_prefix_prepended` is a
 project-local helper, and its global prefix is not composed. Deployment-time
 rewriting, such as a Next.js `rewrites()` mapping `/api/*` onto a backend, is a
-different mechanism again.
+different mechanism again. It is read only to tell whether a
+[Next.js route file](matching.md#requests-that-the-front-end-answers) gets a
+request first.
