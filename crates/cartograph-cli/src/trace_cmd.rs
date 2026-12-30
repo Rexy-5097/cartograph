@@ -314,13 +314,20 @@ fn ambiguity_hint(
         .by_kind
         .map(|qualified| format!("with its kind, for example `cartograph {command} {qualified}`"));
 
-    match (by_file, by_kind) {
-        (Some(file), Some(kind)) => format!(
-            "select one of them by qualifying the name {file}, or, for a symbol listed \
-             without a file, {kind}"
-        ),
-        (Some(file), None) => format!("select one of them by qualifying the name {file}"),
-        (None, Some(kind)) => format!("select one of them by qualifying the name {kind}"),
+    let by_name = offered.by_name.map(|full| {
+        format!("select one of them by its full name, for example `cartograph {command} {full}`")
+    });
+    let qualified = match (by_file, by_kind) {
+        (Some(file), Some(kind)) => Some(format!(
+            "by qualifying the name {file}, or, for a symbol listed without a file, {kind}"
+        )),
+        (Some(one), None) | (None, Some(one)) => Some(format!("by qualifying the name {one}")),
+        (None, None) => None,
+    };
+    match (by_name, qualified) {
+        (Some(name), Some(qualified)) => format!("{name}, or {qualified}"),
+        (Some(name), None) => name,
+        (None, Some(qualified)) => format!("select one of them {qualified}"),
         (None, None) => {
             "no `file:name` or `kind:name` qualifier selects just one of these symbols".to_owned()
         }

@@ -768,6 +768,19 @@ fn qualifier_advice(
     matches: &[cartograph_core::NodeId],
 ) -> String {
     let offered = cartograph_graph::trace::qualifiers(graph, matches);
+    if let Some(name) = offered.by_name {
+        let by_file = if offered.by_file {
+            ", or as `file:name`"
+        } else {
+            ""
+        };
+        let by_kind = offered.by_kind.map_or_else(String::new, |kind| {
+            format!(
+                ", or, for a symbol listed without a file, as `kind:name`, for example `{kind}`"
+            )
+        });
+        return format!(". Select one by its full name, for example `{name}`{by_file}{by_kind}");
+    }
     match (offered.by_file, offered.by_kind) {
         (true, Some(kind)) => format!(
             ". Select one as `file:name`, or, for a symbol listed without a file, as \

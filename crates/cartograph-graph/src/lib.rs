@@ -21,6 +21,7 @@ pub mod blast;
 pub mod bundle;
 pub mod diff;
 pub mod layout;
+pub mod names;
 pub mod trace;
 
 use std::collections::HashMap;
