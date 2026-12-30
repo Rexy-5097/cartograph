@@ -313,41 +313,79 @@ PROHIBITED_DEPS = [
 ]
 
 
+def cargo_manifests():
+    """What each tracked Cargo.toml says, and the ones that are not TOML.
+
+    They are parsed because Cargo reads one dependency from several spellings:
+    a line, a table of its own, a dotted key, or another name with `package`
+    (issue #275).
+    """
+    import tomllib  # Python 3.11; an older one fails this gate and no other
+
+    parsed, problems = {}, []
+    for rel in tracked_files():
+        path = os.path.join(ROOT, rel)
+        if rel.rsplit("/", 1)[-1] != "Cargo.toml" or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                parsed[rel] = tomllib.loads(fh.read())
+        except ValueError as e:  # not TOML, or not UTF-8
+            problems.append(f"{rel} is not read, so what it depends on is not known: {e}")
+    return parsed, problems
+
+
+def workspace_manifest(rel, manifests):
+    """The manifest whose `[workspace.dependencies]` a crate inherits from."""
+    folder = rel.rpartition("/")[0]
+    named = manifests[rel].get("package", {}).get("workspace")
+    if named:
+        return manifests.get(os.path.normpath(f"{folder}/{named}/Cargo.toml").replace(os.sep, "/"), {})
+    while True:
+        above = manifests.get(f"{folder}/Cargo.toml" if folder else "Cargo.toml", {})
+        if "workspace" in above or not folder:
+            return above
+        folder = folder.rpartition("/")[0]
+
+
+def crates_depended_on(rel, manifests):
+    """The crates a manifest depends on, by the names they are published under."""
+    manifest = manifests[rel]
+    shared = workspace_manifest(rel, manifests).get("workspace", {}).get("dependencies", {})
+    tables = [manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values()]
+    crates = set()
+    for table in tables:
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies",
+                     "dev_dependencies", "build_dependencies"):
+            for name, wanted in table.get(kind, {}).items():
+                if isinstance(wanted, dict) and wanted.get("workspace"):
+                    wanted = shared.get(name)
+                renamed = wanted.get("package") if isinstance(wanted, dict) else None
+                crates.add(renamed or name)
+    return sorted(crates)
+
+
 @gate("QG-006", "Architecture compliance")
 def qg006():
-    problems = []
-    manifests = [f for f in tracked_files() if f.endswith("Cargo.toml")]
-    dep_line = re.compile(r'^\s*"?([A-Za-z0-9_-]+)"?\s*=')
-    for mf in manifests:
-        for_lines = read_text(os.path.join(ROOT, mf)).splitlines()
-        if True:
-            in_deps = False
-            for line in for_lines:
-                s = line.strip()
-                if s.startswith("["):
-                    in_deps = "dependencies" in s
-                    continue
-                if in_deps:
-                    m = dep_line.match(line)
-                    if m and m.group(1).lower() in PROHIBITED_DEPS:
-                        problems.append(f"prohibited v1 dependency `{m.group(1)}` in {mf}")
-    # petgraph containment: only cartograph-graph may depend on it...
-    for mf in manifests:
-        if mf == "crates/cartograph-graph/Cargo.toml" or mf == "Cargo.toml":
-            continue
-        if re.search(r"^\s*petgraph", read_text(os.path.join(ROOT, mf)), re.M):
-            if True:
-                problems.append(f"petgraph dependency outside cartograph-graph: {mf}")
+    manifests, problems = cargo_manifests()
+    for rel in manifests:
+        crates = crates_depended_on(rel, manifests)
+        problems += [f"prohibited v1 dependency `{crate}` in {rel}"
+                     for crate in crates if crate.lower() in PROHIBITED_DEPS]
+        # petgraph containment: only cartograph-graph may depend on it...
+        if rel not in ("crates/cartograph-graph/Cargo.toml", "Cargo.toml") and any(
+                crate.startswith("petgraph") for crate in crates):
+            problems.append(f"petgraph dependency outside cartograph-graph: {rel}")
+        # dependency direction: core must not depend on any cartograph crate
+        if rel == "crates/cartograph-core/Cargo.toml" and any(
+                crate.startswith("cartograph-") for crate in crates):
+            problems.append("cartograph-core depends on another cartograph crate")
     # ...and it may not leak through cartograph-graph's public API.
     graph_src = os.path.join(ROOT, "crates", "cartograph-graph", "src")
     for path in source_files(graph_src, ".rs"):
         for i, line in enumerate(read_text(path).splitlines(), 1):
             if re.search(r"\bpub\b.*petgraph::", line) or re.search(r"pub use .*petgraph", line):
                 problems.append(f"petgraph in public API: {os.path.basename(path)}:{i}")
-    # dependency direction: core must not depend on any cartograph crate
-    if True:
-        if re.search(r"^\s*cartograph-", read_text(os.path.join(ROOT, "crates/cartograph-core/Cargo.toml")), re.M):
-            problems.append("cartograph-core depends on another cartograph crate")
     return problems
 
 

@@ -439,6 +439,110 @@ class ActiveMilestone(unittest.TestCase):
             "agentos/context/state.md has no entry for the active milestone, M18"])
 
 
+class ArchitectureGate(unittest.TestCase):
+    """Issue #275: a dependency counts however its manifest spells it."""
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="qg006-")
+        self.addCleanup(remove_tree, self.repo)
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        root = mock.patch.object(G, "ROOT", self.repo)
+        root.start()
+        self.addCleanup(root.stop)
+
+    def problems(self, files):
+        """What the gate says of a repository of these files, by path."""
+        for name in subprocess.run(["git", "-C", self.repo, "ls-files"], capture_output=True, text=True).stdout.split():
+            os.remove(os.path.join(self.repo, name))
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(text if isinstance(text, bytes) else text.encode())
+        subprocess.run(["git", "-C", self.repo, "add", "-A"], check=True, capture_output=True)
+        with redirect_stdout(io.StringIO()):
+            G.qg006()
+        return G.RESULTS.pop()[2]
+
+    def test_a_prohibited_crate_is_found_in_every_spelling(self):
+        for text, crate in (
+            ('[dependencies]\nneo4j = "0.1"\n', "neo4j"),
+            ('[dependencies.sqlx]\nversion = "0.7"\n', "sqlx"),
+            ('[dependencies]\ndb = { package = "diesel", version = "2" }\n', "diesel"),
+            ('[dependencies.db]\npackage = "diesel"\nversion = "2"\n', "diesel"),
+            ("[dependencies]\nredis.workspace = true\n", "redis"),
+            ('[dependencies]\n"redis" = "0.25"\n', "redis"),
+            ('[dev-dependencies]\nredis = "0.25"\n', "redis"),
+            ('[build-dependencies.redis]\nversion = "0.25"\n', "redis"),
+            ("[target.'cfg(unix)'.dependencies]\nredis = \"0.25\"\n", "redis"),
+            ('[target.x86_64-pc-windows-msvc.dependencies.redis]\nversion = "0.25"\n', "redis"),
+            ('[workspace.dependencies]\nredis = "0.25"\n', "redis"),
+            ('dependencies = { redis = "0.25" }\n', "redis"),
+            (b'\xef\xbb\xbf[dependencies]\r\nredis = "0.25"\r\n', "redis"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({"crates/x/Cargo.toml": text}),
+                                 [f"prohibited v1 dependency `{crate}` in crates/x/Cargo.toml"])
+
+    def test_petgraph_stays_in_the_graph_crate(self):
+        ours = "crates/cartograph-graph/Cargo.toml"
+        for text in (
+            '[dependencies]\npetgraph = "0.8"\n',
+            '[dependencies.petgraph]\nversion = "0.8"\n',
+            '[dependencies]\ngraphs = { package = "petgraph", version = "0.8" }\n',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({ours: text, "Cargo.toml": text}), [])
+                self.assertEqual(self.problems({ours: text, "crates/x/Cargo.toml": text}),
+                                 ["petgraph dependency outside cartograph-graph: crates/x/Cargo.toml"])
+
+    def test_a_name_the_workspace_gives_is_the_crate_it_stands_for(self):
+        root = '[workspace.dependencies]\ngraphs = { package = "petgraph", version = "0.8" }\n'
+        inherits = "[dependencies]\ngraphs.workspace = true\n"
+        found = ["petgraph dependency outside cartograph-graph: a/x/Cargo.toml"]
+        self.assertEqual(self.problems({"Cargo.toml": root, "a/x/Cargo.toml": inherits}), found)
+        # The nearest workspace is the crate's own, unless it names another.
+        nearer = '[workspace.dependencies]\ngraphs = "1"\n'
+        self.assertEqual(self.problems({"Cargo.toml": root, "a/Cargo.toml": nearer, "a/x/Cargo.toml": inherits}), [])
+        named = '[package]\nworkspace = "../../b"\n' + inherits
+        self.assertEqual(self.problems({"b/Cargo.toml": root, "a/x/Cargo.toml": named})[-1:],
+                         ["petgraph dependency outside cartograph-graph: b/Cargo.toml"])
+        self.assertIn(found[0], self.problems({"b/Cargo.toml": root, "a/x/Cargo.toml": named}))
+
+    def test_the_core_crate_depends_on_no_other(self):
+        for text in (
+            '[dependencies]\ncartograph-graph = "0.1"\n',
+            '[dependencies.cartograph-graph]\npath = "../cartograph-graph"\n',
+            '[dependencies]\ng = { package = "cartograph-graph", path = "../g" }\n',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({"crates/cartograph-core/Cargo.toml": text}),
+                                 ["cartograph-core depends on another cartograph crate"])
+                self.assertEqual(self.problems({"crates/cartograph-cli/Cargo.toml": text}), [])
+
+    def test_a_name_that_is_no_dependency_is_not_reported(self):
+        for text in (
+            '[dependencies]\nredis-protocol = "4"\nserde = { version = "1", features = ["redis"] }\n',
+            '[features]\npetgraph = []\nredis = ["dep:serde"]\n',
+            '[package.metadata.old-dependencies]\nredis = "a note"\n',
+            "# [dependencies]\n# redis = 1\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({"crates/x/Cargo.toml": text}), [])
+        self.assertEqual(self.problems({"notes/MyCargo.toml": "not TOML ["}), [])
+
+    def test_a_manifest_that_is_not_read_fails_the_gate_and_hides_no_other(self):
+        for text in ("[dependencies\n", b'[dependencies]\nx = "\xff"\n'):
+            with self.subTest(text=text):
+                first, second = self.problems({"a/Cargo.toml": text, "b/Cargo.toml": '[dependencies]\nredis = "1"\n'})
+                self.assertIn("a/Cargo.toml is not read", first)
+                self.assertEqual(second, "prohibited v1 dependency `redis` in b/Cargo.toml")
+
+    def test_an_older_python_fails_this_gate_only(self):
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            self.assertIn("tomllib", self.problems({"Cargo.toml": ""})[0])
+
+
 class GateOutput(unittest.TestCase):
     def test_a_commands_output_is_read_as_utf_8(self):
         code = "import sys; sys.stdout.buffer.write('Łódź '.encode() + bytes([0xff]))"
