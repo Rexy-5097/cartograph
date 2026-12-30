@@ -316,6 +316,9 @@ pub struct ModuleFacts {
     /// What the calls assigned to module-level names are told about the models
     /// of a database object, in source order.
     pub model_options: Vec<ModelOption>,
+    /// What each class body says about a primary key, for the classes that say
+    /// anything: one that is not here declares none.
+    pub class_keys: Vec<ClassKeys>,
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
@@ -335,6 +338,29 @@ pub struct ModelOption {
     pub name: String,
     /// The value, when it is a name, a chain of names, `True` or `False`.
     pub value: Option<String>,
+}
+
+/// What a class body says about a primary key, which decides whether a
+/// Flask-SQLAlchemy model has a table of its own or its parent's (#343).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassKeys {
+    /// The class.
+    pub class: Span,
+    /// The members that are one for certain:
+    /// `id = db.Column(db.Integer, primary_key=True)`, or `__table_args__`
+    /// for a `PrimaryKeyConstraint` in it.
+    pub keys: Vec<String>,
+    /// The first member that may be one and is not read: `id = make_id()`.
+    pub unread: Option<String>,
+    /// The names in the `Mapped[...]` annotations of the columns. One that
+    /// stands for `Annotated[int, mapped_column(primary_key=True)]` makes its
+    /// column a primary key.
+    pub types: Vec<String>,
+    /// Whether something here may give one to the subclasses of a model too: a
+    /// `declared_attr.cascading`, or a `__table_args__` that is a method.
+    pub reaches_subclasses: bool,
+    /// Whether `__table_args__` may hold a `PrimaryKeyConstraint`.
+    pub args_may_hold_one: bool,
 }
 
 /// What a file says about the values its module-scope names hold, so that a

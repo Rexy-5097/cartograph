@@ -130,6 +130,7 @@ pub mod urlconf;
 
 mod receivers;
 pub mod senders;
+mod shared_table;
 mod wrappers;
 
 pub use access_cache::{

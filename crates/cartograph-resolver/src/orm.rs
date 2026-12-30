@@ -39,6 +39,7 @@ use crate::model_base::{
     BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
 };
 use crate::model_queries::{Access, Queries};
+use crate::shared_table::share_tables;
 use cartograph_parser::model::{
     AssignedValue, CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact,
     Symbol, SymbolKind, TypeCheckingBlock,
@@ -102,6 +103,15 @@ pub enum TableName {
         /// The rule that produced it, for the evidence record.
         rule: String,
     },
+    /// The class names no table and has the one of the model it inherits
+    /// from: single-table inheritance (#343).
+    Shared {
+        /// The table name.
+        name: String,
+        /// The model that has it, and why it is shared, for the evidence
+        /// record.
+        with: String,
+    },
     /// The name could not be determined safely.
     ///
     /// Preferred over a guess: a wrong table is worse than a missing one,
@@ -117,7 +127,9 @@ impl TableName {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Declared { name, .. } | Self::Derived { name, .. } => Some(name),
+            Self::Declared { name, .. }
+            | Self::Derived { name, .. }
+            | Self::Shared { name, .. } => Some(name),
             Self::Unresolved { .. } => None,
         }
     }
@@ -128,6 +140,7 @@ impl TableName {
         match self {
             Self::Declared { name, attribute } => format!("{attribute} = \"{name}\""),
             Self::Derived { name, rule } => format!("derived \"{name}\" by {rule}"),
+            Self::Shared { name, with } => format!("shares \"{name}\" with {with}"),
             Self::Unresolved { reason } => format!("table not resolved: {reason}"),
         }
     }
@@ -436,12 +449,16 @@ impl OrmAnalysis {
             .collect();
         analysis.unresolved_candidates =
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
-        for mut model in discovered {
-            if is_the_declarative_base(&model, &index) {
-                continue;
-            }
-            derive_django_default_table(&mut model, &python, &index);
-            derive_default_table(&mut model, &index, &mut trace);
+        let mut models = discovered;
+        models.retain(|model| !is_the_declarative_base(model, &index));
+        for model in &mut models {
+            derive_django_default_table(model, &python, &index);
+            derive_default_table(model, &index, &mut trace);
+        }
+        // Before rivals are left out: a parent is found by its file and name,
+        // also when another class has the name.
+        share_tables(&mut models, &index, &mut trace);
+        for model in models {
             by_name.entry(model.name.clone()).or_default().push(model);
         }
         for (name, mut classes) in by_name {
@@ -2002,7 +2019,7 @@ const MAX_BASE_HOPS: usize = 8;
 /// recorded), assigned some other value, produced by a project function that
 /// happens to be called `declarative_base`, bound by a star import, or not
 /// bound at all.
-fn traces_to_declarative_base(
+pub(crate) fn traces_to_declarative_base(
     file: &FileAnalysis,
     name: &str,
     index: Option<&ModuleIndex<'_>>,

@@ -13,6 +13,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (#343). Two services with a `Base` each no longer report the name as claimed by
   two classes, and a real model called `Base` keeps its table and its links beside
   one.
+- A SQLAlchemy model that names no table and **inherits from another model** has
+  that one's table, so a query on `Manager` reaches `employees` (#343). Under
+  Flask-SQLAlchemy it has it unless a primary key of its own gives it a table of
+  its own. Where that cannot be read, `trace` says what is in the way.
 
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 

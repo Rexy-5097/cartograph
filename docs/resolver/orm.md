@@ -148,6 +148,7 @@ and every edge. An import never resolves to a stub either
 | `__tablename__ = "orders"` | `Declared` — read exactly |
 | `Meta.db_table = "orders"` | `Declared` — read exactly |
 | Flask-SQLAlchemy model without `__tablename__`, its base the `Model` of a `db` traced to `SQLAlchemy(...)` | `Derived` — the class name in snake case, `blog_post` for `BlogPost` ([below](#flask-sqlalchemys-default-329)) |
+| SQLAlchemy model without `__tablename__` that inherits from a model with a table | `Shared` — the parent's table; under Flask-SQLAlchemy only when it has no primary key of its own ([below](#a-model-that-inherits-from-another-one-343)) |
 | any other SQLAlchemy model without `__tablename__` | **Unresolved** |
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
@@ -215,8 +216,9 @@ and one under `if TYPE_CHECKING:` (`typing`'s) never runs: `__tablename__: str`
 there leaves the real `__tablename__ = "orders"` as it is.
 
 Plain SQLAlchemy 2.0 requires
-`__tablename__` on a concrete model, so its absence means abstract or a naming
-callback this analysis cannot see. Both refuse.
+`__tablename__` on a concrete model that inherits from no other one, so its
+absence there means abstract or a naming callback this analysis cannot see. Both
+refuse.
 
 Real evidence for the refusal being right: Django's own `unmanaged_models`
 tests declare `A02` with `db_table = "a01"`. Reading the declaration gives
@@ -252,12 +254,57 @@ library would do so and nothing else can have named the table:
 | the class says `__abstract__ = True` | **Unresolved** — it has no table. A subclass of it has one |
 | a base in the project, at any depth, with a `__tablename__` or `__table__` | **Unresolved** — that is used instead |
 | a base in the project, at any depth, with an `__init_subclass__` | **Unresolved** — it runs before the library looks for a name, and may set one |
-| `class Dog(Animal)`, `Animal` a model with a table | **Unresolved** — `Dog` shares it unless it has a primary key of its own, which is not read |
+| `class Dog(Animal)`, `Animal` a model with a table | that one's, or a table of its own when it has a primary key of its own ([below](#a-model-that-inherits-from-another-one-343)) |
 | a base from outside the project, `class User(UserMixin, db.Model)` | derived; the rule says ``assumes UserMixin (outside the project) set no __tablename__`` |
 | a base that does not resolve, or is not a name (`Generic[T]`, a call), or a metaclass | **Unresolved** |
 | Flask-AppBuilder's `Model`, or `SQLA().Model` | **Unresolved** — only its older versions name tables |
 
 `trace` says why, where it ends at a model whose table is not known.
+
+### A model that inherits from another one (#343)
+
+```python
+class Employee(Base):
+    __tablename__ = "employees"
+
+class Manager(Employee):        # the table `employees`
+    __mapper_args__ = {"polymorphic_identity": "manager"}
+```
+
+SQLAlchemy calls it single-table inheritance: a class that ends up with no table
+of its own uses the one of the model it inherits from, at any depth, also through
+an abstract model. `Manager` is linked to `employees`, and the evidence names the
+parent: ``shares "employees" with `Employee` (app/people.py:3), which it inherits
+from``. Flask-SQLAlchemy would name a table after the class, and does so only
+when the class has a primary key that is not its parent's:
+
+| Written, in Flask-SQLAlchemy | Table |
+|---|---|
+| `class Manager(Employee)` with columns, relationships and methods, none of them a primary key | the parent's |
+| `id = db.Column(..., primary_key=True)` or `mapped_column(..., primary_key=True)` in the class body, or a `PrimaryKeyConstraint` in its `__table_args__` | `manager`, its own |
+| the same in a mixin or an abstract model that comes before the parent, or as what a `@declared_attr` method returns | its own |
+| a primary key in a mixin or abstract model **above** the parent | the parent's: the key is the parent's |
+| `Mapped[int]`, `Mapped[Status]`, `Mapped[datetime]`: a built-in type, one of Python's or SQLAlchemy's modules, or a class of the project | no key |
+| `Mapped[intpk]`, where `intpk` is an `Annotated[...]` or comes from outside the project | **Unresolved** |
+| `id = make_id()`, `id = other.id`, `primary_key=FLAG`, `**options`, a column under an `if`, a `@declared_attr` that does more than return, `__table_args__ = ARGS` | **Unresolved** — it may be a key |
+| a `@declared_attr.cascading` that may be a key, or a `__table_args__` method that may hold one, anywhere above | **Unresolved** — it is run for the subclasses too |
+
+For both libraries the table stays **Unresolved**, and the reason says which it
+is, when something else may name it:
+
+- a base beside the parent has a `__tablename__` or `__table__`;
+- a base, at any depth, has an `__init_subclass__`, a metaclass, or a base that is
+  not a name (`Generic[T]`, a call);
+- the class inherits from two models with a table, from one that may be abstract
+  (`__abstract__ = FLAG`), or from a base that does not resolve to one class;
+- the parent's own table is not known;
+- the models are not traced to SQLAlchemy's declarative base or to
+  `SQLAlchemy(...)`: a `db` from a module that is not read, Flask-AppBuilder's
+  `Model`, or `disable_autonaming=True`.
+
+A base from outside the project is assumed not to decide it, and the evidence
+says so: ``assumes UserMixin (outside the project) set no __tablename__ and no
+primary key``.
 
 ## A base outside the analysed tree (#162)
 
@@ -584,6 +631,12 @@ Raw SQL mapping is a possible future milestone.
   field and sets `abstract = True`, is therefore not reported. On InvenTree
   `d96174c` the only class reported is `AuditLogEntry`
   (`audit/models.py:322`).
+- What `declarative_base(cls=...)` or `declarative_base(metaclass=...)` is given is
+  not read. One whose `__init_subclass__` or metaclass names tables gives a
+  subclass of a model a table of its own, where the parent's is shown.
+- `__tablename__ = None`, and a `@declared_attr` that returns `None`, ask
+  SQLAlchemy for the parent's table. They are not read, and the table stays
+  unresolved.
 - Relationships between models (`ForeignKey`, `relationship(...)`) are not
   read.
 - Shadow detection is file-wide rather than flow-sensitive, so it is
