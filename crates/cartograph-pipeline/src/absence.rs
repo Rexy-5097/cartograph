@@ -254,8 +254,8 @@ impl Analysis {
 
     /// Why the symbol `query` names is not in the graph, when the source has
     /// it: a model whose name two classes share, a class that may be a model,
-    /// or a declaration no proved relationship touches. `None` when nothing
-    /// read declares it.
+    /// or a declaration no proved relationship touches; or the table of a model
+    /// that was refused. `None` when nothing read declares it.
     ///
     /// `query` is read as [`trace::resolve_symbol`] reads it, and a file
     /// qualifier narrows the answer as it narrows the lookup. Meant for a
@@ -299,6 +299,16 @@ impl Analysis {
             ));
         }
 
+        // Nothing else of the name is an answer to `table:users`. To `users` it
+        // is half of one: a handler is often named after what it lists.
+        let may_be_a_table = kind.is_none_or(|kind| kind == NodeKind::Table);
+        let table = (may_be_a_table && file_hint.is_none())
+            .then(|| self.why_no_table(name))
+            .flatten();
+        if kind == Some(NodeKind::Table) && table.is_some() {
+            return table;
+        }
+
         // A `kind:name` query, or a wrong file, can miss a symbol that is in
         // the graph all the same. That one is a near miss, not an absence.
         let in_graph: Vec<&str> = self
@@ -318,7 +328,7 @@ impl Analysis {
             .map(|(file, line)| format!("{file}:{line}"))
             .collect();
         if places.is_empty() {
-            return None;
+            return table;
         }
         // Its callers may be known and refused (#317).
         let refused: Vec<String> = self
@@ -336,8 +346,9 @@ impl Analysis {
         };
         Some(format!(
             "`{name}` is declared in the source ({}), but no relationship in this analysis \
-             touches it{refused}",
-            name_some(&places, str::to_owned)
+             touches it{refused}{}",
+            name_some(&places, str::to_owned),
+            table.map_or_else(String::new, |why| format!(". {why}"))
         ))
     }
 }

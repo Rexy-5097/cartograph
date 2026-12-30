@@ -159,12 +159,14 @@ pub struct Sources {
     /// Repository-relative JavaScript files (`.js`, `.jsx`, `.mjs`, `.cjs`)
     /// the walk passed, sorted. Never analysed. Kept so that an import of
     /// `./config.js` is followed to `config.ts` only when no `config.js`
-    /// exists to be the file it runs (#221).
+    /// exists to be the file it runs (#221), and because a `route.js` serves
+    /// a path of a Next.js application (#325).
     pub javascript: Vec<String>,
     /// Repository-relative files that configure how the project's imports
-    /// resolve ([`ProjectConfig::reads`]), sorted. The walk records them by
-    /// path; the pipeline reads them to tell a project import from a package
-    /// (#249).
+    /// resolve, or a Next.js application ([`ProjectConfig::reads`]), sorted.
+    /// The walk records them by path; the pipeline reads them to tell a project
+    /// import from a package (#249) and which paths the application serves
+    /// (#325). A `next.config.ts` is in `files` too.
     pub module_config: Vec<String>,
     /// Repository-relative files in a language Cartograph does not read
     /// ([`unsupported::is_candidate`]), sorted. Never opened.
@@ -681,7 +683,11 @@ fn list(root: &Path, dir: &Path, out: &mut Sources) -> Result<Vec<PathBuf>, CliE
         } else if SourceLanguage::from_path(name).is_some() {
             if let Ok(rel) = path.strip_prefix(root) {
                 // Forward slashes: these are repository-relative fact paths.
-                out.files.push(rel.to_string_lossy().replace('\\', "/"));
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if ProjectConfig::reads(name) {
+                    out.module_config.push(rel.clone());
+                }
+                out.files.push(rel);
             }
             continue;
         } else if let Ok(rel) = path.strip_prefix(root) {
@@ -704,7 +710,7 @@ fn list(root: &Path, dir: &Path, out: &mut Sources) -> Result<Vec<PathBuf>, CliE
                     .push(rel.to_string_lossy().replace('\\', "/"));
             }
         } else if is_javascript(name) {
-            // Recorded by path and never opened (#221).
+            // Recorded by path, and not opened as source (#221).
             if let Ok(rel) = path.strip_prefix(root) {
                 out.javascript
                     .push(rel.to_string_lossy().replace('\\', "/"));
@@ -914,6 +920,19 @@ mod tests {
             assert!(!file.contains(".."), "traversal in {file}");
         }
         assert!(files.iter().any(|f| f.starts_with("python/")));
+    }
+
+    /// `next.config.ts` is source as well, and is read for its rewrites (#325).
+    #[test]
+    fn a_configuration_in_typescript_is_in_both_lists() {
+        let files = ["web/next.config.ts", "web/a.ts", "app/next.config.mjs"];
+        let tree = Tree::new("next-config", &files);
+        let sources = discover(&tree.0).expect("the tree is analysable");
+        assert_eq!(sources.files, ["web/a.ts", "web/next.config.ts"]);
+        assert_eq!(
+            sources.module_config,
+            ["app/next.config.mjs", "web/next.config.ts"]
+        );
     }
 
     #[test]

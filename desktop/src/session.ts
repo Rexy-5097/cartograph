@@ -196,6 +196,8 @@ export interface BlastResult {
   calibrated: boolean;
   /** Always "representative": one route per artefact, not all of them. */
   routes: string;
+  /** Said of a table that several models name: it may be different tables. */
+  note?: string;
 }
 
 /**

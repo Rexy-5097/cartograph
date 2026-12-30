@@ -7,7 +7,7 @@
 //!
 //! The library names it after the class, unless something in the class's bases
 //! names it, the class is abstract, or it shares the table of a model it
-//! inherits from. So the name is derived only where all of its bases can be
+//! inherits from, which [`crate::shared_table`] decides. So the name is derived only where all of its bases can be
 //! read and `db` is traced to `SQLAlchemy(...)`. A `db.Model` that is one by
 //! its spelling alone, and any other declarative base, name no table.
 
@@ -104,7 +104,7 @@ struct Above {
 
 /// The most classes read above one. Nobody writes as many, and each is a level
 /// of recursion.
-const MOST_BASES: usize = 200;
+pub(crate) const MOST_BASES: usize = 200;
 
 impl Above {
     fn refuse(&mut self, why: String) {
@@ -185,7 +185,7 @@ impl Above {
 }
 
 /// The one class of a file with this name, when nothing else in it has it.
-fn only_class<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> {
+pub(crate) fn only_class<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> {
     let mut named = file
         .symbols
         .iter()
@@ -197,14 +197,14 @@ fn only_class<'f>(file: &'f FileAnalysis, name: &str) -> Option<&'f Symbol> {
 
 /// Whether a class runs code of its own when it is subclassed, before the
 /// library looks for a name.
-fn names_its_subclasses(file: &FileAnalysis, class: &Symbol) -> bool {
+pub(crate) fn names_its_subclasses(file: &FileAnalysis, class: &Symbol) -> bool {
     let mut own = class_bindings(file, class, "__init_subclass__");
     own.next().is_some()
 }
 
 /// Whether a class says it is abstract itself, which its subclasses do not
 /// inherit. `None` when what it says is not `True` or `False`.
-fn is_abstract(file: &FileAnalysis, class: &Symbol) -> Option<bool> {
+pub(crate) fn is_abstract(file: &FileAnalysis, class: &Symbol) -> Option<bool> {
     let mut says = class_bindings(file, class, "__abstract__");
     match (says.next(), says.next()) {
         (None, _) => Some(false),
@@ -214,7 +214,7 @@ fn is_abstract(file: &FileAnalysis, class: &Symbol) -> Option<bool> {
 }
 
 /// The path a base is imported by: `sqlalchemy.orm.DeclarativeBase`.
-fn imported_path(file: &FileAnalysis, base: &str) -> Option<String> {
+pub(crate) fn imported_path(file: &FileAnalysis, base: &str) -> Option<String> {
     let names: Vec<String> = base.split('.').map(str::to_owned).collect();
     object_module(file, &names)
 }
@@ -311,7 +311,7 @@ pub(crate) fn of_a_subclass(file: &FileAnalysis, class: &Symbol, names: &TableNa
 
 /// A class name as Flask-SQLAlchemy writes it: `BlogPost` is `blog_post`,
 /// `HTTPServer` is `http_server` and `OAuth2Token` is `o_auth2_token`.
-fn snake_case(name: &str) -> String {
+pub(crate) fn snake_case(name: &str) -> String {
     let letters: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 4);
     for (at, letter) in letters.iter().enumerate() {

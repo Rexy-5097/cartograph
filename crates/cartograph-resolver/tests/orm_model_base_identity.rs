@@ -1432,3 +1432,117 @@ fn issue_255_a_tablename_under_a_keras_model_is_a_candidate_and_no_model() {
     let plain = row_in(&row_with_tablename("class Model:\n    pass"), &[]);
     assert!(plain.models.is_empty() && plain.unresolved_candidates.is_empty());
 }
+
+// ── a base written `<object>.Model` (#343) ──────────────────────────────
+
+/// The database object need not be called `db`, nor be imported by itself.
+#[test]
+fn issue_343_the_model_of_a_database_object_is_a_base_whatever_the_object_is_called() {
+    let ext = [(
+        "app/extensions.py",
+        "from flask_sqlalchemy import SQLAlchemy\ndatabase = SQLAlchemy()\ndb = database\n",
+    )];
+    for (binding, base) in [
+        ("from app.extensions import db", "db.Model"),
+        ("from app.extensions import database", "database.Model"),
+        ("from app import extensions", "extensions.db.Model"),
+        ("import app.extensions", "app.extensions.db.Model"),
+        ("from app.extensions import db as sa_db", "sa_db.Model"),
+        ("from . import extensions as ext", "ext.db.Model"),
+        ("from app.extensions import *", "database.Model"),
+        (
+            "from flask_sqlalchemy import SQLAlchemy\nstore = SQLAlchemy()",
+            "store.Model",
+        ),
+        (
+            "from flask_sqlalchemy import SQLAlchemy\n\nclass Pooled(SQLAlchemy): pass\n\n\
+             store = Pooled()",
+            "store.Model",
+        ),
+        (
+            "from flask_sqlalchemy import SQLAlchemy\ntry:\n    store = SQLAlchemy(app)\n\
+             except RuntimeError:\n    store = SQLAlchemy()",
+            "store.Model",
+        ),
+    ] {
+        let source = |body: &str| format!("{binding}\n\nclass Row({base}):\n    {body}\n");
+        assert_row(&source("pass"), &ext, OrmFlavor::SqlAlchemy, Some("row"));
+        let named = source("__tablename__ = \"rows\"");
+        assert_row(&named, &ext, OrmFlavor::SqlAlchemy, Some("rows"));
+        // Through a base class of the project's.
+        let abstract_base = format!(
+            "{binding}\n\nclass Kept({base}):\n    __abstract__ = True\n\nclass Row(Kept): pass\n"
+        );
+        assert_row(&abstract_base, &ext, OrmFlavor::SqlAlchemy, Some("row"));
+    }
+    let appbuilder = "from flask_appbuilder import SQLA\nstore = SQLA()\n\n\
+                      class Row(store.Model):\n    __tablename__ = \"rows\"\n";
+    assert_row(appbuilder, &[], OrmFlavor::SqlAlchemy, Some("rows"));
+}
+
+/// `Model` after a dot says nothing of itself.
+#[test]
+fn issue_343_the_model_of_anything_else_is_no_base() {
+    let others = [
+        ("app/ml.py", "class Model:\n    pass\n"),
+        (
+            "app/half.py",
+            "from flask_sqlalchemy import SQLAlchemy\n\nclass Fake: pass\n\nif FLAG:\n    \
+             store = SQLAlchemy()\nelse:\n    store = Fake()\n",
+        ),
+        (
+            "app/held.py",
+            "from flask_sqlalchemy import SQLAlchemy\n\nclass Ext:\n    db = SQLAlchemy()\n\n\
+             ext = Ext()\n",
+        ),
+    ];
+    for (binding, base) in [
+        ("from corp import make\nstore = make()", "store.Model"),
+        ("import keras", "keras.Model"),
+        ("from tensorflow import keras as nn", "nn.Model"),
+        ("from app import ml", "ml.Model"),
+        ("from app.half import store", "store.Model"),
+        ("from app.held import ext", "ext.db.Model"),
+        ("from app.missing import database", "database.Model"),
+        ("", "database.Model"),
+    ] {
+        let source = format!("{binding}\n\nclass Row({base}):\n    pass\n");
+        assert_no_row(&source, &others);
+    }
+    // One that names a table under an unread base is still only reported.
+    let a = orm(&[(
+        "app/models.py",
+        "from corp.db import database\n\nclass Row(database.Model):\n    __tablename__ = \"rows\"\n",
+    )]);
+    assert!(a.models.is_empty(), "{:?}", a.models);
+    assert_eq!(a.unresolved_candidates.len(), 1);
+}
+
+/// Two services with a `User` each: which one a query means is not known,
+/// however the base is spelled, so neither is a model (#343).
+#[test]
+fn issue_343_a_model_of_any_database_object_is_the_rival_of_its_namesake() {
+    let plain = "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase): pass\n\n\
+                 class User(Base):\n    __tablename__ = \"users\"\n";
+    let django = "from django.db import models\n\nclass User(models.Model): pass\n";
+    let query = "from svc.models import User\n\ndef listed(session):\n    \
+                 return session.query(User).all()\n";
+    for object in ["db", "database"] {
+        let web = format!(
+            "from flask_sqlalchemy import SQLAlchemy\n{object} = SQLAlchemy()\n\n\
+             class User({object}.Model): pass\n"
+        );
+        for other in [plain, django] {
+            let a = orm(&[
+                ("svc/models.py", other),
+                ("svc/api.py", query),
+                ("web/models.py", &web),
+            ]);
+            let mut rivals: Vec<_> = a.rivals.iter().map(|m| m.file.as_str()).collect();
+            rivals.sort_unstable();
+            assert_eq!(rivals, ["svc/models.py", "web/models.py"], "{object}");
+            assert_eq!(a.ambiguous, ["User"], "{object}");
+            assert!(a.models.is_empty() && a.accesses.is_empty(), "{object}");
+        }
+    }
+}

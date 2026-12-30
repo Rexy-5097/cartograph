@@ -1,0 +1,477 @@
+# Requests in a project with a Next.js application (#325).
+#
+# A case is a heading, `name: expected`, and its files. The request asked about is
+# the one on the line with `load`. `refused` is `ServedByFrontEnd`; `linked` is an
+# edge to the Python route with the same path, as there is without the
+# application's route files.
+
+### a route file: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a JavaScript route file: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.js
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### an application in src: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/src/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/src/components/list.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### an application at the root: refused
+--- package.json
+{ "dependencies": { "next": "15" } }
+--- app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- components/list.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### an API route of the pages router: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/pages/api/orders.ts
+export default function handler(req, res) { res.json([]); }
+--- web/pages/index.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### its index file: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/pages/api/orders/index.js
+export default function handler(req, res) { res.json([]); }
+--- web/pages/index.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### one with a parameter: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/src/pages/api/orders/[id].ts
+export default function handler(req, res) { res.json([]); }
+--- web/src/pages/index.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### a route group: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/(shop)/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a parameter and an unknown value: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### a parameter and a literal: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders/5");
+
+### a segment after the parameter: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/[id]/items/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}/items`);
+
+### a method the file does not export: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders", { method: "POST" });
+
+### a slash at the end: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders/");
+
+### a query: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders?page=${p}`);
+
+### axios with no base: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+export const load = (id: string, p: string) => axios.get("/api/orders");
+
+### axios with a base of its own path: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+const api = axios.create({ baseURL: "/api" });
+export const load = (id: string, p: string) => api.get("/orders");
+
+### a rewrite that comes after a file without a parameter: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }]; } };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a rewrite before the files, of another path: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return { beforeFiles: [{ source: "/blog/:p*", destination: "/b/:p*" }] }; } };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a rewrite of another path and a parameter: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return [{ source: "/ingest/:path*", destination: "https://ph.example/:path*" }]; } };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### headers for every path: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async headers() { return [{ source: "/(.*)", headers: [] }]; } };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### an empty base path: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { basePath: "" };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### an application with no package.json: refused
+--- package.json
+{ "dependencies": { "next": "15" } }
+--- apps/web/next.config.js
+module.exports = {};
+--- apps/web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- apps/web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a Python wildcard: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/files/list/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/files/list");
+
+### a rewrite and no route file: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }]; } };
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a rewrite in TypeScript and no route file: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.ts
+export default { async rewrites() { return [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }]; } };
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a rewrite comes before a parameter: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }]; } };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### so does one written in TypeScript: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.ts
+export default { async rewrites() { return [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }]; } };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### so does one with a pattern: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { rewrites: () => [{ source: "/api/:path((?!auth).*)*", destination: "http://localhost:8000/api/:path*" }] };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### rewrites in another file: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+const rewrites = require("./rewrites");
+module.exports = { rewrites };
+--- web/app/api/orders/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### a rewrite before the files: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { async rewrites() { return { beforeFiles: [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }] }; } };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a catch-all that passes requests on: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/[...path]/route.ts
+export async function GET(req: Request) { return forward(req); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### an optional catch-all: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/[[...route]]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a catch-all of the pages router: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/pages/api/[...path].ts
+export default function handler(req, res) { res.json([]); }
+--- web/pages/index.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a parameter for what Python names: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/[resource]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a parameter for a last segment Python names: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/reports/[id]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/reports/stats");
+
+### route files of other paths: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/auth/[...nextauth]/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/api/health/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a fixed file and an unknown value: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/export/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch(`/api/orders/${id}`);
+
+### a private directory: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/_api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a base path: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = { basePath: "/docs" };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a Vite application beside it: linked
+--- apps/web/package.json
+{ "dependencies": { "next": "15" } }
+--- apps/web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- apps/admin/package.json
+{ "devDependencies": { "vite": "5" } }
+--- apps/admin/src/list.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a Vite application inside it: linked
+--- package.json
+{ "dependencies": { "next": "15" } }
+--- app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- admin/package.json
+{ "devDependencies": { "vite": "5" } }
+--- admin/src/list.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a second application without the file: linked
+--- apps/a/package.json
+{ "dependencies": { "next": "15" } }
+--- apps/a/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- apps/b/package.json
+{ "dependencies": { "next": "15" } }
+--- apps/b/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a client module of a Vite project: linked
+--- package.json
+{ "dependencies": { "react": "18" } }
+--- src/pages/api/orders.ts
+export const load = (id: string, p: string) => fetch("/api/orders");
+--- src/pages/api/index.ts
+export * from "./orders";
+
+### no package.json at all: linked
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a package that two applications may use: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- packages/client/package.json
+{ "name": "@acme/client" }
+--- packages/client/src/index.ts
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### what the route file itself requests: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+import { http } from "backend-client";
+export const load = (id: string, p: string) => http.get("/api/orders");
+
+### rewrites in another file beside headers here: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+const rewrites = require("./config/rewrites");
+module.exports = { rewrites, async headers() { return [{ source: "/fonts/:path*", headers: [] }]; } };
+--- web/config/rewrites.js
+module.exports = async () => ({ beforeFiles: [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }] });
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a configuration that is another file: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = require("../config/next.shared");
+--- config/next.shared.js
+module.exports = { rewrites: async () => ({ beforeFiles: [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }] }) };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a configuration that checks the environment: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+import { env } from "./src/env.js";
+export default { async rewrites() { return [{ source: "/ingest/:p*", destination: env.POSTHOG }]; } };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a generated client that is given its address: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/orders.ts
+import { OpenAPI } from "./core/OpenAPI";
+import { request as __request } from "./core/request";
+export const load = () => __request(OpenAPI, { method: "GET", url: "/api/orders" });
+--- web/lib/core/OpenAPI.ts
+export const OpenAPI = { BASE: "http://localhost:8000" };
+--- web/lib/core/request.ts
+export const request = (config, options) => fetch(config.BASE + options.url, { method: options.method });
+
+### a request that is only described: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+export const load = () => axios.request({ method: "GET", url: "/api/orders" });
+
+### a body that has a url: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+export const load = () => axios.post("/api/orders", { method: "POST", url: "/a.png" }); // "POST"

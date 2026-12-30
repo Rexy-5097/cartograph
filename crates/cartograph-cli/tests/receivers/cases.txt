@@ -1,0 +1,354 @@
+# Calls of `get`, `post` or `delete` with a path, and whether they are requests
+# (#324).
+#
+# A case is a heading, `name: expected`, and its files. `expected` is what is
+# listed: each request as its route and `exact`, or the reason it is refused for,
+# separated by `;`. `none` is that nothing is.
+
+### a Map: none
+--- web/a.ts
+const cache = new Map<string, unknown>();
+export const cached = () => cache.get("/api/orders");
+
+### a Map named like a client: none
+--- web/a.ts
+const api = new Map<string, unknown>();
+export const cached = () => api.get("/api/orders");
+
+### a field declared a Map: none
+--- web/a.ts
+export class A {
+  private c: Map<string, unknown>;
+  constructor() { this.c = make(); }
+  f() { return this.c.get("/api/orders"); }
+}
+
+### a Map the constructor is given: none
+--- web/a.ts
+export class A {
+  constructor(private readonly cache: Map<string, unknown>) {}
+  f() { return this.cache.get("/api/orders"); }
+}
+
+### a parameter that may be missing: none
+--- web/a.ts
+export const f = (m: ReadonlyMap<string, X> | undefined) => m?.get("/api/orders");
+
+### a read-only parameter: none
+--- web/a.ts
+export const f = (p: Readonly<URLSearchParams>) => p.get("/api/orders");
+
+### a WeakMap: none
+--- web/a.ts
+export const f = (seen: WeakMap<object, X>) => seen.get("/api/orders");
+
+### a Set: none
+--- web/a.ts
+const inflight = new Set<string>();
+export const done = () => inflight.delete("/api/orders");
+
+### Headers and FormData: none
+--- web/a.ts
+const headers = new Headers();
+export function f(form: HTMLFormElement) {
+  const data = new FormData(form);
+  data.delete("/api/orders");
+  return headers.get("/api/orders");
+}
+
+### the parameters of a URL: none
+--- web/a.ts
+export function f(x: string) {
+  const u = new URL(x);
+  const { searchParams } = new URL(x);
+  searchParams.get("/api/orders");
+  return u.searchParams.get("/api/orders");
+}
+
+### a service worker's cache: none
+--- web/a.ts
+export async function f() {
+  const cache = await caches.open("v1");
+  return cache.delete("/api/orders");
+}
+
+### a Map from another module: none
+--- web/a.ts
+import { cache } from "./cache";
+export const f = () => cache.get("/api/orders");
+--- web/cache.ts
+export const cache = new Map<string, unknown>();
+
+### a Map in a React ref: none
+--- web/a.tsx
+import { useMemo, useRef } from "react";
+export function F() {
+  const r = useRef(new Map());
+  const m = useMemo(() => new Map(), []);
+  r.current.get("/api/orders");
+  return m.get("/api/orders");
+}
+
+### parameters in a Vue ref: none
+--- web/a.ts
+import { computed, ref } from "vue";
+const cache = ref(new Map());
+const query = computed(() => new URLSearchParams(location.search));
+export const f = () => cache.value.get("/api/orders");
+export const g = () => query.value.get("/api/orders");
+
+### a package that stores values: none
+--- web/a.ts
+import { LRUCache } from "lru-cache";
+const cache = new LRUCache({ max: 5 });
+export const f = () => cache.get("/api/orders");
+
+### a parameter of a package's type: none
+--- web/a.ts
+import type { LRUCache } from "lru-cache";
+export const f = (cache: LRUCache<string, X>) => cache.get("/api/orders");
+
+### the headers of a Next.js request: none
+--- web/a.ts
+import { headers } from "next/headers";
+export async function f() {
+  const h = await headers();
+  return h.get("/api/orders");
+}
+
+### a route of an Express router named api: none
+--- web/a.ts
+import express from "express";
+import { list } from "./handlers";
+const api = express.Router();
+api.get("/api/orders", list);
+
+### a route of Fastify with options: none
+--- web/a.ts
+import Fastify from "fastify";
+const app = Fastify();
+app.get("/api/orders", { schema: {} }, async () => []);
+
+### Django's cache: none
+--- jobs/a.py
+from django.core.cache import cache
+
+
+def f():
+    return cache.get("/api/orders")
+
+### redis: none
+--- jobs/a.py
+import redis
+
+client = redis.Redis()
+
+
+def f():
+    return client.get("/api/orders")
+
+### a parameter that one caller gives a Map: GET /api/orders exact
+--- web/a.ts
+export function load(source) { return source.get("/api/orders"); }
+--- web/a.test.ts
+import { load } from "./a";
+load(new Map());
+
+### a Map or a client: GET /api/orders exact
+--- web/a.ts
+import type { AxiosInstance } from "axios";
+export const f = (m: Map<string, X> | AxiosInstance) => m.get("/api/orders");
+
+### a variable that is given a client later: GET /api/orders exact
+--- web/a.ts
+import axios from "axios";
+let c: any = new Map();
+c = axios.create();
+export const f = () => c.get("/api/orders");
+
+### a client out of a Map: GET /api/orders exact
+--- web/a.ts
+const clients = new Map<string, any>();
+export function f() {
+  const c = clients.get("a");
+  return c.get("/api/orders");
+}
+
+### the clients in a Map: GET /api/orders exact
+--- web/a.ts
+import type { AxiosInstance } from "axios";
+export function f(clients: Map<string, AxiosInstance>) {
+  for (const c of clients.values()) c.get("/api/orders");
+}
+
+### a class of a package that is not known: GET /api/orders exact
+--- web/a.ts
+import { RestClient } from "@acme/sdk";
+const sdk = new RestClient();
+export const f = () => sdk.get("/api/orders");
+
+### the project's own Map: GET /api/orders exact
+--- web/a.ts
+import { Map } from "./map";
+const m = new Map();
+export const f = () => m.get("/api/orders");
+--- web/map.ts
+export class Map { get(path: string) { return this.sent.push(path); } }
+
+### the project's own type called Map: GET /api/orders exact
+--- web/a.ts
+import type { Map } from "./map";
+export const f = (m: Map) => m.get("/api/orders");
+--- web/map.ts
+export interface Map { get(path: string): Promise<unknown>; }
+
+### an interface of the file called Headers: GET /api/orders exact
+--- web/a.ts
+interface Headers { get(path: string): Promise<unknown>; }
+export const f = (h: Headers) => h.get("/api/orders");
+
+### the project's own redis module: GET /api/orders exact
+--- web/tsconfig.json
+{ "compilerOptions": { "baseUrl": "." } }
+--- web/a.ts
+import { cache } from "redis";
+export const f = () => cache.get("/api/orders");
+--- web/redis.ts
+import axios from "axios";
+export const cache = axios.create();
+
+### the project's own Python redis module: GET /api/orders exact
+--- jobs/a.py
+from redis import client
+
+
+def f():
+    return client.get("/api/orders")
+--- jobs/redis.py
+import requests
+
+client = requests.Session()
+
+### the client half of a package of routes: GET /api/orders exact
+--- web/a.ts
+import { hc } from "hono/client";
+const client = hc("/");
+export const f = () => client.get("/api/orders");
+
+### a client that a Fastify app carries: GET /api/orders exact
+--- web/a.ts
+import Fastify from "fastify";
+const fastify = Fastify();
+export const f = () => fastify.axios.get("/api/orders");
+
+### a client in a React ref: GET /api/orders exact
+--- web/a.tsx
+import axios from "axios";
+import { useRef } from "react";
+export function F() {
+  const c = useRef(axios.create());
+  return c.current.get("/api/orders");
+}
+
+### a request behind a cache: UNKNOWN /api/orders strong
+--- web/a.ts
+const cache = new Map<string, unknown>();
+export async function load() {
+  if (cache.has("/api/orders")) return cache.get("/api/orders");
+  return fetch("/api/orders");
+}
+
+### a client with a cache of its own: GET /api/orders exact
+--- web/a.ts
+import axios from "axios";
+export class Api {
+  private cache = new Map<string, unknown>();
+  private http = axios.create();
+  cached() { return this.cache.get("/api/orders"); }
+  load() { return this.http.get("/api/orders"); }
+}
+
+### the parameters of a URL from Node's module: none
+--- web/a.ts
+import { URLSearchParams } from "node:url";
+export const f = (q: string) => new URLSearchParams(q).get("/api/orders");
+export const g = (p: URLSearchParams) => p.delete("/api/orders");
+--- web/b.ts
+import url from "url";
+const u = new url.URL("http://a.example");
+export const f = () => u.searchParams.get("/api/orders");
+
+### the project's own url module: GET /api/orders exact
+--- web/tsconfig.json
+{ "compilerOptions": { "baseUrl": "." } }
+--- web/a.ts
+import { api } from "url";
+export const f = () => api.get("/api/orders");
+--- web/url.ts
+import axios from "axios";
+export const api = axios.create();
+
+### a field that a class extending this one gives a client: GET /api/orders exact
+--- web/a.ts
+export class Service {
+  protected transport: any = new Map();
+  list() { return this.transport.get("/api/orders"); }
+}
+--- web/b.ts
+import { Service } from "./a";
+export class Middle extends Service {}
+--- web/c.ts
+import axios from "axios";
+import { Middle } from "./b";
+export class Orders extends Middle {
+  constructor() { super(); this.transport = axios.create(); }
+}
+
+### an attribute that a Python class extending this one replaces: GET /api/orders exact
+--- jobs/a.py
+import redis
+
+
+class Fetcher:
+    client = redis.Redis()
+
+    def go(self):
+        return self.client.get("/api/orders")
+
+
+class Sub(Fetcher):
+    def __init__(self, client):
+        self.client = client
+
+### a field that a class extending this one gives another Map: none
+--- web/a.ts
+export class Service {
+  protected cache = new Map<string, unknown>();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Service {
+  protected cache = new Map<string, unknown>([["a", 1]]);
+  close() { this.cache = null; }
+}
+
+### a field held to its type in every class: none
+--- web/a.ts
+export class Service {
+  protected cache: Map<string, unknown> = new Map();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Service {
+  constructor(shared) { super(); this.cache = shared; }
+}
+
+### a field of the same name in a class that does not extend it: none
+--- web/a.ts
+import axios from "axios";
+class Other {}
+export class Service {
+  private cache = new Map<string, unknown>();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Other {
+  private cache = axios.create();
+}

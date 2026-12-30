@@ -33,6 +33,7 @@ produces no edge.
 | Canonical routes | `canonical.rs`, `normalize.rs` | [canonical-routes.md](canonical-routes.md) |
 | Dynamic URL evaluation | `symbolic.rs`, `evaluator.rs`, `dynamic.rs` | [dynamic-urls.md](dynamic-urls.md) |
 | Cross-language matching, and the `HttpCall` edge | `matching.rs`, `edge.rs` | [matching.md](matching.md) |
+| Requests that a Next.js application answers itself | `front_end.rs`, `next_config.rs` | [matching.md](matching.md#requests-that-the-front-end-answers) |
 | Router prefix composition | `routers.rs` | [routers.md](routers.md) |
 | Import resolution | `imports.rs` | [imports.md](imports.md) |
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
@@ -53,6 +54,9 @@ observations. On the client side, in TypeScript and TSX:
 - `.get`, `.post` and the other method calls on an object named `axios`,
   `client`, `http` or `api`, or on any name an import binds to axios's default
   or namespace export (`import Axios from 'axios'`);
+- those methods on any other object, when the URL they are given starts with `/`,
+  `http://` or `https://`. A call on something known to send no request, a `Map`
+  or a router, is left out ([client-bases.md](client-bases.md#what-is-not-a-request));
 - axios called as a function, `axios(url, config)`, under any import name, and
   an instance the same file creates, `service(url, config)`. An imported
   instance called with a URL first is not observed, because where the call is
@@ -60,7 +64,10 @@ observations. On the client side, in TypeScript and TSX:
   `request({ url })`, it is;
 - a request configuration object whose `url` or `endpoint` key holds a path —
   the shape a generated OpenAPI client uses. A `path` key is deliberately not
-  read, because frontend router tables use it. Only a config-first call is
+  read, because frontend router tables use it. On an object of one of the names
+  above, or an axios instance the file creates, the `url` may be relative,
+  `api.request({ url: 'orders' })`, as in `api.get('orders')`; a `url` held in a
+  variable is not read. Only a config-first call is
   read: a positional URL, literal or not, is never replaced by an object's
   `url` (`axios.post(url, data, config)`, `fetch(url, init)`, #173), and a
   `method` is the object's last effective value, or none when a later spread
@@ -82,6 +89,9 @@ On the server side, in Python:
   mountings, which compose the path a route is actually served on;
 - Flask's `Blueprint(..., url_prefix=...)` and `register_blueprint(child,
   url_prefix=...)`, which do the same by Flask's own rules;
+- flask-restx's `Api(app, prefix=...)`, `Namespace(name, path=...)` and
+  `add_namespace(child, path=...)`, whose routes are classes that define a
+  function for each method they serve;
 - Django mounts — `include(...)` of a module path, a list or a dotted name
   bound by an import, and a list spliced into `urlpatterns` (`*spread`, `+`,
   `+=`, `.extend()`) — which compose the path a URL-conf entry is served on
@@ -145,7 +155,10 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 
 - **TypeScript, TSX and Python only.** No other language is parsed.
 - **No JavaScript backends.** Express, Hono and similar route registrations are
-  not extracted as routes.
+  not extracted as routes. Of a Next.js route file only the path it serves is
+  known, from its place, and a request to it is not linked to a Python route with
+  the same path ([matching.md](matching.md#requests-that-the-front-end-answers),
+  #325). What the file requests in turn is not joined to that request.
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
 - **ORM: SQLAlchemy and Django only**, and only accesses that name the model
@@ -170,7 +183,9 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
 - **DRF routers are not modelled.** `router.register(...)`, view sets,
   `@action` and `include(router.urls)` produce no route, so a request served
   only through a router is reported as having no matching route.
-- **Deployment-time URL rewrites are not modelled.** An axios `baseURL` is
+- **Deployment-time URL rewrites are not modelled.** The rewrites of
+  `next.config.*` are read only to tell whether a request gets to a route file
+  before them; a path is never rewritten. An axios `baseURL` is
   composed only when it is provable for the call: a literal (or no
   `baseURL`) on an instance created once with `axios.create(…)` and bound by
   `const`, which no module unsettles. The instance may be imported, under any

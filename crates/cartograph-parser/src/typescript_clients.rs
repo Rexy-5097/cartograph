@@ -46,11 +46,21 @@ impl Builder<'_> {
             }
             "public_field_definition" => {
                 if let Some(name) = node.child_by_field_name("name").and_then(|n| self.key(n)) {
-                    let value = match node.child_by_field_name("value") {
-                        Some(value) => self.expr(value, scope, 0),
-                        None => ClientExpr::Typed(self.names(node.child_by_field_name("type"))),
-                    };
-                    self.bind_name(scope, name, value, scope, span_of(node, self.source));
+                    let annotation = node.child_by_field_name("type");
+                    let of_type = self.of_type(annotation);
+                    let at = span_of(node, self.source);
+                    if let Some(value) = node.child_by_field_name("value") {
+                        let value = self.expr(value, scope, 0);
+                        self.bind_name(scope, name.clone(), value, scope, at);
+                        if let Some(of_type) = of_type {
+                            let declared = ClientExpr::Typed(vec![of_type]);
+                            self.bind_name(scope, name, declared, scope, at);
+                        }
+                    } else {
+                        let mut types = self.names(annotation);
+                        types.extend(of_type);
+                        self.bind_name(scope, name, ClientExpr::Typed(types), scope, at);
+                    }
                 }
             }
             "variable_declaration" | "lexical_declaration" => {
@@ -68,6 +78,14 @@ impl Builder<'_> {
                             .child_by_field_name("value")
                             .map_or(ClientExpr::Nothing, |value| self.expr(value, scope, 0));
                         self.bind_pattern(name, value, bound_in, scope);
+                        if let Some(of_type) = self.of_type(declarator.child_by_field_name("type"))
+                        {
+                            let at = span_of(name, self.source);
+                            let declared = ClientExpr::Typed(vec![of_type]);
+                            if name.kind() == "identifier" {
+                                self.bind_name(bound_in, self.text(name), declared, scope, at);
+                            }
+                        }
                     }
                 }
             }
@@ -148,7 +166,9 @@ impl Builder<'_> {
         inner: usize,
     ) {
         let index = self.facts.scopes[inner].params.len();
-        let types = self.names(parameter.child_by_field_name("type"));
+        let annotation = parameter.child_by_field_name("type");
+        let mut types = self.names(annotation);
+        types.extend(self.of_type(annotation));
         let name = self.text(pattern);
         self.facts.scopes[inner].params.push(ClientParam {
             name: name.clone(),
@@ -191,6 +211,33 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// All an annotation allows, `Readonly<…>` looked through; `None` where a
+    /// part of it has no name, `any` or `{ get(url: string): … }`.
+    fn of_type(&self, annotation: Option<Node<'_>>) -> Option<ClientExpr> {
+        let mut names = Vec::new();
+        let mut stack = vec![annotation?];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "type_annotation" | "union_type" | "parenthesized_type" => {
+                    stack.extend(children(node));
+                }
+                "literal_type" if matches!(self.str(node), "null" | "undefined") => {}
+                "type_identifier" | "nested_type_identifier" => names.push(self.text(node)),
+                "generic_type" => {
+                    let parts = children(node);
+                    let (name, arguments) = (parts.first()?, parts.get(1)?);
+                    if self.str(*name) == "Readonly" {
+                        stack.extend(children(*arguments));
+                    } else {
+                        names.push(self.text(*name));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (!names.is_empty()).then_some(ClientExpr::OfType(names))
     }
 
     /// Binds each name in a declaration's pattern. A destructured name is the

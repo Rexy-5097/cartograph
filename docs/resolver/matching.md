@@ -131,7 +131,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed | no |
+| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed, or the front end answers the request itself | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -197,6 +197,46 @@ fits it, an ambiguous one included (#300): `analytics.track({ url:
 ([client-tracing.md](client-tracing.md#what-is-recorded)). The candidates are
 kept. A URL that fits no route stays `NoMatch`.
 
+### Requests that the front end answers
+
+A page of a Next.js application sends `fetch('/api/orders')` to the application
+itself. When the application has a route file for the path, that file answers, and
+the Python route with the same path is not reached by the request. Such a request
+is refused after ranking with `ServedByFrontEnd` (#325), also only where it would
+otherwise be `Exact` or `Strong`. The candidates are kept, and the text of `match`
+names the file; its `--json`, whose shape is fixed, gives the reason only. `blast`
+lists the request as refused, because the file may pass it on; what the file
+requests in turn is not joined to it.
+
+- **The application** is the nearest directory above the file with a
+  `package.json` or a `next.config.*`, when that `package.json` depends on `next`
+  or a `next.config.*` is there. The file with the request and the route file have
+  to be in the same one.
+- **A route file** is `app/**/route` or `pages/api/**`, also under `src/`, ending
+  in `.ts`, `.tsx`, `.js` or `.jsx`. Only its place is read: `(group)` and `@slot`
+  are not in the path, `[id]` takes any value, and a directory `_private` or
+  `(.)intercepted` serves nothing. What it exports does not count, because Next.js
+  answers another method with 405 and does not pass it on.
+- **A catch-all is no evidence.** `app/api/[...path]/route.ts` is how an
+  application passes every request on to another server. Neither is a `[resource]`
+  where the Python route has a fixed segment, nor a fixed segment where the
+  request has an unknown value.
+- **Rewrites in `next.config.*` may come first**: those in `beforeFiles` before
+  every route file, any other before one with a `[param]`. A request that one may
+  take keeps its link. The configuration is searched for each `source` and not
+  run, so a `source` of `headers()` or `redirects()` counts as well when the file
+  has rewrites, and rewrites with no `source` in the file are taken to cover every
+  path.
+- **Nothing is refused** with a `basePath` that is a literal and not empty, or with
+  a configuration that cannot be read or that takes something from another file of
+  the project (`require("./rewrites")`, `export { default } from "../next.shared"`),
+  because the rewrites or the `basePath` may be there. A module called `env` and
+  `package.json` do not count, nor does an import that binds nothing.
+- **A generated client is given its server's address apart from the path.** A
+  request described after another argument, `request(OpenAPI, { url })`, is not
+  refused, because it may go to Python directly.
+- A request in a route file, and one of Python code, is never refused by this rule.
+
 ## Confidence
 
 Uncalibrated **priors** from the specification's ladder, not measurements.
@@ -255,6 +295,22 @@ a location, so an unexplainable edge cannot be constructed.
 - **No same-service scoping.** Two services in one monorepo declaring the same
   route are correctly reported as ambiguous, but Cartograph cannot yet tell
   that a client belongs to one of them.
+- **What a front end serves is known for Next.js route files only.** The routes of
+  Express, Remix, SvelteKit or Nuxt, a Next.js page at the path of a Python route,
+  and what `middleware.ts` does are not looked at, so a request that one of them
+  answers is still joined to a Python route with the same path. So is one in a
+  package that several applications may use (`packages/client`, `libs/`), one to a
+  catch-all file, and one that a `fallback` rewrite would take only after a
+  `[param]` file.
+- **A request whose base is set out of sight is taken for one to the front end.**
+  When a client of a package, of the project or generated code sends to an address
+  that is not seen, `this.httpRequest.request({ url })` or a client of a `@hey-api`
+  package for example, and a route file has the path, the request is refused,
+  although it may go to Python directly. This holds in the browser and on the
+  server's side of the application.
+- **Not all of a Next.js configuration is seen.** Rewrites or a `basePath` that a
+  package adds to it are missed, so a request that they send to Python is refused
+  when a route file has its path. `pageExtensions` is not read.
 - **Test-client calls are matched like any other**, because syntactically they
   are HTTP requests.
 - **A client's absolute URL never matches**, whether the call wrote it or the

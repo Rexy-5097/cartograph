@@ -747,6 +747,9 @@ fn collect_clients<'a>(
     let in_tests = axios.in_tests.contains(analysis.path.as_str());
     let axios = axios.of(&analysis.path);
     for call in &analysis.http_calls {
+        if bases.is_no_request(analysis, call) {
+            continue;
+        }
         let from_enum = cartograph_resolver::dynamic::resolve_enum_url(call, analysis, modules);
         let enum_path = from_enum.is_some();
         let resolved = from_enum
@@ -917,8 +920,8 @@ struct Resolved {
     client_call_edges: HashSet<EdgeId>,
 }
 
-/// Reads the files that say what the project's imports name (#249), when
-/// called.
+/// Reads the files that say what the project's imports name (#249) and what its
+/// Next.js applications serve (#325), when called.
 ///
 /// Read again on every run that needs them, like the list of files itself: they decide only
 /// resolution, which no cache holds. One that cannot be read is passed on as
@@ -942,8 +945,10 @@ fn read_project_config(
 ///
 /// `javascript` is the JavaScript files discovery passed, which are never
 /// analysed but decide whether an import naming one reaches its `TypeScript`
-/// source (#221). `config` is what the project's module configuration says of
-/// an import that is not relative (#249), read only if one has to be followed.
+/// source (#221) and may be route files of a Next.js application (#325).
+/// `config` is what the project's module configuration says of an import that is
+/// not relative (#249) and of such an application, read only when one of the two
+/// has to be decided.
 fn resolve(
     analyses: &[FileAnalysis],
     javascript: &[String],
@@ -976,7 +981,7 @@ fn resolve(
     let bases = cartograph_resolver::ClientBases::build(analyses, &modules, &exported);
     // A request described to a function that is not known to send it, until
     // the function's own code shows that it does (#300).
-    let senders = cartograph_resolver::Senders::build(analyses, &axios.application);
+    let senders = cartograph_resolver::Senders::build(analyses, &axios.application, &bases);
     // And one on the project's own client may be sent to another path than it
     // states (#316).
     let wrappers = cartograph_resolver::Wrappers::build(analyses, &modules);
@@ -1000,12 +1005,14 @@ fn resolve(
         );
     }
 
+    totals.http_observations = clients.len();
+
     let index = RouteIndex::build(backend);
     let endpoints = index
         .routes()
         .map(|route| Endpoint::of(route, &handlers))
         .collect();
-    let results: Vec<MatchResult> = clients.iter().map(|c| match_client(c, &index)).collect();
+    let results = decide(&clients, &index, &modules);
 
     // Edges are built only from accepted matches; the graph is the product of
     // the decisions, never an input to them.
@@ -1092,6 +1099,21 @@ fn resolve(
     })
 }
 
+/// What becomes of each request, in order.
+fn decide(
+    clients: &[cartograph_resolver::CanonicalRoute],
+    routes: &RouteIndex,
+    modules: &ModuleIndex<'_>,
+) -> Vec<MatchResult> {
+    // What a Next.js application answers itself does not reach a Python route
+    // with the same path (#325).
+    let front_end = cartograph_resolver::FrontEndRoutes::build(modules);
+    clients
+        .iter()
+        .map(|client| front_end.refuse(match_client(client, routes)))
+        .collect()
+}
+
 pub use cartograph_resolver::routers::is_test_path;
 
 fn graph_failure(error: &cartograph_graph::GraphError) -> CliError {
@@ -1111,7 +1133,6 @@ fn tally_files(analyses: &[FileAnalysis], totals: &mut Totals) -> (Languages, Ve
         totals.files += 1;
         totals.symbols += analysis.symbols.len();
         totals.routes += analysis.routes.len();
-        totals.http_observations += analysis.http_calls.len();
 
         match analysis.language {
             SourceLanguage::TypeScript => languages.typescript += 1,
