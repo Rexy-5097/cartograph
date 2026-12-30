@@ -382,7 +382,7 @@ pub fn resolve_url(
 }
 
 /// Whether any of the value's text is determined.
-fn has_determined_text(value: &SymbolicValue) -> bool {
+pub(crate) fn has_determined_text(value: &SymbolicValue) -> bool {
     match value {
         SymbolicValue::Literal { .. } => true,
         SymbolicValue::Concat { parts } => parts.iter().any(has_determined_text),

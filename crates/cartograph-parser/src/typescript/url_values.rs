@@ -5,15 +5,21 @@
 //! may bind the name (a parameter, a `let`, a loop, a destructuring) can hold
 //! more than one value and is not read. A name nothing hides is the module's,
 //! and is left to the resolver, which also knows the imports.
+//!
+//! For the resolver, the module's own `const`s are read the same way, objects
+//! of addresses included. What may change such an object is in
+//! [`super::url_changes`].
 
 use tree_sitter::Node;
 
+use super::outline::Outline;
 use super::{
-    Walker, has_keyword_child, is_plus_expression, request_location, string_content,
+    Walker, has_keyword_child, is_plus_expression, request_location, string_content, unwrap_once,
     unwrap_typescript_value,
 };
-use crate::model::RequestContext;
-use crate::url_values::{RequestUrl, UrlValue};
+use crate::model::{Callee, RequestContext};
+use crate::syntax::callee_of;
+use crate::url_values::{NamedUrlValue, RequestUrl, Sealed, UrlEntry, UrlValue};
 
 /// The most values read inside one another. It also ends two constants that
 /// name each other.
@@ -22,12 +28,23 @@ const DEEPEST: usize = 16;
 /// The most values read for one URL.
 const MOST: usize = 64;
 
-/// How much may still be read. Past it nothing is said of the URL at all.
-struct Budget {
+/// The most values read of one `const` of the module, which may hold every
+/// address of a project.
+const MOST_IN_A_CONSTANT: usize = 4_096;
+
+/// Up to this many values, an object is kept whatever it holds.
+const FEW: usize = 64;
+
+/// One reading of a value.
+pub(super) struct Reading {
+    /// How much may still be read. Past it nothing is said of the value at all.
     values: usize,
+    /// Whether it is a `const` of the module that is read: no scope is around
+    /// it that could hide a name, and its object can be followed.
+    of_the_module: bool,
 }
 
-impl Budget {
+impl Reading {
     fn take(&mut self) -> Option<()> {
         self.values = self.values.checked_sub(1)?;
         Some(())
@@ -65,9 +82,12 @@ impl<'a> Walker<'a> {
         if url.kind() == "string" {
             return;
         }
-        let mut budget = Budget { values: MOST };
+        let mut reading = Reading {
+            values: MOST,
+            of_the_module: false,
+        };
         let value = self
-            .url_value(url, 0, &mut budget)
+            .url_value(url, 0, &mut reading)
             .filter(|value| !matches!(value, UrlValue::Unread(_)));
         if value.is_some() || sends_get {
             self.analysis.url_values.add(RequestUrl {
@@ -79,8 +99,8 @@ impl<'a> Walker<'a> {
     }
 
     /// The value of an expression; `None` when it is too large to read.
-    fn url_value(&self, node: Node<'_>, depth: usize, budget: &mut Budget) -> Option<UrlValue> {
-        budget.take()?;
+    fn url_value(&self, node: Node<'_>, depth: usize, reading: &mut Reading) -> Option<UrlValue> {
+        reading.take()?;
         if depth > DEEPEST {
             return None;
         }
@@ -91,13 +111,16 @@ impl<'a> Walker<'a> {
         }
         match node.kind() {
             "string" => Some(UrlValue::Text(string_content(node, self.source))),
-            "template_string" => self.template_value(node, depth, budget),
+            "template_string" => self.template_value(node, depth, reading),
             "binary_expression" if is_plus_expression(node, self.source) => {
-                self.chain_value(node, depth, budget)
+                self.chain_value(node, depth, reading)
             }
-            "ternary_expression" => self.choice_value(node, depth, budget),
+            "ternary_expression" => self.choice_value(node, depth, reading),
             "identifier" => {
                 let name = self.text(node);
+                if reading.of_the_module {
+                    return Some(UrlValue::Name(name));
+                }
                 let Some(binding) = self.scopes.shadowing_binding(&name, node, self.source) else {
                     return Some(UrlValue::Name(name));
                 };
@@ -105,12 +128,207 @@ impl<'a> Walker<'a> {
                     return unread();
                 };
                 // What cannot be read is named as the URL names it.
-                Some(match self.url_value(value, depth + 1, budget)? {
+                Some(match self.url_value(value, depth + 1, reading)? {
                     UrlValue::Unread(_) => UrlValue::Unread(name),
                     read => read,
                 })
             }
+            "member_expression" | "subscript_expression" => self.member_value(node, depth, reading),
+            "object" if reading.of_the_module => self.object_value(node, depth, reading),
+            "call_expression" if reading.of_the_module => match self.frozen(node) {
+                Some(object) => self.url_value(object, depth + 1, reading),
+                None => unread(),
+            },
             _ => unread(),
+        }
+    }
+
+    fn member_value(
+        &self,
+        member: Node<'_>,
+        depth: usize,
+        reading: &mut Reading,
+    ) -> Option<UrlValue> {
+        let written = self.text(member);
+        let of = match member.child_by_field_name("object") {
+            Some(object) => self.url_value(object, depth + 1, reading)?,
+            None => return Some(UrlValue::Unread(written)),
+        };
+        // A property of a text, `url.length`, is no part of an address.
+        let may_hold = matches!(of, UrlValue::Name(_) | UrlValue::Member { .. });
+        Some(match self.member_key(member).filter(|_| may_hold) {
+            Some(key) => UrlValue::Member {
+                of: Box::new(of),
+                key,
+                written,
+            },
+            None => UrlValue::Unread(written),
+        })
+    }
+
+    /// The member an expression names: `a.b`, `a["b"]`.
+    pub(super) fn member_key(&self, member: Node<'_>) -> Option<String> {
+        if let Some(property) = member.child_by_field_name("property") {
+            return (property.kind() == "property_identifier").then(|| self.text(property));
+        }
+        let index = unwrap_typescript_value(member.child_by_field_name("index")?);
+        (index.kind() == "string").then(|| string_content(index, self.source))
+    }
+
+    fn object_value(
+        &self,
+        object: Node<'_>,
+        depth: usize,
+        reading: &mut Reading,
+    ) -> Option<UrlValue> {
+        let mut entries = Vec::new();
+        let mut cursor = object.walk();
+        for entry in object.named_children(&mut cursor) {
+            let property = |name: String, value| {
+                // Assigning to it gives the object another prototype.
+                if name == "__proto__" {
+                    UrlEntry::Open
+                } else {
+                    UrlEntry::Property { name, value }
+                }
+            };
+            let key = |field| {
+                entry
+                    .child_by_field_name(field)
+                    .and_then(|key| self.property_name(key))
+            };
+            entries.push(match entry.kind() {
+                "comment" => continue,
+                "pair" => match (key("key"), entry.child_by_field_name("value")) {
+                    (Some(name), Some(value)) => {
+                        property(name, self.entry_value(value, depth + 1, reading)?)
+                    }
+                    _ => UrlEntry::Open,
+                },
+                "shorthand_property_identifier" => {
+                    reading.take()?;
+                    let name = self.text(entry);
+                    property(name.clone(), UrlValue::Name(name))
+                }
+                "method_definition" => match key("name") {
+                    Some(name) => property(name, UrlValue::Unread(String::new())),
+                    None => UrlEntry::Open,
+                },
+                "spread_element" => match entry.named_child(0) {
+                    Some(spread) => {
+                        UrlEntry::Spread(self.entry_value(spread, depth + 1, reading)?)
+                    }
+                    None => UrlEntry::Open,
+                },
+                _ => UrlEntry::Open,
+            });
+        }
+        Some(UrlValue::Object(entries))
+    }
+
+    /// The value of an entry. The code of one that is not read is not kept: an
+    /// object may hold whole components.
+    fn entry_value(&self, node: Node<'_>, depth: usize, reading: &mut Reading) -> Option<UrlValue> {
+        Some(match self.url_value(node, depth, reading)? {
+            UrlValue::Unread(_) => UrlValue::Unread(String::new()),
+            value => value,
+        })
+    }
+
+    fn property_name(&self, key: Node<'_>) -> Option<String> {
+        match key.kind() {
+            "property_identifier" | "number" => Some(self.text(key)),
+            "string" => Some(string_content(key, self.source)),
+            _ => None,
+        }
+    }
+
+    /// The `{…}` of `Object.freeze({…})`.
+    fn frozen<'t>(&self, call: Node<'t>) -> Option<Node<'t>> {
+        let (object, method) = self.global_method(call)?;
+        let arguments = call.child_by_field_name("arguments")?;
+        (object == "Object" && method == "freeze")
+            .then(|| arguments.named_child(0))
+            .flatten()
+            .filter(|frozen| frozen.kind() != "spread_element")
+    }
+
+    /// The object and the method of a call such as `Object.keys(…)`, unless
+    /// the module has a name of its own for the object.
+    pub(super) fn global_method(&self, call: Node<'_>) -> Option<(String, String)> {
+        match self.callee_shape(callee_of(call)?)? {
+            Callee::Member {
+                mut object,
+                property,
+            } if object.len() == 1 => {
+                let object = object.remove(0);
+                (!self.module_names.contains(&object)).then_some((object, property))
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the module's `const`s an address may be read from, and what the
+    /// file does to the objects they hold.
+    pub(super) fn index_url_values(&mut self, root: Node<'_>, outline: &Outline<'_, '_>) {
+        let mut named = Vec::new();
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            let declaration = node.child_by_field_name("declaration").unwrap_or(node);
+            if declaration.kind() != "lexical_declaration"
+                || !has_keyword_child(declaration, "const")
+            {
+                continue;
+            }
+            let mut inner = declaration.walk();
+            for declarator in declaration.named_children(&mut inner) {
+                named.extend(self.named_value(declarator));
+            }
+        }
+        let changes = self.url_changes(root, &named, outline);
+        self.analysis.url_values.named = named;
+        self.analysis.url_values.changes = changes;
+    }
+
+    fn named_value(&self, declarator: Node<'_>) -> Option<NamedUrlValue> {
+        let name = declarator
+            .child_by_field_name("name")
+            .filter(|name| name.kind() == "identifier")?;
+        let value = declarator.child_by_field_name("value")?;
+        let mut reading = Reading {
+            values: MOST_IN_A_CONSTANT,
+            of_the_module: true,
+        };
+        let read = self.url_value(value, 0, &mut reading)?;
+        // A table of translations is an object of texts too. What holds no
+        // path is kept only when it is small.
+        let is_kept = !matches!(read, UrlValue::Unread(_))
+            && (MOST_IN_A_CONSTANT - reading.values <= FEW || may_hold_a_path(&read));
+        is_kept.then(|| NamedUrlValue {
+            name: self.text(name),
+            value: read,
+            sealed: self.sealed(value),
+        })
+    }
+
+    fn sealed(&self, value: Node<'_>) -> Sealed {
+        let mut node = value;
+        loop {
+            if node.kind() == "as_expression" && has_keyword_child(node, "const") {
+                return Sealed::Whole;
+            }
+            let inner = unwrap_once(node);
+            if inner == node {
+                break;
+            }
+            node = inner;
+        }
+        match self.frozen(node) {
+            Some(object) if node.kind() == "call_expression" => match self.sealed(object) {
+                Sealed::Whole => Sealed::Whole,
+                _ => Sealed::Outside,
+            },
+            _ => Sealed::No,
         }
     }
 
@@ -132,7 +350,7 @@ impl<'a> Walker<'a> {
         &self,
         template: Node<'_>,
         depth: usize,
-        budget: &mut Budget,
+        reading: &mut Reading,
     ) -> Option<UrlValue> {
         let mut parts: Vec<UrlValue> = Vec::new();
         let mut cursor = template.walk();
@@ -152,7 +370,7 @@ impl<'a> Walker<'a> {
                         .named_children(&mut inside)
                         .find(|part| part.kind() != "comment");
                     parts.push(match expression {
-                        Some(expression) => self.url_value(expression, depth + 1, budget)?,
+                        Some(expression) => self.url_value(expression, depth + 1, reading)?,
                         None => UrlValue::Unread(self.text(child)),
                     });
                 }
@@ -167,7 +385,12 @@ impl<'a> Walker<'a> {
     ///
     /// Not every `+` joins text: `(page + 1)` adds. Its two pieces then stand
     /// side by side in one segment, which is as unknown as one piece would be.
-    fn chain_value(&self, chain: Node<'_>, depth: usize, budget: &mut Budget) -> Option<UrlValue> {
+    fn chain_value(
+        &self,
+        chain: Node<'_>,
+        depth: usize,
+        reading: &mut Reading,
+    ) -> Option<UrlValue> {
         // A chain nests as deeply as it is long, so it is not read by
         // recursion.
         let mut parts = Vec::new();
@@ -181,10 +404,10 @@ impl<'a> Walker<'a> {
                 })
                 .flatten();
             if let Some(operands) = operands {
-                budget.take()?;
+                reading.take()?;
                 pending.extend(operands);
             } else {
-                parts.push(self.url_value(node, depth + 1, budget)?);
+                parts.push(self.url_value(node, depth + 1, reading)?);
             }
         }
         Some(joined(parts))
@@ -196,13 +419,13 @@ impl<'a> Walker<'a> {
         &self,
         choice: Node<'_>,
         depth: usize,
-        budget: &mut Budget,
+        reading: &mut Reading,
     ) -> Option<UrlValue> {
         let mut any_query = false;
         let mut only_queries = true;
         for branch in ["consequence", "alternative"] {
             let value = match choice.child_by_field_name(branch) {
-                Some(branch) => self.url_value(branch, depth + 1, budget)?,
+                Some(branch) => self.url_value(branch, depth + 1, reading)?,
                 None => UrlValue::Unread(String::new()),
             };
             if starts_a_query(&value) {
@@ -235,6 +458,22 @@ fn starts_a_query(value: &UrlValue) -> bool {
         UrlValue::Text(text) => text.starts_with(['?', '#']),
         UrlValue::Joined(parts) => parts.first().is_some_and(starts_a_query),
         UrlValue::QueryOrNothing(_) => true,
-        UrlValue::Name(_) | UrlValue::Unread(_) => false,
+        UrlValue::Name(_) | UrlValue::Member { .. } | UrlValue::Object(_) | UrlValue::Unread(_) => {
+            false
+        }
+    }
+}
+
+/// Whether some text in a value is of a path, or may be in another file.
+fn may_hold_a_path(value: &UrlValue) -> bool {
+    match value {
+        UrlValue::Text(text) => text.contains('/'),
+        UrlValue::Joined(parts) => parts.iter().any(may_hold_a_path),
+        UrlValue::Object(entries) => entries.iter().any(|entry| match entry {
+            UrlEntry::Property { value, .. } | UrlEntry::Spread(value) => may_hold_a_path(value),
+            UrlEntry::Open => false,
+        }),
+        UrlValue::Name(_) | UrlValue::Member { .. } => true,
+        UrlValue::QueryOrNothing(_) | UrlValue::Unread(_) => false,
     }
 }

@@ -159,3 +159,32 @@ fn a_long_chain_and_a_constant_read_often_end() {
     assert_eq!(outcome(&matches[0]), "ClientPathNotCanonical");
     assert!(matches[1..].iter().all(|m| outcome(m) == "customers"));
 }
+
+/// An object of translations has nothing to do with a request, and an object
+/// of addresses is read as often as it is used.
+#[test]
+fn a_large_object_and_one_read_often_end() {
+    use std::fmt::Write as _;
+
+    let mut words = String::from("export const de = {\n");
+    for key in 0..20_000 {
+        let _ = writeln!(words, "  k{key}: \"Wert / {key}\",");
+    }
+    words.push_str("};\nexport const word = () => fetch(de.k7);\n");
+    let requests = "export const list = () => fetch(URLS.customers);\n".repeat(1_000);
+    let files = [
+        (
+            "a.ts".to_owned(),
+            format!("import {{ URLS }} from \"./urls\";\n{requests}"),
+        ),
+        (
+            "urls.ts".to_owned(),
+            "export const URLS = { customers: \"/api/customers\" };\n".to_owned(),
+        ),
+        ("words.ts".to_owned(), words),
+    ];
+    let matches = Tree::new("objects", &files).matches();
+    assert_eq!(matches.len(), 1_001);
+    let linked = matches.iter().filter(|m| outcome(m) == "customers").count();
+    assert_eq!(linked, 1_000);
+}

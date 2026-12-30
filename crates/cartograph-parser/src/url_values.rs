@@ -14,6 +14,12 @@ pub struct UrlValues {
     /// One entry for each request whose URL is more than a plain string,
     /// sorted by where the request is.
     pub requests: Vec<RequestUrl>,
+    /// The module's own `const`s that text, or an object holding text, may be
+    /// read from, in source order.
+    pub named: Vec<NamedUrlValue>,
+    /// What the file does to the objects its module-level names hold that may
+    /// leave another value in them.
+    pub changes: Vec<UrlChange>,
 }
 
 impl UrlValues {
@@ -54,6 +60,50 @@ fn place(span: Span) -> (u32, u32, u32, u32) {
     )
 }
 
+/// A `const` of the module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedUrlValue {
+    /// Its name.
+    pub name: String,
+    /// What it is declared as.
+    pub value: UrlValue,
+    /// Whether code that is given the object may write to it.
+    pub sealed: Sealed,
+}
+
+/// What keeps other code from writing to an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sealed {
+    /// Nothing.
+    No,
+    /// `Object.freeze(…)`: only the objects in it can be written to.
+    Outside,
+    /// `as const`: nothing in it can be written to.
+    Whole,
+}
+
+/// Something that may leave another value in an object.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UrlChange {
+    /// The name the object is reached by, an import or a `const` of the file,
+    /// and the members after it, `*` for one that is computed.
+    pub path: Vec<String>,
+    /// What is done there.
+    pub how: UrlChangeKind,
+}
+
+/// See [`UrlChange`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UrlChangeKind {
+    /// It is written to, deleted, or merged into.
+    Written,
+    /// It is given to other code, which may write to what it holds.
+    Handed,
+    /// It is held by another `const` of the file, through which it may be
+    /// changed: `const ENDPOINTS = { orders: ORDERS }`.
+    Held(String),
+}
+
 /// The URL of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestUrl {
@@ -79,6 +129,33 @@ pub enum UrlValue {
     QueryOrNothing(String),
     /// What a name of the module holds: a constant of its own, or an import.
     Name(String),
+    /// A member of an object, by a name the source states: `URLS.orders`.
+    Member {
+        /// The object.
+        of: Box<UrlValue>,
+        /// The member.
+        key: String,
+        /// The whole expression, as the source writes it.
+        written: String,
+    },
+    /// An object literal, by its entries in source order.
+    Object(Vec<UrlEntry>),
     /// Something that is not read, as the source writes it.
     Unread(String),
+}
+
+/// An entry of an object literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlEntry {
+    /// `name: value`.
+    Property {
+        /// The member it gives a value.
+        name: String,
+        /// The value.
+        value: UrlValue,
+    },
+    /// `...value`.
+    Spread(UrlValue),
+    /// Something that may give any member a value: a computed key.
+    Open,
 }

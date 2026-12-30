@@ -4,51 +4,690 @@
 //! in the scope of the module. The parser reads the syntax tree instead, and
 //! records the local constants the URL goes through and the operands of a
 //! chain with a call in it ([`cartograph_parser::url_values`]). This puts the
-//! module's constants and imports into that.
+//! module's constants, its objects and its imports into that.
 //!
 //! The result is used only when it **starts with text**. A URL that does not
 //! has an unknown prefix, or is not known to be a string at all, and what the
 //! call writes decides what is said of it, as it did before.
+//!
+//! A name is read in the file that writes it. `` `${BASE}/orders` `` in
+//! `urls.ts` is that file's `BASE`, whatever the file importing it calls its
+//! own.
 
-use cartograph_parser::model::{FileAnalysis, HttpCallObservation, TemplatePart, UrlObservation};
-use cartograph_parser::url_values::UrlValue;
+use std::collections::HashMap;
 
-use crate::dynamic::{ResolvedUrl, describe_substitutions, to_observation};
+use cartograph_parser::model::{
+    ExportStatus, FileAnalysis, HttpCallObservation, SymbolKind, TemplatePart, UrlFact,
+    UrlObservation,
+};
+use cartograph_parser::url_values::{
+    NamedUrlValue, Sealed, UrlChange, UrlChangeKind, UrlEntry, UrlValue,
+};
+
+use crate::dynamic::{ResolvedUrl, describe_substitutions, has_determined_text, to_observation};
 use crate::evaluator::{Scope, evaluate_expression};
+use crate::imports::is_python;
 use crate::symbolic::SymbolicValue;
+use crate::{ModuleIndex, Resolution};
 
-/// Resolves a request's URL from what the parser read of it.
-///
-/// `None` when nothing was read, or the result does not start with text.
-#[must_use]
-pub fn resolve_url_value(
-    call: &HttpCallObservation,
-    file: &FileAnalysis,
-    scope: &Scope,
-) -> Option<ResolvedUrl> {
-    let read = file.url_values.request(call.span)?.value.as_ref()?;
-    let mut pieces = Vec::new();
-    collect(read, scope, &mut pieces);
-    let value = join(pieces);
-    // A template is read this way whatever it holds. Anything else keeps what
-    // is said of it as written: `"/api/orders" + suffix(id)` is refused.
-    let is_template = matches!(call.url, UrlObservation::Template { .. });
-    if !starts_with_text(&value) || (!is_template && goes_on_unread(&value)) {
-        return None;
+/// How deep names, members and copies are followed.
+const DEEPEST: usize = 8;
+
+/// How many values are followed for one URL.
+const MOST: usize = 256;
+
+/// A `const` of the project: the file that declares it, and its name.
+type Constant<'a> = (&'a str, &'a str);
+
+/// The project's constants and objects of addresses.
+pub struct UrlValueIndex<'a> {
+    modules: &'a ModuleIndex<'a>,
+    /// `None` for a name a file declares twice.
+    named: HashMap<Constant<'a>, Option<&'a NamedUrlValue>>,
+    changes: HashMap<Constant<'a>, Vec<Change<'a>>>,
+    /// The files whose objects are written to by a way that does not say which.
+    rewritten: Vec<(&'a str, bool)>,
+}
+
+/// Something that may change an object; see [`UrlChange`].
+#[derive(Clone, Copy)]
+struct Change<'a> {
+    /// The members below the constant.
+    path: &'a [String],
+    how: &'a UrlChangeKind,
+    file: &'a str,
+    /// Whether only tests run it.
+    in_tests: bool,
+}
+
+/// Something a value is, once its names are followed.
+struct Place<'a> {
+    content: Content<'a>,
+    /// The file its names are read in.
+    file: &'a FileAnalysis,
+    /// Each constant it is reached through, with the members below it.
+    views: Vec<(Constant<'a>, Vec<&'a str>)>,
+}
+
+enum Content<'a> {
+    Value(&'a UrlValue),
+    Text(&'a str),
+    Enum(&'a str),
+    Module,
+}
+
+/// A member of an object.
+enum Member<'a> {
+    Is(Place<'a>),
+    Absent,
+    Unknown,
+}
+
+/// One URL being read.
+struct Reading<'r> {
+    scope: &'r Scope,
+    home: &'r str,
+    /// Whose changes count.
+    changes: Changes,
+    left: usize,
+    /// Whether a value of another file was read.
+    left_home: bool,
+}
+
+/// Whose changes to an object count for a reading of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Changes {
+    /// Those the application makes.
+    OfTheApplication,
+    /// Those of the tests too: the request is a test's.
+    OfTests,
+    /// None: it is asked what the literal says.
+    None,
+}
+
+impl<'a> UrlValueIndex<'a> {
+    /// Indexes the files' constants. `in_tests` says whether only tests run
+    /// the file at a path: what it changes concerns no other request.
+    #[must_use]
+    pub fn build(
+        files: &'a [FileAnalysis],
+        modules: &'a ModuleIndex<'a>,
+        in_tests: &dyn Fn(&str) -> bool,
+    ) -> Self {
+        let mut named: HashMap<Constant<'a>, Option<&'a NamedUrlValue>> = HashMap::new();
+        for file in files {
+            for constant in &file.url_values.named {
+                named
+                    .entry((&file.path, &constant.name))
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(constant));
+            }
+        }
+        let mut index = Self {
+            modules,
+            named,
+            changes: HashMap::new(),
+            rewritten: Vec::new(),
+        };
+        if index
+            .named
+            .values()
+            .flatten()
+            .any(|constant| !matches!(constant.value, UrlValue::Text(_) | UrlValue::Joined(_)))
+        {
+            let mut by_name: HashMap<&str, Vec<&'a FileAnalysis>> = HashMap::new();
+            for file in files.iter().filter(|file| !is_python(file)) {
+                by_name
+                    .entry(module_name(&file.path))
+                    .or_default()
+                    .push(file);
+            }
+            for file in files {
+                let in_tests = in_tests(&file.path);
+                for change in &file.url_values.changes {
+                    index.add_change(file, change, in_tests, &by_name);
+                }
+            }
+        }
+        index
     }
-    let derivation = match &call.url {
-        UrlObservation::Dynamic { source } => {
-            vec![format!("`{source}` read as what it is made of")]
+
+    fn add_change(
+        &mut self,
+        file: &'a FileAnalysis,
+        change: &'a UrlChange,
+        in_tests: bool,
+        by_name: &HashMap<&str, Vec<&'a FileAnalysis>>,
+    ) {
+        let Some((name, path)) = change.path.split_first() else {
+            return;
+        };
+        let change = Change {
+            path,
+            how: &change.how,
+            file: &file.path,
+            in_tests,
+        };
+        if let Some(place) = self
+            .named_place(file, name)
+            .or_else(|| self.imported(file, name))
+        {
+            self.change_place(place, change);
+            return;
         }
-        UrlObservation::Template { parts } => {
-            describe_substitutions(parts, &scope.at_line(call.span.start_line))
+        let Some((specifier, bound)) = import_of(file, name) else {
+            return;
+        };
+        // An alias this resolution does not follow, `@/urls` of a
+        // `tsconfig.json`, may name any module called `urls`.
+        let modules = match self.modules.imported_module(file, specifier) {
+            Some(module) => vec![module],
+            None if specifier.starts_with('.') => Vec::new(),
+            None => by_name
+                .get(module_name(specifier))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        for module in modules {
+            match bound {
+                Bound::Named(name) => {
+                    if let Some(place) = self.exported(module, name) {
+                        self.change_place(place, change);
+                    }
+                }
+                Bound::Namespace => self.change_place(
+                    Place {
+                        content: Content::Module,
+                        file: module,
+                        views: Vec::new(),
+                    },
+                    change,
+                ),
+                Bound::Default => self.change_default(module, change),
+            }
         }
-        UrlObservation::Literal { .. } => Vec::new(),
-    };
-    Some(ResolvedUrl {
-        observation: to_observation(&value, call.span),
-        value,
-        derivation,
+    }
+
+    fn change_place(&mut self, place: Place<'a>, mut change: Change<'a>) {
+        let place = if matches!(place.content, Content::Module) {
+            let member = change.path.split_first();
+            let Some((member, rest)) = member.filter(|(member, _)| *member != "*") else {
+                self.rewritten.push((&place.file.path, change.in_tests));
+                return;
+            };
+            change.path = rest;
+            self.exported(place.file, member)
+        } else {
+            Some(place)
+        };
+        if let Some((constant, _)) = place.and_then(|place| place.views.into_iter().next()) {
+            self.changes.entry(constant).or_default().push(change);
+        }
+    }
+
+    /// A change to what a file exports by default, which no name is followed
+    /// to. A write may be to any object of the file.
+    fn change_default(&mut self, module: &'a FileAnalysis, change: Change<'a>) {
+        if *change.how == UrlChangeKind::Written {
+            self.rewritten.push((&module.path, change.in_tests));
+            return;
+        }
+        for symbol in &module.symbols {
+            if symbol.export == ExportStatus::DefaultExported && symbol.enclosing.is_none() {
+                self.changes
+                    .entry((&module.path, &symbol.name))
+                    .or_default()
+                    .push(change);
+            }
+        }
+    }
+
+    /// Resolves a request's URL from what the parser read of it.
+    ///
+    /// `None` when nothing was read, or the result does not start with text.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        call: &HttpCallObservation,
+        file: &'a FileAnalysis,
+        scope: &Scope,
+        in_tests: bool,
+    ) -> Option<ResolvedUrl> {
+        let read = file.url_values.request(call.span)?.value.as_ref()?;
+        let mut pieces = Vec::new();
+        let mut reading = Reading {
+            scope,
+            home: &file.path,
+            changes: if in_tests {
+                Changes::OfTests
+            } else {
+                Changes::OfTheApplication
+            },
+            left: MOST,
+            left_home: false,
+        };
+        self.collect(read, file, 0, &mut reading, &mut pieces)?;
+        let value = join(pieces);
+        // A template is read this way whatever it holds. Anything else keeps
+        // what is said of it as written: `"/api/orders" + suffix(id)` is
+        // refused.
+        let is_template = matches!(call.url, UrlObservation::Template { .. });
+        let is_read = starts_with_text(&value) && (is_template || !goes_on_unread(&value));
+        // What another file writes is not read again in the scope of this one,
+        // whose names may be the same and mean something else.
+        if !is_read && !reading.left_home {
+            return None;
+        }
+        let derivation = match &call.url {
+            UrlObservation::Dynamic { source } if is_read => {
+                vec![format!("`{source}` read as what it is made of")]
+            }
+            UrlObservation::Template { parts } => {
+                describe_substitutions(parts, &scope.at_line(call.span.start_line))
+            }
+            _ => Vec::new(),
+        };
+        let observation = if is_template || has_determined_text(&value) {
+            to_observation(&value, call.span)
+        } else {
+            call.url.clone()
+        };
+        Some(ResolvedUrl {
+            value,
+            observation,
+            derivation,
+        })
+    }
+
+    /// Adds the pieces of a value; `None` when there are too many.
+    fn collect(
+        &self,
+        value: &'a UrlValue,
+        file: &'a FileAnalysis,
+        depth: usize,
+        reading: &mut Reading<'_>,
+        pieces: &mut Vec<Piece>,
+    ) -> Option<()> {
+        reading.left = reading.left.checked_sub(1)?;
+        if depth > 2 * DEEPEST {
+            return None;
+        }
+        let written = match value {
+            UrlValue::Text(text) => {
+                pieces.extend(text_piece(text));
+                return Some(());
+            }
+            UrlValue::Joined(parts) => {
+                for part in parts {
+                    self.collect(part, file, depth + 1, reading, pieces)?;
+                }
+                return Some(());
+            }
+            UrlValue::QueryOrNothing(written) => {
+                pieces.push(Piece::QueryOrNothing(written.clone()));
+                return Some(());
+            }
+            UrlValue::Unread(written) | UrlValue::Member { written, .. } => written,
+            UrlValue::Name(name) => name,
+            UrlValue::Object(_) => "{}",
+        };
+        let place = matches!(value, UrlValue::Name(_) | UrlValue::Member { .. })
+            .then(|| self.place(value, file, 0, reading))
+            .flatten();
+        let piece = match place {
+            Some(place) => {
+                reading.left_home |= place.file.path != reading.home;
+                match place.content {
+                    Content::Text(text) => {
+                        pieces.extend(text_piece(text));
+                        return Some(());
+                    }
+                    Content::Value(
+                        read @ (UrlValue::Text(_)
+                        | UrlValue::Joined(_)
+                        | UrlValue::QueryOrNothing(_)),
+                    ) => return self.collect(read, place.file, depth + 1, reading, pieces),
+                    _ => unread(written),
+                }
+            }
+            // The parser read the name where nothing hides the module's, so
+            // what hides it at other lines of the file does not matter here.
+            None if matches!(value, UrlValue::Name(_)) && file.path == reading.home => {
+                evaluate_expression(written, reading.scope)
+            }
+            None => unread(written),
+        };
+        pieces.push(Piece::Value(piece));
+        Some(())
+    }
+
+    /// What a name or a member is. `None` when it is not known.
+    fn place(
+        &self,
+        value: &'a UrlValue,
+        file: &'a FileAnalysis,
+        depth: usize,
+        reading: &mut Reading<'_>,
+    ) -> Option<Place<'a>> {
+        reading.left = reading.left.checked_sub(1)?;
+        if depth > DEEPEST {
+            return None;
+        }
+        let found = match value {
+            UrlValue::Name(name) => self
+                .named_place(file, name)
+                .or_else(|| self.imported(file, name))?,
+            UrlValue::Member { of, key, .. } => {
+                let of = self.place(of, file, depth + 1, reading)?;
+                match of.content {
+                    Content::Module => self.exported(of.file, key)?,
+                    Content::Enum(name) => Place {
+                        content: Content::Text(enum_text(of.file, name, key)?),
+                        file: of.file,
+                        views: Vec::new(),
+                    },
+                    Content::Value(UrlValue::Object(entries)) => {
+                        match self.member(entries, of.file, of.views, key, depth, reading) {
+                            Member::Is(place) => place,
+                            Member::Absent | Member::Unknown => return None,
+                        }
+                    }
+                    Content::Value(_) | Content::Text(_) => return None,
+                }
+            }
+            _ => {
+                return Some(Place {
+                    content: Content::Value(value),
+                    file,
+                    views: Vec::new(),
+                });
+            }
+        };
+        self.settled(found, depth, reading)
+    }
+
+    /// `const CURRENT = V2`, `{ orders: ORDERS }`: what it names, which is
+    /// changed through either.
+    fn settled(
+        &self,
+        found: Place<'a>,
+        depth: usize,
+        reading: &mut Reading<'_>,
+    ) -> Option<Place<'a>> {
+        match found.content {
+            Content::Value(alias @ (UrlValue::Name(_) | UrlValue::Member { .. })) => {
+                let mut place = self.place(alias, found.file, depth + 1, reading)?;
+                place.views.extend(found.views);
+                Some(place)
+            }
+            _ => Some(found),
+        }
+    }
+
+    /// The member `key` of an object: what the last entry that gives it one
+    /// gives, unless something may have changed it since.
+    fn member(
+        &self,
+        entries: &'a [UrlEntry],
+        file: &'a FileAnalysis,
+        mut views: Vec<(Constant<'a>, Vec<&'a str>)>,
+        key: &'a str,
+        depth: usize,
+        reading: &mut Reading<'_>,
+    ) -> Member<'a> {
+        for (_, path) in &mut views {
+            path.push(key);
+        }
+        if reading.changes != Changes::None
+            && views
+                .iter()
+                .any(|(constant, path)| self.is_changed(*constant, path, reading.changes))
+        {
+            return Member::Unknown;
+        }
+        for entry in entries.iter().rev() {
+            match entry {
+                UrlEntry::Property { name, value } if name == key => {
+                    return Member::Is(Place {
+                        content: Content::Value(value),
+                        file,
+                        views,
+                    });
+                }
+                UrlEntry::Property { .. } => {}
+                UrlEntry::Open => return Member::Unknown,
+                UrlEntry::Spread(copied) => {
+                    let Some(Place {
+                        content: Content::Value(UrlValue::Object(inner)),
+                        file: from,
+                        views: seen,
+                    }) = self.place(copied, file, depth + 1, reading)
+                    else {
+                        return Member::Unknown;
+                    };
+                    match self.member(inner, from, seen, key, depth + 1, reading) {
+                        Member::Is(mut place) => {
+                            place.views.extend(views);
+                            return Member::Is(place);
+                        }
+                        Member::Absent => {}
+                        Member::Unknown => return Member::Unknown,
+                    }
+                }
+            }
+        }
+        Member::Absent
+    }
+
+    /// Whether the member at `asked` of a constant may hold something else
+    /// than its literal gives it.
+    fn is_changed(&self, constant: Constant<'a>, asked: &[&str], count: Changes) -> bool {
+        let sealed = self
+            .named
+            .get(&constant)
+            .copied()
+            .flatten()
+            .map_or(Sealed::No, |constant| constant.sealed);
+        let counts = |from_tests: bool| count == Changes::OfTests || !from_tests;
+        if self
+            .rewritten
+            .iter()
+            .any(|(file, from_tests)| *file == constant.0 && counts(*from_tests))
+        {
+            return true;
+        }
+        self.changes.get(&constant).is_some_and(|changes| {
+            changes.iter().filter(|c| counts(c.in_tests)).any(|change| {
+                let same = change
+                    .path
+                    .iter()
+                    .zip(asked)
+                    .all(|(changed, asked)| changed == "*" || changed == asked);
+                // Code that is given an object can write to what is in it.
+                let reaches = same
+                    && change.path.len() < asked.len()
+                    && match sealed {
+                        Sealed::No => true,
+                        Sealed::Outside => asked.len() > 1,
+                        Sealed::Whole => false,
+                    };
+                match change.how {
+                    UrlChangeKind::Written => same && change.path.len() <= asked.len(),
+                    UrlChangeKind::Handed => reaches,
+                    UrlChangeKind::Held(by) => {
+                        reaches && self.is_touched((change.file, by), count, 0)
+                    }
+                }
+            })
+        })
+    }
+
+    /// Whether anything is done to a constant that may change what it holds.
+    fn is_touched(&self, constant: Constant<'a>, count: Changes, depth: usize) -> bool {
+        let changes = self.changes.get(&constant).into_iter().flatten();
+        changes
+            .filter(|change| count == Changes::OfTests || !change.in_tests)
+            .any(|change| match change.how {
+                UrlChangeKind::Written => true,
+                UrlChangeKind::Handed => !self.is_text(constant, change.path),
+                UrlChangeKind::Held(by) => {
+                    depth >= DEEPEST || self.is_touched((change.file, by), count, depth + 1)
+                }
+            })
+    }
+
+    /// Whether the member at `path` of a constant is text by its literal, which
+    /// no code it is given to can change.
+    fn is_text(&self, constant: Constant<'a>, path: &'a [String]) -> bool {
+        let mut reading = Reading {
+            scope: &Scope::new(),
+            home: "",
+            changes: Changes::None,
+            left: MOST,
+            left_home: false,
+        };
+        let mut place = self
+            .modules
+            .file(constant.0)
+            .and_then(|file| self.named_place(file, constant.1))
+            .and_then(|place| self.settled(place, 0, &mut reading));
+        for key in path {
+            place = match place {
+                Some(Place {
+                    content: Content::Value(UrlValue::Object(entries)),
+                    file,
+                    views,
+                }) => match self.member(entries, file, views, key, 0, &mut reading) {
+                    Member::Is(place) => self.settled(place, 0, &mut reading),
+                    Member::Absent | Member::Unknown => None,
+                },
+                _ => None,
+            };
+        }
+        matches!(
+            place,
+            Some(Place {
+                content: Content::Text(_)
+                    | Content::Value(
+                        UrlValue::Text(_) | UrlValue::Joined(_) | UrlValue::QueryOrNothing(_)
+                    ),
+                ..
+            })
+        )
+    }
+
+    /// A constant or an enum that `file` declares as `name`.
+    fn named_place(&self, file: &'a FileAnalysis, name: &str) -> Option<Place<'a>> {
+        if let Some(value) = self.named.get(&(file.path.as_str(), name)) {
+            return value.map(|value| Place {
+                content: Content::Value(&value.value),
+                file,
+                views: vec![((&file.path, &value.name), Vec::new())],
+            });
+        }
+        let mut enums = file
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Enum && s.enclosing.is_none() && s.name == name);
+        let only = enums.next().filter(|_| enums.next().is_none())?;
+        Some(Place {
+            content: Content::Enum(&only.name),
+            file,
+            views: Vec::new(),
+        })
+    }
+
+    /// What an import of `file` binds `name` to.
+    fn imported(&self, file: &'a FileAnalysis, name: &str) -> Option<Place<'a>> {
+        self.resolved(self.modules.resolve_typescript(file, name))
+    }
+
+    /// What `module` exports as `name`.
+    fn exported(&self, module: &'a FileAnalysis, name: &str) -> Option<Place<'a>> {
+        self.resolved(self.modules.typescript_export(module, name))
+    }
+
+    fn resolved(&self, resolution: Resolution) -> Option<Place<'a>> {
+        match resolution {
+            Resolution::Module { file } => Some(Place {
+                content: Content::Module,
+                file: self.modules.file(&file)?,
+                views: Vec::new(),
+            }),
+            Resolution::Declared { file, name, .. } => {
+                let file = self.modules.file(&file)?;
+                is_exported(file, &name).then(|| self.named_place(file, &name))?
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What an import binds a name to.
+#[derive(Clone, Copy)]
+enum Bound<'a> {
+    Named(&'a str),
+    Default,
+    Namespace,
+}
+
+/// The specifier of the import of `file` that binds `name`, and what it binds.
+fn import_of<'a>(file: &'a FileAnalysis, name: &str) -> Option<(&'a str, Bound<'a>)> {
+    file.imports.iter().find_map(|import| {
+        let bound = if import.default_name.as_deref() == Some(name) {
+            Bound::Default
+        } else if import.namespace_name.as_deref() == Some(name) {
+            Bound::Namespace
+        } else {
+            let mut named = import.named.iter();
+            let named = named.find(|n| n.local.as_deref().unwrap_or(&n.imported) == name)?;
+            Bound::Named(&named.imported)
+        };
+        Some((import.specifier.as_str(), bound))
+    })
+}
+
+/// What a path or a specifier calls a module: `urls` for `web/urls.ts` and
+/// `web/urls/index.ts`.
+fn module_name(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = file.split_once('.').map_or(file, |(name, _)| name);
+    if name == "index" && !folder.is_empty() {
+        folder.rsplit_once('/').map_or(folder, |(_, name)| name)
+    } else {
+        name
+    }
+}
+
+/// Whether a file exports what it declares as `name`, under any name.
+fn is_exported(file: &FileAnalysis, name: &str) -> bool {
+    let of_the_module = || file.symbols.iter().filter(|s| s.enclosing.is_none());
+    of_the_module().filter(|s| s.name == name).any(|declared| {
+        of_the_module().any(|s| {
+            s.kind == declared.kind
+                && s.span == declared.span
+                && s.export != ExportStatus::NotExported
+        })
+    })
+}
+
+/// The text of a member of a string enum, when the file states one.
+fn enum_text<'a>(file: &'a FileAnalysis, of: &str, member: &str) -> Option<&'a str> {
+    let mut texts = file.url_facts.iter().filter_map(|fact| match fact {
+        UrlFact::EnumString { name, key, value } if name == of && key == member => {
+            Some(value.as_str())
+        }
+        _ => None,
+    });
+    texts.next().filter(|_| texts.next().is_none())
+}
+
+fn text_piece(text: &str) -> Option<Piece> {
+    (!text.is_empty()).then(|| {
+        Piece::Value(SymbolicValue::Literal {
+            value: text.to_owned(),
+        })
     })
 }
 
@@ -70,27 +709,6 @@ enum Piece {
     Value(SymbolicValue),
     /// A query, or nothing; as the source writes it.
     QueryOrNothing(String),
-}
-
-fn collect(value: &UrlValue, scope: &Scope, pieces: &mut Vec<Piece>) {
-    match value {
-        UrlValue::Text(text) if text.is_empty() => {}
-        UrlValue::Text(text) => pieces.push(Piece::Value(SymbolicValue::Literal {
-            value: text.clone(),
-        })),
-        UrlValue::Joined(parts) => {
-            for part in parts {
-                collect(part, scope, pieces);
-            }
-        }
-        UrlValue::QueryOrNothing(written) => {
-            pieces.push(Piece::QueryOrNothing(written.clone()));
-        }
-        // The parser read the name where nothing hides the module's, so what
-        // hides it at other lines of the file does not matter here.
-        UrlValue::Name(name) => pieces.push(Piece::Value(evaluate_expression(name, scope))),
-        UrlValue::Unread(written) => pieces.push(Piece::Value(unread(written))),
-    }
 }
 
 /// An expression that is not read, as what the evaluator calls it: an

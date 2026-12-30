@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request whose URL is a member of an object is read
+
+`fetch(URLS.orders)` was refused (#343). In TypeScript, a member of a
+module-level `const` object of addresses is now the text its literal gives it,
+also nested, spread from another object, `as const` or frozen, and also when the
+object is imported by an alias, through a barrel, `import * as urls` or a Vite
+alias. A member of a string enum is read the same way in every URL.
+
+A member that any file may change is refused: one that is written to, or whose
+object is handed to other code. So are a computed key, a getter, a spread of
+something unknown after it, and a choice between two values.
+
+**A constant of another file is no longer read with this file's names.** With
+`` export const ORDERS = `${BASE}/orders` `` in `urls.ts`, a request that
+imports `ORDERS` used the `BASE` of its own file when it had one, and could be
+linked to the wrong route. A constant is now also found through a barrel or a
+Vite alias.
+
 ### Fixed — a request whose URL is in a local constant is read
 
 `const url = "/api/orders"; fetch(url)` was refused, and so was every chain with

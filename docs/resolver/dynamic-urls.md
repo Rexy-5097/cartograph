@@ -47,14 +47,15 @@ a plausible-looking URL into the graph.
 | `a + b`, as a constant's value or written directly as the request argument | `Concat` of the operands, each a literal or one of the forms in this table |
 | a bound module constant | that constant's value, resolved transitively |
 | a local `const` in scope at the request, in TypeScript | the value it is declared as (below) |
+| a member of a module `const` object, `URLS.orders`, or of a string enum, in TypeScript | the text its literal gives it, unless something may change it (below) |
 | `q ? "?q=" + q : ""` at the end of a TypeScript request's URL | a query; the path is unchanged (below) |
 | `process.env.NAME`, `import.meta.env.NAME`, `os.environ["NAME"]` | `EnvVar` |
 | an unbound identifier, `a.b` | `Unknown` |
 | a call, an index, parentheses, any other operator | `Unsupported`; in a TypeScript request's URL that starts with text, one unknown piece |
 
 Everything else is `Unsupported`. **This is not a JavaScript engine**: it does
-not execute code, call functions, index objects, read the environment, touch
-the network, or consult a model. An interpreter that handled "most"
+not execute code, call functions, read the environment, touch the network, or
+consult a model. An interpreter that handled "most"
 expressions by approximating the rest would produce URLs that look right and
 are not.
 
@@ -170,6 +171,45 @@ A URL that starts with text is a string, so the global `fetch` sends a GET when
 it is given no method, however the URL is written
 ([matching.md](matching.md#method)).
 
+## Objects of addresses
+
+In TypeScript, `URLS.orders` and `URLS["orders"]` are the text that the object
+of a module-level `const` gives the member (#343):
+
+```ts
+const BASE = "/api";
+export const URLS = { orders: `${BASE}/orders`, v1: { list: "/api/orders" } } as const;
+export enum Api { Orders = "/api/orders" }
+```
+
+- The object may be nested, `as const`, `satisfies` a type or in
+  `Object.freeze(…)`, and may be another constant's member or spread.
+- The **last** entry that gives the member a value decides. One after it that
+  may replace it, a computed key or a spread of something not known, refuses it.
+  A getter, a method and a choice between two values are not read.
+- The object is found as an import is ([imports.md](imports.md)): under an
+  alias, through a barrel, a namespace (`urls.URLS.orders`) or a Vite alias, and
+  so is a plain constant. A member of a string enum is its text.
+- A name in it is read **in the file that declares the object**.
+
+A member is refused when some file may change it. What counts is a write, by
+assignment, `delete`, a destructuring or `Object.assign` and its like, to that
+member, to a computed one, or to what it is in; and the object itself being
+handed to other code: as an argument, under a local name, in another object, by
+`return` or as a JSX property. Reading a member, spreading or destructuring the
+object, exporting it, and `Object.keys`, `values` and `entries` leave it as it
+is. `as const` rules out what is handed on, and `Object.freeze` does for the
+object's own members. A change that only a test file makes counts for the
+requests of tests alone.
+
+Not seen: a nested object that **another** file hands on, `patch(ENDPOINTS.orders)`;
+a change made in a JavaScript file; and one to an object that a file exports
+both by name and by default, when it is imported by default and handed on.
+
+Not read: an object below module level, a static field of a class,
+`this.base`, an object that is a file's default export, a destructured member
+(`const { orders } = URLS`), and `URLS.order.replace(":id", id)`.
+
 ## Cross-file constants
 
 Only **exported** constants are visible to importers — resolving a private one
@@ -181,8 +221,11 @@ A constant exported under an alias, `export { BASE as API_BASE }`, is visible
 as `API_BASE` and not as `BASE` (#193). A specifier naming emitted JavaScript,
 `import { API } from './config.js'`, reaches `config.ts` under the rule in
 [Import resolution](./imports.md): only when exactly one TypeScript source
-exists and the JavaScript file does not (#221). A barrel that re-exports a
-constant (`export { API } from './config'`) is not followed for its value.
+exists and the JavaScript file does not (#221). A TypeScript request's URL
+also follows a constant through a barrel that re-exports it
+(`export { API } from './config'`) and a Vite alias, and reads the names in its
+value in the file that declares it: the `BASE` of `config.ts`, never one of the
+same name in the importing file (#343).
 
 A Python module declares no exports: any module-level name can be imported by
 name. `from .config import API`, `from pkg.config import API` and their `as`
@@ -309,8 +352,9 @@ reason for each gap — never a value that was not determined.
   genuinely unknown. Clients of `@hey-api` packages are the exception: they are
   read at the path of the specification they are generated from
   ([client-bases.md](client-bases.md)).
-- Object and config-field bases (`config.baseUrl`) are `Unknown`; resolving
-  them needs object tracking.
+- Outside a TypeScript request's URL, object and config-field bases
+  (`config.baseUrl`) are `Unknown`. In one, they are read as
+  [above](#objects-of-addresses).
 - No `tsconfig` path aliases, no `node_modules` resolution, no index-file
   resolution beyond the common extensions.
 - Local variables other than a TypeScript `const`, and function parameters, are

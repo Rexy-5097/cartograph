@@ -37,6 +37,7 @@ mod interceptors;
 mod outline;
 mod path_uses;
 mod senders;
+mod url_changes;
 mod url_values;
 
 use axios_through::Target;
@@ -386,7 +387,19 @@ enum Step<'t> {
 /// The value inside parentheses and type assertions: `('/api' as const)` is
 /// the string.
 pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
-    while matches!(
+    loop {
+        let inner = unwrap_once(node);
+        if inner == node {
+            return node;
+        }
+        node = inner;
+    }
+}
+
+/// [`unwrap_typescript_value`], by one level; the node itself when nothing is
+/// around it.
+fn unwrap_once(node: Node<'_>) -> Node<'_> {
+    if !matches!(
         node.kind(),
         "parenthesized_expression"
             | "as_expression"
@@ -394,23 +407,20 @@ pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
             | "non_null_expression"
             | "type_assertion"
     ) {
-        // Comments are named children too: `(/* base */ '/api')` (V-10).
-        let mut cursor = node.walk();
-        let mut children = node
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() != "comment");
-        let inner = if node.kind() == "type_assertion" {
-            // `<string>'/api'`: the expression follows the type.
-            children.last()
-        } else {
-            children.next()
-        };
-        let Some(inner) = inner else {
-            break;
-        };
-        node = inner;
+        return node;
     }
-    node
+    // Comments are named children too: `(/* base */ '/api')` (V-10).
+    let mut cursor = node.walk();
+    let mut children = node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let inner = if node.kind() == "type_assertion" {
+        // `<string>'/api'`: the expression follows the type.
+        children.last()
+    } else {
+        children.next()
+    };
+    inner.unwrap_or(node)
 }
 
 /// The scope questions [`Walker::is_shadowed`] asks, answered once per
@@ -526,6 +536,13 @@ fn binding_at<'t>(ancestor: Node<'t>, name: &str, source: &str) -> Option<Node<'
             "for_statement" => binds_here("initializer"),
             "statement_block" | "class_body" | "switch_case" | "switch_default" => {
                 declaration_of(ancestor, name, source)
+            }
+            // The cases of a `switch` are one scope.
+            "switch_body" => {
+                let mut cursor = ancestor.walk();
+                let cases: Vec<Node<'t>> = ancestor.named_children(&mut cursor).collect();
+                let mut cases = cases.into_iter();
+                cases.find_map(|case| declaration_of(case, name, source))
             }
             _ => None,
         })
@@ -1484,6 +1501,7 @@ impl<'src> Walker<'src> {
         self.walk(root);
         self.index_handed_on(outline);
         self.read_receivers(root);
+        self.index_url_values(root, outline);
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
