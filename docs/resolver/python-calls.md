@@ -101,7 +101,8 @@ not mean the helper:
   (outside the project) does not define `client` ``.
 - **A star import** is in the calling or the declaring file: it may rebind
   any name. A star re-export between them, in the package the helper is
-  imported from (`services/__init__.py: from .orders import *`), is followed
+  imported from (`services/__init__.py: from .orders import *`, then
+  `load_orders()` or `services.load_orders()`), is followed
   under the rules of [import resolution](imports.md) (#190), and refuses the
   call when it cannot be.
 

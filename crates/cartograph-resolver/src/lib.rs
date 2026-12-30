@@ -87,12 +87,13 @@
 //!   only so that it is not mistaken for a client request; it is never a route.
 //! - **Confirm a match against an `OpenAPI` specification.** The domain model
 //!   reserves a provenance and a prior for that; nothing here produces either.
-//! - **Follow an ORM access through methods.** Only direct `Model(...)` and
-//!   `Model.objects.…` accesses are resolved, and a handler reaches one in a
-//!   helper only through a call to a module-level function ([`python_calls`]):
-//!   a method on a service or repository object is not followed,
-//!   `session.query(Model)` and `select(Model)` are not recognised, and raw SQL
-//!   is not linked to models.
+//! - **Follow an ORM access through methods.** Only an access that names the
+//!   model is resolved: `Model(...)`, `Model.objects.…`, `Model.query.…`, and
+//!   the calls of `SQLAlchemy` and Django that are given it, `select(Model)`,
+//!   `session.query(Model)`, `get_object_or_404(Model)`. A handler reaches one
+//!   in a helper only through a call to a module-level function
+//!   ([`python_calls`]): a method on a service or repository object is not
+//!   followed, and raw SQL is not linked to models.
 //! - **Compose every prefix.** An `include_router` or `register_blueprint`
 //!   whose child is not followed to its declaration, or a prefix applied by a
 //!   project-local helper, does not compose.
@@ -112,10 +113,13 @@ pub mod dependencies;
 pub mod dynamic;
 pub mod edge;
 pub mod evaluator;
+mod flask_tables;
+mod generic_views;
 pub mod handlers;
 pub mod imports;
 pub mod matching;
 mod model_base;
+mod model_queries;
 pub mod normalize;
 pub mod orm;
 pub mod packages;
@@ -125,6 +129,8 @@ pub mod symbolic;
 pub mod urlconf;
 
 mod receivers;
+pub mod senders;
+mod wrappers;
 
 pub use access_cache::{
     AccessCache, AccessCacheError, AccessCacheStats, GlobalFingerprints, RecomputeHook,
@@ -160,5 +166,7 @@ pub use orm::{
 pub use packages::{Followed, ProjectConfig};
 pub use python_calls::add_python_call_edges;
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
+pub use senders::Senders;
 pub use symbolic::SymbolicValue;
 pub use urlconf::UrlConfIndex;
+pub use wrappers::Wrappers;

@@ -162,7 +162,7 @@ export function describeBlast(result: BlastResult | null): string | null {
     return null;
   }
   if (result.reached.length === 0) {
-    return "Nothing depends on this artefact.";
+    return "No other code is proven to depend on this.";
   }
   const depth = Math.max(...result.reached.map((entry) => entry.depth));
   const count = result.reached.length;

@@ -14,7 +14,8 @@ CI runs the same script.
 | QG-005 | Security & secrets | run_gates.py scans |
 | QG-006 | Architecture compliance | run_gates.py scans |
 | QG-007 | Documentation & change tracking | run_gates.py |
-| QG-008 | Milestone acceptance | run_gates.py + milestone file |
+| QG-008 | Frozen M04-M07 deliverables | run_gates.py |
+| QG-009 | Continuous verification | run_gates.py |
 
 A FAIL on any gate blocks milestone completion (RULE 017). Later milestones
 add: benchmark correctness, cross-stack precision/recall, calibration,

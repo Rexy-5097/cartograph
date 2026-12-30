@@ -22,9 +22,9 @@
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
 //!   `http://` or `https://`. `map.get("key")` is therefore not observed unless its
-//!   argument looks like a path — and a stray observation is harmless because
-//!   observations only become edges after the resolver matches them against
-//!   real backend routes (M04).
+//!   argument looks like a path. A call given a request's description instead,
+//!   `request({ url: '/orders' })`, is one when the function is known to send
+//!   it ([`senders`]), and what a mock library is told to answer never is (#300).
 //! - **Variables** are extracted at module scope only (what M05's constant
 //!   propagation needs).
 //! - **Strings inside concatenation chains** are represented by the chain's
@@ -32,10 +32,15 @@
 
 mod axios_flow;
 mod axios_through;
+mod handed_on;
+mod interceptors;
 mod outline;
+mod path_uses;
+mod senders;
 
 use axios_through::Target;
 use outline::Outline;
+use senders::Sender;
 use tree_sitter::{Node, Parser};
 
 use crate::clients::KindsRead;
@@ -49,7 +54,9 @@ use crate::model::{
     UrlObservation, ValueShape,
 };
 use crate::receivers::{Reading, assigned_value, member_write};
-use crate::syntax::{has_keyword_child, parent_of, request_span, span_of};
+use crate::syntax::{
+    Source, callee_of, has_keyword_child, is_operator, parent_of, request_span, span_of,
+};
 
 /// Per-file cap on recorded diagnostics; a `Truncated` marker notes overflow.
 const DIAGNOSTIC_CAP: usize = 25;
@@ -161,15 +168,18 @@ impl TypeScriptExtractor {
             router_inclusions: Vec::new(),
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
+            path_facts: crate::model::PathFacts::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
             chained_calls: Vec::new(),
             axios: crate::model::AxiosFacts::default(),
+            handed_on: crate::model::HandedOn::default(),
             clients: crate::clients::ClientFacts::default(),
             receivers: crate::model::ReceiverFacts::default(),
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
+            query_facts: crate::model::QueryFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };
@@ -188,6 +198,7 @@ impl TypeScriptExtractor {
             return analysis;
         };
 
+        let source = &Source::new(source);
         let root = tree.root_node();
         let outline = Outline::new(root, source);
         let (declared_names, module_names, hidden_names) =
@@ -217,17 +228,15 @@ impl TypeScriptExtractor {
                 .filter(|name| module_binds(root, name, source))
                 .collect(),
             url_shadows: Vec::new(),
+            mentions_a_mock: std::cell::OnceCell::new(),
+            module_values: std::cell::OnceCell::new(),
             scopes: ScopeIndex::new(root),
         };
-        walker.index_clients(root, &outline);
-        walker.index_unsettled(&outline);
-        walker.index_axios_values(root, &outline);
-        walker.index_field_targets(&outline);
-        walker.walk(root);
-        walker.read_receivers(root);
+        walker.read(root, &outline);
         let deferred = std::mem::take(&mut walker.deferred_exports);
         let url_shadows = std::mem::take(&mut walker.url_shadows);
         apply_deferred_exports(&mut analysis, &deferred);
+        path_uses::record(&outline, source, &mut analysis);
         record_url_shadows(&mut analysis, url_shadows);
         let nodes = outline.nodes.iter().copied();
         let nodes = nodes.filter(|node| kinds.contains(*node));
@@ -235,7 +244,7 @@ impl TypeScriptExtractor {
             builder.read_typescript(node, scope);
         };
         crate::clients::read_facts(nodes, source, false, &mut analysis, read);
-        collect_error_diagnostics(root, &mut analysis);
+        collect_error_diagnostics(root, source, &mut analysis);
 
         if analysis
             .diagnostics
@@ -293,7 +302,7 @@ struct Walker<'a> {
     /// is: its `defaults` base or `interceptors` are used, or it is passed on.
     /// A local's name, or `this.<member>`.
     unsettled_locals: std::collections::HashSet<String>,
-    source: &'a str,
+    source: &'a Source<'a>,
     analysis: &'a mut FileAnalysis,
     /// Names of enclosing named symbols (class, function, …).
     scope: Vec<String>,
@@ -322,6 +331,10 @@ struct Walker<'a> {
     /// Names a request's URL reads that a local binding shadows, with the
     /// binding's span; see [`record_url_shadows`].
     url_shadows: Vec<(String, crate::model::Span)>,
+    /// Whether the file names a mock library anywhere, once asked.
+    mentions_a_mock: std::cell::OnceCell<bool>,
+    /// What the module's declarations give their names, once asked.
+    module_values: std::cell::OnceCell<std::collections::HashMap<String, Node<'a>>>,
 }
 
 /// Where a value goes; see [`Walker::first_argument_of`].
@@ -1116,6 +1129,7 @@ fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
     match parent.kind() {
         "member_expression" => !field_is("object"),
         "call_expression" => !field_is("function"),
+        kind if is_operator(kind) => !is_called(at, outline),
         "variable_declarator" => {
             field_is("value")
                 && parent
@@ -1128,6 +1142,17 @@ fn escapes(at: usize, outline: &Outline<'_, '_>) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether the node is what a call under an operator calls: `service` in
+/// `await service<T>({ url })`; see [`callee_of`].
+fn is_called(at: usize, outline: &Outline<'_, '_>) -> bool {
+    let mut holder = outline.parent(at);
+    while is_operator(outline.kinds[holder]) {
+        holder = outline.parent(holder);
+    }
+    outline.kinds[holder] == "call_expression"
+        && callee_of(outline.nodes[holder]) == Some(outline.nodes[at])
 }
 
 /// The base a config's entries give, `Some("")` for none; `None` when one of
@@ -1337,12 +1362,14 @@ fn passes_through(kind: &str) -> bool {
 /// Every location recorded for a request goes through this, the URL-builder
 /// fact's included: the resolver joins that fact to its request by span, so
 /// the two must agree.
-pub(crate) fn request_location(call: Node<'_>) -> crate::model::Span {
-    let method = call
-        .child_by_field_name("function")
-        .filter(|callee| callee.kind() == "member_expression")
-        .and_then(|callee| callee.child_by_field_name("property"));
-    request_span(call, method)
+pub(crate) fn request_location(call: Node<'_>, source: &Source<'_>) -> crate::model::Span {
+    let method = callee_of(call).map(|callee| {
+        callee
+            .child_by_field_name("property")
+            .filter(|_| callee.kind() == "member_expression")
+            .unwrap_or(callee)
+    });
+    request_span(call, method, source)
 }
 
 impl<'a> Walker<'a> {
@@ -1435,6 +1462,17 @@ impl<'src> Walker<'src> {
         }
         .read(root, &mut receivers);
         self.analysis.receivers = receivers;
+    }
+
+    /// Reads the file: what its names hold first, then what its code does.
+    fn read(&mut self, root: Node<'_>, outline: &Outline<'_, 'src>) {
+        self.index_clients(root, outline);
+        self.index_unsettled(outline);
+        self.index_axios_values(root, outline);
+        self.index_field_targets(outline);
+        self.walk(root);
+        self.index_handed_on(outline);
+        self.read_receivers(root);
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
@@ -1585,7 +1623,7 @@ impl<'src> Walker<'src> {
                 if self.concat_depth == 0 {
                     let fact = StringFact::Literal {
                         value: string_content(node, self.source),
-                        span: span_of(node),
+                        span: span_of(node, self.source),
                     };
                     self.analysis.strings.push(fact);
                 }
@@ -1594,7 +1632,7 @@ impl<'src> Walker<'src> {
                 if self.concat_depth == 0 {
                     let fact = StringFact::Template {
                         parts: template_parts(node, self.source),
-                        span: span_of(node),
+                        span: span_of(node, self.source),
                     };
                     self.analysis.strings.push(fact);
                 }
@@ -1620,7 +1658,7 @@ impl<'src> Walker<'src> {
         let kind = node.kind();
         self.this = match (kind, self.this) {
             ("class_declaration" | "abstract_class_declaration" | "class", _) => {
-                This::Members(span_of(node))
+                This::Members(span_of(node, self.source))
             }
             (
                 "method_definition" | "public_field_definition" | "class_static_block",
@@ -1822,7 +1860,7 @@ impl<'src> Walker<'src> {
         if value.kind() != "call_expression" {
             return None;
         }
-        let callee = self.callee_shape(value.child_by_field_name("function")?)?;
+        let callee = self.callee_shape(callee_of(value)?)?;
         let Callee::Member { object, property } = &callee else {
             return None;
         };
@@ -2433,7 +2471,8 @@ impl<'src> Walker<'src> {
     /// when a request is sent. No ordering is attempted: a written base is an
     /// unresolved base. The same holds for replacing `defaults` whole or
     /// handing it on (`Object.assign(api.defaults, …)`, `const {defaults} =
-    /// api`), for an interceptor, which may rewrite any request's base, and
+    /// api`), for an interceptor that may rewrite a request's base (one that
+    /// only adds a header does not; see [`interceptors`]), and
     /// for the instance itself passed to a function, stored, returned or
     /// destructured: the code it reaches may do any of these, through a name
     /// this reading cannot follow. Writes to another default
@@ -2475,8 +2514,12 @@ impl<'src> Walker<'src> {
                         self.unsettled_locals.insert(self.text(node));
                         continue;
                     }
-                    if !may_change || (property == "defaults" && !self.may_write_base(at, outline))
-                    {
+                    let left_alone = match property {
+                        "defaults" => !self.may_write_base(at, outline),
+                        "interceptors" => self.leaves_the_address(at, outline),
+                        _ => true,
+                    };
+                    if left_alone {
                         continue;
                     }
                     if object.kind() != "identifier" {
@@ -2853,9 +2896,10 @@ impl<'src> Walker<'src> {
                                 | "augmented_assignment_expression"
                                 | "assignment_pattern"
                                 | "object_assignment_pattern" => !written("left"),
-                                "unary_expression" => !is_delete(user),
+                                "unary_expression" if is_delete(user) => false,
                                 // A method of it may write to `this`.
                                 "call_expression" => !written("function"),
+                                kind if is_operator(kind) => !is_called(member, outline),
                                 "update_expression" | "array_pattern" | "pair_pattern"
                                 | "rest_pattern" | "for_in_statement" => false,
                                 _ => true,
@@ -2874,7 +2918,7 @@ impl<'src> Walker<'src> {
         outline.kinds[arguments] == "arguments"
             && outline
                 .parent_node(arguments)
-                .and_then(|call| call.child_by_field_name("function"))
+                .and_then(callee_of)
                 .and_then(|callee| self.callee_shape(callee))
                 .is_some_and(|callee| {
                     matches!(&callee, Callee::Member { object, property }
@@ -2999,7 +3043,7 @@ impl<'src> Walker<'src> {
             namespace_name: None,
             named: Vec::new(),
             type_only: has_keyword_child(node, "type"),
-            span: span_of(node),
+            span: span_of(node, self.source),
         };
 
         let mut cursor = node.walk();
@@ -3101,7 +3145,7 @@ impl<'src> Walker<'src> {
                 namespace_name: namespace.or_else(|| wildcard.then(|| "*".to_owned())),
                 named,
                 type_only: has_keyword_child(node, "type"),
-                span: span_of(node),
+                span: span_of(node, self.source),
             });
             return;
         }
@@ -3315,7 +3359,8 @@ impl<'src> Walker<'src> {
                         declarator.child_by_field_name("value"),
                         is_top_level_declarator(declarator),
                     ) {
-                        symbol.value_span = Some(span_of(unwrap_typescript_value(value)));
+                        symbol.value_span =
+                            Some(span_of(unwrap_typescript_value(value), self.source));
                     }
                 }
                 // Destructuring patterns are skipped in M01 (documented).
@@ -3343,7 +3388,7 @@ impl<'src> Walker<'src> {
             // TypeScript class heritage is not extracted yet; the field is
             // shared and TS fills it when a milestone needs it.
             bases: Vec::new(),
-            span: span_of(node),
+            span: span_of(node, self.source),
             value_span: None,
             // Read only from Python `Meta` options so far (issue #161).
             value_bool: None,
@@ -3355,8 +3400,12 @@ impl<'src> Walker<'src> {
     // ── Calls ────────────────────────────────────────────────────────
 
     fn extract_call(&mut self, node: Node<'_>, is_new: bool) {
-        let callee_field = if is_new { "constructor" } else { "function" };
-        let Some(callee_node) = node.child_by_field_name(callee_field) else {
+        let callee_node = if is_new {
+            node.child_by_field_name("constructor")
+        } else {
+            callee_of(node)
+        };
+        let Some(callee_node) = callee_node else {
             return;
         };
         let Some(callee) = self.callee_shape(callee_node) else {
@@ -3390,7 +3439,7 @@ impl<'src> Walker<'src> {
             callee: callee.clone(),
             is_new,
             argument_count,
-            span: span_of(node),
+            span: request_span(node, (!is_new).then_some(callee_node), self.source),
             enclosing: self.scope.last().cloned(),
         };
         self.analysis.calls.push(call);
@@ -3521,7 +3570,7 @@ impl<'src> Walker<'src> {
         }
         self.scopes
             .shadowing_binding(name, node, self.source)
-            .map(span_of)
+            .map(|binding| span_of(binding, self.source))
     }
 
     /// A plain identifier or unbroken property chain, or `None`.
@@ -3579,8 +3628,9 @@ impl<'src> Walker<'src> {
         //     (options.client ?? client).post({ url: '/api/v1/items/' })
         //     SupersetClient.get({ endpoint: '/api/v1/chart/' })
         //
-        // The evidence is the literal URL itself, so this does not depend on
-        // recognising a generator, a client library or a callee name.
+        // The evidence is the literal URL and that the function it is given to
+        // sends requests, which `sender` decides: no generator or client
+        // library has to be recognised.
         let axios_context = self.axios_context(callee, &arg_nodes, call_node);
         let property = match callee {
             Callee::Member { property, .. } => Some(property.as_str()),
@@ -3591,16 +3641,20 @@ impl<'src> Walker<'src> {
         let positional_client =
             global_fetch || library_fetch || self.is_axios_function(callee, call_node);
         let configs = self.config_arguments(property, positional_client, &arg_nodes);
-        if let Some((url, stated, url_node)) = self.request_config(configs) {
+        if let Some((url, stated, url_node, config)) = self.request_config(configs) {
+            let sender = self.sender(Some(callee), call_node, config, stated);
+            if sender == Sender::Not {
+                return;
+            }
             self.note_url_shadows(url_node);
             let method = config_method(stated, property);
             self.analysis.http_calls.push(HttpCallObservation {
-                request_context: axios_context,
+                request_context: axios_context.or(sender.context()),
                 callee: callee.to_string(),
                 method_hint: method,
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: request_location(call_node),
+                span: request_location(call_node, self.source),
             });
             return;
         }
@@ -3637,33 +3691,15 @@ impl<'src> Walker<'src> {
                         || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
                         || (self.bound_to_http_client(&object[0])
                             && !self.is_shadowed(&object[0], call_node)));
-                // Express and Hono register a route by passing handlers,
-                // and the syntax is identical to a client call:
-                //
-                //     app.get('/_health', (c) => c.json({ok: true}))
-                //     app.get('/_metrics', getMetrics)
-                //     app.get('/_health', buildGetHealth(services))
-                //     app.get('/x', requireAuth, handleX)
-                //
-                // Every argument after the path is a handler; none is a
-                // request option. A request passes options — an object, a
-                // string, a number — or nothing at all.
-                //
-                // The rule applies only to a receiver that is *not* a known
-                // HTTP client, because Node's own `http.get(url, callback)`
-                // passes a function and is a real request. That receiver
-                // check, not the argument shape alone, is what keeps this
-                // contextual.
-                let all_handlers =
-                    arg_nodes.len() > 1 && arg_nodes.iter().skip(1).all(is_handler_argument);
-                if !known_client && all_handlers {
+                if self.is_given_handlers(callee, &arg_nodes, known_client, call_node) {
                     return;
                 }
-                if known_client || self.looks_like_path(first) {
-                    (true, Some(verb))
-                } else {
+                // `http.get('/api/orders', resolver)` of a mock library answers
+                // requests, whatever its object is named (#300).
+                if !(known_client || self.looks_like_path(first)) || self.stands_in(call_node) {
                     return;
                 }
+                (true, Some(verb))
             }
             Callee::Identifier { .. } => return,
         };
@@ -3699,8 +3735,47 @@ impl<'src> Walker<'src> {
             method_hint,
             url,
             enclosing: self.scope.last().cloned(),
-            span: request_location(call_node),
+            span: request_location(call_node, self.source),
         });
+    }
+
+    /// Whether a call written like a request, `app.get('/path', …)`, hands over
+    /// functions that answer one.
+    ///
+    /// Express and Hono register a route by passing handlers, and the syntax is
+    /// identical to a client call:
+    ///
+    /// ```text
+    /// app.get('/_health', (c) => c.json({ok: true}))
+    /// app.get('/_metrics', getMetrics)
+    /// app.get('/_health', buildGetHealth(services))
+    /// app.get('/x', requireAuth, handleX)
+    /// ```
+    ///
+    /// Every argument after the path is a handler; none is a request option. A
+    /// request passes options — an object, a string, a number — or nothing at
+    /// all.
+    ///
+    /// The rule applies only to a receiver that is *not* a known HTTP client,
+    /// because Node's own `http.get(url, callback)` passes a function and is a
+    /// real request. That receiver check, not the argument shape alone, is what
+    /// keeps this contextual. In a file that imports a mock library the name
+    /// `http` does not make it one when it is given a function: the mock's may
+    /// reach the file through a module of the project's (#300).
+    fn is_given_handlers(
+        &self,
+        callee: &Callee,
+        args: &[Node<'_>],
+        known_client: bool,
+        call: Node<'_>,
+    ) -> bool {
+        args.len() > 1
+            && args.iter().skip(1).all(is_handler_argument)
+            && (!known_client
+                || (self.imports_a_mock(&senders::MOCK_PACKAGES)
+                    && !self.is_an_instance(callee, call)
+                    && !self.is_node_http(callee)
+                    && args.iter().skip(1).all(|given| self.is_a_function(*given))))
     }
 
     /// Whether a request's own config may set its base: a `baseURL` in it, or
@@ -3793,7 +3868,7 @@ impl<'src> Walker<'src> {
             || (call.has_error() && self.axios_pending.contains_key(&target.receiver))
             || self.config_sets_base(property, args);
         self.analysis.axios.requests.push(AxiosRequest {
-            span: request_location(call),
+            span: request_location(call, self.source),
             receiver: target.receiver,
             path: target.path,
             library_base,
@@ -3845,8 +3920,7 @@ impl<'src> Walker<'src> {
 
     /// The bindings behind the callee of `call`, whatever its shape.
     fn behind_callee(&self, call: Node<'_>, called: &[String]) -> Vec<Target> {
-        call.child_by_field_name("function")
-            .map_or_else(Vec::new, |function| self.targets_behind(function, called))
+        callee_of(call).map_or_else(Vec::new, |function| self.targets_behind(function, called))
     }
 
     /// Whether `name` is all of a module, and not the library's own.
@@ -3895,9 +3969,7 @@ impl<'src> Walker<'src> {
             return;
         }
         for outer in self.passed_to(call) {
-            let Some(callee) = outer
-                .child_by_field_name("function")
-                .and_then(|function| self.asserted_callee(function))
+            let Some(callee) = callee_of(outer).and_then(|function| self.asserted_callee(function))
             else {
                 continue;
             };
@@ -3910,7 +3982,7 @@ impl<'src> Walker<'src> {
             }
             for target in self.request_targets(&callee, outer) {
                 self.analysis.axios.requests.push(AxiosRequest {
-                    span: request_location(call),
+                    span: request_location(call, self.source),
                     receiver: target.receiver,
                     path: target.path,
                     library_base: false,
@@ -3929,7 +4001,7 @@ impl<'src> Walker<'src> {
         if made.kind() != "call_expression" {
             return None;
         }
-        match self.callee_shape(made.child_by_field_name("function")?)? {
+        match self.callee_shape(callee_of(made)?)? {
             Callee::Identifier { name } if !self.is_shadowed(&name, made) => Some(name),
             _ => None,
         }
@@ -3939,7 +4011,7 @@ impl<'src> Walker<'src> {
     /// without a base: it takes the library's, which any module may set.
     fn record_baseless_request(&mut self, call: Node<'_>) {
         self.analysis.axios.requests.push(AxiosRequest {
-            span: request_location(call),
+            span: request_location(call, self.source),
             // Never a module-scope binding, so nothing else is followed.
             receiver: "this".to_owned(),
             path: Vec::new(),
@@ -3964,7 +4036,7 @@ impl<'src> Walker<'src> {
             if node.kind() == "identifier" {
                 let name = self.text(node);
                 if let Some(binding) = self.scopes.shadowing_binding(&name, node, self.source) {
-                    self.url_shadows.push((name, span_of(binding)));
+                    self.url_shadows.push((name, span_of(binding, self.source)));
                 }
                 continue;
             }
@@ -4026,7 +4098,7 @@ impl<'src> Walker<'src> {
             self.analysis.module_aliases.push(ModuleAlias {
                 alias,
                 target: string_content(value, self.source),
-                span: span_of(entry),
+                span: span_of(entry, self.source),
             });
         }
     }
@@ -4048,15 +4120,19 @@ impl<'src> Walker<'src> {
             .child_by_field_name("property")
             .map(|p| self.text(p));
         let configs = self.config_arguments(property.as_deref(), false, &arg_nodes);
-        let Some((url, stated, url_node)) = self.request_config(configs) else {
+        let Some((url, stated, url_node, config)) = self.request_config(configs) else {
             return;
         };
-        self.note_url_shadows(url_node);
-        let method = config_method(stated, property.as_deref());
-        let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         // `(service as any)({ url })` is still a request on `service`, and
         // `axios.create(…)({ url })` one on the instance just made (#246).
         let through = self.asserted_callee(callee_node);
+        let sender = self.sender(through.as_ref(), call_node, config, stated);
+        if sender == Sender::Not {
+            return;
+        }
+        self.note_url_shadows(url_node);
+        let method = config_method(stated, property.as_deref());
+        let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         let mut request_context = None;
         if let Some(through) = &through {
             request_context = self.axios_context(through, &arg_nodes, call_node);
@@ -4066,7 +4142,7 @@ impl<'src> Walker<'src> {
             let property = path.pop();
             let target = self.loaded_target(specifier, path, property.into_iter().collect());
             self.analysis.axios.requests.push(AxiosRequest {
-                span: request_location(call_node),
+                span: request_location(call_node, self.source),
                 receiver: target.receiver,
                 path: target.path,
                 library_base: false,
@@ -4094,12 +4170,12 @@ impl<'src> Walker<'src> {
             }
         }
         self.analysis.http_calls.push(HttpCallObservation {
-            request_context,
+            request_context: request_context.or(sender.context()),
             callee,
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
-            span: request_location(call_node),
+            span: request_location(call_node, self.source),
         });
         self.record_passed_on(through.as_ref(), call_node);
     }
@@ -4148,7 +4224,8 @@ impl<'src> Walker<'src> {
 
     /// A request configuration object among a call's arguments.
     ///
-    /// Returns the URL and, when the object states one literally, the method.
+    /// Returns the URL and, when the object states one literally, the method,
+    /// with the nodes of the URL and of the object.
     ///
     /// # What this deliberately will not read
     ///
@@ -4166,7 +4243,7 @@ impl<'src> Walker<'src> {
     fn request_config<'t>(
         &self,
         arguments: &[Node<'t>],
-    ) -> Option<(UrlObservation, StatedMethod, Node<'t>)> {
+    ) -> Option<(UrlObservation, StatedMethod, Node<'t>, Node<'t>)> {
         for argument in arguments {
             if argument.kind() != "object" {
                 continue;
@@ -4187,6 +4264,7 @@ impl<'src> Walker<'src> {
                 url,
                 self.effective_method(*argument, HttpMethodHint::from_name),
                 url_node,
+                *argument,
             ));
         }
         None
@@ -4261,8 +4339,7 @@ impl<'src> Walker<'src> {
             // `withParams('/orders', page)`, `'/orders/'.concat(id)`.
             "call_expression" | "new_expression" => {
                 let shows = |node: Node<'_>| matches!(node.kind(), "string" | "template_string");
-                let on_text = node
-                    .child_by_field_name("function")
+                let on_text = callee_of(node)
                     .and_then(|function| function.child_by_field_name("object"))
                     .is_some_and(shows);
                 on_text
@@ -4522,7 +4599,7 @@ impl<'src> Walker<'src> {
         }
         self.analysis.strings.push(StringFact::Concatenation {
             parts,
-            span: span_of(node),
+            span: span_of(node, self.source),
         });
         true
     }
@@ -4601,7 +4678,7 @@ pub(crate) fn string_content(node: Node<'_>, source: &str) -> String {
 }
 
 /// The parts of a `template_string` node, in source order.
-pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> {
+pub(crate) fn template_parts(node: Node<'_>, source: &Source<'_>) -> Vec<TemplatePart> {
     let mut parts = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -4625,7 +4702,7 @@ pub(crate) fn template_parts(node: Node<'_>, source: &str) -> Vec<TemplatePart> 
                             .utf8_text(source.as_bytes())
                             .unwrap_or_default()
                             .to_owned(),
-                        span: span_of(expr),
+                        span: span_of(expr, source),
                     });
                 }
             }
@@ -4792,7 +4869,7 @@ fn apply_deferred_exports(analysis: &mut FileAnalysis, deferred: &[DeferredExpor
 }
 
 /// Error/missing nodes become diagnostics; extraction of the rest continues.
-fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
+fn collect_error_diagnostics(root: Node<'_>, source: &Source<'_>, analysis: &mut FileAnalysis) {
     if !root.has_error() {
         return;
     }
@@ -4808,7 +4885,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 severity: Severity::Error,
                 kind: DiagnosticKind::SyntaxError,
                 message: "unparseable region".to_owned(),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             // Do not descend into an error region's internals.
             continue;
@@ -4819,7 +4896,7 @@ fn collect_error_diagnostics(root: Node<'_>, analysis: &mut FileAnalysis) {
                 kind: DiagnosticKind::MissingToken,
                 // node.kind() is a grammar token name, never source text.
                 message: format!("missing `{}`", node.kind()),
-                span: Some(span_of(node)),
+                span: Some(span_of(node, source)),
             });
             continue;
         }
@@ -4962,7 +5039,7 @@ impl Walker<'_> {
             return None;
         }
         Some(UrlFact::EnumArgument {
-            span: request_location(call),
+            span: request_location(call, self.source),
             helper,
             enumeration: enumeration.clone(),
             key: property,

@@ -41,7 +41,7 @@
 //! make the answer depend on iteration order, which is the class of quiet
 //! wrongness the project's refusal rules exist to prevent (RULE 009).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cartograph_core::{
     EdgeId, NODE_KINDS, Node, NodeId, SourceLocation, kind_from_token, kind_token,
@@ -179,6 +179,12 @@ pub enum SymbolError {
 /// qualifier if *either* reading fits it; if that names two nodes the query is
 /// [`SymbolError::Ambiguous`] and both are offered, exactly as for a bare name.
 ///
+/// # A complete path selects its own file
+///
+/// `models.py` is the whole path of one file and the end of another's,
+/// `shop/models.py`. If both hold the name, `models.py:Order` is the first:
+/// it is all that file can be called, so otherwise nothing selected it (#305).
+///
 /// # Errors
 ///
 /// [`SymbolError::NotFound`] when no node carries the name, and
@@ -186,19 +192,8 @@ pub enum SymbolError {
 pub fn resolve_symbol(graph: &ArchitectureGraph, query: &str) -> Result<NodeId, SymbolError> {
     let (file_hint, name) = split_query(query);
 
-    let mut matches: Vec<&Node> = graph
-        .nodes()
-        .filter(|node| node.name() == name)
-        .filter(|node| match file_hint {
-            None => true,
-            Some(hint) => {
-                kind_token(node.kind()) == hint
-                    || node
-                        .location()
-                        .is_some_and(|location| path_matches(location.file(), hint))
-            }
-        })
-        .collect();
+    let named = graph.nodes().filter(|node| node.name() == name);
+    let mut matches = selected(named, file_hint);
 
     // Deterministic ordering: the candidate list a user sees must not depend
     // on graph iteration order.
@@ -224,6 +219,32 @@ pub fn resolve_symbol(graph: &ArchitectureGraph, query: &str) -> Result<NodeId, 
             matches: many.iter().map(|n| n.id()).collect(),
         }),
     }
+}
+
+/// Those of `named`, the nodes with a query's name, its qualifier selects.
+fn selected<'g>(named: impl Iterator<Item = &'g Node>, qualifier: Option<&str>) -> Vec<&'g Node> {
+    let mut matches: Vec<&Node> = named.filter(|node| fits(node, qualifier)).collect();
+    if let Some(hint) = qualifier
+        && matches.len() > 1
+        && kind_from_token(hint).is_none()
+    {
+        let path = normalised(hint);
+        let is_complete = |node: &&Node| node.location().is_some_and(|l| l.file() == path);
+        if matches.iter().any(is_complete) {
+            matches.retain(is_complete);
+        }
+    }
+    matches
+}
+
+/// Whether `node` satisfies a query's qualifier, read as a file and as a kind.
+fn fits(node: &Node, qualifier: Option<&str>) -> bool {
+    qualifier.is_none_or(|hint| {
+        kind_token(node.kind()) == hint
+            || node
+                .location()
+                .is_some_and(|location| path_matches(location.file(), hint))
+    })
 }
 
 /// Splits `qualifier:name` into its parts, or reports the whole query as a
@@ -264,13 +285,13 @@ pub fn split_query(query: &str) -> (Option<&str>, &str) {
 /// write — survives the strip as `./`, and the hint matches nothing (#207).
 #[must_use]
 pub fn path_matches(file: &str, hint: &str) -> bool {
-    let hint = hint.replace('\\', "/");
-    let hint = hint.trim_start_matches("./");
-    if file == hint {
-        return true;
-    }
-    file.strip_suffix(hint)
+    file.strip_suffix(normalised(hint).as_str())
         .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+}
+
+/// A file hint with forward slashes and no leading `./`.
+fn normalised(hint: &str) -> String {
+    hint.replace('\\', "/").trim_start_matches("./").to_owned()
 }
 
 /// Which qualified forms can select one of several symbols that share a name.
@@ -305,6 +326,51 @@ pub fn qualifiers(graph: &ArchitectureGraph, matches: &[NodeId]) -> Qualifiers {
             (resolve_symbol(graph, &query) == Ok(node.id())).then_some(query)
         });
     Qualifiers { by_file, by_kind }
+}
+
+/// The query that selects each node of a graph, for a client that lists them.
+///
+/// Holds the nodes by name, so asking about every node of a graph does not
+/// search the whole graph for each.
+#[derive(Debug)]
+pub struct Selectors<'g> {
+    by_name: HashMap<&'g str, Vec<&'g Node>>,
+}
+
+impl<'g> Selectors<'g> {
+    /// Indexes `graph`.
+    #[must_use]
+    pub fn of(graph: &'g ArchitectureGraph) -> Self {
+        let mut by_name: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for node in graph.nodes() {
+            by_name.entry(node.name()).or_default().push(node);
+        }
+        Self { by_name }
+    }
+
+    /// The shortest form of query for which [`resolve_symbol`] returns `node`:
+    /// its bare name, else `file:name`, else `kind:name`.
+    ///
+    /// `None` when no form does: the name has a colon, so no file can qualify
+    /// it, and another node of its kind has it too.
+    #[must_use]
+    pub fn query(&self, node: &Node) -> Option<String> {
+        let by_file = node
+            .location()
+            .map(|location| format!("{}:{}", location.file(), node.name()));
+        let by_kind = format!("{}:{}", kind_token(node.kind()), node.name());
+        std::iter::once(node.name().to_owned())
+            .chain(by_file)
+            .chain(std::iter::once(by_kind))
+            .find(|query| self.selects(query, node))
+    }
+
+    /// Whether `query` names `node` and nothing else.
+    fn selects(&self, query: &str, node: &Node) -> bool {
+        let (qualifier, name) = split_query(query);
+        let named = self.by_name.get(name).into_iter().flatten().copied();
+        matches!(selected(named, qualifier).as_slice(), [only] if only.id() == node.id())
+    }
 }
 
 /// The kind token a query's qualifier spells in the wrong case, if it does.
@@ -1305,6 +1371,119 @@ mod tests {
         assert!(!offered.by_file);
         let example = offered.by_kind.expect("a kind example");
         assert_eq!(resolve_symbol(&graph, &example), Ok(route));
+    }
+
+    /// Every query a list offers must select the node it stands beside, or
+    /// the list sends its reader to an error.
+    #[test]
+    fn a_selector_is_the_shortest_query_that_resolves_to_its_node() {
+        let mut graph = ArchitectureGraph::new();
+        let mut add = |kind, name: &str, file: Option<&str>| {
+            let location = file.map(|file| SourceLocation::new(file, 1).expect("location"));
+            graph.node_for(kind, name, location).expect("node")
+        };
+        let expected = [
+            (
+                add(NodeKind::Function, "load", Some("web.ts")),
+                Some("load"),
+            ),
+            (
+                add(NodeKind::Class, "User", Some("a/models.py")),
+                Some("a/models.py:User"),
+            ),
+            (
+                add(NodeKind::Class, "User", Some("b/models.py")),
+                Some("b/models.py:User"),
+            ),
+            (
+                add(NodeKind::Class, "Customer", Some("a/models.py")),
+                Some("a/models.py:Customer"),
+            ),
+            (
+                add(NodeKind::Table, "Customer", None),
+                Some("table:Customer"),
+            ),
+            // A colon in the name: alone it reads as a file qualifier.
+            (
+                add(NodeKind::Route, "GET /users/:id", Some("r.ts")),
+                Some("route:GET /users/:id"),
+            ),
+            // `models.py` is also the end of `shop/models.py`.
+            (
+                add(NodeKind::Class, "Order", Some("models.py")),
+                Some("models.py:Order"),
+            ),
+            (
+                add(NodeKind::Class, "Order", Some("shop/models.py")),
+                Some("shop/models.py:Order"),
+            ),
+            // Two routes no file can qualify, alike in kind and name.
+            (add(NodeKind::Route, "GET /a:b", Some("a.ts")), None),
+            (add(NodeKind::Route, "GET /a:b", Some("b.ts")), None),
+        ];
+
+        let selectors = Selectors::of(&graph);
+        for (id, query) in expected {
+            let node = graph.node(id).expect("node");
+            assert_eq!(selectors.query(node).as_deref(), query, "{}", node.name());
+            if let Some(query) = query {
+                assert_eq!(resolve_symbol(&graph, query), Ok(id), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_path_selects_its_file_over_one_it_is_the_end_of() {
+        let mut graph = ArchitectureGraph::new();
+        let mut add = |file: &str| {
+            graph
+                .node_for(
+                    NodeKind::Class,
+                    "Order",
+                    Some(SourceLocation::new(file, 1).expect("location")),
+                )
+                .expect("node")
+        };
+        let (root, shop, _) = (
+            add("models.py"),
+            add("shop/models.py"),
+            add("crm/shop/x.py"),
+        );
+        for query in ["models.py:Order", "./models.py:Order", ".\\models.py:Order"] {
+            assert_eq!(resolve_symbol(&graph, query), Ok(root), "{query}");
+        }
+        assert_eq!(resolve_symbol(&graph, "shop/models.py:Order"), Ok(shop));
+        // With no file of that path, an ending two files share stays refused.
+        let mut nested = ArchitectureGraph::new();
+        for file in ["a/models.py", "b/models.py"] {
+            nested
+                .node_for(
+                    NodeKind::Class,
+                    "Order",
+                    Some(SourceLocation::new(file, 1).expect("location")),
+                )
+                .expect("node");
+        }
+        assert!(matches!(
+            resolve_symbol(&nested, "models.py:Order"),
+            Err(SymbolError::Ambiguous { matches }) if matches.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_file_named_like_a_kind_does_not_win_over_the_kind() {
+        let (mut graph, _, _) = table_and_class_of_one_name();
+        graph
+            .node_for(
+                NodeKind::Function,
+                "Customer",
+                Some(SourceLocation::new("table", 1).expect("location")),
+            )
+            .expect("node");
+        assert!(matches!(
+            resolve_symbol(&graph, "table:Customer"),
+            Err(SymbolError::Ambiguous { matches }) if matches.len() == 2
+        ));
     }
 
     #[test]

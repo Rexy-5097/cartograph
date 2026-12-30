@@ -27,7 +27,7 @@ use std::cell::{LazyCell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    Callee, ExportStatus, FileAnalysis, SourceLanguage, Symbol, SymbolKind,
+    Callee, ExportStatus, FileAnalysis, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::{AliasSetFingerprint, PathSetFingerprint, ResolutionContext};
@@ -535,6 +535,10 @@ impl<'a> ModuleIndex<'a> {
             // Nothing in the module binds the name by declaration or by a
             // named import, so only its star imports can: the package
             // `__init__.py` that re-exports with `from .order import *` (#190).
+            Resolution::NotBound if bound_undeclared(module, exported) => Resolution::Unresolved {
+                module: import.specifier.clone(),
+                reason: format!("binds `{exported}` in a form not read"),
+            },
             Resolution::NotBound => {
                 match self.star_bound_in(module, exported, hop + 1, &mut HashSet::new(), deps) {
                     Resolution::NotBound => Resolution::Unresolved {
@@ -743,10 +747,7 @@ impl<'a> ModuleIndex<'a> {
             .iter()
             .filter(|import| import_binds(import, name))
             .collect();
-        let otherwise_bound = module
-            .name_bindings
-            .iter()
-            .any(|b| b.name == name && b.function.is_none() && b.class.is_none());
+        let otherwise_bound = bound_undeclared(module, name);
         let (binding, bound_at) = match (declared.as_slice(), imported.as_slice(), otherwise_bound)
         {
             ([], [], false) => match self.star_bound_in(module, name, hop, visited, deps) {
@@ -1674,6 +1675,25 @@ pub(crate) enum DunderAll {
     Unreadable,
 }
 
+/// Whether a module binds `name` at module scope without declaring it, by a
+/// tuple, `for` or `with` target.
+///
+/// A `global` in a function counts only where a call in the file goes through
+/// the name: it may do no more than read it.
+pub(crate) fn bound_undeclared(module: &FileAnalysis, name: &str) -> bool {
+    let in_a_function = |span: Span| {
+        module.symbols.iter().any(|holder| {
+            matches!(holder.kind, SymbolKind::Function | SymbolKind::Method)
+                && crate::orm::within(span, holder.span)
+        })
+    };
+    let facts = module.module_facts.bindings.iter();
+    facts
+        .filter(|b| b.name == name && !in_a_function(b.span))
+        .chain(&module.name_bindings)
+        .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
+}
+
 pub(crate) fn dunder_all(module: &FileAnalysis) -> DunderAll {
     let mut assigned = module
         .symbols
@@ -1683,10 +1703,7 @@ pub(crate) fn dunder_all(module: &FileAnalysis) -> DunderAll {
         .imports
         .iter()
         .any(|import| import_binds(import, "__all__"))
-        || module
-            .name_bindings
-            .iter()
-            .any(|b| b.name == "__all__" && b.function.is_none() && b.class.is_none());
+        || bound_undeclared(module, "__all__");
     match (assigned.next(), assigned.next(), otherwise_bound) {
         (None, None, false) => DunderAll::Absent,
         (Some(only), None, false) if only.span.start_column == 1 => DunderAll::Single,

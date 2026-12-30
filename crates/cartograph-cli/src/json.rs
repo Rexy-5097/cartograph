@@ -43,14 +43,26 @@
 //! result's `excluded_tests` for both trees. Only a document produced with
 //! the flag carries them, and only such a document declares 1.4: every
 //! document produced without it is byte-for-byte what it was, 1.3 included,
-//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — two
+//! because `match`'s is the frozen input to the M07 benchmark. **1.5** — three
 //! additive changes. A `trace` result says when it was cut short by something
 //! other than the graph: `truncated` and `max_paths` when `--max-paths` stopped
 //! the walk (#197), and the `stop` value `excluded-tests` where `--exclude-tests`
 //! did (#206). The `diff` result gains `parsing`, each tree's failed-file count
 //! and diagnostics (issue #179): the envelope's are the after tree's, so the
-//! before tree's parse failures were reported nowhere. Only a document carrying
-//! one of these declares 1.5; 1.5 keeps 1.4's optional `excluded_tests`.
+//! before tree's parse failures were reported nowhere. The `trace`, `blast` and
+//! `diff` results gain `incomplete`, present only when something under the path
+//! was not read (#256, #270). Only a document carrying one of these declares
+//! 1.5; 1.5 keeps 1.4's optional `excluded_tests`. **1.6** — a `summary`,
+//! `trace` or `blast` document says what the analysis passed over:
+//! `summary.unsupported_files`, the source files in a language Cartograph does
+//! not read (#303), and `summary.orm_ambiguous`, the model names two classes
+//! share (#302). Each is present only when there is one, and only a document
+//! carrying one declares 1.6. The `symbols` command (#305) and its `result`
+//! branch are new in it, so its documents always do. **1.7** — a document says
+//! what was held back from the graph: `result.refused` of a `blast`, requests
+//! that may reach the target (#317); `unproved` on an entry of a `diff`'s
+//! `removed` (#322); `summary.unread_routers` (#320). Only a document carrying
+//! one of them declares 1.7.
 //!
 //! # Compatibility
 //!
@@ -66,6 +78,7 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::pipeline::{Analysis, FileDiagnostic, Languages, Repository, Totals};
 use cartograph_pipeline::exclude_tests::TestExclusion;
+use cartograph_pipeline::unsupported::UnsupportedFiles;
 
 /// The version of this output contract.
 ///
@@ -94,6 +107,37 @@ pub const SCHEMA_VERSION_DIFF_PARSING: &str = "1.5";
 /// told `chain-end` where the walk stopped looking. A trace that neither cut
 /// reached is unchanged and still declares 1.3 or 1.4.
 pub const SCHEMA_VERSION_TRACE_CUT: &str = "1.5";
+
+/// The version a `trace` or `blast` document declares when its result carries
+/// `incomplete` (#256).
+pub const SCHEMA_VERSION_INCOMPLETE: &str = "1.5";
+
+/// The version a document declares when its summary carries a gap, see
+/// [`Summary::with_gaps`], and every `symbols` document.
+///
+/// One minor above 1.5, whose optional fields it keeps.
+pub const SCHEMA_VERSION_GAPS: &str = "1.6";
+
+/// The version a document declares when it says what was held back: refused
+/// requests that may reach the target of a `blast` (#317), registrations on a
+/// router that is not read (#320), and a removed relationship the later tree
+/// may still have (#322).
+///
+/// One minor above 1.6, whose optional fields it keeps.
+pub const SCHEMA_VERSION_HELD_BACK: &str = "1.7";
+
+/// The version a document with [`Summary::with_gaps`] declares, where
+/// `otherwise` is the one its other fields call for.
+#[must_use]
+pub fn schema_version_with_gaps(analysis: &Analysis, otherwise: &'static str) -> &'static str {
+    if !analysis.unread_routers.is_empty() {
+        SCHEMA_VERSION_HELD_BACK
+    } else if analysis.unsupported.is_empty() && analysis.totals.orm_ambiguous == 0 {
+        otherwise
+    } else {
+        SCHEMA_VERSION_GAPS
+    }
+}
 
 /// The version a document declares, given whether its analysis left test code
 /// out.
@@ -237,6 +281,19 @@ pub struct Summary {
     /// it. Absent unless the flag was given. Added in 1.4.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_tests: Option<TestExclusion>,
+    /// Model names claimed by more than one class, none of which is in the
+    /// graph. Not part of `ambiguous`, which counts client calls. Absent when
+    /// there is none. Added in 1.6.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orm_ambiguous: Option<usize>,
+    /// Source files in a language Cartograph does not read, by extension.
+    /// Absent when there is none. Added in 1.6.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_files: Option<UnsupportedFiles>,
+    /// View sets registered on a Django REST Framework router, whose routes are
+    /// not read. Absent when there is none. Added in 1.7 (#320).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_routers: Option<usize>,
 }
 
 impl Summary {
@@ -264,6 +321,9 @@ impl Summary {
             files_failed: totals.files_failed,
             duration_ms: elapsed.as_millis(),
             excluded_tests: None,
+            orm_ambiguous: None,
+            unsupported_files: None,
+            unread_routers: None,
         }
     }
 
@@ -274,6 +334,22 @@ impl Summary {
         Self {
             excluded_tests: analysis.test_exclusion.clone(),
             ..Self::from_totals(&analysis.totals, analysis.elapsed)
+        }
+    }
+
+    /// [`Summary::of`], with what the analysis passed over: the refused model
+    /// names and the files in an unread language. The document's version is
+    /// [`schema_version_with_gaps`].
+    #[must_use]
+    pub fn with_gaps(analysis: &Analysis) -> Self {
+        let totals = &analysis.totals;
+        Self {
+            orm_ambiguous: (totals.orm_ambiguous > 0).then_some(totals.orm_ambiguous),
+            unsupported_files: (!analysis.unsupported.is_empty())
+                .then(|| analysis.unsupported.clone()),
+            unread_routers: (!analysis.unread_routers.is_empty())
+                .then_some(analysis.unread_routers.len()),
+            ..Self::of(analysis)
         }
     }
 }
@@ -353,7 +429,12 @@ impl<'a> ErrorEnvelope<'a> {
     #[must_use]
     pub fn new(command: &'static str, error: &'a CliError) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            // No earlier version knows the command's name.
+            schema_version: if command == crate::symbols_cmd::COMMAND {
+                SCHEMA_VERSION_GAPS
+            } else {
+                SCHEMA_VERSION
+            },
             command,
             errors: vec![error],
         }

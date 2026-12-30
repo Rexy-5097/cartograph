@@ -59,7 +59,6 @@
 use std::path::Path;
 
 use cartograph_core::Provenance;
-use cartograph_parser::model::ParseStatus;
 use serde::Serialize;
 
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
@@ -67,6 +66,8 @@ use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::exclude_tests::TestExclusion;
 use cartograph_pipeline::pipeline::{self, Analysis, FileDiagnostic};
+use cartograph_pipeline::unproved::Unproved;
+use cartograph_pipeline::unread::{count_non_utf8, count_unlistable, name_some};
 
 use crate::json::{self, Envelope, Summary};
 
@@ -98,6 +99,10 @@ pub struct AppearanceJson {
     pub kind: &'static str,
     /// The evidence behind it.
     pub facts: FactsJson,
+    /// On a removed relationship: why the later tree may still have it, though
+    /// its analysis does not prove it. Present only then. Added in 1.7 (#322).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unproved: Option<Unproved>,
 }
 
 /// An edge both sides assert, with differing evidence.
@@ -158,6 +163,11 @@ pub struct DiffJson {
     /// in 1.5 (issue #179).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsing: Option<ParsingJson>,
+    /// Whether something in either tree was not read, so an empty diff does
+    /// not say the trees agree. Each path is in `parsing`, which is then
+    /// present. Present, as `true`, only then. Added in 1.5 (issue #270).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Each tree's parse problems.
@@ -197,13 +207,15 @@ fn parsing(left: &Analysis, right: &Analysis) -> Option<ParsingJson> {
 /// The `--strict` failure, with each tree's count apart: the sum alone sent a
 /// reader looking in the after tree for a file only the before tree held.
 fn partial_error(strict: bool, left: &Analysis, right: &Analysis) -> Option<CliError> {
-    let before = left.totals.files_failed;
-    let after = right.totals.files_failed;
-    let unlistable = left.unlistable_directories.len() + right.unlistable_directories.len();
-    if unlistable > 0 {
-        // A directory neither tree could list is reported the way every other
-        // command reports it (#198); the per-tree split below is for files.
-        return crate::partial_error(strict, before + after, unlistable);
+    let (mut unread, later) = (left.unread(), right.unread());
+    let (before, after) = (unread.files.len(), later.files.len());
+    unread.files.extend(later.files);
+    unread.unlistable.extend(later.unlistable);
+    unread.non_utf8.extend(later.non_utf8);
+    if !unread.unlistable.is_empty() || !unread.non_utf8.is_empty() {
+        // Reported the way every other command reports it (#198, #271); the
+        // per-tree split below is for files.
+        return crate::partial_error(strict, &unread);
     }
     (strict && before + after > 0).then(|| {
         CliError::new(
@@ -221,12 +233,31 @@ fn partial_error(strict: bool, left: &Analysis, right: &Analysis) -> Option<CliE
     })
 }
 
-/// Whether either tree has a file it could not parse at all. An empty diff
-/// over such a tree cannot say the trees agree, only that nothing differed in
-/// what both sides read. A recoverable diagnostic does not count: its file is
-/// still in the graph.
-fn incomplete(left: &Analysis, right: &Analysis) -> bool {
-    left.totals.files_failed > 0 || right.totals.files_failed > 0
+/// What either tree found and did not read, by kind, for the headline of an
+/// empty diff: `unparsed files and unlistable directories`. `None` when both
+/// were read in full. An empty diff over such a tree cannot say the trees
+/// agree, only that nothing differed in what both sides read. A recoverable
+/// diagnostic does not count: its file is still in the graph.
+fn missing_kinds(left: &Analysis, right: &Analysis) -> Option<String> {
+    let (left, right) = (left.unread(), right.unread());
+    let kinds: Vec<&str> = [
+        (&left.files, &right.files, "unparsed files"),
+        (
+            &left.unlistable,
+            &right.unlistable,
+            "unlistable directories",
+        ),
+        (
+            &left.non_utf8,
+            &right.non_utf8,
+            "paths that are not valid UTF-8",
+        ),
+    ]
+    .into_iter()
+    .filter(|(before, after, _)| !before.is_empty() || !after.is_empty())
+    .map(|(_, _, kind)| kind)
+    .collect();
+    (!kinds.is_empty()).then(|| kinds.join(" and "))
 }
 
 /// Each tree's unparsed files, for the text and Markdown forms: one line per
@@ -234,30 +265,14 @@ fn incomplete(left: &Analysis, right: &Analysis) -> bool {
 /// recoverable diagnostic left the file in the graph. Each path is written by
 /// `path`, so Markdown can put it in a code span.
 fn parse_notes(left: &Analysis, right: &Analysis, path: impl Fn(&str) -> String) -> Vec<String> {
-    use std::fmt::Write as _;
-
-    const SHOWN: usize = 5;
     [("Before", left), ("After", right)]
         .into_iter()
         .filter_map(|(side, analysis)| {
-            let failed: Vec<&str> = analysis
-                .read_files
-                .iter()
-                .filter(|file| file.status == ParseStatus::Failed)
-                .map(|file| file.path.as_str())
-                .collect();
+            let failed = analysis.unread().files;
             if failed.is_empty() {
                 return None;
             }
-            let mut named = failed
-                .iter()
-                .take(SHOWN)
-                .map(|file| path(file))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if failed.len() > SHOWN {
-                let _ = write!(named, ", and {} more", failed.len() - SHOWN);
-            }
+            let named = name_some(&failed, &path);
             let one = failed.len() == 1;
             Some(format!(
                 "{side}: {} file{} could not be parsed, so whatever {} is missing from \
@@ -301,6 +316,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
                 target: a.identity.target.as_str().to_owned(),
                 kind: a.identity.kind,
                 facts: facts(&a.facts),
+                unproved: None,
             })
             .collect(),
         removed: result
@@ -311,6 +327,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
                 target: a.identity.target.as_str().to_owned(),
                 kind: a.identity.kind,
                 facts: facts(&a.facts),
+                unproved: right.why_unproved(left, a),
             })
             .collect(),
         changed: result
@@ -333,6 +350,7 @@ fn payload(left: &Analysis, right: &Analysis, result: &GraphDiff) -> DiffJson {
         },
         excluded_tests: excluded(left, right),
         parsing: parsing(left, right),
+        incomplete: left.is_partial() || right.is_partial(),
     }
 }
 
@@ -395,39 +413,7 @@ fn skipped_notes(
             describe_skipped_with(skipped, &path).map(|line| format!("{side}: {line}."))
         })
         .collect();
-    // A directory that could not be listed (#198) was read in neither sense:
-    // nothing under it is in that tree's graph, so everything there looks
-    // removed, or added, whatever the code did. Named whatever the other tree
-    // holds, because whether it changed there cannot be known.
-    notes.extend(
-        [("Before", left), ("After", right)]
-            .into_iter()
-            .filter(|(_, tree)| !tree.unlistable_directories.is_empty())
-            .map(|(side, tree)| {
-                let dirs = &tree.unlistable_directories;
-                let mut named = dirs
-                    .iter()
-                    .take(SHOWN)
-                    .map(|d| path(d))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if dirs.len() > SHOWN {
-                    let _ = write!(named, ", and {} more", dirs.len() - SHOWN);
-                }
-                format!(
-                    "{side}: {} could not be listed, so nothing in {} was analysed, and \
-                     relationships below {} may be reported as added or removed although \
-                     the code did not change: {named}.",
-                    if dirs.len() == 1 {
-                        "1 directory".to_owned()
-                    } else {
-                        format!("{} directories", dirs.len())
-                    },
-                    if dirs.len() == 1 { "it" } else { "them" },
-                    if dirs.len() == 1 { "it" } else { "them" },
-                )
-            }),
-    );
+    notes.extend(unread_notes(left, right, &path));
     let one_side: Vec<String> = before
         .iter()
         .filter(|d| !after.contains(d) && read_under(&right.files, d))
@@ -461,6 +447,34 @@ fn skipped_notes(
         )
     });
     (notes, warning)
+}
+
+/// What each tree could not list or name, for the text and Markdown forms.
+///
+/// Such a directory was read in neither sense: nothing under it is in that
+/// tree's graph, so everything there looks removed, or added, whatever the
+/// code did. Named whatever the other tree holds, because whether it changed
+/// there cannot be known.
+fn unread_notes(left: &Analysis, right: &Analysis, path: impl Fn(&str) -> String) -> Vec<String> {
+    let trees = [("Before", left.unread()), ("After", right.unread())];
+    let note = |side: &str, paths: &[String], count: fn(usize) -> String| {
+        let them = if paths.len() == 1 { "it" } else { "them" };
+        (!paths.is_empty()).then(|| {
+            format!(
+                "{side}: {}, so nothing in {them} was analysed, and relationships below {them} \
+                 may be reported as added or removed although the code did not change: {}.",
+                count(paths.len()),
+                name_some(paths, &path)
+            )
+        })
+    };
+    let unlistable = trees
+        .iter()
+        .filter_map(|(side, unread)| note(side, &unread.unlistable, count_unlistable));
+    let non_utf8 = trees
+        .iter()
+        .filter_map(|(side, unread)| note(side, &unread.non_utf8, count_non_utf8));
+    unlistable.chain(non_utf8).collect()
 }
 
 /// Whether the analysis read a file below `dir`.
@@ -556,7 +570,9 @@ fn render_json(
     let section = payload(left, right, result);
     // A document carrying `parsing` declares the version that defines it;
     // every other document is exactly what it was before #179.
-    let schema_version = if section.parsing.is_some() {
+    let schema_version = if section.removed.iter().any(|gone| gone.unproved.is_some()) {
+        json::SCHEMA_VERSION_HELD_BACK
+    } else if section.parsing.is_some() {
         json::SCHEMA_VERSION_DIFF_PARSING
     } else {
         json::schema_version(right.test_exclusion.as_ref())
@@ -609,11 +625,11 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
     }
 
     if result.is_empty() {
-        if incomplete(left, right) {
+        if let Some(missing) = missing_kinds(left, right) {
             let _ = writeln!(
                 out,
                 "\nNo architectural difference was found, but the comparison is incomplete: \
-                 the unparsed files named above are missing from it."
+                 the {missing} named above are missing from it."
             );
         } else {
             let _ = writeln!(
@@ -625,17 +641,32 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
         return out;
     }
 
+    let (removed, unproved) = split_removed(left, right, result);
     let _ = writeln!(
         out,
-        "\n{} added, {} removed, {} changed; {} unchanged.",
+        "\n{} added, {} removed{}, {} changed; {} unchanged.",
         result.added.len(),
-        result.removed.len(),
+        removed.len(),
+        match unproved.len() {
+            0 => String::new(),
+            count => format!(", {count} no longer proved"),
+        },
         result.changed.len(),
         result.unchanged
     );
 
-    section(&mut out, "ADDED", '+', &result.added);
-    section(&mut out, "REMOVED", '-', &result.removed);
+    section(&mut out, "ADDED", '+', result.added.iter());
+    section(&mut out, "REMOVED", '-', removed.into_iter());
+    if !unproved.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNO LONGER PROVED — the later tree may still have these"
+        );
+        for (entry, why) in &unproved {
+            let _ = writeln!(out, "{}", side_line('?', entry));
+            let _ = writeln!(out, "      {}", why.detail);
+        }
+    }
     changes(&mut out, &result.changed);
 
     let _ = writeln!(
@@ -649,26 +680,55 @@ fn render_text(left: &Analysis, right: &Analysis, result: &GraphDiff) -> String 
 ///
 /// Added and removed differ only in their heading and marker, so they share a
 /// renderer rather than two copies that could drift apart.
-fn section(out: &mut String, heading: &str, marker: char, entries: &[EdgeAppearance]) {
+fn section<'e>(
+    out: &mut String,
+    heading: &str,
+    marker: char,
+    entries: impl Iterator<Item = &'e EdgeAppearance>,
+) {
     use std::fmt::Write as _;
 
-    if entries.is_empty() {
+    let mut entries = entries.peekable();
+    if entries.peek().is_none() {
         return;
     }
     let _ = writeln!(out, "\n{heading}");
     for entry in entries {
-        let _ = writeln!(
-            out,
-            "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}",
-            short(&entry.identity.source),
-            short(&entry.identity.target),
-            entry.identity.kind,
-            entry.facts.confidence,
-            provenance_token(entry.facts.provenance),
-            entry.facts.file,
-            entry.facts.line
-        );
+        let _ = writeln!(out, "{}", side_line(marker, entry));
     }
+}
+
+/// One relationship that only one side asserts.
+fn side_line(marker: char, entry: &EdgeAppearance) -> String {
+    format!(
+        "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}",
+        short(&entry.identity.source),
+        short(&entry.identity.target),
+        entry.identity.kind,
+        entry.facts.confidence,
+        provenance_token(entry.facts.provenance),
+        entry.facts.file,
+        entry.facts.line
+    )
+}
+
+/// The relationships only the earlier tree asserts: those the later tree gives
+/// no sign of, and those it may still have, each with why it does not assert it
+/// (#322).
+fn split_removed<'e>(
+    left: &Analysis,
+    right: &Analysis,
+    result: &'e GraphDiff,
+) -> (Vec<&'e EdgeAppearance>, Vec<(&'e EdgeAppearance, Unproved)>) {
+    let mut removed = Vec::new();
+    let mut unproved = Vec::new();
+    for entry in &result.removed {
+        match right.why_unproved(left, entry) {
+            Some(why) => unproved.push((entry, why)),
+            None => removed.push(entry),
+        }
+    }
+    (removed, unproved)
 }
 
 /// The changed section, which shows both observations so a reader can see what
@@ -787,11 +847,11 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
     }
 
     if result.is_empty() {
-        if incomplete(left, right) {
+        if let Some(missing) = missing_kinds(left, right) {
             let _ = writeln!(
                 out,
                 "**No architectural change found, but the comparison is incomplete.** \
-                 The unparsed files named above are missing from it; {} relationships \
+                 The {missing} named above are missing from it; {} relationships \
                  were compared.",
                 result.unchanged
             );
@@ -808,11 +868,16 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
         return out;
     }
 
+    let (removed, unproved) = split_removed(left, right, result);
     let _ = writeln!(
         out,
-        "**{} added · {} removed · {} changed**, with {} unchanged.",
+        "**{} added · {} removed{} · {} changed**, with {} unchanged.",
         result.added.len(),
-        result.removed.len(),
+        removed.len(),
+        match unproved.len() {
+            0 => String::new(),
+            count => format!(" · {count} no longer proved"),
+        },
         result.changed.len(),
         result.unchanged
     );
@@ -821,14 +886,15 @@ fn render_markdown(left: &Analysis, right: &Analysis, result: &GraphDiff) -> Str
         &mut out,
         "Added relationships",
         "These are claims the later tree makes and the earlier one did not.",
-        &result.added,
+        &result.added.iter().collect::<Vec<_>>(),
     );
     table(
         &mut out,
         "Removed relationships",
         "These are claims the earlier tree made and the later one does not.",
-        &result.removed,
+        &removed,
     );
+    unproved_table(&mut out, &unproved);
     changed_table(&mut out, &result.changed);
 
     let _ = writeln!(out);
@@ -843,7 +909,7 @@ const FOOTNOTE: &str = "> Confidence is an uncalibrated prior selected by eviden
      that merely moved within its file is not reported.";
 
 /// One side-only section of the review.
-fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]) {
+fn table(out: &mut String, heading: &str, note: &str, entries: &[&EdgeAppearance]) {
     use std::fmt::Write as _;
 
     if entries.is_empty() {
@@ -865,6 +931,38 @@ fn table(out: &mut String, heading: &str, note: &str, entries: &[EdgeAppearance]
             entry.identity.kind,
             entry.facts.confidence,
             code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+        );
+    }
+}
+
+/// The relationships the later tree may still have, with why its analysis does
+/// not prove them.
+fn unproved_table(out: &mut String, entries: &[(&EdgeAppearance, Unproved)]) {
+    use std::fmt::Write as _;
+
+    if entries.is_empty() {
+        return;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### No longer proved ({})", entries.len());
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "The earlier tree proved these. The later one may still have them, but Cartograph \
+         refused what would show it or could not read it, so they are not counted as removed."
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| From | To | Kind | Was observed at | Why |");
+    let _ = writeln!(out, "|---|---|---|---|---|");
+    for (entry, why) in entries {
+        let _ = writeln!(
+            out,
+            "| {} | {} | `{}` | {} | {} |",
+            code_span(&short(&entry.identity.source)),
+            code_span(&short(&entry.identity.target)),
+            entry.identity.kind,
+            code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+            code_span(&why.detail),
         );
     }
 }
