@@ -44,8 +44,9 @@ and every JSON document, is unchanged.
 
 A function with two equal requests that became one was shown as
 "1 removed", although the function still calls the same handler (#343). The same
-claim written more or fewer times is no difference now. A request with another
-method, path or confidence, and the last of the equal ones, are reported as before.
+claim written more or fewer times is no difference now. The last of the equal ones
+is still a removal, and a request whose method, path or confidence became that of
+the one beside it is still "changed".
 
 ### Fixed — a comprehension or lambda variable named like a model is not the model
 

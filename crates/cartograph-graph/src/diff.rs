@@ -69,9 +69,11 @@
 //! addition or a removal. Sorting first is what keeps the pairing deterministic
 //! rather than dependent on iteration order.
 //!
-//! An edge left over whose facts equal those of a pair is none of these. It is
-//! a claim both sides make, written more often on one of them: deleting one of
-//! two equal requests in a function removes no relationship (#343).
+//! An excess edge whose facts equal those of an unchanged pair is neither. It
+//! is a claim both sides make, written more often on one of them: deleting one
+//! of two equal requests in a function removes no relationship (#343). Such
+//! edges pair last, so they are left over before a claim only one side makes.
+//! They do pair: a request that became a copy of the one beside it is changed.
 
 use std::collections::BTreeMap;
 
@@ -346,14 +348,15 @@ pub fn diff(before: &ArchitectureGraph, after: &ArchitectureGraph) -> GraphDiff 
             }
         }
 
-        // The same claim written more often on one side is no difference.
-        let is_new = |facts: &EdgeFacts| {
-            !on_both
+        // A claim of an unchanged pair, written once more on this side. These
+        // go last (the sort is stable), to pair only when nothing else can.
+        let is_copy = |facts: &EdgeFacts| {
+            on_both
                 .iter()
                 .any(|other| other.comparable() == facts.comparable())
         };
-        kept_before.retain(is_new);
-        after_facts.retain(is_new);
+        kept_before.sort_by_key(is_copy);
+        after_facts.sort_by_key(is_copy);
 
         // Whatever remains on both sides asserts the same relationship with
         // different evidence: paired in sorted order, so the pairing is stable.
@@ -371,13 +374,15 @@ pub fn diff(before: &ArchitectureGraph, after: &ArchitectureGraph) -> GraphDiff 
             });
         }
 
-        for facts in kept_before.into_iter().skip(paired) {
+        // The same claim written more often on one side is no difference.
+        let is_new = |facts: &EdgeFacts| !is_copy(facts);
+        for facts in kept_before.into_iter().skip(paired).filter(is_new) {
             removed.push(EdgeAppearance {
                 identity: identity.clone(),
                 facts,
             });
         }
-        for facts in after_facts.into_iter().skip(paired) {
+        for facts in after_facts.into_iter().skip(paired).filter(is_new) {
             added.push(EdgeAppearance {
                 identity: identity.clone(),
                 facts,

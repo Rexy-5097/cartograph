@@ -535,22 +535,28 @@ fn requests(each: &[(f32, &str)]) -> ArchitectureGraph {
 
 /// A claim both sides make is not added or removed when one of them makes it
 /// more often (#343). Another method or confidence is another claim, and the
-/// last of the equal claims is the relationship itself.
+/// last of the equal claims is the relationship itself. A claim that became a
+/// copy of the one beside it is changed, not removed.
 #[test]
 fn a_claim_made_more_often_on_one_side_is_no_difference() {
     let (get, post, weak) = ((0.9, "GET"), (0.9, "POST"), (0.4, "GET"));
     // Before, after, and how many are added, removed, changed and unchanged.
-    let cases: [(&[_], &[_], [usize; 4]); 12] = [
+    let cases: [(&[_], &[_], [usize; 4]); 17] = [
         (&[get, get], &[get], [0, 0, 0, 1]),
         (&[get], &[get, get], [0, 0, 0, 1]),
         (&[get, get, get], &[get], [0, 0, 0, 1]),
         (&[get, get], &[get, get], [0, 0, 0, 2]),
         (&[get, post], &[get], [0, 1, 0, 1]),
         (&[get], &[get, post], [1, 0, 0, 1]),
-        (&[get, get], &[get, post], [1, 0, 0, 1]),
+        (&[get, get], &[get, post], [0, 0, 1, 1]),
         (&[get, get, post], &[get], [0, 1, 0, 1]),
         (&[get, weak], &[get], [0, 1, 0, 1]),
         (&[get, get], &[weak], [0, 1, 1, 0]),
+        (&[get, post], &[get, get], [0, 0, 1, 1]),
+        (&[get, weak], &[weak, weak], [0, 0, 1, 1]),
+        (&[get, get, post], &[get, weak], [0, 0, 1, 1]),
+        (&[get, weak], &[get, get, post], [0, 0, 1, 1]),
+        (&[get, get, post], &[get, post, post], [0, 0, 1, 2]),
         (&[get], &[post], [0, 0, 1, 0]),
         (&[get, get], &[], [0, 2, 0, 0]),
     ];
@@ -572,6 +578,25 @@ fn a_claim_made_more_often_on_one_side_is_no_difference() {
                 "{before:?} to {after:?}"
             );
         }
+    }
+}
+
+/// A copy is left over before a claim that only one side makes, so the change
+/// names the request that went, whatever the order of their facts (#343).
+#[test]
+fn a_change_pairs_what_only_one_side_claims_before_a_copy() {
+    for (copy, gone) in [(0.4, 0.9), (0.9, 0.4)] {
+        let before = requests(&[(copy, "GET"), (copy, "GET"), (gone, "POST")]);
+        let after = requests(&[(copy, "GET"), (0.6, "PUT")]);
+        let found = diff(&before, &after);
+        let [entry] = found.changed.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            entry.before.http_contract.as_ref().expect("contract").0,
+            "POST /orders"
+        );
+        assert!(found.removed.is_empty(), "{found:?}");
     }
 }
 
