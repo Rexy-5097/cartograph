@@ -322,6 +322,23 @@ pub struct ModuleFacts {
     /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
     /// too.
     pub inner_handlers: Vec<String>,
+    /// What the module-scope lists that hold URL-conf entries are built from,
+    /// in source order (#323).
+    pub url_list_parts: Vec<ListPart>,
+}
+
+/// One part of a module-scope list: `[…]` and `api_urls` in
+/// `urlpatterns = […] + api_urls`, or what `urlpatterns += […]` adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPart {
+    /// The list's name.
+    pub list: String,
+    /// Whether nothing written before it is known to come before it in the
+    /// list: it is the first of an assignment, or put in front of what is there.
+    /// Any other part comes after those that are written before it.
+    pub starts: bool,
+    /// The part.
+    pub span: Span,
 }
 
 /// A keyword that decides what the models of a Flask-SQLAlchemy database

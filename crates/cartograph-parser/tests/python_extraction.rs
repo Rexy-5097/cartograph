@@ -15,8 +15,8 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
-    Symbol, SymbolKind, TemplatePart, UrlObservation,
+    ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
+    StringFact, Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -819,6 +819,7 @@ fn python_analysis_round_trips_through_json() {
         let mut analysis = analyze(fixture);
         // For the resolver only, and not in the document.
         analysis.router_facts = RouterFacts::default();
+        analysis.module_facts = ModuleFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to
@@ -837,6 +838,10 @@ fn declaration_styles_serialise_as_the_syntax_they_name() {
     assert_eq!(
         serde_json::to_value(RouteDeclarationStyle::UrlConfEntry).unwrap(),
         serde_json::json!("url-conf-entry")
+    );
+    assert_eq!(
+        serde_json::to_value(RouteDeclarationStyle::Registration).unwrap(),
+        serde_json::json!("registration")
     );
 }
 

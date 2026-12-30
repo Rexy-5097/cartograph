@@ -71,6 +71,7 @@ use cartograph_parser::model::{
     RouterValue, Span, Symbol, SymbolKind, UrlObservation,
 };
 
+use crate::dispatch::{Choice, Place, Step};
 use crate::handlers::{is_literal, package_rebinding};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::urlconf::UrlConfIndex;
@@ -204,6 +205,9 @@ struct Declared {
     /// child of an `include_router`, so it is not suspected of being an
     /// unidentified one, and it is a root wherever it is built.
     application: bool,
+    /// How the framework it is of chooses between its routes, when it is one
+    /// this analysis knows by its constructor.
+    choice: Option<Choice>,
     /// Whether this is django-ninja's, an API or a router; see
     /// [`compose_ninja`].
     ninja: Option<Ninja>,
@@ -220,9 +224,17 @@ enum Ninja {
 /// prefix, when it is a literal.
 type NinjaMount = (Option<RouterId>, Option<String>);
 
-/// Where a router is mounted: the parent, the prefix stated at the inclusion
-/// site, and whether that prefix was present but not a literal.
-type Mount = (RouterId, Option<String>, bool);
+/// Where a router is mounted.
+#[derive(Debug, Clone)]
+struct Mount {
+    parent: RouterId,
+    /// The prefix stated at the inclusion site.
+    prefix: Option<String>,
+    /// Whether that prefix was present but not a literal.
+    unresolved: bool,
+    /// The inclusion itself, among those of its file.
+    step: Step,
+}
 
 /// The mounts each router may have, through an import that matches several
 /// files.
@@ -281,6 +293,8 @@ pub struct RouterIndex {
     routes: HashMap<String, HashMap<Span, Vec<RouterId>>>,
     /// The URL-conf entries that mount a django-ninja API, by file.
     url_mounts: HashMap<String, HashSet<Span>>,
+    /// Where each route stands among those of its application, by file.
+    places: HashMap<String, HashMap<Span, Place>>,
 }
 
 impl RouterIndex {
@@ -371,18 +385,11 @@ impl RouterIndex {
                 if !names.declared.contains_key(&parent) {
                     same_named.push(parent.clone());
                 }
-                if let Some(default) = inclusion
-                    .prefix_attribute
-                    .as_ref()
-                    .and_then(|(name, field)| setting_default(modules, file, name, field))
-                {
+                if let Some(default) = inclusion_default(modules, file, inclusion) {
                     defaults.insert(child.clone(), default);
                 }
-                parents.entry(child).or_default().push((
-                    parent,
-                    inclusion.prefix.clone(),
-                    inclusion.prefix_unresolved,
-                ));
+                let mount = names.mount(file, inclusion, parent);
+                parents.entry(child).or_default().push(mount);
             }
         }
 
@@ -400,8 +407,10 @@ impl RouterIndex {
         let mut prefixes = compose_all(&mounts, unrecognised);
         let conditional = conditional_prefixes(&mut mounts, defaults, &prefixes);
 
+        let routes = receivers(&names, &mut prefixes);
         Self {
-            routes: receivers(&names, &mut prefixes),
+            places: places(&names, &mounts, &routes),
+            routes,
             prefixes,
             defaults: conditional,
             url_mounts,
@@ -439,6 +448,13 @@ impl RouterIndex {
         self.routers_of(file, route)
             .iter()
             .filter_map(|id| self.prefixes.get(id))
+    }
+
+    /// Where a route declared in `file` stands among those of its application
+    /// (#323), when that is known.
+    #[must_use]
+    pub fn place_of(&self, file: &str, route: &RouteObservation) -> Option<&Place> {
+        self.places.get(file)?.get(&route.span)
     }
 
     /// Prefix using a declared settings default, for refused candidates only.
@@ -525,10 +541,9 @@ fn conditional_prefixes(
         return conditional;
     }
     for (id, default) in defaults {
-        if let Some([(_, prefix, unresolved)]) = mounts.parents.get_mut(&id).map(Vec::as_mut_slice)
-        {
-            *prefix = Some(default);
-            *unresolved = false;
+        if let Some([mount]) = mounts.parents.get_mut(&id).map(Vec::as_mut_slice) {
+            mount.prefix = Some(default);
+            mount.unresolved = false;
         }
     }
     mounts.composed.get_mut().clear();
@@ -541,6 +556,15 @@ fn conditional_prefixes(
         }
     }
     conditional
+}
+
+fn inclusion_default(
+    modules: &ModuleIndex<'_>,
+    file: &FileAnalysis,
+    inclusion: &RouterInclusion,
+) -> Option<String> {
+    let (name, field) = inclusion.prefix_attribute.as_ref()?;
+    setting_default(modules, file, name, field)
 }
 
 // Read only a literal path on the exact settings class constructed without
@@ -1210,6 +1234,7 @@ impl<'a> Names<'a> {
                     only_prefix_unread: !rebound && (router.prefix_unresolved || sets_its_own),
                     blueprint: router.is_blueprint(),
                     application,
+                    choice: choice_of(router),
                     ninja: if router.is_ninja_api() {
                         Some(Ninja::Api)
                     } else {
@@ -1308,6 +1333,25 @@ impl<'a> Names<'a> {
     /// The function `at` is directly in.
     fn function_of(&self, file: &FileAnalysis, at: Span) -> Option<Span> {
         self.scopes(file).functions.around(at).next()
+    }
+
+    /// What `inclusion` does with its child, once that and `parent` are known.
+    fn mount(&self, file: &FileAnalysis, inclusion: &RouterInclusion, parent: RouterId) -> Mount {
+        Mount {
+            parent,
+            prefix: inclusion.prefix.clone(),
+            unresolved: inclusion.prefix_unresolved,
+            step: self.step(file, inclusion.span),
+        }
+    }
+
+    /// The statement `at` in `file`, among those that run with it.
+    fn step(&self, file: &FileAnalysis, at: Span) -> Step {
+        Step {
+            file: file.path.clone(),
+            scope: self.function_of(file, at),
+            at,
+        }
     }
 
     /// The class `at` is in, a method's body included.
@@ -2889,6 +2933,74 @@ fn receivers(
     routes
 }
 
+/// How the framework of `router` chooses between its routes.
+fn choice_of(router: &RouterDeclaration) -> Option<Choice> {
+    match router.constructor.as_str() {
+        "FastAPI" => Some(Choice::FirstDeclared),
+        "Flask" | "Quart" => Some(Choice::MostSpecific),
+        name if name.ends_with("APIRouter") => Some(Choice::FirstDeclared),
+        _ if router.is_blueprint() => Some(Choice::MostSpecific),
+        _ => None,
+    }
+}
+
+/// Where each route on a router stands among those of its application.
+fn places(
+    names: &Names<'_>,
+    graph: &Mounts,
+    receivers: &HashMap<String, HashMap<Span, Vec<RouterId>>>,
+) -> HashMap<String, HashMap<Span, Place>> {
+    let mut known: HashMap<&RouterId, Option<Place>> = HashMap::new();
+    let mut places = HashMap::new();
+    for file in names.files {
+        let Some(on) = receivers.get(&file.path) else {
+            continue;
+        };
+        let mut found = HashMap::new();
+        for (span, ids) in on {
+            // A class may be given to a function that registers its routes
+            // again, so theirs are in no known order.
+            let ([id], None) = (ids.as_slice(), names.class_of(file, *span)) else {
+                continue;
+            };
+            let router = known.entry(id).or_insert_with(|| place_of(id, graph));
+            if let Some(mut place) = router.clone() {
+                place.steps.push(names.step(file, *span));
+                found.insert(*span, place);
+            }
+        }
+        places.insert(file.path.clone(), found);
+    }
+    places
+}
+
+/// Where the routes of `id` stand: the inclusions that lead to it from the
+/// outermost router it is known to be in.
+fn place_of(id: &RouterId, graph: &Mounts) -> Option<Place> {
+    let mut steps = Vec::new();
+    let mut root = id;
+    while let Some([mount]) = graph.parents.get(root).map(Vec::as_slice) {
+        if graph.unknown_parents.contains_key(root) || graph.possible.contains_key(root) {
+            break;
+        }
+        if steps.len() > MAX_INCLUSION_DEPTH {
+            return None;
+        }
+        steps.push(mount.step.clone());
+        root = &mount.parent;
+    }
+    steps.reverse();
+    let declared = graph.declared.get(root).filter(|d| d.ninja.is_none())?;
+    Some(Place {
+        choice: declared.choice?,
+        root: format!("{root:?}"),
+        is_application: declared.application
+            && !graph.parents.contains_key(root)
+            && !graph.unknown_parents.contains_key(root),
+        steps,
+    })
+}
+
 /// The routers a route on a parameter is served on, one for each prefix among
 /// those the function's calls pass. `None` unless every call is read and the
 /// prefix of every router passed is known.
@@ -3026,8 +3138,8 @@ fn compose(
             ),
         },
         1 => {
-            let (parent, at_inclusion, inclusion_unresolved) = &mounts[0];
-            if *inclusion_unresolved {
+            let mount = &mounts[0];
+            if mount.unresolved {
                 return PrefixResolution::Unresolved {
                     reason: format!(
                         "`{}` is included with a prefix that is not a string literal",
@@ -3035,14 +3147,14 @@ fn compose(
                     ),
                 };
             }
-            match compose(parent, graph, seen, depth + 1) {
+            match compose(&mount.parent, graph, seen, depth + 1) {
                 PrefixResolution::Known {
                     prefix: outer,
                     mut chain,
                 } => {
                     chain.push(id.name.clone());
                     let mut composed = outer;
-                    composed.push_str(at_inclusion.as_deref().unwrap_or(""));
+                    composed.push_str(mount.prefix.as_deref().unwrap_or(""));
                     composed.push_str(&own);
                     PrefixResolution::Known {
                         prefix: composed,
@@ -3118,12 +3230,14 @@ fn compose_blueprint(
             served("", Vec::new(), None)
         };
     }
-    let mut places = mounts.iter().map(|(parent, stated, unread)| {
-        if *unread {
+    let mut places = mounts.iter().map(|mount| {
+        if mount.unresolved {
             return refuse("is registered with a prefix that is not a string literal");
         }
-        match compose(parent, graph, &mut HashSet::new(), depth + 1) {
-            PrefixResolution::Known { prefix, chain } => served(&prefix, chain, stated.as_deref()),
+        match compose(&mount.parent, graph, &mut HashSet::new(), depth + 1) {
+            PrefixResolution::Known { prefix, chain } => {
+                served(&prefix, chain, mount.prefix.as_deref())
+            }
             other => other,
         }
     });

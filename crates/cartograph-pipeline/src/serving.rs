@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
-use cartograph_parser::model::FileAnalysis;
+use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation};
 use cartograph_resolver::{
-    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, RouterIndex, Scope, UrlConfIndex,
-    normalize_route_declaration, read_route_path, test_only_files, with_composed_prefix,
+    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, Place, RouterIndex, Scope,
+    UrlConfIndex, normalize_route_declaration, read_route_path, test_only_files,
+    with_composed_prefix,
 };
 
 use crate::pipeline::Totals;
@@ -30,6 +31,14 @@ impl<'a> Serving<'a> {
             routers: RouterIndex::build(analyses, modules),
             urlconfs: UrlConfIndex::build(analyses, modules),
             in_tests: test_only_files(analyses, modules),
+        }
+    }
+
+    fn place_of(&self, file: &FileAnalysis, route: &RouteObservation) -> Option<Place> {
+        if route.style == RouteDeclarationStyle::UrlConfEntry {
+            self.urlconfs.place_of(&file.path, route.span)
+        } else {
+            self.routers.place_of(&file.path, route).cloned()
         }
     }
 
@@ -65,6 +74,7 @@ impl<'a> Serving<'a> {
                 );
                 placed.dispatch = Dispatch {
                     in_tests: self.in_tests.contains(analysis.path.as_str()),
+                    place: self.place_of(analysis, route),
                 };
                 placed
             };

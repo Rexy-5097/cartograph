@@ -40,11 +40,12 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
-    NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
-    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterNames,
-    RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact,
-    Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ListPart, ModelOption,
+    NameBinding, NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation,
+    RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
+    RouterNames, RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span,
+    StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
+    UrlObservation,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -186,6 +187,7 @@ impl PythonExtractor {
             },
         );
         find_inner_handlers(&mut analysis);
+        keep_lists_of_url_entries(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
@@ -319,6 +321,31 @@ struct Frame<'t> {
     boundary: Option<usize>,
     /// Whether the frames below this one make what it holds run later.
     deferred_below: bool,
+}
+
+/// Forgets the parts of every list that holds no URL-conf entry.
+fn keep_lists_of_url_entries(analysis: &mut FileAnalysis) {
+    let start = |span: Span| (span.start_line, span.start_column);
+    let mut entries: Vec<_> = analysis
+        .routes
+        .iter()
+        .filter(|route| route.style == RouteDeclarationStyle::UrlConfEntry)
+        .map(|route| start(route.span))
+        .chain(analysis.url_inclusions.iter().map(|i| start(i.span)))
+        .collect();
+    entries.sort_unstable();
+    let parts = &mut analysis.module_facts.url_list_parts;
+    let holding: std::collections::HashSet<String> = parts
+        .iter()
+        .filter(|part| {
+            let next = entries.partition_point(|entry| *entry < start(part.span));
+            entries
+                .get(next)
+                .is_some_and(|entry| *entry < (part.span.end_line, part.span.end_column))
+        })
+        .map(|part| part.list.clone())
+        .collect();
+    parts.retain(|part| holding.contains(&part.list));
 }
 
 /// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
@@ -1768,6 +1795,9 @@ impl<'a> Walker<'a, '_> {
 
         self.extract_router_declaration(node, &name);
 
+        if let (true, Some(right)) = (self.scope.is_empty(), node.child_by_field_name("right")) {
+            self.note_list_parts(&name, right, &mut true);
+        }
         if name == "urlpatterns" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
                 self.extract_urlpatterns_spreads(right);
@@ -1846,6 +1876,15 @@ impl<'a> Walker<'a, '_> {
         if !self.scope.is_empty() {
             return;
         }
+        if let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) {
+            if left.kind() == "identifier" {
+                let list = self.text(left);
+                self.note_list_parts(&list, right, &mut false);
+            }
+        }
         let is_urlpatterns = node
             .child_by_field_name("left")
             .is_some_and(|l| l.kind() == "identifier" && self.text(l) == "urlpatterns");
@@ -1854,6 +1893,50 @@ impl<'a> Walker<'a, '_> {
         }
         if let Some(right) = node.child_by_field_name("right") {
             self.extract_urlpatterns_spreads(right);
+        }
+    }
+
+    /// Notes what `value` adds to the list `list`: each operand of a `+`, in
+    /// order. `starts` is whether the next of them starts the list.
+    fn note_list_parts(&mut self, list: &str, value: Node<'_>, starts: &mut bool) {
+        let value = unwrap_python_value(value);
+        match value.kind() {
+            "binary_operator" if is_plus_operator(value, self.source) => {
+                // `a + b + c` is `(a + b) + c`, as deep as it is long.
+                let (mut first, mut others) = (value, Vec::new());
+                while first.kind() == "binary_operator" && is_plus_operator(first, self.source) {
+                    others.extend(first.child_by_field_name("right"));
+                    let Some(left) = first.child_by_field_name("left") else {
+                        break;
+                    };
+                    first = left;
+                }
+                self.note_list_parts(list, first, starts);
+                for operand in others.into_iter().rev() {
+                    self.note_list_parts(list, operand, starts);
+                }
+            }
+            "string" | "concatenated_string" | "integer" | "dictionary" => {}
+            // One or the other is there, so neither comes before the other.
+            "conditional_expression" => {
+                let mut cursor = value.walk();
+                for branch in value.named_children(&mut cursor) {
+                    *starts = true;
+                    self.note_list_parts(list, branch, starts);
+                }
+                *starts = true;
+            }
+            // `urlpatterns = urlpatterns + […]` goes on with the list, and
+            // `urlpatterns = […] + urlpatterns` has put its own in front.
+            "identifier" if self.text(value) == list => *starts = false,
+            _ => {
+                let span = span_of(value, self.source);
+                self.analysis.module_facts.url_list_parts.push(ListPart {
+                    list: list.to_owned(),
+                    starts: std::mem::take(starts),
+                    span,
+                });
+            }
         }
     }
 
@@ -2067,6 +2150,7 @@ impl<'a> Walker<'a, '_> {
         self.extract_route_registration(&callee, arguments, node);
         self.extract_router_inclusion(&callee, arguments, node);
         self.extract_urlpatterns_extend(&callee, arguments);
+        self.extract_list_growth(&callee, arguments);
         self.observe_http(&callee, arguments, node);
     }
 
@@ -2086,6 +2170,26 @@ impl<'a> Walker<'a, '_> {
         let only: Vec<_> = arguments.named_children(&mut cursor).collect();
         if let [value] = only.as_slice() {
             self.extract_urlpatterns_spreads(*value);
+        }
+    }
+
+    /// `urlpatterns.append(path(…))` at module scope, and `insert`, after which
+    /// the order the entries are written in is not that of the list.
+    fn extract_list_growth(&mut self, callee: &Callee, arguments: Option<Node<'_>>) {
+        let (Callee::Member { object, property }, Some(arguments)) = (callee, arguments) else {
+            return;
+        };
+        let mut starts = match property.as_str() {
+            "append" | "extend" => false,
+            "insert" => true,
+            _ => return,
+        };
+        let ([list], true) = (object.as_slice(), self.scope.is_empty()) else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        if let Some(added) = arguments.named_children(&mut cursor).last() {
+            self.note_list_parts(list, added, &mut starts);
         }
     }
 

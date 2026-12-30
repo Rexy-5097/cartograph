@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use cartograph_parser::model::{FileAnalysis, IncludedUrlConf};
+use cartograph_parser::model::{FileAnalysis, IncludedUrlConf, Span};
 
 use crate::imports::{ModuleIndex, PythonModule, is_python};
 use crate::routers::is_test_path;
@@ -16,6 +16,72 @@ use crate::routers::is_test_path;
 pub struct Dispatch {
     /// Whether only tests declare it: see [`test_only_files`].
     pub in_tests: bool,
+    /// Where it stands among the routes of its application, when that is known.
+    pub place: Option<Place>,
+}
+
+/// How a framework chooses between the routes that fit a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// The first declared: Django, and Starlette with `FastAPI`.
+    FirstDeclared,
+    /// The most specific, wherever it is declared: Flask and Quart.
+    MostSpecific,
+}
+
+/// One statement on the way from an application to a route: the entry or
+/// decorator itself, or what mounts the list or router it is in (#323).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The file it is in.
+    pub file: String,
+    /// What runs from top to bottom around it: a function, or the statements
+    /// that build one list. `None` is the module.
+    pub scope: Option<Span>,
+    /// Where it is.
+    pub at: Span,
+}
+
+/// Where a route stands among the others of its application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// How the framework chooses.
+    pub choice: Choice,
+    /// The router or URL conf the steps start from.
+    pub root: String,
+    /// Whether that is an application, and not a router whose own mount is not
+    /// known.
+    pub is_application: bool,
+    /// From the root to the route.
+    pub steps: Vec<Step>,
+}
+
+impl Place {
+    /// Whether `self` is tried before `other`. `None` when that is not known,
+    /// and when the framework does not go by the order.
+    ///
+    /// Including a router copies its routes at that moment, and so does a list
+    /// put into another, so the first statement that differs decides.
+    #[must_use]
+    pub fn is_before(&self, other: &Self) -> Option<bool> {
+        if self.root != other.root || self.choice != other.choice {
+            return None;
+        }
+        if self.choice != Choice::FirstDeclared {
+            return None;
+        }
+        let mut steps = self.steps.iter().zip(&other.steps);
+        let (ours, theirs) = steps.find(|(ours, theirs)| ours != theirs)?;
+        let start = |step: &Step| (step.at.start_line, step.at.start_column);
+        (ours.file == theirs.file && ours.scope == theirs.scope && start(ours) != start(theirs))
+            .then(|| start(ours) < start(theirs))
+    }
+
+    /// Whether the two are known to be routes of different applications.
+    #[must_use]
+    pub fn is_apart_from(&self, other: &Self) -> bool {
+        self.is_application && other.is_application && self.root != other.root
+    }
 }
 
 /// Whether a file is named as one of the tests. The names
@@ -87,4 +153,73 @@ fn files_led_to(file: &FileAnalysis, modules: &ModuleIndex<'_>) -> Vec<String> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(file: &str, scope: Option<u32>, line: u32) -> Step {
+        let span = |line| Span {
+            start_line: line,
+            start_column: 1,
+            end_line: line,
+            end_column: 9,
+        };
+        Step {
+            file: file.to_owned(),
+            scope: scope.map(span),
+            at: span(line),
+        }
+    }
+
+    fn place(root: &str, steps: &[Step]) -> Place {
+        Place {
+            choice: Choice::FirstDeclared,
+            root: root.to_owned(),
+            is_application: true,
+            steps: steps.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_first_statement_that_differs_decides() {
+        let main = |line| step("main.py", None, line);
+        let early = place("app", &[main(3), step("late.py", None, 90)]);
+        let late = place("app", &[main(4), step("early.py", None, 1)]);
+        assert_eq!(early.is_before(&late), Some(true));
+        assert_eq!(late.is_before(&early), Some(false));
+        assert_eq!(early.is_before(&early), None);
+        let own = place("app", &[main(9)]);
+        assert_eq!(own.is_before(&late), Some(false));
+        assert!(!own.is_apart_from(&late));
+    }
+
+    #[test]
+    fn an_order_that_is_not_known_is_not_given() {
+        let here = place("app", &[step("main.py", None, 3)]);
+        for steps in [
+            // Another file, a function that runs at a time of its own, and a
+            // route on what another route is mounted on.
+            vec![step("other.py", None, 1)],
+            vec![step("main.py", Some(1), 2)],
+            vec![step("main.py", None, 3), step("other.py", None, 1)],
+        ] {
+            let there = place("app", &steps);
+            assert_eq!(here.is_before(&there), None);
+            assert_eq!(there.is_before(&here), None);
+        }
+        let elsewhere = place("admin", &[step("main.py", None, 1)]);
+        assert_eq!(here.is_before(&elsewhere), None);
+        assert!(here.is_apart_from(&elsewhere));
+        let flask = Place {
+            choice: Choice::MostSpecific,
+            ..here.clone()
+        };
+        let first = Place {
+            steps: vec![step("main.py", None, 1)],
+            ..flask.clone()
+        };
+        assert_eq!(first.is_before(&flask), None);
+    }
 }
