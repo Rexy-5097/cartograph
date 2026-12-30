@@ -53,6 +53,14 @@ A request on such a client whose prefix is only a host was right before and is
 refused now, as it already was on an axios instance: which host it is, Cartograph
 cannot tell.
 
+### Changed — routers handed through deeply nested calls are found faster
+
+In `VersionedRouter(VersionedRouter(items.router))` each call is handed the names
+in every call inside it, and each was worked out again at every mention. It is
+now worked out once for each function or class it is used in. On a generated file
+of 3,000 nested calls with different names, that step was most of the time taken.
+Results are unchanged.
+
 ### Added — answers say what was seen and held back
 
 - `blast` lists the refused requests that may reach the target or one of its
