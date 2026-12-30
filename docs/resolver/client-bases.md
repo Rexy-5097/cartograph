@@ -18,7 +18,7 @@ and not linked, and the function around it is no client function. Known are:
 
 - what the language and the browser have: `Map`, `ReadonlyMap`, `WeakMap`, `Set`,
   `ReadonlySet`, `WeakSet`, `URL` and its `searchParams`, `URLSearchParams`,
-  `Headers`, `FormData` and `caches`;
+  `Headers`, `FormData` and `caches`, and what Node's `url` module gives;
 - packages that store values: `lru-cache`, `quick-lru`, `node-cache`,
   `cache-manager`, `@nestjs/cache-manager`, `keyv`, `ioredis`, `redis` (in Python
   too), `@upstash/redis`, `@vercel/kv`, `js-cookie`, `immutable`, `swr`,
@@ -34,9 +34,10 @@ is given. One held by React's `useRef` or `useMemo`, or by Vue's `ref`,
 
 Anything else stays a request, because it may be one: a class of a package that
 is not in the list, a parameter with neither a type nor a default that is one of
-these (also when a call that can be seen passes a `Map`), a `Map` on one way and an axios instance on another, and what is
-taken out of a `Map`, which may hold clients. A project's own class called `Map`,
-or its own module called `redis`, is what the name means there.
+these (also when a call that can be seen passes a `Map`), a `Map` on one way and an
+axios instance on another, a field that a class extending this one gives something
+else, and what is taken out of a `Map`, which may hold clients. A project's own
+class called `Map`, or its own module called `redis`, is what the name means there.
 
 ## What a base does to a request
 
@@ -162,7 +163,8 @@ function returns as a string is known, and keeps the match.
 - **A `Map` that is replaced from elsewhere is still taken for one.** A field, a
   property or a ref that starts as a `Map` in code without types, and is given a
   client by another object's code or `ref.current = …`, sends requests that are not
-  listed. An assignment to the variable, or to `this.name` in the class, is seen.
+  listed. An assignment to the variable, or to `this.name` in the class or in one
+  that extends it, is seen.
 - **A project class's own request method is not read.** `self.get("/user")` on a
   class that joins a hard-coded base inside `get` is matched at `/user`.
 - **A base a constructor is given is not known.** `self.client =

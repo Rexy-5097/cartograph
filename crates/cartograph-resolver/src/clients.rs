@@ -67,7 +67,7 @@ const LIBRARY_PACKAGES: [&str; 5] = [
 /// store them, and packages that answer requests. Each stands for all it holds.
 ///
 /// A package that is not here may be the SDK of a service.
-const SENDS_NOTHING: [&str; 36] = [
+const SENDS_NOTHING: [&str; 38] = [
     "globalThis.FormData",
     "globalThis.Headers",
     "globalThis.Map",
@@ -79,6 +79,9 @@ const SENDS_NOTHING: [&str; 36] = [
     "globalThis.WeakMap",
     "globalThis.WeakSet",
     "globalThis.caches",
+    // Node's module for `URL` and `URLSearchParams`, and its older name.
+    "node:url",
+    "url",
     // Values by key.
     "@nestjs/cache-manager",
     "@upstash/redis",
@@ -304,6 +307,8 @@ pub struct ClientBases<'a> {
     requests: HashMap<(&'a str, Span), &'a ClientRequest>,
     /// The pytest fixtures of each file, by the name they are requested by.
     fixtures: HashMap<(&'a str, &'a str), Vec<usize>>,
+    /// The classes that extend others, by each name they bind.
+    extending: HashMap<&'a str, Vec<Place<'a>>>,
     /// The files a test's fixtures are looked for in, by the test's file.
     fixture_files: RefCell<HashMap<&'a str, Rc<Vec<&'a FileAnalysis>>>>,
     constants: RefCell<HashMap<&'a str, Rc<Scope>>>,
@@ -338,6 +343,7 @@ impl<'a> ClientBases<'a> {
             settled: false,
             requests: HashMap::new(),
             fixtures: HashMap::new(),
+            extending: HashMap::new(),
             fixture_files: RefCell::default(),
             constants: RefCell::default(),
             answers: RefCell::default(),
@@ -355,6 +361,12 @@ impl<'a> ClientBases<'a> {
                 if let Some(name) = &scope.fixture {
                     let named = bases.fixtures.entry((&file.path, name)).or_default();
                     named.push(index);
+                }
+                if scope.kind == ScopeKind::Class && !scope.bases.is_empty() {
+                    for name in scope.bindings.keys() {
+                        let classes = bases.extending.entry(name).or_default();
+                        classes.push(Place { file, scope: index });
+                    }
                 }
             }
             for pass in &file.clients.passes {
@@ -470,7 +482,59 @@ impl<'a> ClientBases<'a> {
         };
         let mut values = self.follow(&request.receiver, place, Some(request.span));
         values.retain(|value| *value != Value::Nothing);
-        !values.is_empty() && values.iter().all(is_inert)
+        !values.is_empty()
+            && values.iter().all(is_inert)
+            && !self.is_replaced(&request.receiver, place, request.span)
+    }
+
+    /// Whether `receiver` is a field, `this.transport`, that a class extending
+    /// this one gives something that may send a request.
+    fn is_replaced(&self, receiver: &'a ClientExpr, place: Place<'a>, at: Span) -> bool {
+        let ClientExpr::Ref(chain) = receiver else {
+            return false;
+        };
+        let mut names = chain.split('.');
+        let (Some(object), Some(field)) = (names.next(), names.next()) else {
+            return false;
+        };
+        let Some(extending) = self.extending.get(field) else {
+            return false;
+        };
+        let objects = self.name(object, place, Some(at));
+        objects.iter().any(|object| {
+            let Value::Object(class) = object else {
+                return false;
+            };
+            // Its type holds for those that extend it too.
+            let holds_to_type = |binding: &ClientBinding| {
+                matches!(&binding.value, ClientExpr::Typed(types)
+                    if self.declares_inert(types, class.file))
+            };
+            let bound = class.get().bindings.get(field);
+            !bound.is_some_and(|bound| bound.iter().any(holds_to_type))
+                && extending.iter().any(|other| {
+                    let given = || self.member_of_class(*other, field, true);
+                    let may_send = |value: &Value| *value != Value::Nothing && !is_inert(value);
+                    self.extends(*other, *class) && given().iter().any(may_send)
+                })
+        })
+    }
+
+    /// Whether `class` extends `base`, itself or through others.
+    fn extends(&self, class: Place<'a>, base: Place<'a>) -> bool {
+        let mut classes = vec![class];
+        let mut next = 0;
+        while let Some(class) = classes.get(next).copied() {
+            next += 1;
+            for value in self.bases(class) {
+                match value {
+                    Value::Class(found) if found == base => return true,
+                    Value::Class(found) if !classes.contains(&found) => classes.push(found),
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Whether an annotation allows nothing but what sends no request.
@@ -2199,6 +2263,8 @@ mod tests {
             "hono.Hono",
             "globalThis.Map",
             "next/headers.cookies",
+            "node:url.URLSearchParams",
+            "url.default.URL",
         ] {
             assert!(sends_nothing(name), "{name}");
         }
@@ -2206,6 +2272,7 @@ mod tests {
             "hono/client.hc",
             "redis-http.get",
             "globalThis.Mapper",
+            "url-join.default",
             "ky",
         ] {
             assert!(!sends_nothing(name), "{name}");

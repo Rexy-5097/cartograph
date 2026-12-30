@@ -267,3 +267,88 @@ export class Api {
   cached() { return this.cache.get("/api/orders"); }
   load() { return this.http.get("/api/orders"); }
 }
+
+### the parameters of a URL from Node's module: none
+--- web/a.ts
+import { URLSearchParams } from "node:url";
+export const f = (q: string) => new URLSearchParams(q).get("/api/orders");
+export const g = (p: URLSearchParams) => p.delete("/api/orders");
+--- web/b.ts
+import url from "url";
+const u = new url.URL("http://a.example");
+export const f = () => u.searchParams.get("/api/orders");
+
+### the project's own url module: GET /api/orders exact
+--- web/tsconfig.json
+{ "compilerOptions": { "baseUrl": "." } }
+--- web/a.ts
+import { api } from "url";
+export const f = () => api.get("/api/orders");
+--- web/url.ts
+import axios from "axios";
+export const api = axios.create();
+
+### a field that a class extending this one gives a client: GET /api/orders exact
+--- web/a.ts
+export class Service {
+  protected transport: any = new Map();
+  list() { return this.transport.get("/api/orders"); }
+}
+--- web/b.ts
+import { Service } from "./a";
+export class Middle extends Service {}
+--- web/c.ts
+import axios from "axios";
+import { Middle } from "./b";
+export class Orders extends Middle {
+  constructor() { super(); this.transport = axios.create(); }
+}
+
+### an attribute that a Python class extending this one replaces: GET /api/orders exact
+--- jobs/a.py
+import redis
+
+
+class Fetcher:
+    client = redis.Redis()
+
+    def go(self):
+        return self.client.get("/api/orders")
+
+
+class Sub(Fetcher):
+    def __init__(self, client):
+        self.client = client
+
+### a field that a class extending this one gives another Map: none
+--- web/a.ts
+export class Service {
+  protected cache = new Map<string, unknown>();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Service {
+  protected cache = new Map<string, unknown>([["a", 1]]);
+  close() { this.cache = null; }
+}
+
+### a field held to its type in every class: none
+--- web/a.ts
+export class Service {
+  protected cache: Map<string, unknown> = new Map();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Service {
+  constructor(shared) { super(); this.cache = shared; }
+}
+
+### a field of the same name in a class that does not extend it: none
+--- web/a.ts
+import axios from "axios";
+class Other {}
+export class Service {
+  private cache = new Map<string, unknown>();
+  cached() { return this.cache.get("/api/orders"); }
+}
+export class Orders extends Other {
+  private cache = axios.create();
+}
