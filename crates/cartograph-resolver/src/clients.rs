@@ -25,6 +25,9 @@
 //! base_url="http://test")`) sends nothing to the host its base names, so only
 //! the base's path counts.
 //!
+//! The same following tells that a call is no request at all, because its
+//! receiver is a `Map`, a cache or a router (#324): see [`SENDS_NOTHING`].
+//!
 //! Axios instances are [`AxiosBases`](crate::AxiosBases)' to decide, which
 //! also tracks what changes their `defaults`. Only a request it says nothing
 //! of is asked about here, such as one on a parameter an instance is passed
@@ -39,10 +42,12 @@ use cartograph_parser::clients::{
     ClientRequest, ClientScope, ScopeKind,
 };
 use cartograph_parser::model::{
-    FileAnalysis, HttpCallObservation, RequestContext, Span, TemplatePart, UrlObservation,
+    FileAnalysis, HttpCallObservation, HttpMethodHint, RequestContext, Span, TemplatePart,
+    UrlObservation,
 };
 
 use crate::dynamic::{ExportedConstants, resolve_url, scope_for_file_in};
+use crate::packages::Followed;
 use crate::{ModuleIndex, Scope};
 
 /// How many [`Question`]s deep a receiver is followed to what built it.
@@ -56,6 +61,58 @@ const LIBRARY_PACKAGES: [&str; 5] = [
     "fastapi",
     "requests_toolbelt",
 ];
+
+/// What sends no request, though it has methods called `get`, `post` or
+/// `delete`: what the language and the browser keep values in, packages that
+/// store them, and packages that answer requests. Each stands for all it holds.
+///
+/// A package that is not here may be the SDK of a service.
+const SENDS_NOTHING: [&str; 38] = [
+    "globalThis.FormData",
+    "globalThis.Headers",
+    "globalThis.Map",
+    "globalThis.ReadonlyMap",
+    "globalThis.ReadonlySet",
+    "globalThis.Set",
+    "globalThis.URL",
+    "globalThis.URLSearchParams",
+    "globalThis.WeakMap",
+    "globalThis.WeakSet",
+    "globalThis.caches",
+    // Node's module for `URL` and `URLSearchParams`, and its older name.
+    "node:url",
+    "url",
+    // Values by key.
+    "@nestjs/cache-manager",
+    "@upstash/redis",
+    "@vercel/kv",
+    "cache-manager",
+    "django.core.cache",
+    "immutable",
+    "ioredis",
+    "js-cookie",
+    "keyv",
+    "lru-cache",
+    "next/headers",
+    "next/navigation",
+    "node-cache",
+    "quick-lru",
+    "redis",
+    "swr",
+    // Routes.
+    "@koa/router",
+    "elysia",
+    "express",
+    "fastify",
+    "hono",
+    "itty-router",
+    "koa-router",
+    "polka",
+    "restify",
+];
+
+/// Properties of those that send none either: `useRef(new Map()).current`.
+const INERT_MEMBERS: [&str; 5] = ["cache", "current", "headers", "searchParams", "value"];
 
 /// How a client joins its base and a relative URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +209,9 @@ enum Value<'a> {
     InProcess,
     /// A string that is known: a base, returned or yielded.
     Text(String),
+    /// An object that sends no request, whatever its methods are called: a
+    /// `Map`, or one of a package in [`SENDS_NOTHING`].
+    Inert,
     /// `None`: no request is sent on it.
     Nothing,
     /// Not followed.
@@ -247,6 +307,8 @@ pub struct ClientBases<'a> {
     requests: HashMap<(&'a str, Span), &'a ClientRequest>,
     /// The pytest fixtures of each file, by the name they are requested by.
     fixtures: HashMap<(&'a str, &'a str), Vec<usize>>,
+    /// The classes that extend others, by each name they bind.
+    extending: HashMap<&'a str, Vec<Place<'a>>>,
     /// The files a test's fixtures are looked for in, by the test's file.
     fixture_files: RefCell<HashMap<&'a str, Rc<Vec<&'a FileAnalysis>>>>,
     constants: RefCell<HashMap<&'a str, Rc<Scope>>>,
@@ -281,6 +343,7 @@ impl<'a> ClientBases<'a> {
             settled: false,
             requests: HashMap::new(),
             fixtures: HashMap::new(),
+            extending: HashMap::new(),
             fixture_files: RefCell::default(),
             constants: RefCell::default(),
             answers: RefCell::default(),
@@ -298,6 +361,12 @@ impl<'a> ClientBases<'a> {
                 if let Some(name) = &scope.fixture {
                     let named = bases.fixtures.entry((&file.path, name)).or_default();
                     named.push(index);
+                }
+                if scope.kind == ScopeKind::Class && !scope.bases.is_empty() {
+                    for name in scope.bindings.keys() {
+                        let classes = bases.extending.entry(name).or_default();
+                        classes.push(Place { file, scope: index });
+                    }
                 }
             }
             for pass in &file.clients.passes {
@@ -392,6 +461,110 @@ impl<'a> ClientBases<'a> {
         }
     }
 
+    /// Whether `call`, in `file`, only looks like a request: it is made on
+    /// something that is known to send none, `cache.get("/api/orders")` on a
+    /// `Map` (#324).
+    #[must_use]
+    pub fn is_no_request(&self, file: &FileAnalysis, call: &HttpCallObservation) -> bool {
+        let method = call.callee.rsplit('.').next().unwrap_or_default();
+        if HttpMethodHint::from_name(method).is_none() {
+            return false;
+        }
+        let path = file.path.as_str();
+        let (Some(file), Some(request)) =
+            (self.files.get(path), self.requests.get(&(path, call.span)))
+        else {
+            return false;
+        };
+        let place = Place {
+            file,
+            scope: request.scope,
+        };
+        let mut values = self.follow(&request.receiver, place, Some(request.span));
+        values.retain(|value| *value != Value::Nothing);
+        !values.is_empty()
+            && values.iter().all(is_inert)
+            && !self.is_replaced(&request.receiver, place, request.span)
+    }
+
+    /// Whether `receiver` is a field, `this.transport`, that a class extending
+    /// this one gives something that may send a request.
+    fn is_replaced(&self, receiver: &'a ClientExpr, place: Place<'a>, at: Span) -> bool {
+        let ClientExpr::Ref(chain) = receiver else {
+            return false;
+        };
+        let mut names = chain.split('.');
+        let (Some(object), Some(field)) = (names.next(), names.next()) else {
+            return false;
+        };
+        let Some(extending) = self.extending.get(field) else {
+            return false;
+        };
+        let objects = self.name(object, place, Some(at));
+        objects.iter().any(|object| {
+            let Value::Object(class) = object else {
+                return false;
+            };
+            // Its type holds for those that extend it too.
+            let holds_to_type = |binding: &ClientBinding| {
+                matches!(&binding.value, ClientExpr::Typed(types)
+                    if self.declares_inert(types, class.file))
+            };
+            let bound = class.get().bindings.get(field);
+            !bound.is_some_and(|bound| bound.iter().any(holds_to_type))
+                && extending.iter().any(|other| {
+                    let given = || self.member_of_class(*other, field, true);
+                    let may_send = |value: &Value| *value != Value::Nothing && !is_inert(value);
+                    self.extends(*other, *class) && given().iter().any(may_send)
+                })
+        })
+    }
+
+    /// Whether `class` extends `base`, itself or through others.
+    fn extends(&self, class: Place<'a>, base: Place<'a>) -> bool {
+        let mut classes = vec![class];
+        let mut next = 0;
+        while let Some(class) = classes.get(next).copied() {
+            next += 1;
+            for value in self.bases(class) {
+                match value {
+                    Value::Class(found) if found == base => return true,
+                    Value::Class(found) if !classes.contains(&found) => classes.push(found),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether an annotation allows nothing but what sends no request.
+    fn declares_inert(&self, types: &[ClientExpr], file: &FileAnalysis) -> bool {
+        types.iter().any(|stated| {
+            matches!(stated, ClientExpr::OfType(names)
+                if names.iter().all(|name| self.is_inert_type(name, file)))
+        })
+    }
+
+    /// Whether a type `file` names is one of what sends no request. A name the
+    /// file declares or imports is that, and not the language's.
+    fn is_inert_type(&self, name: &str, file: &FileAnalysis) -> bool {
+        let root = name.split('.').next().unwrap_or_default();
+        for import in &file.imports {
+            let named = import.named.iter();
+            let whole = [&import.default_name, &import.namespace_name];
+            if whole.iter().any(|name| name.as_deref() == Some(root))
+                || named
+                    .into_iter()
+                    .any(|n| n.local.as_ref().unwrap_or(&n.imported) == root)
+            {
+                return sends_nothing(&import.specifier)
+                    && self.is_package(file, &import.specifier);
+            }
+        }
+        sends_nothing(&format!("globalThis.{name}"))
+            && !file.symbols.iter().any(|symbol| symbol.name == root)
+    }
+
     fn base_of(&self, value: &Value<'a>) -> Base {
         match value {
             Value::Client { at, base, .. } => {
@@ -450,7 +623,7 @@ impl<'a> ClientBases<'a> {
                 self.constant(expr, place)
                     .map_or(Value::Unknown, Value::Text),
             ],
-            ClientExpr::Opaque => vec![Value::Unknown],
+            ClientExpr::OfType(_) | ClientExpr::Opaque => vec![Value::Unknown],
         }
     }
 
@@ -571,10 +744,14 @@ impl<'a> ClientBases<'a> {
             current = scope.parent;
         }
         if python {
-            self.member(place.file, name)
-        } else {
-            vec![Value::Unknown]
+            return self.member(place.file, name);
         }
+        let global = format!("globalThis.{name}");
+        vec![if sends_nothing(&global) {
+            Value::Package(global)
+        } else {
+            Value::Unknown
+        }]
     }
 
     /// Every value a scope binds a name to; or, inside a `with … as name`,
@@ -613,6 +790,13 @@ impl<'a> ClientBases<'a> {
             let (declared, assigned): (Vec<_>, Vec<_>) = bindings
                 .iter()
                 .partition(|b| matches!(b.value, ClientExpr::Typed(_)));
+            // TypeScript holds a name to its type, whatever it is given.
+            if declared.iter().any(|b| {
+                matches!(&b.value, ClientExpr::Typed(types)
+                    if self.declares_inert(types, place.file))
+            }) {
+                return vec![Value::Inert];
+            }
             for binding in assigned {
                 self.add(&mut values, self.binding(binding, place));
             }
@@ -669,8 +853,23 @@ impl<'a> ClientBases<'a> {
         }
     }
 
+    /// Whether a specifier in `file` names a package and not the project's own
+    /// code: `redis` is `src/redis.ts` under a `baseUrl` of `src`.
+    fn is_package(&self, file: &FileAnalysis, specifier: &str) -> bool {
+        if crate::imports::is_python(file) {
+            return self.module(file, specifier).is_none();
+        }
+        matches!(
+            self.modules.follow_import(file, specifier),
+            Followed::Package
+        )
+    }
+
     fn imported(&self, file: &'a FileAnalysis, module: &str, name: Option<&str>) -> Values<'a> {
         let found = self.module(file, module);
+        if found.is_none() && sends_nothing(module) && !self.is_package(file, module) {
+            return vec![Value::Unknown];
+        }
         match (found, name) {
             (Some(found), None) => vec![Value::Module(&found.path)],
             (Some(found), Some(name)) => {
@@ -760,6 +959,7 @@ impl<'a> ClientBases<'a> {
                     }
                 }
                 Value::Nothing => continue,
+                Value::Inert if INERT_MEMBERS.contains(&name) => vec![Value::Inert],
                 _ => vec![Value::Unknown],
             };
             if !matches!(object, Value::Module(_)) {
@@ -906,6 +1106,9 @@ impl<'a> ClientBases<'a> {
             let Some(param) = function.get().params.get(index) else {
                 return vec![Value::Unknown];
             };
+            if self.declares_inert(&param.types, function.file) {
+                return vec![Value::Inert];
+            }
             let outside = function.at(function.get().parent.unwrap_or_default());
             let mut values = Vec::new();
             if let Some(default) = &param.default {
@@ -914,7 +1117,12 @@ impl<'a> ClientBases<'a> {
             if let Some(fixtures) = self.fixture(function, &param.name) {
                 self.add(&mut values, fixtures);
             } else {
-                self.add(&mut values, self.passed(function, index));
+                let mut passed = self.passed(function, index);
+                // A call that is not seen may pass a client.
+                for value in passed.iter_mut().filter(|value| is_inert(value)) {
+                    *value = Value::Unknown;
+                }
+                self.add(&mut values, passed);
                 // A call that is not seen may pass another string.
                 forget_text(&mut values);
             }
@@ -1143,6 +1351,10 @@ impl<'a> ClientBases<'a> {
                 |library, base| self.client((&place.file.path, call.span, 0), library, base);
             let made = match callee {
                 Value::Package(name) if is_in_process_transport(&name) => vec![Value::InProcess],
+                Value::Package(name) if sends_nothing(&name) => vec![Value::Inert],
+                Value::Package(name) if holds(&name) && self.is_given_inert(call, place) => {
+                    vec![Value::Inert]
+                }
                 Value::Package(name) => match constructor(&name) {
                     Some(library) => {
                         vec![based(Some(library), self.constructed(library, call, place))]
@@ -1183,6 +1395,17 @@ impl<'a> ClientBases<'a> {
             self.add(&mut values, made);
         }
         values
+    }
+
+    /// Whether the first argument, or what it returns when it is a function,
+    /// sends no request.
+    fn is_given_inert(&self, call: &'a ClientCall, place: Place<'a>) -> bool {
+        let values = match positional(call, 0) {
+            Some(ClientExpr::Scope(scope)) => self.returns(place.at(*scope)),
+            Some(given) => self.follow(given, place, Some(call.span)),
+            None => return false,
+        };
+        !values.is_empty() && values.iter().all(is_inert)
     }
 
     /// `ky.extend({…})`, `api.create({…})`, `wretch("/api").url("/v1")`: a
@@ -1705,6 +1928,38 @@ fn constructor(name: &str) -> Option<Library> {
     }
 }
 
+/// Whether what `name` stands for, or is a part of, is in [`SENDS_NOTHING`].
+fn sends_nothing(name: &str) -> bool {
+    SENDS_NOTHING.iter().any(|known| {
+        name.strip_prefix(known)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+fn is_inert(value: &Value<'_>) -> bool {
+    match value {
+        Value::Inert => true,
+        Value::Package(name) => sends_nothing(name),
+        _ => false,
+    }
+}
+
+/// Whether a function of React or Vue gives back what it is given, or what the
+/// function it is given returns, in an object or not.
+fn holds(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(package, function)| {
+        let function = function.strip_prefix("default.").unwrap_or(function);
+        match package {
+            "react" => matches!(function, "useMemo" | "useRef"),
+            "vue" => matches!(
+                function,
+                "computed" | "reactive" | "ref" | "shallowReactive" | "shallowRef"
+            ),
+            _ => false,
+        }
+    })
+}
+
 fn is_in_process_transport(name: &str) -> bool {
     matches!(name, "httpx.ASGITransport" | "httpx.WSGITransport")
 }
@@ -1997,5 +2252,30 @@ mod tests {
         let (found, work) = contexts(&[file("c.py", &format!("import httpx\n{pairs}"))]);
         assert_eq!(found, vec![None; 300]);
         assert!(work < 300 * 5, "{work} expressions followed");
+    }
+
+    /// A name of the list stands for what the package has, and not for another
+    /// package or entry point that begins with it.
+    #[test]
+    fn a_package_that_sends_nothing_is_known_by_its_whole_name() {
+        for name in [
+            "hono",
+            "hono.Hono",
+            "globalThis.Map",
+            "next/headers.cookies",
+            "node:url.URLSearchParams",
+            "url.default.URL",
+        ] {
+            assert!(sends_nothing(name), "{name}");
+        }
+        for name in [
+            "hono/client.hc",
+            "redis-http.get",
+            "globalThis.Mapper",
+            "url-join.default",
+            "ky",
+        ] {
+            assert!(!sends_nothing(name), "{name}");
+        }
     }
 }

@@ -58,11 +58,12 @@
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    FileAnalysis, IncludedUrlConf, RouteDeclarationStyle, RouteObservation, Span, SymbolKind,
-    TemplatePart, UrlObservation,
+    FileAnalysis, IncludedUrlConf, ListPart, RouteDeclarationStyle, RouteObservation, Span,
+    SymbolKind, TemplatePart, UrlObservation,
 };
 
 use crate::canonical::{CanonicalRoute, NormalizationNote};
+use crate::dispatch::{self, Choice, Step};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::routers::PrefixResolution;
 
@@ -123,6 +124,8 @@ pub struct UrlConfIndex {
     /// Files that bind a module-level `urlpatterns`: the only ones Django can
     /// serve as `ROOT_URLCONF`.
     roots: HashSet<String>,
+    /// What the lists of each file are built from, in source order.
+    lists: HashMap<String, Vec<ListPart>>,
 }
 
 /// A module, or a list inside one: what a chain of mounts passes through.
@@ -249,11 +252,62 @@ impl UrlConfIndex {
                 !is_test_module(&r.mount.owner) || !(module_mounted || production.contains(&r.span))
             });
         }
+        let lists = files
+            .iter()
+            .filter(|file| !file.module_facts.url_list_parts.is_empty())
+            .map(|file| (file.path.clone(), file.module_facts.url_list_parts.clone()))
+            .collect();
         Self {
             mounts,
             regions,
             roots,
+            lists,
         }
+    }
+
+    /// Where the entry at `span` in `file` stands among those of its URL conf
+    /// (#323). Django tries them in the order of the list.
+    ///
+    /// `None` when it is in no list that is read, `return [path(…)]` in a
+    /// function say, or when what mounts it is mounted at several places.
+    #[must_use]
+    pub fn place_of(&self, file: &str, span: Span) -> Option<dispatch::Place> {
+        let (mut file, mut at) = (file, span);
+        let mut steps = Vec::new();
+        while steps.len() <= MAX_MOUNT_DEPTH {
+            steps.push(Step {
+                file: file.to_owned(),
+                scope: Some(self.list_around(file, at)?),
+                at,
+                decorates: None,
+            });
+            match self.place(file, at).1.as_slice() {
+                [] => {
+                    steps.reverse();
+                    return Some(dispatch::Place {
+                        choice: Choice::FirstPath,
+                        root: file.to_owned(),
+                        is_application: self.roots.contains(file),
+                        steps,
+                    });
+                }
+                [mount] if !mount.possible => (file, at) = (&mount.owner, mount.at),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The part that starts the list `at` is in: between two entries with the
+    /// same one, the order in the source is that of the list.
+    fn list_around(&self, file: &str, at: Span) -> Option<Span> {
+        let parts = self.lists.get(file)?;
+        let own = parts.iter().rposition(|part| contains(part.span, at))?;
+        let list = &parts[own].list;
+        let mut written = parts[..=own].iter().filter(|part| part.list == *list);
+        let first = written.clone().next()?;
+        let start = written.rfind(|part| part.starts).unwrap_or(first);
+        Some(start.span)
     }
 
     /// Marks a URL-conf entry that is not known to be served where it is

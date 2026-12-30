@@ -22,7 +22,8 @@
 //!   `axios` (`import Axios from 'axios'` — by binding, whatever the local
 //!   name), or the URL argument is a string/template starting with `/`,
 //!   `http://` or `https://`. `map.get("key")` is therefore not observed unless its
-//!   argument looks like a path. A call given a request's description instead,
+//!   argument looks like a path, and when it does the resolver leaves it out if
+//!   `map` is known to send no request (#324). A call given a request's description instead,
 //!   `request({ url: '/orders' })`, is one when the function is known to send
 //!   it ([`senders`]), and what a mock library is told to answer never is (#300).
 //! - **Variables** are extracted at module scope only (what M05's constant
@@ -37,6 +38,9 @@ mod interceptors;
 mod outline;
 mod path_uses;
 mod senders;
+mod url_changes;
+mod url_helpers;
+mod url_values;
 
 use axios_through::Target;
 use outline::Outline;
@@ -169,6 +173,7 @@ impl TypeScriptExtractor {
             url_inclusions: Vec::new(),
             url_facts: Vec::new(),
             path_facts: crate::model::PathFacts::default(),
+            url_values: crate::url_values::UrlValues::default(),
             name_bindings: Vec::new(),
             type_checking_blocks: Vec::new(),
             dunder_all: Vec::new(),
@@ -384,7 +389,19 @@ enum Step<'t> {
 /// The value inside parentheses and type assertions: `('/api' as const)` is
 /// the string.
 pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
-    while matches!(
+    loop {
+        let inner = unwrap_once(node);
+        if inner == node {
+            return node;
+        }
+        node = inner;
+    }
+}
+
+/// [`unwrap_typescript_value`], by one level; the node itself when nothing is
+/// around it.
+fn unwrap_once(node: Node<'_>) -> Node<'_> {
+    if !matches!(
         node.kind(),
         "parenthesized_expression"
             | "as_expression"
@@ -392,23 +409,20 @@ pub(crate) fn unwrap_typescript_value(mut node: Node<'_>) -> Node<'_> {
             | "non_null_expression"
             | "type_assertion"
     ) {
-        // Comments are named children too: `(/* base */ '/api')` (V-10).
-        let mut cursor = node.walk();
-        let mut children = node
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() != "comment");
-        let inner = if node.kind() == "type_assertion" {
-            // `<string>'/api'`: the expression follows the type.
-            children.last()
-        } else {
-            children.next()
-        };
-        let Some(inner) = inner else {
-            break;
-        };
-        node = inner;
+        return node;
     }
-    node
+    // Comments are named children too: `(/* base */ '/api')` (V-10).
+    let mut cursor = node.walk();
+    let mut children = node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let inner = if node.kind() == "type_assertion" {
+        // `<string>'/api'`: the expression follows the type.
+        children.last()
+    } else {
+        children.next()
+    };
+    inner.unwrap_or(node)
 }
 
 /// The scope questions [`Walker::is_shadowed`] asks, answered once per
@@ -429,6 +443,8 @@ struct ScopeIndex<'t> {
     bindings: std::cell::RefCell<
         std::collections::HashMap<String, std::collections::HashMap<usize, Option<Node<'t>>>>,
     >,
+    /// Every name the file assigns to, once asked.
+    assigned: std::cell::OnceCell<std::collections::HashSet<String>>,
 }
 
 impl<'t> ScopeIndex<'t> {
@@ -437,6 +453,7 @@ impl<'t> ScopeIndex<'t> {
             root,
             parents: std::cell::OnceCell::new(),
             bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
+            assigned: std::cell::OnceCell::new(),
         }
     }
 
@@ -525,11 +542,18 @@ fn binding_at<'t>(ancestor: Node<'t>, name: &str, source: &str) -> Option<Node<'
             "statement_block" | "class_body" | "switch_case" | "switch_default" => {
                 declaration_of(ancestor, name, source)
             }
+            // The cases of a `switch` are one scope.
+            "switch_body" => {
+                let mut cursor = ancestor.walk();
+                let cases: Vec<Node<'t>> = ancestor.named_children(&mut cursor).collect();
+                let mut cases = cases.into_iter();
+                cases.find_map(|case| declaration_of(case, name, source))
+            }
             _ => None,
         })
         // `var` anywhere in a function body binds for the whole function.
         .or_else(|| {
-            is_function_like(ancestor.kind())
+            (is_function_like(ancestor.kind()) || ancestor.kind() == "generator_function")
                 .then(|| ancestor.child_by_field_name("body"))
                 .flatten()
                 .and_then(|body| hoisted_var(body, name, source))
@@ -930,6 +954,13 @@ fn declaration_of<'t>(container: Node<'t>, name: &str, source: &str) -> Option<N
         .into_iter()
         .find_map(|statement| match statement.kind() {
             "lexical_declaration" | "variable_declaration" => binding_of(statement, name, source),
+            // `export const x = …` in a `namespace`, whose body is a block.
+            "export_statement" => statement
+                .child_by_field_name("declaration")
+                .filter(|inner| {
+                    matches!(inner.kind(), "lexical_declaration" | "variable_declaration")
+                })
+                .and_then(|inner| binding_of(inner, name, source)),
             // `using x = …` and `await using x = …`, which the grammar reads
             // as an assignment with a leading `using` (#172 review).
             "expression_statement" => {
@@ -943,11 +974,13 @@ fn declaration_of<'t>(container: Node<'t>, name: &str, source: &str) -> Option<N
                 .flatten()
                 .and_then(|left| binding_of(left, name, source))
             }
-            "function_declaration" | "class_declaration" | "generator_function_declaration" => {
-                statement
-                    .child_by_field_name("name")
-                    .filter(|n| n.utf8_text(source.as_bytes()).unwrap_or_default() == name)
-            }
+            "function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "generator_function_declaration" => statement
+                .child_by_field_name("name")
+                .filter(|n| n.utf8_text(source.as_bytes()).unwrap_or_default() == name),
             _ => None,
         })
 }
@@ -1473,6 +1506,7 @@ impl<'src> Walker<'src> {
         self.walk(root);
         self.index_handed_on(outline);
         self.read_receivers(root);
+        self.index_url_values(root, outline);
     }
 
     /// Walks the tree under `root` in pre-order, without recursion.
@@ -3641,20 +3675,25 @@ impl<'src> Walker<'src> {
         let positional_client =
             global_fetch || library_fetch || self.is_axios_function(callee, call_node);
         let configs = self.config_arguments(property, positional_client, &arg_nodes);
-        if let Some((url, stated, url_node, config)) = self.request_config(configs) {
+        let known = self.is_known_client(callee, call_node);
+        if let Some((url, stated, url_node, config)) = self.request_config(configs, known) {
             let sender = self.sender(Some(callee), call_node, config, stated);
             if sender == Sender::Not {
                 return;
             }
             self.note_url_shadows(url_node);
-            let method = config_method(stated, property);
+            self.note_url_value(url_node, call_node, false);
+            let span = request_location(call_node, self.source);
+            if config != first {
+                self.analysis.handed_on.described_second.push(span);
+            }
             self.analysis.http_calls.push(HttpCallObservation {
                 request_context: axios_context.or(sender.context()),
                 callee: callee.to_string(),
-                method_hint: method,
+                method_hint: config_method(stated, property),
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: request_location(call_node, self.source),
+                span,
             });
             return;
         }
@@ -3686,11 +3725,7 @@ impl<'src> Walker<'src> {
                 let Some(verb) = HttpMethodHint::from_name(property) else {
                     return;
                 };
-                let known_client = object.len() == 1
-                    && (self.axios_bases.contains_key(&object[0])
-                        || HTTP_CLIENT_OBJECTS.contains(&object[0].as_str())
-                        || (self.bound_to_http_client(&object[0])
-                            && !self.is_shadowed(&object[0], call_node)));
+                let known_client = object.len() == 1 && self.is_client_name(&object[0], call_node);
                 if self.is_given_handlers(callee, &arg_nodes, known_client, call_node) {
                     return;
                 }
@@ -3723,12 +3758,7 @@ impl<'src> Walker<'src> {
             },
         };
 
-        let request_context = (global_fetch
-            && matches!(first.kind(), "string" | "template_string")
-            && !call_node.has_error()
-            && (arg_nodes.len() == 1
-                || (arg_nodes.len() == 2 && self.plain_options_without_method(arg_nodes[1]))))
-        .then_some(crate::model::RequestContext::FetchWithoutMethod);
+        let request_context = self.positional_url(global_fetch, &arg_nodes, call_node);
         self.analysis.http_calls.push(HttpCallObservation {
             request_context: request_context.or(axios_context),
             callee: callee.to_string(),
@@ -4120,7 +4150,7 @@ impl<'src> Walker<'src> {
             .child_by_field_name("property")
             .map(|p| self.text(p));
         let configs = self.config_arguments(property.as_deref(), false, &arg_nodes);
-        let Some((url, stated, url_node, config)) = self.request_config(configs) else {
+        let Some((url, stated, url_node, config)) = self.request_config(configs, false) else {
             return;
         };
         // `(service as any)({ url })` is still a request on `service`, and
@@ -4131,6 +4161,7 @@ impl<'src> Walker<'src> {
             return;
         }
         self.note_url_shadows(url_node);
+        self.note_url_value(url_node, call_node, false);
         let method = config_method(stated, property.as_deref());
         let callee = property.unwrap_or_else(|| "(unnamed)".to_owned());
         let mut request_context = None;
@@ -4243,13 +4274,16 @@ impl<'src> Walker<'src> {
     fn request_config<'t>(
         &self,
         arguments: &[Node<'t>],
+        known: bool,
     ) -> Option<(UrlObservation, StatedMethod, Node<'t>, Node<'t>)> {
         for argument in arguments {
             if argument.kind() != "object" {
                 continue;
             }
             let url_node = self.literal_property(*argument, &["url", "endpoint"])?;
-            if !self.looks_like_path(url_node) {
+            let is_text = matches!(url_node.kind(), "string" | "template_string")
+                && self.slice(url_node).len() > 2;
+            if !(self.looks_like_path(url_node) || (known && is_text)) {
                 continue;
             }
             let url = match url_node.kind() {
@@ -4268,6 +4302,25 @@ impl<'src> Walker<'src> {
             ));
         }
         None
+    }
+
+    /// Whether a request on `callee` is one whatever its URL looks like, as a
+    /// call with the URL first is: `api.request({ url: 'orders' })` (#343).
+    fn is_known_client(&self, callee: &Callee, call: Node<'_>) -> bool {
+        match callee {
+            Callee::Identifier { .. } => self.is_axios_function(callee, call),
+            Callee::Member { object, property } => {
+                object.len() == 1
+                    && (property == "request" || HttpMethodHint::from_name(property).is_some())
+                    && self.is_client_name(&object[0], call)
+            }
+        }
+    }
+
+    fn is_client_name(&self, name: &str, call: Node<'_>) -> bool {
+        self.axios_bases.contains_key(name)
+            || HTTP_CLIENT_OBJECTS.contains(&name)
+            || (self.bound_to_http_client(name) && !self.is_shadowed(name, call))
     }
 
     /// Is this axios called as a function, `axios(url, config)`, by binding
@@ -5252,6 +5305,10 @@ mod tests {
                      function go(d) {\n  const e = f(d);\n  for (const g of e) { g.h = a; }\n  \
                      c = 3;\n  e.i = c;\n}\n";
         assert_eq!(built(plain), 0);
+        // Nor does a helper that may build an address ask one (#343).
+        let helper = "const base = '/api';\nexport const url = (id) => {\n  const at = `${base}/${id}`;\n  \
+                      return at + '/items';\n};\n";
+        assert_eq!(built(helper), 0);
         assert_eq!(built("var a = 1;\nfunction go() { var b = 2; }\n"), 1);
     }
 

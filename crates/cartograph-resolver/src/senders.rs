@@ -43,9 +43,9 @@ use cartograph_parser::model::{
     RequestContext, Span, ValueShape,
 };
 
-use crate::AxiosBases;
 use crate::axios::{binding_import, star_exports};
 use crate::urlconf::contains;
+use crate::{AxiosBases, ClientBases};
 
 /// The calls given a request's description that nothing shows sending it.
 #[derive(Debug, Default)]
@@ -56,7 +56,11 @@ pub struct Senders {
 impl Senders {
     /// Follows the callee of every call the extractor could not decide.
     #[must_use]
-    pub fn build<'a>(files: &'a [FileAnalysis], axios: &AxiosBases<'a>) -> Self {
+    pub fn build<'a>(
+        files: &'a [FileAnalysis],
+        axios: &AxiosBases<'a>,
+        bases: &ClientBases<'a>,
+    ) -> Self {
         let mut functions = Functions {
             axios,
             files,
@@ -77,6 +81,11 @@ impl Senders {
                 .map(|call| (call.span, call))
                 .collect();
             for call in &file.http_calls {
+                if bases.is_no_request(file, call) {
+                    let unknown = unknown.entry(file.path.clone()).or_default();
+                    unknown.insert(call.span);
+                    continue;
+                }
                 if call.request_context != Some(RequestContext::SenderUnknown) {
                     continue;
                 }

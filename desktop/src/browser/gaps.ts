@@ -54,6 +54,14 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
     title: "May not be a request",
     text: "The address is in an object given to a function that nothing in the code shows to send requests: it may log the address, or link to it. The route it fits is kept as evidence, and no link is drawn.",
   },
+  UnreadRouteMayServe: {
+    title: "Another route may serve this",
+    text: "A route whose address Cartograph could not read, such as one written as a regular expression, may take this request before the route it fits. The route it fits is kept as evidence, and no link is drawn.",
+  },
+  ServedByFrontEnd: {
+    title: "Answered by the front end",
+    text: "A file of the front end's own framework serves this address, so the request does not go to this route directly. That file may pass it on, which Cartograph does not follow. The route is kept as evidence, and no link is drawn.",
+  },
 };
 
 /** `MethodCompatibility`: how a request's method relates to a route's. */
@@ -122,6 +130,8 @@ export function explainMatchReason(code: string): Explained {
     }
     case "TrailingSlashDiffers":
       return known("the paths differ by a trailing slash");
+    case "DeclaredFirst":
+      return known("this route is declared before the others that fit, and the framework takes the first");
     case "NoDiscriminatingStaticSegment":
       return known(
         "no fixed path part is shared, so nothing distinguishes this route from any other of the same shape",

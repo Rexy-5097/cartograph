@@ -34,7 +34,8 @@
 use std::collections::HashMap;
 
 use cartograph_parser::model::{
-    FileAnalysis, HttpCallObservation, Span, StringFact, TemplatePart, UrlObservation,
+    FileAnalysis, HttpCallObservation, RouteObservation, Span, StringFact, TemplatePart,
+    UrlObservation,
 };
 
 use crate::evaluator::{Scope, evaluate_expression, evaluate_string_fact};
@@ -381,8 +382,33 @@ pub fn resolve_url(
     })
 }
 
+/// A route whose path is written with constants, `@app.get(STATS)` or
+/// `path(f"{API}/orders/", view)`, with what is known of it read (#323).
+///
+/// `None` when nothing of the path becomes known, and for a path that is
+/// written out. The constants are those a request's URL may name.
+#[must_use]
+pub fn read_route_path(route: &RouteObservation, scope: &Scope) -> Option<RouteObservation> {
+    let scope = &*scope.at_line(route.span.start_line);
+    let value = match &route.path {
+        UrlObservation::Literal { .. } => return None,
+        UrlObservation::Template { parts } => evaluate_string_fact(
+            &StringFact::Template {
+                parts: parts.clone(),
+                span: route.span,
+            },
+            scope,
+        ),
+        UrlObservation::Dynamic { source } => evaluate_expression(source, scope),
+    };
+    has_determined_text(&value).then(|| RouteObservation {
+        path: to_observation(&value, route.span),
+        ..route.clone()
+    })
+}
+
 /// Whether any of the value's text is determined.
-fn has_determined_text(value: &SymbolicValue) -> bool {
+pub(crate) fn has_determined_text(value: &SymbolicValue) -> bool {
     match value {
         SymbolicValue::Literal { .. } => true,
         SymbolicValue::Concat { parts } => parts.iter().any(has_determined_text),
@@ -391,7 +417,7 @@ fn has_determined_text(value: &SymbolicValue) -> bool {
 }
 
 /// Notes which substitutions resolved and which did not.
-fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> {
+pub(crate) fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> {
     parts
         .iter()
         .filter_map(|part| match part {
@@ -413,7 +439,7 @@ fn describe_substitutions(parts: &[TemplatePart], scope: &Scope) -> Vec<String> 
 /// determined value becomes a literal; a partially determined one becomes a
 /// template whose unresolved parts are expressions, which canonicalisation
 /// turns into `{*}` positions. Nothing is flattened into text.
-fn to_observation(value: &SymbolicValue, span: Span) -> UrlObservation {
+pub(crate) fn to_observation(value: &SymbolicValue, span: Span) -> UrlObservation {
     if let Some(literal) = value.as_literal() {
         return UrlObservation::Literal { value: literal };
     }

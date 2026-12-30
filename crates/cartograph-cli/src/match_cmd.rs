@@ -121,7 +121,20 @@ struct JsonMatch {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     unsupported_reason: Option<String>,
+    /// The route that may serve the request instead (#323).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_route: Option<JsonRoute>,
     candidates: Vec<JsonCandidate>,
+}
+
+/// A route whose path is not read, as it is written.
+#[derive(Debug, Serialize)]
+struct JsonRoute {
+    file: String,
+    line: u32,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handler: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -309,6 +322,12 @@ fn json_match(result: &MatchResult) -> JsonMatch {
         client_route: result.client.to_string(),
         status: status_name(result.status).to_owned(),
         unsupported_reason: result.unsupported_reason.map(|r| format!("{r:?}")),
+        unread_route: result.unread_route.as_ref().map(|route| JsonRoute {
+            file: route.file.clone(),
+            line: route.span.start_line,
+            path: one_line(&route.raw_path),
+            handler: route.handler.clone(),
+        }),
         candidates: result
             .candidates
             .iter()
@@ -365,7 +384,7 @@ fn ambiguity_text(result: &MatchResult) -> String {
         Some(AmbiguityReason::NoDiscriminatingStaticSegment) => "no discriminating evidence: \
             the best route shares no static segment with the call"
             .to_owned(),
-        Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's `int` converter \
+        Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's converter \
             does not accept this literal, and a rival route remains"
             .to_owned(),
         // A reason this renderer does not know yet: state the count, not a tie.
@@ -427,61 +446,90 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                     );
                 }
             }
-            MatchStatus::Unsupported => {
-                let _ = writeln!(
-                    out,
-                    "    ↓ UNSUPPORTED — {}",
-                    result
-                        .unsupported_reason
-                        .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
-                );
-                // A URL that is an uninterpreted expression has no canonical
-                // path to print above (it shows as `/`), so name the
-                // expression: it is what was not followed (#165).
-                if result
-                    .client
-                    .notes
-                    .contains(&NormalizationNote::DynamicPathNotInterpreted)
-                {
-                    let _ = writeln!(
-                        out,
-                        "      url `{}` is an expression Cartograph does not interpret",
-                        one_line(&result.client.provenance.raw_path)
-                    );
-                }
-                // A URL with no path also prints as `/`, and one with a dot
-                // segment prints a path the client never requests, so say
-                // which the URL is (#219).
-                if let Some(why) = unresolved_text(result) {
-                    let _ = writeln!(
-                        out,
-                        "      url `{}` {why}",
-                        one_line(&result.client.provenance.raw_path)
-                    );
-                }
-                if let Some(doubt) = route_doubt(result) {
-                    if let Some(best) = result.candidates.first() {
-                        let _ = writeln!(
-                            out,
-                            "      route {}:{}  {}{}  ({doubt})",
-                            best.route.provenance.file,
-                            best.route.provenance.span.start_line,
-                            best.route,
-                            best.route
-                                .provenance
-                                .handler
-                                .as_ref()
-                                .map(|h| format!("  → {h}"))
-                                .unwrap_or_default()
-                        );
-                    }
-                }
-            }
+            MatchStatus::Unsupported => render_refusal(out, result),
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");
             }
         }
     }
+}
+
+/// Names the route that may serve the request instead of the one it fits.
+fn render_unread_route(out: &mut String, result: &MatchResult) {
+    let Some(route) = &result.unread_route else {
+        return;
+    };
+    let handler = route.handler.as_ref();
+    let _ = writeln!(
+        out,
+        "      other {}:{}  {}{}  (Cartograph did not read its path)",
+        route.file,
+        route.span.start_line,
+        one_line(&route.raw_path),
+        handler.map(|h| format!("  → {h}")).unwrap_or_default()
+    );
+}
+
+/// Why a request was refused, and the route it fits when that is what is in
+/// doubt.
+fn render_refusal(out: &mut String, result: &MatchResult) {
+    let _ = writeln!(
+        out,
+        "    ↓ UNSUPPORTED — {}",
+        result
+            .unsupported_reason
+            .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
+    );
+    // A URL that is an uninterpreted expression has no canonical
+    // path to print above (it shows as `/`), so name the
+    // expression: it is what was not followed (#165).
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::DynamicPathNotInterpreted)
+    {
+        let _ = writeln!(
+            out,
+            "      url `{}` is an expression Cartograph does not interpret",
+            one_line(&result.client.provenance.raw_path)
+        );
+    }
+    // A URL with no path also prints as `/`, and one with a dot
+    // segment prints a path the client never requests, so say
+    // which the URL is (#219).
+    if let Some(why) = unresolved_text(result) {
+        let _ = writeln!(
+            out,
+            "      url `{}` {why}",
+            one_line(&result.client.provenance.raw_path)
+        );
+    }
+    if let Some(file) = served_by(result) {
+        // The path with the client's base, which may not be the one written.
+        let _ = writeln!(
+            out,
+            "      path `{}` is served by the front end itself, in {file}",
+            result.client.path
+        );
+    }
+    if let Some(doubt) = route_doubt(result) {
+        if let Some(best) = result.candidates.first() {
+            let _ = writeln!(
+                out,
+                "      route {}:{}  {}{}  ({doubt})",
+                best.route.provenance.file,
+                best.route.provenance.span.start_line,
+                best.route,
+                best.route
+                    .provenance
+                    .handler
+                    .as_ref()
+                    .map(|h| format!("  → {h}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    render_unread_route(out, result);
 }
 
 /// Source text on one line: a call written across lines is still one URL.
@@ -490,13 +538,26 @@ fn one_line(source: &str) -> String {
 }
 
 /// What is in doubt about the route a refused client was compared with and
-/// fits: whether it is served there, or whether the call is a request.
+/// fits: whether it is served there, whether the call is a request, or whether
+/// the request gets that far.
 fn route_doubt(result: &MatchResult) -> Option<&'static str> {
     match result.unsupported_reason? {
         UnsupportedReason::RoutePrefixUnknown => Some("not known to be served at this path"),
         UnsupportedReason::SenderUnknown => Some("fits, if it is a request"),
+        UnsupportedReason::UnreadRouteMayServe => Some("fits, unless the other takes it first"),
+        UnsupportedReason::ServedByFrontEnd => {
+            Some("same path, reached only if that file passes the request on")
+        }
         _ => None,
     }
+}
+
+/// The file of the front end that answers the request itself (#325).
+fn served_by(result: &MatchResult) -> Option<&str> {
+    result.client.notes.iter().find_map(|note| match note {
+        NormalizationNote::ServedByFrontEnd(file) => Some(file.as_str()),
+        _ => None,
+    })
 }
 
 /// Why a client URL refused as `ClientPathNotCanonical` for its own text was

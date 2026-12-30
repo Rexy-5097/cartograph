@@ -57,6 +57,10 @@ describe("every reason the resolver can give has an explanation", () => {
     expect(explained.title).toBe("Route not known to be served there");
   });
 
+  it("says that another route may take the request first", () => {
+    expect(explainUnsupported("UnreadRouteMayServe").title).toBe("Another route may serve this");
+  });
+
   it("MethodCompatibility and PathCompatibility", () => {
     for (const v of variants(source, "MethodCompatibility")) {
       expect(METHOD_COMPATIBILITY[v], v).toBeDefined();

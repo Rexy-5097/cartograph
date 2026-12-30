@@ -928,9 +928,8 @@ mod differential {
     /// fixture gave the rival class a differently named base (`Base3`), which
     /// the resolver does not recognise as a model at all, so there was no
     /// collision and the test was asserting behaviour the product does not
-    /// have. Declaring the same `Base` in both files is what actually
-    /// collides — and it collides on `Base` too, so every model resolves to
-    /// nothing.
+    /// have. Each file declares a `Base` of its own, which is no model (#343),
+    /// so `Order` is all that collides.
     fn colliding_models(repo: &Repo) {
         repo.write(
             "app/routes.py",
@@ -1024,9 +1023,7 @@ mod differential {
         assert_ne!(original, collided, "the collision must change the graph");
         repo.assert_incremental_matches_clean(&mut cache, "renamed into collision");
 
-        // Rename the rival's class out of the collision. Its base still
-        // collides, so this asserts equality with a clean rebuild rather than
-        // predicting which models survive.
+        // Rename the rival's class out of the collision.
         repo.write(
             "app/duplicate.py",
             "from sqlalchemy.orm import DeclarativeBase
@@ -3064,8 +3061,8 @@ mod profile {
     use cartograph_resolver::{
         ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex, Senders, UrlConfIndex,
         add_client_call_edges, add_edge_for_match, add_orm_edges, collect_exported_constants,
-        match_client, normalize_client_call, normalize_route_declaration, resolve_url,
-        scope_for_file, with_composed_prefix, with_resolved_url,
+        match_client, normalize_client_call, normalize_route_declaration, read_route_path,
+        resolve_url, scope_for_file, with_composed_prefix, with_resolved_url,
     };
     use std::time::Instant;
 
@@ -3120,7 +3117,9 @@ mod profile {
         let mut composed_count = 0usize;
         for analysis in analyses {
             let scope = scope_for_file(analysis, &exported);
-            for route in &analysis.routes {
+            for written in &analysis.routes {
+                let read = read_route_path(written, &scope);
+                let route = read.as_ref().unwrap_or(written);
                 let composed = routers
                     .prefixes_for_route(&analysis.path, route)
                     .next()

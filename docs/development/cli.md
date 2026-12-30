@@ -227,6 +227,28 @@ A route's confidence is its **weakest step**, not the product of its steps
 and ambiguity work exactly as for `trace`: a symbol not in the graph exits `5`,
 and an ambiguous one lists its candidates and exits `6`.
 
+A table is one artefact per name. When more than one model names it, `blast`
+says so above the list, and which they are (#327):
+
+```text
+blast radius of Table users
+
+  4 artefacts depend on it, up to 2 hops away
+
+  `users` is named by 2 models: CrmUser (crm/models.py:6), ShopUser
+  (shop/models.py:6). Whether they share one Base, one database and one schema
+  is not read. If they do not, these are different tables, and some of what is
+  listed depends on another `users`. To ask about one of them, name its model:
+  `cartograph blast CrmUser`.
+```
+
+`--json` has them as `named_by`, and the MCP tool says it in `notes`.
+
+A model is refused when two classes share its name, and what uses it is then not
+listed. `blast` says so of every refused model that names the table, also when the
+table is in the graph only by a subclass that shares it. When nothing puts the
+table in the graph, the error says which models were refused.
+
 Over a tree that was not read in full, `blast` ends with the same `Incomplete:`
 line and `"incomplete": true` as `trace`, and an empty result reads `no
 dependent was found, but the analysis is incomplete`. It still exits `0`.

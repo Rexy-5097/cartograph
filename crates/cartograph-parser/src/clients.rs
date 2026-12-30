@@ -151,6 +151,10 @@ pub enum ClientExpr {
     /// An annotation, or a type alias: the types it names, `Optional`, `|` and
     /// `Annotated` looked through, and a `Depends(…)` call it holds.
     Typed(Vec<ClientExpr>),
+    /// All a TypeScript annotation allows: the name of each type, `null` and
+    /// `undefined` aside and without its type arguments, `Map` for
+    /// `Map<string, Order> | null`. Only where each of them has a name.
+    OfType(Vec<String>),
     /// A string, or an expression built with `+`.
     Text(UrlObservation),
     /// An object literal.

@@ -408,6 +408,10 @@ impl Session {
             let refused = analysis.refused_elsewhere(target);
             notes.insert(0, notes::no_dependent(refused.as_deref()));
         }
+        let named_by = analysis.named_by(target);
+        if let Some(node) = graph.node(target).filter(|_| !named_by.is_empty()) {
+            notes.insert(0, notes::named_by(node.name(), &named_by));
+        }
         Ok(BlastAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),

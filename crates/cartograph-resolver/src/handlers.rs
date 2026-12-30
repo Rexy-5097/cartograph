@@ -19,6 +19,10 @@
 //! | `shop.views.list_orders`, after `import shop.views` | the function |
 //! | `OrderView.as_view`, `views.OrderView.as_view` | the class |
 //!
+//! Flask's `add_url_rule` and `FastAPI`'s `add_api_route` are given the handler
+//! by reference too, and theirs is resolved in the same way (#323). There it
+//! may be `self.list_orders`, a method of the class around the call.
+//!
 //! # What it refuses
 //!
 //! Anything else resolves to nothing, and the caller keeps the node it has
@@ -47,8 +51,8 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    Callee, FileAnalysis, RouteDeclarationStyle, RouterBindingSource, RouterValue, SourceLanguage,
-    Span, Symbol, SymbolKind,
+    Callee, FileAnalysis, HttpMethodHint, RouteDeclarationStyle, RouteObservation,
+    RouterBindingSource, RouterValue, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
@@ -84,6 +88,9 @@ pub struct HandlerIndex {
     /// name in the URL conf, and would join its model accesses (second
     /// review, S-01).
     refused: HashSet<(String, String)>,
+    /// The methods a decorator lets through to a view function, by where the
+    /// function is declared: its file, and the line of its `def` (#343).
+    methods: HashMap<(String, u32), Vec<HttpMethodHint>>,
 }
 
 impl HandlerIndex {
@@ -97,30 +104,61 @@ impl HandlerIndex {
                 continue;
             }
             for route in &file.routes {
-                if route.style != RouteDeclarationStyle::UrlConfEntry {
+                let registered = route.style == RouteDeclarationStyle::Registration;
+                if !registered && route.style != RouteDeclarationStyle::UrlConfEntry {
                     continue;
                 }
                 let Some(reference) = &route.handler else {
                     continue;
                 };
                 let key = (file.path.clone(), reference.clone());
-                if declarations.contains_key(&key) || refused.contains(&key) {
+                // `self.orders` is another method in each class.
+                let own = registered && reference.starts_with("self.");
+                if refused.contains(&key) || (!own && declarations.contains_key(&key)) {
                     continue;
                 }
-                match resolve(modules, file, reference) {
-                    Some(declaration) => {
+                let declaration = if registered {
+                    registered_handler(modules, file, route, reference)
+                } else {
+                    resolve(modules, file, reference)
+                };
+                match declaration {
+                    Some(declaration)
+                        if declarations.get(&key).is_none_or(|d| *d == declaration) =>
+                    {
                         declarations.insert(key, declaration);
                     }
-                    None => {
+                    // A route decorated in this file has the node its function
+                    // names, whatever a registration of the same name means.
+                    None if registered && decorates(file, reference) => {}
+                    _ => {
+                        declarations.remove(&key);
                         refused.insert(key);
                     }
                 }
             }
         }
+        let methods = files
+            .iter()
+            .flat_map(|file| {
+                let views = file.module_facts.view_methods.iter();
+                views.map(|view| ((file.path.clone(), view.line), view.methods.clone()))
+            })
+            .collect();
         Self {
             declarations,
             refused,
+            methods,
         }
+    }
+
+    /// The methods that decorators let through to the view function `reference`
+    /// names in `url_conf`, when any restricts them.
+    #[must_use]
+    pub fn methods_of(&self, url_conf: &str, reference: &str) -> Option<&[HttpMethodHint]> {
+        let view = self.declaration(url_conf, reference)?;
+        let methods = self.methods.get(&(view.file.clone(), view.line))?;
+        (view.kind == NodeKind::Function).then_some(methods)
     }
 
     /// Whether `reference` in `url_conf` is a URL-conf handler reference that
@@ -150,6 +188,64 @@ impl HandlerIndex {
     pub fn is_empty(&self) -> bool {
         self.declarations.is_empty()
     }
+}
+
+/// Whether a decorator in `file` declares a route served by `handler`.
+fn decorates(file: &FileAnalysis, handler: &str) -> bool {
+    file.routes.iter().any(|route| {
+        !matches!(
+            route.style,
+            RouteDeclarationStyle::UrlConfEntry | RouteDeclarationStyle::Registration
+        ) && route.handler.as_deref() == Some(handler)
+    })
+}
+
+/// The handler `app.add_url_rule("/x", view_func=reference)` is given.
+///
+/// Unlike a URL conf such a call is often in a function, `def
+/// register(app, view)`, and what the function binds is not the module's.
+fn registered_handler(
+    modules: &ModuleIndex<'_>,
+    from: &FileAnalysis,
+    route: &RouteObservation,
+    reference: &str,
+) -> Option<HandlerDeclaration> {
+    if let Some(method) = reference.strip_prefix("self.") {
+        return own_method(from, route, method);
+    }
+    let root = reference.split('.').next()?;
+    let mut inner = from.module_facts.inner_handlers.iter();
+    if inner.any(|name| name == root) {
+        return None;
+    }
+    resolve(modules, from, reference)
+}
+
+/// The method `self.name` is in the class around `route`: nodes are named by
+/// file and name, so it must be the only thing called that in the file.
+fn own_method(
+    from: &FileAnalysis,
+    route: &RouteObservation,
+    name: &str,
+) -> Option<HandlerDeclaration> {
+    let class = from
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Class && contains(s.span, route.span))
+        .max_by_key(|s| (s.span.start_line, s.span.start_column))?;
+    let mut named = from.symbols.iter().filter(|s| s.name == name);
+    let (Some(method), None) = (named.next(), named.next()) else {
+        return None;
+    };
+    (method.kind == SymbolKind::Method && method.enclosing.as_ref() == Some(&class.name)).then(
+        || HandlerDeclaration {
+            kind: NodeKind::Function,
+            file: from.path.clone(),
+            name: name.to_owned(),
+            line: method.span.start_line,
+            route: format!("a method of `{}`", class.name),
+        },
+    )
 }
 
 /// Resolves one handler reference written in `from`.

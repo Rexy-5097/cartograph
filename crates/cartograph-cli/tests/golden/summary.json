@@ -15,7 +15,7 @@
   "summary": {
     "files": 19,
     "symbols": 87,
-    "routes_observed": 15,
+    "routes_observed": 16,
     "http_observed": 18,
     "orm_models": 0,
     "tables_resolved": 0,

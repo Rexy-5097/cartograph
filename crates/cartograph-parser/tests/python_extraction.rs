@@ -15,8 +15,8 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
-    Symbol, SymbolKind, TemplatePart, UrlObservation,
+    ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
+    StringFact, Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -589,15 +589,18 @@ fn django_class_based_view_handler_is_captured() {
     );
 }
 
+/// The entry is there and its path is not known: resolution may read it from a
+/// constant (#323), and claims nothing when it cannot.
 #[test]
-fn django_path_with_a_non_literal_pattern_is_not_recorded() {
+fn django_path_with_a_non_literal_pattern_is_recorded_as_unread() {
     let analysis = analyze("django_urls.py");
-    assert!(
-        !analysis
-            .routes
-            .iter()
-            .any(|r| r.handler.as_deref() == Some("views.dynamic")),
-        "`path(prefix, ...)` gives no observable pattern; recording it would be a guess"
+    let route = route_for(&analysis, "views.dynamic");
+    assert_eq!(route.style, RouteDeclarationStyle::UrlConfEntry);
+    assert_eq!(
+        route.path,
+        UrlObservation::Dynamic {
+            source: "prefix".to_owned()
+        }
     );
 }
 
@@ -816,6 +819,7 @@ fn python_analysis_round_trips_through_json() {
         let mut analysis = analyze(fixture);
         // For the resolver only, and not in the document.
         analysis.router_facts = RouterFacts::default();
+        analysis.module_facts = ModuleFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to
@@ -834,6 +838,10 @@ fn declaration_styles_serialise_as_the_syntax_they_name() {
     assert_eq!(
         serde_json::to_value(RouteDeclarationStyle::UrlConfEntry).unwrap(),
         serde_json::json!("url-conf-entry")
+    );
+    assert_eq!(
+        serde_json::to_value(RouteDeclarationStyle::Registration).unwrap(),
+        serde_json::json!("registration")
     );
 }
 
@@ -1635,6 +1643,34 @@ fn an_unread_binding_of_a_table_option_has_no_value() {
             ("db_table", 6, false),
         ]
     );
+}
+
+/// `SQLAlchemy`'s `session.get(Order, 1)` was listed as a request that could not
+/// be read (#343). A class and an identity after it are no URL and its options.
+#[test]
+fn a_row_read_by_its_identity_is_not_a_request() {
+    for (call, requests) in [
+        ("session.get(Order, 1)", 0),
+        ("await self.session.get(models.Order, order_id)", 0),
+        ("db.session.get(Order, ident=1)", 0),
+        ("session.get(\n    Order,  # the model\n    1,\n)", 0),
+        // A URL held under some name, alone or with options.
+        ("session.get(url)", 1),
+        ("session.get(url, params)", 1),
+        ("session.get(ORDERS_URL, params)", 1),
+        ("session.get(ApiUrl)", 1),
+        ("session.get(ApiUrl,  # the service\n)", 1),
+        ("session.get(BaseUrl, params=p)", 1),
+        ("session.get(BaseUrl, **options)", 1),
+        ("session.get(Endpoints.ORDERS, timeout=5)", 1),
+        ("session.get(self.model, id)", 1),
+        ("session.delete(Order, 1)", 1),
+        // `requests.get(url, params)` takes two by position.
+        ("requests.get(Url, params)", 1),
+    ] {
+        let analysis = analyze_source(&format!("async def f(session):\n    x = {call}\n"));
+        assert_eq!(analysis.http_calls.len(), requests, "{call}");
+    }
 }
 
 /// #258: the process ended here, also where a guard that tracks brackets and

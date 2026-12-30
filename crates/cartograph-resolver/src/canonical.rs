@@ -34,6 +34,8 @@ use std::fmt;
 use cartograph_parser::model::{HttpMethodHint, SourceLanguage, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::dispatch::Dispatch;
+
 /// One position in a canonical path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -53,9 +55,9 @@ pub enum Segment {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// A declared type constraint — Flask/Django converters such as
-        /// `int`, `uuid`, `slug`. Preserved; matching interprets only `int`:
-        /// a call is never joined to an `int` parameter that faces a literal
-        /// with no digit in it.
+        /// `int`, `uuid`, `slug`. Preserved; matching interprets `int` and
+        /// `uuid`: a call is never joined to such a parameter that faces a
+        /// literal with no digit in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         constraint: Option<String>,
     },
@@ -200,9 +202,10 @@ pub enum NormalizationStatus {
 ///
 /// Notes describe **the transformation**, not how much to trust a
 /// cross-stack relationship. There is no confidence here; confidence attaches
-/// to edges, and M03 produces none. The one note added after normalisation,
-/// [`NormalizationNote::MountPrefixUnknown`], records what mount
-/// composition could not confirm about where the route is served.
+/// to edges, and M03 produces none. Two notes are added after normalisation:
+/// [`NormalizationNote::MountPrefixUnknown`] records what mount composition
+/// could not confirm about where the route is served, and
+/// [`NormalizationNote::ServedByFrontEnd`] which file answers a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -250,6 +253,9 @@ pub enum NormalizationNote {
     /// placed one. A request is never joined to it; it still rivals other
     /// routes where it is placed. Serialised as `mount-prefix-unknown`.
     MountPrefixUnknown,
+    /// This file of the front end's own framework answers the request, so it
+    /// does not reach the Python route with the same path (#325).
+    ServedByFrontEnd(String),
 }
 
 /// Where a canonical route came from.
@@ -421,6 +427,10 @@ pub struct CanonicalRoute {
     pub notes: Vec<NormalizationNote>,
     /// Where this came from, and what it looked like before.
     pub provenance: RouteProvenance,
+    /// What is known of how the framework reaches a route, beside its path.
+    /// Used to choose between routes; no part of the canonical form.
+    #[serde(skip)]
+    pub dispatch: Dispatch,
 }
 
 impl CanonicalRoute {

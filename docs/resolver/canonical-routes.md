@@ -56,10 +56,10 @@ facts; flattening them would destroy evidence M04 needs.
 
 Converter order differs by framework — Flask and Django write
 `<converter:name>`, Starlette writes `{name:converter}` — and both are read
-correctly. Converters are preserved. Matching interprets exactly one: a call
-is never joined to an `int` parameter that faces a literal with no digit in it
-(a placeholder such as `{id}` is not such a literal), because Django,
-Starlette and Flask all match `int` against digits only
+correctly. Converters are preserved. Matching interprets two: a call
+is never joined to an `int` or `uuid` parameter that faces a literal with no
+digit in it (a placeholder such as `{id}` is not such a literal), because
+Django, Starlette and Flask all match `int` against digits only
 ([matching.md](matching.md)). Every other converter is recorded, not used to
 validate anything.
 
@@ -75,7 +75,10 @@ specification writes.
 deterministically so declaration order cannot change the canonical form. A
 missing method is `Methods::Unknown` — **never defaulted to GET**. Flask's
 `@app.route("/x")` does accept GET at runtime, but that is framework semantics,
-which is inference and belongs to a later milestone with evidence attached.
+which is inference and belongs to a later milestone with evidence attached. A
+flask-restx `Resource` states its methods by the functions it defines, `def get`
+and `def post` ([routers.md](routers.md#flask-restx)), so those are read, not
+inferred.
 
 **Trailing slashes** are preserved, not collapsed. `/orders` and `/orders/`
 produce different canonical paths, and `shape()` renders the difference.
@@ -131,13 +134,14 @@ decoding it would invent a segment boundary the source never contained.
 becomes one `Dynamic` segment; one glued to adjacent text (`` /v${major}/x ``)
 makes that whole segment unknown rather than inventing a value. A *leading*
 substitution adds `TemplatePrefixUnknown`, because `` `${BASE}/orders` `` is
-not `/orders`. Resolving `BASE` is M05's constant propagation.
+not `/orders`. Resolving `BASE` is M05's constant propagation, which reads the
+[paths of routes](dynamic-urls.md#paths-of-routes) too.
 
 ## Unsupported cases
 
 | Case | Status | Behaviour |
 |---|---|---|
-| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted |
+| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted. Matching [tests it](matching.md#a-route-that-was-not-read) to refuse a request it may take |
 | Dynamic path (`url`, `'/' + param`) | `Unsupported` | Not interpreted; raw source retained |
 | Client URL with no path (`''`, `?page=2`, `#top`) | `Unsupported` | Not rooted at `/`; query and fragment retained |
 | Client URL with a dot segment (`./orders`, `/a/../orders`) | `Unsupported` | Dots not resolved; segments retained as written |
@@ -168,7 +172,7 @@ needs it so clicking an eventual edge shows the original source position.
 
 ## Known limitations
 
-- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint prefixes,
+- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint and flask-restx prefixes,
   Django `include()`) are not applied here. They are composed into the declared
   path before it is normalised: see [router prefix composition](routers.md) and
   [Django URL confs](urlconf.md).

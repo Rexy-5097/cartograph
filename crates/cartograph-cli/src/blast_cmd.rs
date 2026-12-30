@@ -40,10 +40,11 @@ use cartograph_graph::blast::{BlastRadius, blast_radius};
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
 use cartograph_pipeline::refused::Refused;
+use cartograph_pipeline::table_names::{self, NamedBy};
 use serde::Serialize;
 
 use crate::json::{self, Envelope, JsonNode, Summary};
-use crate::trace_cmd;
+use crate::{output, trace_cmd};
 
 /// One artefact in the blast radius.
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +94,12 @@ pub struct BlastJson {
     /// when there is one. Added in 1.7 (#317).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Refused>,
+    /// The models that name the target, when it is a table and two or more do:
+    /// they may be different tables of one name. Also when the only one was
+    /// refused, so that what uses it is not in `reached`. Present only then.
+    /// Added in 1.7 (#327).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_by: Vec<NamedBy>,
 }
 
 /// Runs a blast query.
@@ -117,14 +124,15 @@ pub fn run(
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
     let refused = analysis.refused_into(target, &radius);
+    let named_by = analysis.named_by(target);
 
     let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
-        let result = payload(&analysis, target, &radius, refused);
+        let result = payload(&analysis, target, &radius, refused, named_by);
         render_json(&analysis, &result, complaint.as_ref())?
     } else {
         {
-            let mut text = render_text(&analysis, symbol, target, &radius, &refused);
+            let mut text = render_text(&analysis, symbol, target, &radius, &refused, &named_by);
             text.push_str(&render_refused(&refused));
             trace_cmd::with_notes(text, &analysis)
         }
@@ -140,6 +148,7 @@ fn payload(
     target: NodeId,
     radius: &BlastRadius,
     refused: Vec<Refused>,
+    named_by: Vec<NamedBy>,
 ) -> BlastJson {
     BlastJson {
         target: trace_cmd::node_json(&analysis.graph, target),
@@ -158,6 +167,7 @@ fn payload(
         routes: "representative",
         incomplete: analysis.is_partial(),
         refused,
+        named_by,
     }
 }
 
@@ -171,7 +181,7 @@ fn render_json(
     } else {
         json::schema_version(analysis.test_exclusion.as_ref())
     };
-    let schema_version = if result.refused.is_empty() {
+    let schema_version = if result.refused.is_empty() && result.named_by.is_empty() {
         json::schema_version_with_gaps(analysis, otherwise)
     } else {
         json::SCHEMA_VERSION_HELD_BACK
@@ -210,6 +220,7 @@ fn render_text(
     target: NodeId,
     radius: &BlastRadius,
     refused: &[Refused],
+    named_by: &[NamedBy],
 ) -> String {
     use std::fmt::Write as _;
 
@@ -264,6 +275,9 @@ fn render_text(
         radius.max_depth(),
         if radius.max_depth() == 1 { "" } else { "s" }
     );
+    if let Some(node) = graph.node(target).filter(|_| !named_by.is_empty()) {
+        out.push_str(&render_named_by(node.name(), named_by));
+    }
     let _ = writeln!(
         out,
         "\n  {:>5}  {:>5}  {:<10} {:<34} reached through",
@@ -310,6 +324,18 @@ fn render_text(
         "  one representative route is shown per artefact; others may exist"
     );
     out
+}
+
+/// Which models name the target table (#327).
+fn render_named_by(table: &str, named_by: &[NamedBy]) -> String {
+    let mut said = table_names::describe(table, named_by);
+    // The name of a refused model is not in the graph.
+    if let Some(one) = table_names::one_to_ask(named_by) {
+        said.push_str(" To ask about one of them, name its model: `cartograph blast ");
+        said.push_str(&one.model);
+        said.push_str("`.");
+    }
+    format!("\n  {}\n", output::wrapped(&said).replace('\n', "\n  "))
 }
 
 /// The refused requests that may add a dependent (#317), empty when there is

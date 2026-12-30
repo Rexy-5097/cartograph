@@ -31,7 +31,8 @@
 //!
 //! Only the **source** decides. An edge *into* a test path from production
 //! code is kept: a route declared in a test file (rare) still receives the
-//! production calls that match it, and only the edges leaving that file go.
+//! production calls that match it when no route of the application does, and
+//! only the edges leaving that file go.
 //! A node with no file, such as a table, is [`TestClass::Unknown`] and never
 //! test code, so an edge from one is kept.
 //!
