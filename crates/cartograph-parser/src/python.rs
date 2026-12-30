@@ -44,11 +44,12 @@ use crate::diagnostics::{Diagnostic, DiagnosticKind, Severity};
 use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
-    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ModelOption, NameBinding,
-    NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterArguments,
-    RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion, RouterNames,
-    RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span, StringFact,
-    Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion, UrlObservation,
+    HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ListPart, ModelOption,
+    NameBinding, NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation,
+    RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
+    RouterNames, RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span,
+    StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
+    UrlObservation, ViewMethods,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -190,6 +191,7 @@ impl PythonExtractor {
             },
         );
         find_inner_handlers(&mut analysis);
+        keep_lists_of_url_entries(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
         analysis.dunder_all = exported;
@@ -337,6 +339,31 @@ struct Frame<'t> {
     deferred_below: bool,
 }
 
+/// Forgets the parts of every list that holds no URL-conf entry.
+fn keep_lists_of_url_entries(analysis: &mut FileAnalysis) {
+    let start = |span: Span| (span.start_line, span.start_column);
+    let mut entries: Vec<_> = analysis
+        .routes
+        .iter()
+        .filter(|route| route.style == RouteDeclarationStyle::UrlConfEntry)
+        .map(|route| start(route.span))
+        .chain(analysis.url_inclusions.iter().map(|i| start(i.span)))
+        .collect();
+    entries.sort_unstable();
+    let parts = &mut analysis.module_facts.url_list_parts;
+    let holding: std::collections::HashSet<String> = parts
+        .iter()
+        .filter(|part| {
+            let next = entries.partition_point(|entry| *entry < start(part.span));
+            entries
+                .get(next)
+                .is_some_and(|entry| *entry < (part.span.end_line, part.span.end_column))
+        })
+        .map(|part| part.list.clone())
+        .collect();
+    parts.retain(|part| holding.contains(&part.list));
+}
+
 /// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
 /// function or class around a URL-conf entry binds: a parameter, a local or a
 /// nested `def`. [`Walker`] has added what an expression does.
@@ -350,7 +377,12 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
         let Some(root) = route
             .handler
             .as_deref()
-            .filter(|_| route.style == RouteDeclarationStyle::UrlConfEntry)
+            .filter(|_| {
+                matches!(
+                    route.style,
+                    RouteDeclarationStyle::UrlConfEntry | RouteDeclarationStyle::Registration
+                )
+            })
             .and_then(|handler| handler.split('.').next())
         else {
             continue;
@@ -382,7 +414,7 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
 /// Drops the bindings no call in the file goes through: they cannot change
 /// what any call resolves to (see [`NameBinding`]).
 ///
-/// A binding of a name a request's URL reads is kept too when a module-level
+/// A binding of a name a request's URL or a route's path reads is kept too when a module-level
 /// variable or an import also binds that name: the resolver would otherwise
 /// read the URL with the module's value where the binding shadows it (#172).
 ///
@@ -411,7 +443,9 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
     let url_names: std::collections::HashSet<String> = analysis
         .http_calls
         .iter()
-        .flat_map(|call| url_identifiers(&call.url))
+        .map(|call| &call.url)
+        .chain(analysis.routes.iter().map(|route| &route.path))
+        .flat_map(url_identifiers)
         .filter(|name| module_names.contains(name.as_str()))
         .collect();
     let roots: std::collections::HashSet<&str> = analysis
@@ -827,6 +861,7 @@ impl<'a> Walker<'a, '_> {
             }
             "assignment" => {
                 self.extract_assignment(node);
+                self.note_methods_set(node);
                 self.record_assignment_bindings(node);
             }
             "augmented_assignment" => {
@@ -842,7 +877,11 @@ impl<'a> Walker<'a, '_> {
             "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
             "return_statement" => self.returns.push(node),
-            "if_statement" => self.record_type_checking_block(node),
+            "if_statement" => {
+                self.record_type_checking_block(node);
+                self.note_choice(node);
+            }
+            "match_statement" => self.note_choice(node),
             "case_clause" => self.record_case_captures(node),
             "call" => {
                 self.extract_call(node);
@@ -980,9 +1019,11 @@ impl<'a> Walker<'a, '_> {
 
     fn extract_decorated(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         let mut decorators = Vec::new();
+        let mut nodes = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "decorator" {
+                nodes.push(child);
                 if let Some(name) = self.decorator_callee(child) {
                     decorators.push(name);
                 }
@@ -992,7 +1033,10 @@ impl<'a> Walker<'a, '_> {
 
         if let Some(definition) = node.child_by_field_name("definition") {
             match definition.kind() {
-                "function_definition" => self.extract_function(definition, decorators, next),
+                "function_definition" => {
+                    self.note_view_methods(&nodes, definition);
+                    self.extract_function(definition, decorators, next);
+                }
                 "class_definition" => self.extract_class(definition, decorators, next),
                 _ => next.push(Step::Visit(definition)),
             }
@@ -1751,6 +1795,16 @@ impl<'a> Walker<'a, '_> {
                 .is_some()
     }
 
+    /// `index.methods = ["GET", "POST"]`, which Flask reads (#343).
+    fn note_methods_set(&mut self, assignment: Node<'_>) {
+        let target = assignment.child_by_field_name("left");
+        let target = target.and_then(|target| self.dotted(target));
+        if let Some(function) = target.as_ref().and_then(|t| t.strip_suffix(".methods")) {
+            let name = function.rsplit('.').next().unwrap_or(function).to_owned();
+            self.analysis.module_facts.methods_set_on.push(name);
+        }
+    }
+
     fn extract_assignment(&mut self, node: Node<'_>) {
         // Module scope, or a class body. A class-body assignment is
         // declarative metadata — `__tablename__ = "orders"`, Django's
@@ -1790,6 +1844,9 @@ impl<'a> Walker<'a, '_> {
 
         self.extract_router_declaration(node, &name);
 
+        if let (true, Some(right)) = (self.scope.is_empty(), node.child_by_field_name("right")) {
+            self.note_list_parts(&name, right, true);
+        }
         if name == "urlpatterns" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
                 self.extract_urlpatterns_spreads(right);
@@ -1868,6 +1925,15 @@ impl<'a> Walker<'a, '_> {
         if !self.scope.is_empty() {
             return;
         }
+        if let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) {
+            if left.kind() == "identifier" {
+                let list = self.text(left);
+                self.note_list_parts(&list, right, false);
+            }
+        }
         let is_urlpatterns = node
             .child_by_field_name("left")
             .is_some_and(|l| l.kind() == "identifier" && self.text(l) == "urlpatterns");
@@ -1877,6 +1943,84 @@ impl<'a> Walker<'a, '_> {
         if let Some(right) = node.child_by_field_name("right") {
             self.extract_urlpatterns_spreads(right);
         }
+    }
+
+    /// Notes what `value` adds to the list `list`: each operand of a `+`, in
+    /// order. `starts` is whether the first of them starts the list.
+    ///
+    /// With a stack of its own: what is generated may be nested thousands deep.
+    fn note_list_parts(&mut self, list: &str, value: Node<'_>, mut starts: bool) {
+        // `None` is where what follows starts the list again.
+        let mut waiting = vec![Some(value)];
+        while let Some(next) = waiting.pop() {
+            let Some(value) = next.map(unwrap_python_value) else {
+                starts = true;
+                continue;
+            };
+            match value.kind() {
+                "binary_operator" if is_plus_operator(value, self.source) => {
+                    waiting.push(value.child_by_field_name("right"));
+                    waiting.push(value.child_by_field_name("left"));
+                }
+                "string" | "concatenated_string" | "integer" | "dictionary" => {}
+                // One or the other is there, so neither comes before the other:
+                // `a if X else b`, and `X and a or b`.
+                "conditional_expression" | "boolean_operator" => {
+                    let mut cursor = value.walk();
+                    let branches: Vec<_> = value.named_children(&mut cursor).collect();
+                    waiting.push(None);
+                    for branch in branches.into_iter().rev() {
+                        waiting.extend([Some(branch), None]);
+                    }
+                }
+                // `urlpatterns = urlpatterns + […]` goes on with the list, and
+                // `urlpatterns = […] + urlpatterns` has put its own in front.
+                "identifier" if self.text(value) == list => starts = false,
+                _ => {
+                    let span = span_of(value, self.source);
+                    self.analysis.module_facts.url_list_parts.push(ListPart {
+                        list: list.to_owned(),
+                        starts: std::mem::take(&mut starts),
+                        span,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Forgets the parts of a module-scope list that is put into another order,
+    /// so that the order of its entries is not known: `urlpatterns.sort(…)`,
+    /// `urlpatterns.reverse()`, and what `sorted` and `reversed` are given.
+    fn forget_reordered_lists(&mut self, callee: &Callee, call: Node<'_>) {
+        if !self.scope.is_empty() || self.analysis.module_facts.url_list_parts.is_empty() {
+            return;
+        }
+        let mut lists = std::collections::HashSet::new();
+        match callee {
+            Callee::Member { object, property } if matches!(&**property, "sort" | "reverse") => {
+                if let [list] = object.as_slice() {
+                    lists.insert(list.as_str());
+                }
+            }
+            Callee::Identifier { name } if matches!(&**name, "sorted" | "reversed") => {
+                let mut waiting = vec![call];
+                while let Some(node) = waiting.pop() {
+                    if node.kind() == "identifier" {
+                        lists.insert(self.slice(node));
+                    }
+                    let mut cursor = node.walk();
+                    waiting.extend(node.named_children(&mut cursor));
+                }
+            }
+            _ => return,
+        }
+        let at = span_of(call, self.source);
+        let holds_it = |span: Span| {
+            (span.start_line, span.start_column) <= (at.start_line, at.start_column)
+                && (at.end_line, at.end_column) <= (span.end_line, span.end_column)
+        };
+        let parts = &mut self.analysis.module_facts.url_list_parts;
+        parts.retain(|part| !lists.contains(part.list.as_str()) && !holds_it(part.span));
     }
 
     /// Notes the names a literal `__all__` lists, and whether they are all it
@@ -2003,6 +2147,11 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Records the body of a block [`Self::type_checking_guard`] guards.
+    fn note_choice(&mut self, node: Node<'_>) {
+        let span = span_of(node, self.source);
+        self.analysis.module_facts.choices.push(span);
+    }
+
     fn record_type_checking_block(&mut self, node: Node<'_>) {
         if let (Some(guard), Some(body)) = (
             self.type_checking_guard(node),
@@ -2030,7 +2179,7 @@ impl<'a> Walker<'a, '_> {
                 .filter(|p| {
                     matches!(
                         p.as_str(),
-                        "include_router" | "register_blueprint" | "add_namespace"
+                        "include_router" | "register_blueprint" | "mount" | "add_namespace"
                     )
                 });
             if let Some(property) = property {
@@ -2091,8 +2240,11 @@ impl<'a> Walker<'a, '_> {
         });
 
         self.extract_django_route(&callee, arguments, node);
+        self.extract_route_registration(&callee, arguments, node);
         self.extract_router_inclusion(&callee, arguments, node);
         self.extract_urlpatterns_extend(&callee, arguments);
+        self.extract_list_growth(&callee, arguments);
+        self.forget_reordered_lists(&callee, node);
         self.observe_http(&callee, arguments, node);
     }
 
@@ -2112,6 +2264,26 @@ impl<'a> Walker<'a, '_> {
         let only: Vec<_> = arguments.named_children(&mut cursor).collect();
         if let [value] = only.as_slice() {
             self.extract_urlpatterns_spreads(*value);
+        }
+    }
+
+    /// `urlpatterns.append(path(…))` at module scope, and `insert`, after which
+    /// the order the entries are written in is not that of the list.
+    fn extract_list_growth(&mut self, callee: &Callee, arguments: Option<Node<'_>>) {
+        let (Callee::Member { object, property }, Some(arguments)) = (callee, arguments) else {
+            return;
+        };
+        let starts = match property.as_str() {
+            "append" | "extend" => false,
+            "insert" => true,
+            _ => return,
+        };
+        let ([list], true) = (object.as_slice(), self.scope.is_empty()) else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        if let Some(added) = arguments.named_children(&mut cursor).last() {
+            self.note_list_parts(list, added, starts);
         }
     }
 
@@ -2353,6 +2525,10 @@ impl<'a> Walker<'a, '_> {
             self.extract_ninja_router(object, arguments, call);
             return;
         }
+        if property == "mount" {
+            self.extract_mounted_application(object, arguments, call);
+            return;
+        }
         let registers_blueprint = property == "register_blueprint";
         let adds_namespace = property == "add_namespace";
         let child_keyword = match property.as_str() {
@@ -2433,7 +2609,51 @@ impl<'a> Walker<'a, '_> {
             prefix_unresolved,
             registers_blueprint,
             adds_ninja_router: false,
+            mounts_application: false,
             adds_namespace,
+            span: span_of(call, self.source),
+        });
+    }
+
+    /// `parent.mount("/x", child)`, `FastAPI`'s way to serve another application
+    /// under a path (#343). Other things have a method of that name, and other
+    /// things are mounted: whether `child` is an application is resolution's
+    /// question.
+    fn extract_mounted_application(
+        &mut self,
+        parent: &[String],
+        arguments: Option<Node<'_>>,
+        call: Node<'_>,
+    ) {
+        let Some(args) = arguments else { return };
+        let (Some(path), Some(child)) = (
+            self.argument_at(args, 0, "path").map(unwrap_python_value),
+            self.argument_at(args, 1, "app").map(unwrap_python_value),
+        ) else {
+            return;
+        };
+        let prefix = match self.url_observation(path) {
+            UrlObservation::Literal { value } => {
+                // `session.mount("https://", HTTPAdapter())` of `requests`.
+                if !value.is_empty() && !value.starts_with('/') {
+                    return;
+                }
+                Some(value.trim_end_matches('/').to_owned())
+            }
+            _ => None,
+        };
+        let child_value = self.router_value(child);
+        self.analysis.router_inclusions.push(RouterInclusion {
+            prefix_attribute: None,
+            parent: parent.join("."),
+            child: child_value.written(),
+            child_value,
+            prefix_unresolved: prefix.is_none(),
+            prefix,
+            registers_blueprint: false,
+            adds_ninja_router: false,
+            mounts_application: true,
+            adds_namespace: false,
             span: span_of(call, self.source),
         });
     }
@@ -2502,6 +2722,7 @@ impl<'a> Walker<'a, '_> {
             prefix,
             registers_blueprint: false,
             adds_ninja_router: true,
+            mounts_application: false,
             adds_namespace: false,
             span: span_of(call, self.source),
         });
@@ -2582,7 +2803,7 @@ impl<'a> Walker<'a, '_> {
 
     /// FastAPI/Flask decorator routes: `@app.get("/x")`, `@app.route("/x", methods=[…])`,
     /// `@router.api_route("/x", methods=[…])`.
-    fn extract_route_decorator(&mut self, decorator: Node<'_>, decorated: Node<'_>) {
+    fn extract_route_decorator(&mut self, decorator: Node<'a>, decorated: Node<'_>) {
         let mut cursor = decorator.walk();
         let Some(call) = decorator.named_children(&mut cursor).next() else {
             return;
@@ -2637,11 +2858,20 @@ impl<'a> Walker<'a, '_> {
             return; // `@app.middleware("http")` and friends declare no route
         };
 
-        let handler = decorated
-            .child_by_field_name("definition")
+        let definition = decorated.child_by_field_name("definition");
+        let handler = definition
             .and_then(|d| d.child_by_field_name("name"))
             .map(|n| self.text(n));
+        // A class states its methods by what it defines: Flask-RESTX's
+        // `@api.route("/x")` is put on one.
+        if style == RouteDeclarationStyle::RouteDecorator
+            && definition.is_some_and(|d| d.kind() == "function_definition")
+            && self.states_no_methods(arguments, 1)
+        {
+            self.note_route_without_methods(decorator);
+        }
 
+        self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
             style,
             methods,
@@ -2650,6 +2880,85 @@ impl<'a> Walker<'a, '_> {
             handler,
             span: span_of(decorator, self.source),
         });
+    }
+
+    /// Flask's `app.add_url_rule("/x", "name", view)` and `FastAPI`'s
+    /// `router.add_api_route("/x", view, methods=[…])` (#323).
+    ///
+    /// The two names are evidence enough for any receiver and any path: what is
+    /// not read is recorded as such.
+    fn extract_route_registration(
+        &mut self,
+        callee: &Callee,
+        arguments: Option<Node<'a>>,
+        call: Node<'_>,
+    ) {
+        let Callee::Member { object, property } = callee else {
+            return;
+        };
+        let (path_name, handler_name, handler_place) = match property.as_str() {
+            "add_url_rule" => ("rule", "view_func", 2),
+            "add_api_route" => ("path", "endpoint", 1),
+            _ => return,
+        };
+        let Some(args) = arguments else { return };
+        let argument = |place, keyword| self.argument_at(args, place, keyword);
+        let Some(path_node) = argument(0, path_name).map(unwrap_python_value) else {
+            return;
+        };
+        let view = argument(handler_place, handler_name).filter(|view| view.kind() != "none");
+        if property == "add_url_rule" {
+            // Such a rule is there for `url_for` and never takes a request.
+            let build_only = argument(usize::MAX, "build_only");
+            if build_only.is_some_and(|value| value.kind() == "true") {
+                return;
+            }
+            if view.is_none() && !has_splat(args) {
+                let span = span_of(call, self.source);
+                let facts = &mut self.analysis.module_facts;
+                facts.routes_without_view.push(span);
+            }
+        }
+        let handler = view.and_then(|view| self.handler_reference(view));
+        self.keep_inner_handler(handler.as_deref());
+        self.record_expression_bindings(path_node);
+        // What `X.as_view()` returns states the methods of its class.
+        let is_class = handler.as_ref().is_some_and(|h| h.ends_with(".as_view"));
+        if !is_class && self.states_no_methods(arguments, handler_place + 1) {
+            self.note_route_without_methods(call);
+        }
+        self.analysis.routes.push(RouteObservation {
+            style: RouteDeclarationStyle::Registration,
+            methods: self.route_decorator_methods(arguments),
+            receiver: Some(object.join(".")),
+            path: self.url_observation(path_node),
+            handler,
+            span: span_of(call, self.source),
+        });
+    }
+
+    /// The argument a call gives by `keyword`, or at `place` among those without
+    /// one. What follows `*args` is at a place that is not known.
+    fn argument_at<'t>(&self, args: Node<'t>, place: usize, keyword: &str) -> Option<Node<'t>> {
+        let mut cursor = args.walk();
+        let given: Vec<_> = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect();
+        let named = given.iter().find(|n| {
+            n.kind() == "keyword_argument"
+                && n.child_by_field_name("name")
+                    .is_some_and(|name| self.text(name) == keyword)
+        });
+        match named {
+            Some(argument) => argument.child_by_field_name("value"),
+            None => given
+                .iter()
+                .take_while(|n| n.kind() != "list_splat")
+                .filter(|n| !matches!(n.kind(), "keyword_argument" | "dictionary_splat"))
+                .nth(place)
+                .copied(),
+        }
     }
 
     /// The path passed by keyword, when it is not passed positionally (#196):
@@ -2715,39 +3024,130 @@ impl<'a> Walker<'a, '_> {
             let Some(value) = arg.child_by_field_name("value") else {
                 return Vec::new();
             };
-            if !matches!(value.kind(), "list" | "tuple") {
-                return Vec::new(); // a variable: unknown, not guessed
-            }
-            let mut list_cursor = value.walk();
-            let mut methods = Vec::new();
-            for element in value.named_children(&mut list_cursor) {
-                if element.kind() == "comment" {
-                    continue;
-                }
-                // Adjacent literals in a method list are a joined name
-                // (`"GET" "POST"` is `GETPOST`), almost surely a missing
-                // comma: refused with the rest, not read.
-                let method = match (element.kind(), self.url_observation(element)) {
-                    ("string", UrlObservation::Literal { value }) => {
-                        HttpMethodHint::from_name(&value)
-                    }
-                    _ => None,
-                };
-                let Some(method) = method else {
-                    return Vec::new();
-                };
-                methods.push(method);
-            }
-            return methods;
+            return self.method_list(value);
         }
         Vec::new()
+    }
+
+    /// The methods a list names; none when any of it is not read.
+    fn method_list(&self, value: Node<'_>) -> Vec<HttpMethodHint> {
+        if !matches!(value.kind(), "list" | "tuple") {
+            return Vec::new(); // a variable: unknown, not guessed
+        }
+        let mut list_cursor = value.walk();
+        let mut methods = Vec::new();
+        for element in value.named_children(&mut list_cursor) {
+            if element.kind() == "comment" {
+                continue;
+            }
+            // Adjacent literals in a method list are a joined name
+            // (`"GET" "POST"` is `GETPOST`), almost surely a missing
+            // comma: refused with the rest, not read.
+            let method = match (element.kind(), self.url_observation(element)) {
+                ("string", UrlObservation::Literal { value }) => HttpMethodHint::from_name(&value),
+                _ => None,
+            };
+            let Some(method) = method else {
+                return Vec::new();
+            };
+            methods.push(method);
+        }
+        methods
+    }
+
+    fn note_route_without_methods(&mut self, route: Node<'_>) {
+        let span = span_of(route, self.source);
+        self.analysis.module_facts.routes_without_methods.push(span);
+    }
+
+    /// Whether a call that declares a route is given no methods, nor anything
+    /// that may hold them. `most` is how many arguments it may have by place.
+    fn states_no_methods(&self, arguments: Option<Node<'_>>, most: usize) -> bool {
+        let Some(args) = arguments else { return false };
+        let mut cursor = args.walk();
+        let mut placed = 0;
+        for argument in args.named_children(&mut cursor) {
+            match argument.kind() {
+                "comment" => {}
+                "keyword_argument" => {
+                    let name = argument.child_by_field_name("name");
+                    if name.is_none_or(|n| matches!(&*self.text(n), "methods" | "method")) {
+                        return false;
+                    }
+                }
+                "dictionary_splat" | "list_splat" => return false,
+                _ => placed += 1,
+            }
+        }
+        placed <= most
+    }
+
+    /// The module and the name an imported callee is known by there:
+    /// `require_GET`, or `http.require_GET`.
+    fn imported_callee(&self, callee: &Callee) -> Option<(String, String)> {
+        match callee {
+            Callee::Identifier { name } => {
+                let (module, name) = self.imported_as(name)?;
+                Some((module.to_owned(), name.to_owned()))
+            }
+            Callee::Member { object, property } => {
+                let object = object.join(".");
+                let module = match self.imported_as(&object) {
+                    Some((module, name)) => format!("{module}.{name}"),
+                    None => object,
+                };
+                Some((module, property.clone()))
+            }
+        }
+    }
+
+    /// The methods a decorator lets through to a view function (#343).
+    fn methods_let_through(&self, decorator: Node<'_>) -> Option<Vec<HttpMethodHint>> {
+        use HttpMethodHint::{Get, Head, Post};
+        let mut cursor = decorator.walk();
+        let inner = decorator.named_children(&mut cursor).next()?;
+        let function = inner.child_by_field_name("function");
+        let callee = self.callee_shape(function.unwrap_or(inner))?;
+        let (module, name) = self.imported_callee(&callee)?;
+        let arguments = inner.child_by_field_name("arguments");
+        let methods = match (module.as_str(), name.as_str()) {
+            ("django.views.decorators.http", "require_GET") => vec![Get],
+            ("django.views.decorators.http", "require_POST") => vec![Post],
+            ("django.views.decorators.http", "require_safe") => vec![Get, Head],
+            ("django.views.decorators.http", "require_http_methods") => {
+                self.method_list(self.argument_at(arguments?, 0, "request_method_list")?)
+            }
+            ("rest_framework.decorators", "api_view") => {
+                let arguments = arguments?;
+                match self.argument_at(arguments, 0, "http_method_names") {
+                    Some(list) => self.method_list(list),
+                    None if arguments.named_child_count() == 0 => vec![Get],
+                    None => return None,
+                }
+            }
+            _ => return None,
+        };
+        (!methods.is_empty()).then_some(methods)
+    }
+
+    /// Notes the methods all of `decorators` let through to `function`.
+    fn note_view_methods(&mut self, decorators: &[Node<'_>], function: Node<'_>) {
+        let methods = decorators
+            .iter()
+            .filter_map(|decorator| self.methods_let_through(*decorator))
+            .reduce(|some, others| some.into_iter().filter(|m| others.contains(m)).collect());
+        if let Some(methods) = methods {
+            let line = span_of(function, self.source).start_line;
+            let known = &mut self.analysis.module_facts.view_methods;
+            known.push(ViewMethods { line, methods });
+        }
     }
 
     /// Django URL conf: `path("orders/", create_order)` / `re_path(r"^x$", view)`.
     fn extract_django_route(
         &mut self,
         callee: &Callee,
-        arguments: Option<Node<'_>>,
+        arguments: Option<Node<'a>>,
         call: Node<'_>,
     ) {
         let name = match callee {
@@ -2790,32 +3190,19 @@ impl<'a> Walker<'a, '_> {
             return;
         }
 
-        // A route needs a string-ish pattern; `path(x, y)` with a variable
-        // pattern is too weak to be worth recording as a route observation.
-        if !matches!(path_node.kind(), "string" | "concatenated_string") {
+        // A route needs a string-ish pattern, or Django's own `path`: in
+        // `path(STATS, view)` the name alone could be any function's (#323).
+        if !matches!(path_node.kind(), "string" | "concatenated_string")
+            && (positional.len() < 2
+                || path_node.kind() == "list_splat"
+                || !self.is_djangos_path(callee))
+        {
             return;
         }
 
-        let handler = positional.get(1).and_then(|h| match h.kind() {
-            // `create_order` or `views.create_order`, kept as written.
-            "identifier" | "attribute" => Some(self.text(*h)),
-            // `LegacyView.as_view()` — record the callable being invoked.
-            // Any other call (`login_required(views.orders)`) names a wrapper,
-            // not the view: what it returns is not known here, so the entry
-            // names no handler rather than the wrong one (T-002).
-            "call" => h
-                .child_by_field_name("function")
-                .map(|f| text_of(f, self.source))
-                .filter(|callee| callee.ends_with(".as_view")),
-            _ => None,
-        });
-
-        let root = handler.as_deref().and_then(|h| h.split('.').next());
-        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
-            let root = root.to_owned();
-            self.analysis.module_facts.inner_handlers.push(root);
-        }
-
+        let handler = positional.get(1).and_then(|h| self.handler_reference(*h));
+        self.keep_inner_handler(handler.as_deref());
+        self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,
             // A url-conf entry is not registered on a router object.
@@ -2826,6 +3213,39 @@ impl<'a> Walker<'a, '_> {
             handler,
             span: span_of(call, self.source),
         });
+    }
+
+    /// Whether `path` or `re_path` is Django's: imported from it by name, or
+    /// `django.urls.path` and `urls.path` written out.
+    fn is_djangos_path(&self, callee: &Callee) -> bool {
+        self.imported_callee(callee)
+            .is_some_and(|(module, _)| matches!(&*module, "django.urls" | "django.conf.urls"))
+    }
+
+    /// The handler a URL-conf entry or a registration is given, as written.
+    fn handler_reference(&self, handler: Node<'_>) -> Option<String> {
+        match handler.kind() {
+            // `create_order` or `views.create_order`, kept as written.
+            "identifier" | "attribute" => Some(self.text(handler)),
+            // `LegacyView.as_view()` — record the callable being invoked.
+            // Any other call (`login_required(views.orders)`) names a wrapper,
+            // not the view: what it returns is not known here, so the entry
+            // names no handler rather than the wrong one (T-002).
+            "call" => handler
+                .child_by_field_name("function")
+                .map(|f| text_of(f, self.source))
+                .filter(|callee| callee.ends_with(".as_view")),
+            _ => None,
+        }
+    }
+
+    /// Notes a handler whose name a lambda or comprehension around it binds.
+    fn keep_inner_handler(&mut self, handler: Option<&str>) {
+        let root = handler.and_then(|h| h.split('.').next());
+        if let Some(root) = root.filter(|root| self.expression_binding(root).is_some()) {
+            let root = root.to_owned();
+            self.analysis.module_facts.inner_handlers.push(root);
+        }
     }
 
     /// What `include(...)` mounts, when `node` is a call to it.
@@ -3640,6 +4060,14 @@ fn assigned_value(node: Node<'_>, source: &str) -> Option<AssignedValue> {
 
 /// The value inside any parentheses, and at the end of a chained assignment:
 /// `("orders")` and `x = "orders"` are the string.
+/// Whether a call is given `*args` or `**options`, which may hold anything.
+fn has_splat(arguments: Node<'_>) -> bool {
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .any(|argument| matches!(argument.kind(), "list_splat" | "dictionary_splat"))
+}
+
 fn unwrap_python_value(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {

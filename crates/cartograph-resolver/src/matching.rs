@@ -31,6 +31,8 @@
 //!   evaluates the constant. So is a call that would be `Exact` or `Strong`
 //!   but whose best candidate is a route not known to be
 //!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]), or
+//!   stands behind a route that could not be read and may take the request
+//!   first ([`UnsupportedReason::UnreadRouteMayServe`]), or
 //!   that the front end answers itself, which [`front_end`](crate::front_end)
 //!   decides on the result ([`UnsupportedReason::ServedByFrontEnd`]).
 //!
@@ -43,10 +45,15 @@
 use std::collections::HashMap;
 
 use cartograph_core::Confidence;
+use cartograph_parser::model::HttpMethodHint;
 
 use crate::canonical::{
-    CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind, Segment,
+    CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind,
+    RouteProvenance, Segment,
 };
+use crate::declared_first;
+use crate::dispatch::{Allowed, is_named_as_a_test};
+use crate::unread::{self, UnreadRoute};
 
 /// How a client observation relates to the backend routes it was compared with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +187,9 @@ pub enum MatchReason {
     WildcardConsumedSuffix(usize),
     /// Client and server disagree about a trailing slash.
     TrailingSlashDiffers,
+    /// The framework takes the first route that fits, and this one is declared
+    /// before the others (#343).
+    DeclaredFirst,
     /// No static segment is shared, so nothing distinguishes this route from
     /// any other of the same shape.
     NoDiscriminatingStaticSegment,
@@ -219,9 +229,33 @@ pub struct MatchResult {
     pub candidates: Vec<Candidate>,
     /// Why the result is [`MatchStatus::Unsupported`], when it is.
     pub unsupported_reason: Option<UnsupportedReason>,
+    /// The route that may serve the request instead, for
+    /// [`UnsupportedReason::UnreadRouteMayServe`].
+    pub unread_route: Option<RouteProvenance>,
 }
 
 impl MatchResult {
+    fn new(client: &CanonicalRoute, status: MatchStatus, candidates: Vec<Candidate>) -> Self {
+        Self {
+            client: client.clone(),
+            status,
+            candidates,
+            unsupported_reason: None,
+            unread_route: None,
+        }
+    }
+
+    fn unsupported(
+        client: &CanonicalRoute,
+        candidates: Vec<Candidate>,
+        reason: UnsupportedReason,
+    ) -> Self {
+        Self {
+            unsupported_reason: Some(reason),
+            ..Self::new(client, MatchStatus::Unsupported, candidates)
+        }
+    }
+
     /// The single accepted candidate, if this result produced one.
     ///
     /// `None` for ambiguous, unmatched and unsupported results — an edge may
@@ -261,7 +295,7 @@ impl MatchResult {
         if tied > 1 {
             return Some(AmbiguityReason::Tied(tied));
         }
-        int_converter_refuses(&self.client, &best.route)
+        converter_refuses(&self.client, &best.route)
             .then_some(AmbiguityReason::IntConverterRefusesLiteral)
     }
 }
@@ -282,8 +316,8 @@ pub enum AmbiguityReason {
     UnknownValueAgainstLiteral,
     /// This many candidates, at least two, tie at the best rank.
     Tied(usize),
-    /// The best candidate needs an `int` converter to accept a literal with no
-    /// digit in it, and a rival remains.
+    /// The best candidate needs an `int` or `uuid` converter to accept a literal
+    /// with no digit in it, and only a route that ends in a wildcard remains.
     IntConverterRefusesLiteral,
 }
 
@@ -323,6 +357,11 @@ pub enum UnsupportedReason {
     /// (`NormalizationNote::SenderUnknown`, #300). The candidates are kept as
     /// the evidence: were it a request, it could reach them.
     SenderUnknown,
+    /// A route whose path was not read may take the request before the best
+    /// candidate, which the call would otherwise be joined to (#323): a
+    /// `re_path` in front of `path("orders/<str:number>/", …)`.
+    /// [`MatchResult::unread_route`] says which.
+    UnreadRouteMayServe,
     /// The front end's own framework serves the path, with the file that
     /// [`NormalizationNote::ServedByFrontEnd`] names (#325). Set by
     /// [`front_end`](crate::front_end), after matching. The candidates are kept
@@ -378,17 +417,21 @@ pub struct RouteIndex {
     routes: Vec<CanonicalRoute>,
     by_arity: HashMap<usize, Vec<usize>>,
     wildcard: Vec<usize>,
+    /// The routes whose path is not read. They are no candidates.
+    unread: Vec<UnreadRoute>,
 }
 
 impl RouteIndex {
     /// Builds an index over backend route declarations.
     ///
     /// Observations that are not route declarations, and routes that could not
-    /// be canonicalised, are skipped: neither can support a comparison.
+    /// be canonicalised, are skipped: neither can support a comparison. Of the
+    /// latter it is kept that they are there, and what is known of their paths.
     #[must_use]
     pub fn build(routes: impl IntoIterator<Item = CanonicalRoute>) -> Self {
         let mut index = Self::default();
         for route in routes {
+            index.unread.extend(UnreadRoute::of(&route));
             if route.provenance.kind != ObservationKind::RouteDeclaration
                 || route.status == NormalizationStatus::Unsupported
             {
@@ -451,18 +494,18 @@ impl RouteIndex {
 #[must_use]
 pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult {
     if let Some(reason) = unsupported_reason(client) {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates: Vec::new(),
-            unsupported_reason: Some(reason),
-        };
+        return MatchResult::unsupported(client, Vec::new(), reason);
     }
 
-    let candidates: Vec<Candidate> = index
+    let mut candidates: Vec<Candidate> = index
         .candidates_for(client.path.arity())
         .filter_map(|route| assess(client, route))
         .collect();
+    set_aside_routes_of_tests(client, &mut candidates);
+    if leave_out_refused(client, &mut candidates) && candidates.is_empty() {
+        return MatchResult::new(client, MatchStatus::NoMatch, candidates);
+    }
+    set_aside_endpoint_rules(&mut candidates);
 
     // Most specific path first, then strongest evidence; ties broken on the
     // route's own path so ordering cannot depend on index insertion order.
@@ -487,53 +530,30 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             .then_with(|| a_shadowed.cmp(b_shadowed))
             .then_with(|| a.route.path.to_string().cmp(&b.route.path.to_string()))
     });
-    let candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
+    let mut candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
 
-    // Every candidate needs an `int` converter to accept a literal with no
-    // digit in it: the framework serves this path with none of them (see
-    // `int_converter_refuses`).
-    if !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|candidate| int_converter_refuses(client, &candidate.route))
-    {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::NoMatch,
-            candidates: Vec::new(),
-            unsupported_reason: None,
-        };
-    }
-
-    let status = classify(client, &candidates);
-    // The route ranked first needs an `int` converter to accept such a
-    // literal, and a rival remains. The framework would try the rival, but
-    // ranking it is not evidence enough to join the call to it, so the call
-    // stays undecided between them. Like the refusal below, this can only
-    // remove an edge, never promote a candidate into one.
+    // Django and Starlette go by the order of declaration instead, where that
+    // is known.
+    let status = if declared_first::put_in_front(client, &mut candidates) {
+        classify(client, &candidates[..1])
+    } else {
+        classify(client, &candidates)
+    };
+    // The route ranked first has a converter that refuses the literal, and all
+    // that remains is a wildcard, which `leave_out_refused` does not promote.
     if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
         && candidates
             .first()
-            .is_some_and(|best| int_converter_refuses(client, &best.route))
+            .is_some_and(|best| converter_refuses(client, &best.route))
     {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Ambiguous,
-            candidates,
-            unsupported_reason: None,
-        };
+        return MatchResult::new(client, MatchStatus::Ambiguous, candidates);
     }
     // The URL is one a route serves, in a call that may only log it or link to
     // it (#300). Refused here rather than before the comparison, so one that
     // fits no route stays a plain `NoMatch`: whether it is sent matters to
     // nothing then.
     if status != MatchStatus::NoMatch && client.notes.contains(&NormalizationNote::SenderUnknown) {
-        return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates,
-            unsupported_reason: Some(UnsupportedReason::SenderUnknown),
-        };
+        return MatchResult::unsupported(client, candidates, UnsupportedReason::SenderUnknown);
     }
     // A route not known to be served where it is placed (issue #122). It
     // stays a rival — a tie it causes is still `Ambiguous`, and when it ranks
@@ -547,19 +567,90 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
                 .contains(&NormalizationNote::MountPrefixUnknown)
         })
     {
+        return MatchResult::unsupported(client, candidates, UnsupportedReason::RoutePrefixUnknown);
+    }
+    // A route that was not read may take the request first (#323). Like the
+    // refusals above, this can only remove an edge.
+    let taken = candidates
+        .first()
+        .filter(|_| matches!(status, MatchStatus::Exact | MatchStatus::Strong))
+        .and_then(|best| unread::taken_by(client, best, &index.unread));
+    if let Some(route) = taken {
         return MatchResult {
-            client: client.clone(),
-            status: MatchStatus::Unsupported,
-            candidates,
-            unsupported_reason: Some(UnsupportedReason::RoutePrefixUnknown),
+            unread_route: Some(route.provenance.clone()),
+            ..MatchResult::unsupported(client, candidates, UnsupportedReason::UnreadRouteMayServe)
         };
     }
-    MatchResult {
-        client: client.clone(),
-        status,
-        candidates,
-        unsupported_reason: None,
+    // Django has chosen the view by the path, and answers a method that the view
+    // does not let through with an error. It does not try the next one.
+    let refused = |best: &Candidate| {
+        let allowed = best.route.dispatch.allowed.as_ref();
+        allowed.is_some_and(|allowed| is_refused_by(client, allowed))
+    };
+    if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
+        && candidates.first().is_some_and(refused)
+    {
+        return MatchResult::new(client, MatchStatus::NoMatch, Vec::new());
     }
+    MatchResult::new(client, status, candidates)
+}
+
+/// Leaves out the routes only tests declare, for a request the application
+/// sends and one of its own routes takes (#343).
+///
+/// `@app.get("/users/me")` in `main.py` and again on the small application of
+/// `tests/test_auth.py` are not two routes a page may reach. A route that
+/// shares no written segment with the request takes everything and shows
+/// nothing, so the last route of a single-page application sets none aside.
+fn set_aside_routes_of_tests(client: &CanonicalRoute, candidates: &mut Vec<Candidate>) {
+    let in_tests = |candidate: &Candidate| candidate.route.dispatch.in_tests;
+    if candidates.iter().any(in_tests)
+        && candidates.iter().any(|c| c.discriminating && !in_tests(c))
+        && !is_named_as_a_test(&client.provenance.file)
+    {
+        candidates.retain(|candidate| !in_tests(candidate));
+    }
+}
+
+/// Leaves out the rules that name an endpoint and no view, where another route
+/// is declared for the same paths.
+///
+/// `app.add_url_rule("/", endpoint="index")` beside the blueprint's
+/// `@bp.route("/")` gives the page a second name, for `url_for`, and
+/// `add_url_rule("/orders/", "orders")` beside `/orders` a second form, so the
+/// trailing slash does not count. Where no other route is for its path, such a
+/// rule is a route like any other.
+fn set_aside_endpoint_rules(candidates: &mut Vec<Candidate>) {
+    let (rules, mut left): (Vec<_>, Vec<_>) = std::mem::take(candidates)
+        .into_iter()
+        .partition(|candidate| candidate.route.dispatch.names_no_view);
+    let views = left.len();
+    for rule in rules {
+        let has_a_view = |view| declared_first::is_the_same(&rule, view);
+        if !left[..views].iter().any(has_a_view) {
+            left.push(rule);
+        }
+    }
+    *candidates = left;
+}
+
+/// Leaves out the routes whose converter does not accept the request (#343),
+/// and says whether there were any.
+///
+/// `/users/me/` is no `<int:pk>/`, so beside `<slug:name>/` it is the slug's. A
+/// route that ends in a wildcard is not promoted in this way: it takes all that
+/// no other route does, routes that are not seen among them.
+fn leave_out_refused(client: &CanonicalRoute, candidates: &mut Vec<Candidate>) -> bool {
+    let refused = |candidate: &Candidate| converter_refuses(client, &candidate.route);
+    if !candidates.iter().any(refused) {
+        return false;
+    }
+    let wildcard = |candidate: &Candidate| candidate.path == PathCompatibility::WildcardSuffix;
+    let mut left = candidates.iter().filter(|c| !refused(c)).peekable();
+    if left.peek().is_none() || !left.all(wildcard) {
+        candidates.retain(|candidate| !refused(candidate));
+    }
+    true
 }
 
 /// Why this client observation cannot be compared at all.
@@ -596,22 +687,46 @@ fn unsupported_reason(client: &CanonicalRoute) -> Option<UnsupportedReason> {
     None
 }
 
-/// Assesses one client/route pair, or rejects it.
-fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> {
+/// How the methods of a request and a route relate; `None` when the route does
+/// not serve the request's.
+pub(crate) fn methods_of(
+    client: &CanonicalRoute,
+    route: &CanonicalRoute,
+) -> Option<MethodCompatibility> {
     // An omitted Fetch init cannot send a POST. Keep the method undeclared
     // (including the confidence discount) and only exclude impossible routes.
     if client
         .notes
         .contains(&NormalizationNote::FetchWithoutMethod)
-        && matches!(&route.methods, Methods::Declared(methods) if !methods.contains(&cartograph_parser::model::HttpMethodHint::Get))
+        && matches!(&route.methods, Methods::Declared(methods) if !methods.contains(&HttpMethodHint::Get))
     {
         return None;
     }
-    let method = MethodCompatibility::of(&client.methods, &route.methods);
-    if !method.is_possible() {
+    let allowed = route.dispatch.allowed.as_ref();
+    if allowed.is_some_and(|allowed| allowed.passes_on && is_refused_by(client, allowed)) {
         return None;
     }
+    let method = MethodCompatibility::of(&client.methods, &route.methods);
+    method.is_possible().then_some(method)
+}
 
+/// Whether a route that serves only `allowed` does not serve the request. A
+/// method that is not known rules nothing out.
+fn is_refused_by(client: &CanonicalRoute, allowed: &Allowed) -> bool {
+    match &client.methods {
+        Methods::Declared(sent) => sent.iter().all(|method| allowed.refuses(*method)),
+        Methods::Unknown => {
+            client
+                .notes
+                .contains(&NormalizationNote::FetchWithoutMethod)
+                && allowed.refuses(HttpMethodHint::Get)
+        }
+    }
+}
+
+/// Assesses one client/route pair, or rejects it.
+fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> {
+    let method = methods_of(client, route)?;
     let (path, mut reasons, static_matches) = compare_paths(client, route);
     if !path.is_possible() {
         return None;
@@ -643,8 +758,8 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
     })
 }
 
-/// Whether `route` needs an `int` converter to accept a client literal that
-/// holds no digit at all.
+/// Whether `route` needs an `int` or `uuid` converter to accept a client literal
+/// that holds no digit at all.
 ///
 /// Django and Starlette match `int` against `[0-9]+` and Flask against `\d+`,
 /// so none of them routes `/api/part/sale-price/` to `<int:pk>/`. Only a
@@ -652,9 +767,11 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
 /// variant the index does not hold) and `2024-05` (a segment of two
 /// converters, read as one) keep the result they had. So does a segment
 /// shaped like a path-template placeholder (`{id}`, `:id`, `<id>`): generated
-/// API clients send the template and fill it in at run time. Every other
+/// API clients send the template and fill it in at run time. A `uuid` has 32
+/// digits or more, of which some are letters, so a shorter literal is refused
+/// too, and by the same caution only one with no digit in it. Every other
 /// converter is preserved, not interpreted.
-fn int_converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> bool {
+fn converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> bool {
     client
         .path
         .segments
@@ -667,14 +784,18 @@ fn int_converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> boo
                     constraint: Some(converter),
                     ..
                 },
-            ) => converter == "int" && never_an_int(value),
+            ) => match converter.as_str() {
+                "int" => has_no_digit(value),
+                "uuid" => has_no_digit(value) && value.len() < 32,
+                _ => false,
+            },
             _ => false,
         })
 }
 
-/// A literal segment no `int` converter accepts: not empty, no ASCII digit,
-/// and nothing that may be a placeholder (`{`, `<`, or a leading `:`).
-fn never_an_int(segment: &str) -> bool {
+/// A literal segment that is not empty, with no ASCII digit in it and nothing
+/// that may be a placeholder (`{`, `<`, or a leading `:`).
+fn has_no_digit(segment: &str) -> bool {
     !segment.is_empty()
         && !segment.bytes().any(|b| b.is_ascii_digit())
         && !segment.contains(['{', '<'])
@@ -889,7 +1010,8 @@ fn shadowed_by_slash_twin(
 /// concrete value, which beats an alignment with an unknown value, which beats
 /// a wildcard tail. Werkzeug ranks Flask rules this way, and it is the order in
 /// which a developer must declare Starlette and Django routes for the static
-/// one to be reachable at all.
+/// one to be reachable at all. Where they are seen to be declared otherwise,
+/// [`declared_first`] decides.
 fn specificity(path: PathCompatibility) -> u8 {
     match path {
         PathCompatibility::ExactStatic => 4,

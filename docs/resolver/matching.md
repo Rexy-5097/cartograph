@@ -25,6 +25,26 @@ Only route *declarations* are indexed, and only ones that canonicalised. A
 client call can never enter the index (two client calls must never "match" each
 other), and an uninterpreted regex offers no structure to compare.
 
+**A route only tests declare does not compete for a request of the application.**
+`@app.get("/users/me")` in `main.py` and again on the small application of
+`tests/test_auth.py` made every call `Ambiguous`, and a test's `/users/me` was
+taken before the application's `/users/{user_id}` (#343). Such a route is now
+left out when a route of the application fits as well and shares a written
+segment with the request. It keeps its calls when no other route fits, and
+requests written in a test see every route, as before. A file counts as a
+test's by its name (a folder `test`, `tests` or `__tests__`, `test_*.py`,
+`*_test.py`, `*_tests.py`, `tests.py`, `conftest.py`) and only when no import or
+`include("…")` of the application leads to it: the folder `tests` of a project
+about examinations is a part of the application.
+
+**A Flask rule that names no view gives way to the route that has one.**
+`app.add_url_rule("/", endpoint="index")` beside the blueprint's
+`@bp.route("/")` gives the page a second name for `url_for`. It is left out when
+another route that fits the request is declared for the same path, with or
+without the slash at the end. Where there is none it is a route like any other,
+and the edge ends at the route, since the view is not looked up by its endpoint.
+A rule with `build_only=True` takes no requests and is no route.
+
 ## Compatibility rules
 
 ### Method
@@ -40,8 +60,28 @@ other), and an uninterpreted regex offers no structure to compare.
 
 **An undeclared method is never read as GET.** Flask's `@app.route("/x")` does
 accept GET at runtime, but that is framework semantics — inference, not
-observation. It excludes nothing, so it weakens the claim rather than
-constraining it.
+observation. The route still counts as one that states no method, and the claim
+is weaker for it.
+
+**What the framework says of such a route only rules requests out (#343):**
+
+- A function under `@app.route("/x")` or `@router.api_route("/x")`, or given to
+  `add_url_rule` or `add_api_route`, serves `GET` when it is given no methods.
+  This is used for an object of a class imported from Flask, Quart or FastAPI,
+  and not for a function whose `methods` are set (`index.methods = […]`). A
+  request with another method goes on to the next route that fits, as it does
+  there: beside `@app.route("/orders/<id>", methods=["DELETE"])`, a `DELETE` of
+  `/orders/latest` is that route's.
+- A Django view under `@require_GET`, `@require_POST`, `@require_safe`,
+  `@require_http_methods([…])` or Django REST Framework's `@api_view([…])` serves
+  the methods these let through. For any other the call is `NoMatch`: Django has
+  chosen the view by then and answers with an error.
+
+`HEAD` goes where `GET` does, and `OPTIONS` is never ruled out. Methods that are
+stated and not read (`methods=NAMES`, `**options`), those of a class
+(`X.as_view()`, Flask-RESTX's `@api.route` on a class) and those of a class
+derived from the frameworks' rule nothing out. So a `POST` to a Django
+`ListView` is still linked.
 
 A string passed to the global fetch (bare, or as `window.fetch`,
 `globalThis.fetch` or `self.fetch`) with no method option rules out
@@ -70,22 +110,22 @@ the routes it cannot see: on the 2026-10-30 corpus, Paperless-ngx's
 matched `/api/token/`, and every other such match rested on a loop variable, a
 test parameter or an enum-typed field.
 
-**A call no route's `int` converter could accept is never joined to one.**
+**A call no route's `int` or `uuid` converter could accept is never joined to
+one.**
 Django and Starlette match `int` against `[0-9]+`, and Flask against `\d+`, so
 none of them routes `/api/part/sale-price/` to `<int:pk>/`. A route is refused
 for a call when an `int` parameter faces a literal segment with **no ASCII
-digit in it**. When every candidate is refused, the call is `NoMatch`, with no
-candidate. When the best candidate is refused and the call would otherwise be
-`Exact` or `Strong`, it is `Ambiguous`, candidates kept. Without this,
+digit in it**, and when a `uuid` parameter faces such a segment of fewer than
+32 characters. When every candidate is refused, the call is `NoMatch`, with no
+candidate. Without this,
 composing InvenTree's part API under `api/part/` (issue #122) drew five false
 edges from its tests' `sale-price` calls, which its own `moved_path` helper
 serves, to `PartDetail`.
 
-- **It never promotes a rival.** A refused route is not removed: the result
-  is what it would be without the rule, or no edge at all. Removing
-  `<int:pk>/` from a tie with `<str:name>/` would leave `<str:name>/` alone,
-  but the framework may serve the path with a route declared earlier that the
-  index does not hold, such as a `re_path` or a `<path:>`.
+- **The other route takes the call** (#343). Beside `<int:pk>/`, a request to
+  `/users/me/` is one for `<slug:name>/`. A `re_path` that may take it first is
+  [asked](#a-route-that-was-not-read). A route that ends in a wildcard is not
+  promoted: when nothing else is left the call is `Ambiguous`, candidates kept.
 - **Only a literal with no digit is judged.** `5.json` is served by the
   `<int:pk><format>` variant DRF's `format_suffix_patterns` adds, which the
   index does not hold, and `2024-05` may face `<int:year>-<int:month>`, a
@@ -95,7 +135,7 @@ serves, to `PartDetail`.
   openapi-typescript-codegen, hey-api, zodios) send the path template, `{id}`
   or `:id`, and fill it in at run time. A segment holding `{` or `<`, or
   starting with `:`, is never judged.
-- **Only a bare `int` is interpreted.** `uuid`, `slug`, `path`, `str`, and an
+- **Only a bare `int` or `uuid` is interpreted.** `slug`, `path`, `str`, and an
   `int` with arguments (`<int(signed=True):x>`) are preserved, not
   interpreted. Flask's `\d+` also accepts digits outside ASCII, which a client
   URL in source code does not use.
@@ -131,7 +171,7 @@ join.
 | `Strong` | One candidate; compatible, something undetermined | **yes** |
 | `Ambiguous` | Several equally-plausible candidates, or no discriminating evidence | **no** |
 | `NoMatch` | No compatible route | no |
-| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed, or the front end answers the request itself | no |
+| `Unsupported` | Client not comparable, or not known to be a request, or the one route it would be joined to is not known to be served where it is placed, or a route that was not read may take the request first, or the front end answers the request itself | no |
 
 **Candidates are ranked by path specificity first, then by prior.** A path
 equal at every position outranks a parameter bound to a value, which outranks an
@@ -143,6 +183,26 @@ otherwise capture it. Before 2026-11-01 the prior alone ranked, so a static
 route with no declared method (0.98 × 0.8) lost to a parameter route with one
 (0.90), and Flask's `GET /orders/latest` was joined to `/orders/<order_id>`.
 A tie means equal specificity *and* equal prior.
+
+**In Django and FastAPI the route that is declared first takes the request**
+(#343), and where that is known it decides instead: with
+`@app.get("/users/{user_id}")` above `@app.get("/users/me")`, `/users/me` is
+served by the first, and with `<int:pk>/` above `<slug:name>/`, `/users/7/` is.
+The candidate then has the reason `DeclaredFirst`, and the others stay listed.
+All of this has to hold:
+
+- the order is known, as [below](#a-route-that-was-not-read), against every other
+  candidate;
+- the request is written in full, and the route is certain to take it: it is not
+  in an `if`, its parameters have no converter, or `str`, `int` or `slug` with a
+  value that fits, and it ends in a slash when the request does;
+- in FastAPI both state the same method, or the route serves `GET` and the
+  request is a `fetch` given only an address. Django chooses by the path alone;
+- no other candidate is declared for the same paths: that is more likely the
+  other branch of an `if`.
+
+Flask goes by the path, whatever the order, so nothing changes there. An
+annotation (`user_id: int`) does not change which route is taken.
 
 **A trailing slash separates routes that differ only by it.** When two
 candidates are declared in the same file with the same methods and the same
@@ -167,8 +227,8 @@ tie reads "N equally plausible routes", and N counts the tied routes alone;
 when weaker candidates are listed beside them it adds "of M candidates".
 Otherwise it says there is no discriminating evidence (an unknown client value
 would have to equal a literal route segment, or the best route shares no static
-segment with the call), or that the best route's `int` converter does not
-accept the literal while a rival route remains. The `--json` output is
+segment with the call), or that the best route's converter does not
+accept the literal while a route with a wildcard remains. The `--json` output is
 unchanged: each candidate's `reasons` already carries this.
 
 Clients are refused outright when:
@@ -196,6 +256,49 @@ fits it, an ambiguous one included (#300): `analytics.track({ url:
 '/api/orders' })` may name the address without calling it
 ([client-tracing.md](client-tracing.md#what-is-recorded)). The candidates are
 kept. A URL that fits no route stays `NoMatch`.
+
+### A route that was not read
+
+`UnreadRouteMayServe` (#323) refuses a call that would be `Exact` or `Strong`
+when a route whose path Cartograph does not read may take the request first:
+
+```python
+re_path(r"^api/orders/(?:stats|summary)/$", views.order_stats),
+path("api/orders/<str:number>/", views.order_detail),
+```
+
+`/api/orders/stats/` fits the second entry, and Django serves it by the first.
+Such a route is a `re_path` pattern, or a path with a part whose value is not
+known, `f"/api/orders/{settings.STATS}"`. The text output and `unread_route` in
+`--json` name it. One unread route must not take the links of a project away, so
+all of this has to hold:
+
+- **It is not known to stand behind the route that fits.** Django and FastAPI
+  serve a request by the first route that fits, in the order of the list or of
+  the decorators, and an `include` stands for all that it brings. The order is
+  known within one list, one module and one function. Of several decorators on
+  one function the lowest comes first. A list put together by a call, `insert`,
+  or a list put in front of another leaves it unknown, and so does putting a list
+  into another order in its own module (`urlpatterns.sort(…)`, `reverse()`,
+  `sorted(…)`, `reversed(…)`). A slice such as `urlpatterns[::-1]` is not seen.
+  Flask does not go by the order at all.
+- **It serves the request's method, is not declared for tests only, belongs to
+  no other application, and has another handler.**
+- **Its path fits.** A pattern is tested on the path, without and with the slash
+  that Django adds. An unknown part of the request, `${id}`, is tried as a
+  number, a year, a word, a code, a slug and two forms of id. Lookarounds,
+  flags, back references and `\b` are not understood, and then it only may fit.
+- **When it only may fit, or the order is not known, what is written of it says
+  as much as the route that fits.** Its text before the first unknown part has
+  to cover as many segments as are written in both the request and that route,
+  the request has to be written in full and bind a parameter, and what follows
+  must hold no digit. So `^(?!api/).*$`, `settings.HEALTH_URL` and
+  `f"/api/{X}"` take no request to `/api/orders/<str:number>/`, and
+  `/api/orders/7` is still linked beside `f"/api/orders/{X}"`.
+
+Not seen, so that a link may be drawn past them: the routes of a Django REST
+Framework router (`include(router.urls)`, #320), the old `url(r"^…")`, and a
+parameter within a segment (`{name}.pdf`), which is read as text.
 
 ### Requests that the front end answers
 

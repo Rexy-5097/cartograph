@@ -34,6 +34,8 @@ use std::fmt;
 use cartograph_parser::model::{HttpMethodHint, SourceLanguage, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::dispatch::Dispatch;
+
 /// One position in a canonical path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -53,9 +55,9 @@ pub enum Segment {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// A declared type constraint — Flask/Django converters such as
-        /// `int`, `uuid`, `slug`. Preserved; matching interprets only `int`:
-        /// a call is never joined to an `int` parameter that faces a literal
-        /// with no digit in it.
+        /// `int`, `uuid`, `slug`. Preserved; matching interprets `int` and
+        /// `uuid`: a call is never joined to such a parameter that faces a
+        /// literal with no digit in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         constraint: Option<String>,
     },
@@ -425,6 +427,10 @@ pub struct CanonicalRoute {
     pub notes: Vec<NormalizationNote>,
     /// Where this came from, and what it looked like before.
     pub provenance: RouteProvenance,
+    /// What is known of how the framework reaches a route, beside its path.
+    /// Used to choose between routes; no part of the canonical form.
+    #[serde(skip)]
+    pub dispatch: Dispatch,
 }
 
 impl CanonicalRoute {

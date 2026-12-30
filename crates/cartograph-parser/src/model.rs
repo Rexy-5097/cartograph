@@ -327,8 +327,51 @@ pub struct ModuleFacts {
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
-    /// what the entry means by it.
+    /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
+    /// too.
     pub inner_handlers: Vec<String>,
+    /// What the module-scope lists that hold URL-conf entries are built from,
+    /// in source order (#323).
+    pub url_list_parts: Vec<ListPart>,
+    /// The routes that are stated to serve a function and are given no methods,
+    /// by their spans: `@app.route("/x")`, but not `methods=NAMES`. What that
+    /// means is the framework's to say (#343).
+    pub routes_without_methods: Vec<Span>,
+    /// The `add_url_rule` calls that are given no view function, by their spans:
+    /// `app.add_url_rule("/", endpoint="index")`. What the endpoint names serves
+    /// them, and it is nearly always one that a route beside it declares.
+    pub routes_without_view: Vec<Span>,
+    /// The functions that a decorator of Django's or of Django REST Framework's
+    /// restricts to some methods: `@require_POST`, `@api_view(["GET"])`.
+    pub view_methods: Vec<ViewMethods>,
+    /// The functions whose attribute `methods` is set, by the last name:
+    /// `index.methods = ["GET", "POST"]`. `add_url_rule` serves these.
+    pub methods_set_on: Vec<String>,
+    /// The `if` and `match` statements. What is in one may never run.
+    pub choices: Vec<Span>,
+}
+
+/// The methods the decorators of a view function let through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewMethods {
+    /// The line its `def` is on.
+    pub line: u32,
+    /// The methods.
+    pub methods: Vec<HttpMethodHint>,
+}
+
+/// One part of a module-scope list: `[…]` and `api_urls` in
+/// `urlpatterns = […] + api_urls`, or what `urlpatterns += […]` adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPart {
+    /// The list's name.
+    pub list: String,
+    /// Whether nothing written before it is known to come before it in the
+    /// list: it is the first of an assignment, or put in front of what is there.
+    /// Any other part comes after those that are written before it.
+    pub starts: bool,
+    /// The part.
+    pub span: Span,
 }
 
 /// A keyword that decides what the models of a Flask-SQLAlchemy database
@@ -1501,6 +1544,9 @@ pub enum RouteDeclarationStyle {
     ///
     /// Django's form.
     UrlConfEntry,
+    /// A call that names the handler: Flask's `app.add_url_rule("/x",
+    /// view_func=f)` and `FastAPI`'s `router.add_api_route("/x", f)` (#323).
+    Registration,
 }
 
 /// A module alias declared by a build configuration.
@@ -1652,9 +1698,9 @@ pub enum IncludedUrlConf {
 }
 
 /// One router being mounted inside another: `parent.include_router(child)`,
-/// `parent.register_blueprint(child)`, `parent.add_router("/x", child)` or
-/// `parent.add_namespace(child)`.
-// Which of the four it is, and whether its prefix was read: not a state.
+/// `parent.register_blueprint(child)`, `parent.add_router("/x", child)`,
+/// `parent.mount("/x", child)` or `parent.add_namespace(child)`.
+// Which of these it is, and whether its prefix was read: not a state.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterInclusion {
@@ -1686,6 +1732,11 @@ pub struct RouterInclusion {
     /// object may have a method of that name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_ninja_router: bool,
+    /// Whether this is `parent.mount("/x", child)` (#343). It says something
+    /// only of a child that is an application: what else is mounted, a folder of
+    /// static files say, is no router.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mounts_application: bool,
     /// Whether this is flask-restx's `add_namespace(child, path="/x")` (#326).
     /// The path replaces the namespace's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

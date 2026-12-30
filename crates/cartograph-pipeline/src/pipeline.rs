@@ -27,10 +27,9 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
     AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
-    RouteIndex, RouterIndex, UrlConfIndex, UrlValueIndex, add_client_call_edges,
-    add_edge_for_match_with, add_orm_edges, add_python_call_edges, collect_exported_constants,
-    match_client, normalize_client_call, normalize_route_declaration, resolve_url,
-    scope_for_file_in, with_composed_prefix, with_resolved_url,
+    RouteIndex, UrlValueIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
+    add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
+    resolve_url, scope_for_file_in, with_resolved_url,
 };
 use serde::Serialize;
 
@@ -41,6 +40,7 @@ use crate::exclude_tests::is_test;
 use crate::exclude_tests::{self, TestExclusion};
 use crate::incremental::IncrementalState;
 use crate::refused::Endpoint;
+use crate::serving::Serving;
 use crate::test_path::{self, TestClass};
 use crate::unproved::ClassUses;
 use crate::unread::Unread;
@@ -672,63 +672,6 @@ fn exclude_tests_from(
     exclusion
 }
 
-fn collect_routes(
-    analysis: &FileAnalysis,
-    routers: &RouterIndex,
-    urlconfs: &UrlConfIndex,
-    backend: &mut Vec<cartograph_resolver::CanonicalRoute>,
-    totals: &mut Totals,
-) {
-    // A decorator on a parameter serves one path for each router its function
-    // is called with.
-    let endpoints = analysis
-        .routes
-        .iter()
-        // `path("api/", api.urls)` mounts a django-ninja API (#262).
-        .filter(|route| !routers.is_ninja_mount(&analysis.path, route));
-    let served = endpoints.flat_map(|route| {
-        let mut mounts = routers.prefixes_for_route(&analysis.path, route);
-        let first = mounts.next();
-        std::iter::once((route, first)).chain(mounts.map(move |mount| (route, Some(mount))))
-    });
-    for (route, mount) in served {
-        if mount.is_some_and(|m| m.known().is_none()) {
-            totals.unresolved_mounts += 1;
-            let conditional = routers
-                .conditional_prefix_for_route(&analysis.path, route)
-                .and_then(|m| with_composed_prefix(route, m));
-            let mut candidate = normalize_route_declaration(
-                conditional.as_ref().unwrap_or(route),
-                &analysis.path,
-                analysis.language,
-            );
-            candidate
-                .notes
-                .push(cartograph_resolver::NormalizationNote::MountPrefixUnknown);
-            backend.push(candidate);
-            continue;
-        }
-        let composed = mount
-            .and_then(|m| with_composed_prefix(route, m))
-            .or_else(|| urlconfs.served(&analysis.path, route));
-        if composed.is_some() {
-            totals.routes_composed += 1;
-        }
-        // Every URL-conf entry whose placement is not a path it is known to
-        // be served on is marked, so no request is joined to it (issue
-        // #122).
-        backend.push(urlconfs.mark_unknown_prefix(
-            &analysis.path,
-            route,
-            normalize_route_declaration(
-                composed.as_ref().unwrap_or(route),
-                &analysis.path,
-                analysis.language,
-            ),
-        ));
-    }
-}
-
 fn collect_clients<'a>(
     analysis: &'a FileAnalysis,
     modules: &ModuleIndex<'_>,
@@ -968,19 +911,13 @@ fn resolve(
 ) -> Result<Resolved, CliError> {
     let mut totals = Totals::default();
     let exported = collect_exported_constants(analyses);
-    // A route's served path is not the path its decorator states: the router
-    // it is registered on may carry a prefix, and that router may itself be
-    // included in another.
     let modules = ModuleIndex::build(analyses)
         .with_javascript_files(javascript.iter().cloned())
         .with_project_config(config);
-    let routers = RouterIndex::build(analyses, &modules);
-    // A Django URL-conf entry has no receiver; what mounts it is an
-    // `include(...)` or a spread elsewhere.
-    let urlconfs = UrlConfIndex::build(analyses, &modules);
     // A URL-conf entry names its view by reference; the view is declared
     // elsewhere, and the edge must end at the declaration (T-002).
     let handlers = HandlerIndex::build(analyses, &modules);
+    let serving = Serving::build(analyses, &modules, &handlers);
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
     let axios = AxiosOf::build(analyses, &modules);
@@ -1004,7 +941,7 @@ fn resolve(
     for analysis in analyses {
         let scope = scope_for_file_in(analysis, &exported, &modules);
 
-        collect_routes(analysis, &routers, &urlconfs, &mut backend, &mut totals);
+        serving.collect_routes(analysis, &scope, &mut backend, &mut totals);
         collect_clients(
             analysis,
             &modules,

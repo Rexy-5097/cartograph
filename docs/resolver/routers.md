@@ -120,10 +120,20 @@ variable they name does (`ROUTERS = [items.router]`, then `merge(ROUTERS)`). A
 list filled later, by `ROUTERS.append(items.router)`, is not followed, so that
 router is still taken for one mounted nowhere.
 
-This closes the wrong-path class for `include_router` only. A sub-application
-mounted with `app.mount("/api/v1", sub)` is not followed: a router included in
-`sub` is still matched at `sub`'s own path, without the `/api/v1` mount (see
-[What is out of scope](#what-is-out-of-scope)).
+A sub-application is mounted with `app.mount("/api/v1", sub)` (#343). It
+composes as an inclusion does, whether `sub` is a name, an attribute of a
+module (`v1.app`) or what a function of the project returns (`create_v1()`):
+its routes, and those of the routers included in it, are served under
+`/api/v1` and not at their own path. One mounted at two paths, at a path that
+is not written out, or on a parent that cannot be identified is refused as a
+router is. Mounted at `"/"` or `""` on such a parent (`Starlette()`, a
+parameter), it stays at its own path, unless it is mounted elsewhere too or that
+parent is itself mounted in the same file. Anything else that is mounted, such as `StaticFiles(...)` or
+`make_asgi_app()`, is no application of the project and changes nothing.
+
+Known limit: an application that also runs on its own, in a deployment beside the
+one that mounts it, is taken to be served under the mount path alone. A request to
+its own path (`/orders` of a `v1` mounted at `/api/v1`) is then not linked.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
 It cannot produce an edge. For a simple attribute on a settings instance,
@@ -184,8 +194,7 @@ differences:
 A blueprint no registration is seen for is taken to be served at its own
 prefix, one built in a function too. Not read, so that the route stays at the blueprint's own prefix: one
 set later (`bp.url_prefix = "/x"`), and a registration made through a value
-(`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
-no route here.
+(`partial(app.register_blueprint, url_prefix="/x")`).
 
 ## flask-restx
 
@@ -294,9 +303,13 @@ routes are refused.
 
 ## What is out of scope
 
-Only decorators declare a route. One added by a call, such as
-`router.add_api_route("/me", read_me)` or `api.add_resource(Me, "/me")`, is not
-read and matches nothing.
+A route is declared by a decorator, by `FastAPI`'s `add_api_route` or by
+Flask's `add_url_rule` (#323), and each is served where its router is. The
+handler given to a call is a reference and is followed as in a
+[URL conf](urlconf.md#where-the-handler-is-declared); `self.read_me` is the method of the
+class around the call. Starlette's `add_route` and `Route(...)` lists, and
+aiohttp's `add_get`, are not read, and neither is `api.add_resource(Me, "/me")`
+of flask-restx and flask-restful.
 
 A route on a parameter that is neither annotated as a router nor named like
 one is taken for a route on the application when the function's calls are not
@@ -305,7 +318,10 @@ refused if one that is read passes a router served under a prefix or an unknown
 one.
 
 Prefixes contributed by a framework at startup through anything other than
-`include_router`, including a sub-application mounted with `app.mount()`.
+`include_router`, `register_blueprint` and `mount`. A `Mount(...)` in a list of
+routes, and an application mounted inside a wrapper,
+`app.mount("/v1", WSGIMiddleware(flask_app))`, are not followed: the routes of
+such an application are matched at its own path.
 Onyx's `include_router_with_global_prefix_prepended` is a
 project-local helper, and its global prefix is not composed. Deployment-time
 rewriting, such as a Next.js `rewrites()` mapping `/api/*` onto a backend, is a

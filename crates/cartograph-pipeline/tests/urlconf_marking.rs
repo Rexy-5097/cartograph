@@ -101,7 +101,8 @@ export const latest = () => axios.get("/items/latest/");
         .collect();
     assert_eq!(
         accepted,
-        vec!["Latest.as_view"],
-        "only the call to a route served where it is placed becomes an edge"
+        vec!["BySlug.as_view"],
+        "only the call to a route served where it is placed becomes an edge, \
+         and `items/latest/` is declared after `BySlug`, which takes it (#343)"
     );
 }

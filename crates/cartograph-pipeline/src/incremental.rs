@@ -3061,8 +3061,8 @@ mod profile {
     use cartograph_resolver::{
         ModuleIndex, OrmAnalysis, RouteIndex, RouterIndex, Senders, UrlConfIndex,
         add_client_call_edges, add_edge_for_match, add_orm_edges, collect_exported_constants,
-        match_client, normalize_client_call, normalize_route_declaration, resolve_url,
-        scope_for_file, with_composed_prefix, with_resolved_url,
+        match_client, normalize_client_call, normalize_route_declaration, read_route_path,
+        resolve_url, scope_for_file, with_composed_prefix, with_resolved_url,
     };
     use std::time::Instant;
 
@@ -3117,7 +3117,9 @@ mod profile {
         let mut composed_count = 0usize;
         for analysis in analyses {
             let scope = scope_for_file(analysis, &exported);
-            for route in &analysis.routes {
+            for written in &analysis.routes {
+                let read = read_route_path(written, &scope);
+                let route = read.as_ref().unwrap_or(written);
                 let composed = routers
                     .prefixes_for_route(&analysis.path, route)
                     .next()

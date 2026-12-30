@@ -731,7 +731,7 @@ def health(): return 'ok'
 def plain(): return 'ok'
 app.register_blueprint(bp)
 ? /health health
-? POST /health health
+? POST /health -
 ? /b/plain plain
 ? /api/health -
 

@@ -1137,21 +1137,62 @@ fn an_int_converter_still_binds_a_path_template_placeholder() {
     );
 }
 
-/// The `int` rule only ever removes an edge. When a rival remains it is not
-/// promoted: the framework may serve the path with a route declared earlier
-/// that the index never holds (a `re_path`, a `<path:>`), so a tie stays a
-/// tie, and an `int` route that ranks first on its own leaves the call
-/// undecided between it and the rival rather than joined to either.
+/// A route whose converter does not take the literal is no rival of one that
+/// does (#343).
 #[test]
-fn the_int_rule_never_promotes_a_rival() {
+fn a_literal_goes_to_the_route_whose_converter_takes_it() {
+    const GETS: &[HttpMethodHint] = &[HttpMethodHint::Get];
+    for (converted, plain) in [
+        ("/users/<int:pk>/", "/users/<slug:name>/"),
+        ("/users/<uuid:pk>/", "/users/<str:name>/"),
+        ("/users/{pk:int}/", "/users/{name}/"),
+    ] {
+        for order in [
+            [(converted, "by_id"), (plain, "by_name")],
+            [(plain, "by_name"), (converted, "by_id")],
+        ] {
+            let index = backend(&order.map(|(path, handler)| (path, GETS, handler)));
+            let result = go("/users/me/", GET, &index);
+            assert_eq!(handler(&result), Some("by_name"), "{order:?}: {result:?}");
+            assert_eq!(
+                go("/users/{id}/", GET, &index).status,
+                MatchStatus::Ambiguous
+            );
+        }
+    }
+    // Two that take it still tie.
     let index = backend(&[
-        ("/files/<int:pk>/", &[HttpMethodHint::Get], "by_id"),
-        ("/files/<str:name>/", &[HttpMethodHint::Get], "by_name"),
+        ("/users/<int:pk>/", GETS, "by_id"),
+        ("/users/<slug:name>/", GETS, "by_name"),
+        ("/users/<slug:code>/", GETS, "by_code"),
     ]);
-    let result = go("/files/report/", GET, &index);
-    assert_eq!(result.status, MatchStatus::Ambiguous, "{result:?}");
-    assert_eq!(result.candidates.len(), 2);
+    let result = go("/users/me/", GET, &index);
+    assert_eq!(
+        (result.status, result.candidates.len()),
+        (MatchStatus::Ambiguous, 2)
+    );
+}
 
+#[test]
+fn a_word_is_no_uuid() {
+    let index = backend(&[("/users/<uuid:pk>/", &[HttpMethodHint::Get], "detail")]);
+    assert_eq!(go("/users/me/", GET, &index).status, MatchStatus::NoMatch);
+    // Whatever may be one, stand for one, or test that it is none.
+    for url in [
+        "/users/123e4567-e89b-12d3-a456-426614174000/",
+        "/users/abcdefab-cdef-abcd-efab-cdefabcdefab/",
+        "/users/abc-123/",
+        "/users/{id}/",
+    ] {
+        assert_eq!(go(url, GET, &index).status, MatchStatus::Strong, "{url}");
+    }
+}
+
+/// A route that ends in a wildcard takes what no other route does, and others
+/// than those in the index among them, so it is not promoted: the call is
+/// undecided between it and the `int` route rather than joined to either.
+#[test]
+fn the_int_rule_does_not_promote_a_wildcard() {
     // `<int:pk>/` outranks the `<path:>` route on specificity and was joined
     // to `report` before; the call is now ambiguous between them.
     let index = backend(&[

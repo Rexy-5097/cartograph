@@ -202,3 +202,20 @@ fn a_python_concatenation_thousands_of_operands_long_is_one_fact_in_order() {
         format!(r#"Expression {{ source: "v{}" }}"#, DEPTH - 1)
     );
 }
+
+#[test]
+fn python_values_nested_thousands_deep_are_walked_without_overflow() {
+    // What a module-level name is assigned is taken apart for lists of URLs
+    // (#323): a chain of conditions, and sums within sums.
+    for value in [
+        format!("{}2", "1 if c == 1 else ".repeat(DEPTH)),
+        format!("{}b{}", "a + (".repeat(DEPTH), ")".repeat(DEPTH)),
+        format!("{}b{}", "a and (".repeat(DEPTH), ")".repeat(DEPTH)),
+    ] {
+        let source =
+            format!("x = {value}\n\ndef load():\n    return requests.get(\"/api/sources\")\n");
+        let analysis = analyze_on_windows_sized_stack("generated.py", source);
+        assert_eq!(symbol_kind(&analysis, "load"), SymbolKind::Function);
+        assert_eq!(request_urls(&analysis).len(), 1);
+    }
+}

@@ -85,6 +85,11 @@ On the server side, in Python:
   passed as `path=` (Flask's `route`: `rule=`), and written as one literal or as
   adjacent ones (`"/api/a/" "b"`);
 - Django URL-conf entries, `path(...)` and `re_path(...)`;
+- routes added by a call, FastAPI's `router.add_api_route("/x", f)` and Flask's
+  `app.add_url_rule("/x", view_func=f)`;
+- any of these with a path written with constants, `@app.get(STATS)` or
+  `path(f"{API}orders/", view)`, when the [constant evaluator](dynamic-urls.md)
+  that reads client URLs knows all of them;
 - `APIRouter(prefix=...)` declarations and `include_router(child, prefix=...)`
   mountings, which compose the path a route is actually served on;
 - Flask's `Blueprint(..., url_prefix=...)` and `register_blueprint(child,
@@ -168,7 +173,8 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   repository layer is not followed; raw SQL is not linked to models; SQLModel
   and other ORMs are not recognised ([orm.md](orm.md)).
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
-  match. A `re_path` *mount* composes only when its pattern is an anchored
+  match. A request that one may take before the route it fits is refused
+  ([matching.md](matching.md#a-route-that-was-not-read)). A `re_path` *mount* composes only when its pattern is an anchored
   literal (`^`, `^api/`).
 - **Prefix composition follows named routers only.** An `include_router`
   whose parent or child Cartograph cannot follow to a router does not compose,

@@ -121,7 +121,20 @@ struct JsonMatch {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     unsupported_reason: Option<String>,
+    /// The route that may serve the request instead (#323).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_route: Option<JsonRoute>,
     candidates: Vec<JsonCandidate>,
+}
+
+/// A route whose path is not read, as it is written.
+#[derive(Debug, Serialize)]
+struct JsonRoute {
+    file: String,
+    line: u32,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handler: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -309,6 +322,12 @@ fn json_match(result: &MatchResult) -> JsonMatch {
         client_route: result.client.to_string(),
         status: status_name(result.status).to_owned(),
         unsupported_reason: result.unsupported_reason.map(|r| format!("{r:?}")),
+        unread_route: result.unread_route.as_ref().map(|route| JsonRoute {
+            file: route.file.clone(),
+            line: route.span.start_line,
+            path: one_line(&route.raw_path),
+            handler: route.handler.clone(),
+        }),
         candidates: result
             .candidates
             .iter()
@@ -365,7 +384,7 @@ fn ambiguity_text(result: &MatchResult) -> String {
         Some(AmbiguityReason::NoDiscriminatingStaticSegment) => "no discriminating evidence: \
             the best route shares no static segment with the call"
             .to_owned(),
-        Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's `int` converter \
+        Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's converter \
             does not accept this literal, and a rival route remains"
             .to_owned(),
         // A reason this renderer does not know yet: state the count, not a tie.
@@ -435,6 +454,22 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
     }
 }
 
+/// Names the route that may serve the request instead of the one it fits.
+fn render_unread_route(out: &mut String, result: &MatchResult) {
+    let Some(route) = &result.unread_route else {
+        return;
+    };
+    let handler = route.handler.as_ref();
+    let _ = writeln!(
+        out,
+        "      other {}:{}  {}{}  (Cartograph did not read its path)",
+        route.file,
+        route.span.start_line,
+        one_line(&route.raw_path),
+        handler.map(|h| format!("  → {h}")).unwrap_or_default()
+    );
+}
+
 /// Why a request was refused, and the route it fits when that is what is in
 /// doubt.
 fn render_refusal(out: &mut String, result: &MatchResult) {
@@ -494,6 +529,7 @@ fn render_refusal(out: &mut String, result: &MatchResult) {
             );
         }
     }
+    render_unread_route(out, result);
 }
 
 /// Source text on one line: a call written across lines is still one URL.
@@ -508,6 +544,7 @@ fn route_doubt(result: &MatchResult) -> Option<&'static str> {
     match result.unsupported_reason? {
         UnsupportedReason::RoutePrefixUnknown => Some("not known to be served at this path"),
         UnsupportedReason::SenderUnknown => Some("fits, if it is a request"),
+        UnsupportedReason::UnreadRouteMayServe => Some("fits, unless the other takes it first"),
         UnsupportedReason::ServedByFrontEnd => {
             Some("same path, reached only if that file passes the request on")
         }

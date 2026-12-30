@@ -391,6 +391,14 @@ uncalibrated priors until M08.
 Evidence records what resolved and what did not, naming the constant and the
 reason for each gap — never a value that was not determined.
 
+## Paths of routes
+
+A route's path is read with the same constants, by the same rules (#323):
+`@app.get(STATS)`, `path(f"{API}orders/", view)`, `PREFIX + "/orders"`. Only a
+path known in full is matched. The prefix of a router or an `include(...)` is
+not read this way: it must be written out ([routers](routers.md)). Nor is a
+constant reached through its module (`constants.STATS`) or a settings object.
+
 ## Known limitations
 
 - **Runtime-configured SDK clients are not resolvable.** Clients that take a

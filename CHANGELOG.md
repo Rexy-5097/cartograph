@@ -7,6 +7,39 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request goes to the route that serves its path
+
+- A route that **only a test declares** no longer makes the application's own
+  route ambiguous, nor takes its request (part of #343).
+- A path written with **constants** is read: `@app.get(STATS)`,
+  `path(f"{API}orders/", view)`, `PREFIX + "/orders"`. So are routes added by a
+  call, FastAPI's `add_api_route` and Flask's `add_url_rule`; one that only names
+  an endpoint gives way to the view beside it. Before, a request to one was
+  refused, or linked to a route such as `/orders/{id}` beside it (part of #323).
+- An application mounted in another, `app.mount("/api/v1", v1)`, is served
+  **under that path**, and no longer at its own. Before, a request to
+  `/api/v1/orders` found nothing and one to `/orders` was linked (part of #343).
+- A request is refused when a route **that could not be read** may take it
+  first: `re_path(r"^api/orders/(?:stats|summary)/$", …)` in front of
+  `path("api/orders/<str:number>/", …)`. `match` names that route. The reason
+  is `UnreadRouteMayServe`, and `match --json` has the new `unread_route` with
+  it. The order of the routes counts for Django and FastAPI, so a route that
+  stands behind takes nothing (#323).
+- `/users/me/` is no `<int:pk>/` and no `<uuid:pk>/`, so it goes to the
+  `<slug:name>/` **beside it** instead of being ambiguous, and to nothing when
+  there is no other (part of #343).
+- A request with **a method that the route does not serve** is not linked to it:
+  a `POST` to a bare `@app.route("/x")` of Flask or `api_route` of FastAPI, which
+  serve `GET`, or to a Django view under `@require_GET` or `@api_view(["GET"])`
+  (part of #343).
+- In Django and FastAPI **the route declared first** gets the request, where the
+  order is known: `/users/me` goes to `/users/{user_id}` when that stands above
+  it, and `/users/7/` to the first of `<int:pk>/` and `<slug:name>/` instead of
+  being ambiguous. In FastAPI the method of the request has to be known too, or
+  the request a `fetch` given only an address (part of #343).
+
+See [route matching](docs/resolver/matching.md).
+
 ### Fixed — a request whose URL a helper builds is read
 
 `` const itemsUrl = (id) => `/api/orders/${id}/items` `` and

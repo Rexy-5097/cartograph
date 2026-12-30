@@ -15,8 +15,8 @@ use cartograph_parser::Analyzer;
 use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
-    ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage, StringFact,
-    Symbol, SymbolKind, TemplatePart, UrlObservation,
+    ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
+    StringFact, Symbol, SymbolKind, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -589,15 +589,18 @@ fn django_class_based_view_handler_is_captured() {
     );
 }
 
+/// The entry is there and its path is not known: resolution may read it from a
+/// constant (#323), and claims nothing when it cannot.
 #[test]
-fn django_path_with_a_non_literal_pattern_is_not_recorded() {
+fn django_path_with_a_non_literal_pattern_is_recorded_as_unread() {
     let analysis = analyze("django_urls.py");
-    assert!(
-        !analysis
-            .routes
-            .iter()
-            .any(|r| r.handler.as_deref() == Some("views.dynamic")),
-        "`path(prefix, ...)` gives no observable pattern; recording it would be a guess"
+    let route = route_for(&analysis, "views.dynamic");
+    assert_eq!(route.style, RouteDeclarationStyle::UrlConfEntry);
+    assert_eq!(
+        route.path,
+        UrlObservation::Dynamic {
+            source: "prefix".to_owned()
+        }
     );
 }
 
@@ -816,6 +819,7 @@ fn python_analysis_round_trips_through_json() {
         let mut analysis = analyze(fixture);
         // For the resolver only, and not in the document.
         analysis.router_facts = RouterFacts::default();
+        analysis.module_facts = ModuleFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to
@@ -834,6 +838,10 @@ fn declaration_styles_serialise_as_the_syntax_they_name() {
     assert_eq!(
         serde_json::to_value(RouteDeclarationStyle::UrlConfEntry).unwrap(),
         serde_json::json!("url-conf-entry")
+    );
+    assert_eq!(
+        serde_json::to_value(RouteDeclarationStyle::Registration).unwrap(),
+        serde_json::json!("registration")
     );
 }
 

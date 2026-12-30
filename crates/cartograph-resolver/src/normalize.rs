@@ -28,6 +28,7 @@ use crate::canonical::{
     CanonicalPath, CanonicalRoute, Methods, NormalizationNote, NormalizationStatus,
     ObservationKind, RouteProvenance, Segment,
 };
+use crate::dispatch::Dispatch;
 
 /// Canonicalises a backend route declaration.
 ///
@@ -269,6 +270,7 @@ fn canonicalize(
                 status,
                 notes,
                 provenance,
+                dispatch: Dispatch::default(),
             }
         }
         UrlObservation::Template { parts } => {
@@ -377,6 +379,7 @@ fn canonicalize_template(
         status,
         notes,
         provenance,
+        dispatch: Dispatch::default(),
     }
 }
 
@@ -662,6 +665,7 @@ fn unsupported(
         status: NormalizationStatus::Unsupported,
         notes: vec![note],
         provenance,
+        dispatch: Dispatch::default(),
     }
 }
 

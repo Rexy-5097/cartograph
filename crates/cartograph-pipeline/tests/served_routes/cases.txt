@@ -1,0 +1,1220 @@
+Which route serves a request. Each case is a project: a line that starts with
+three hashes names it, `--- path` starts a file, and `=>` is a request and what
+it comes to, written in `web/client.ts` unless `in FILE` says where. The method
+is `?` when it is not known, and `-` for a `fetch` given only an address.
+
+### a route declared again by a test does not compete
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = exact me
+=> in web/users.spec.ts GET /users/me = ambiguous
+
+### nor does one in conftest.py or orders_tests.py
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+@app.get('/orders')
+def orders(): ...
+--- conftest.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+--- shop/orders_tests.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_in_test(): ...
+=> GET /users/me = exact me
+=> GET /orders = exact orders
+
+### nor one in the tests.py of a Django application
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('api/orders/', views.orders)]
+--- shop/views.py
+def orders(request): ...
+--- shop/tests.py
+from django.urls import path
+def fake(request): ...
+urlpatterns = [path('api/orders/', fake)]
+=> GET /api/orders/ = strong views.orders
+
+### the application's parameter comes before the test's fixed word
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/{user_id}')
+def read_user(user_id): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = strong read_user
+
+### a route only a test declares is still found
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders(): ...
+@app.post('/users/me')
+def change_me(): ...
+@app.get('/{path:path}')
+def page(path): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = exact me_in_test
+
+### two routes of the application still tie
+--- a/main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- b/main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- tests/test_auth.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me_in_test(): ...
+=> GET /users/me = ambiguous
+
+### a folder called tests that the application uses is a part of it
+--- exam/main.py
+from fastapi import FastAPI
+from exam.tests import router
+app = FastAPI()
+app.include_router(router)
+@app.get('/api/{kind}/{number}')
+def anything(kind, number): ...
+--- exam/tests/__init__.py
+from .routes import router
+--- exam/tests/routes.py
+from fastapi import APIRouter
+router = APIRouter()
+@router.get('/api/tests/latest')
+def latest(): ...
+=> GET /api/tests/latest = exact latest
+
+### and one a URL conf includes
+--- project/urls.py
+from django.urls import include, path
+from . import views
+urlpatterns = [
+    path('api/tests/', include('exam.tests.urls')),
+    path('api/<str:kind>/latest/', views.anything),
+]
+--- project/views.py
+def anything(request, kind): ...
+--- exam/tests/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('latest/', views.latest)]
+--- exam/tests/views.py
+def latest(request): ...
+=> GET /api/tests/latest/ = strong views.latest
+
+### names that only look like a test's
+--- src/contest.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+--- src/testing/api.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = ambiguous
+
+### a Django path written with a constant
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+from .prefixes import API, VERSION as V
+STATS = 'api/orders/stats/'
+PATTERN = r'^api/old/$'
+urlpatterns = [
+    path(STATS, views.stats),
+    path(API + 'orders/latest/', views.latest),
+    path(f'{API}orders/first/', views.first),
+    path(f'{API}{V}/orders/', views.versioned),
+    path(API, views.root),
+    re_path(PATTERN, views.old),
+    path('api/orders/<str:number>/', views.detail),
+]
+--- shop/prefixes.py
+API = 'api/'
+VERSION = 'v2'
+--- shop/views.py
+def stats(request): ...
+def latest(request): ...
+def first(request): ...
+def versioned(request): ...
+def root(request): ...
+def old(request): ...
+def detail(request, number): ...
+=> GET /api/orders/stats/ = strong views.stats
+=> GET /api/orders/latest/ = strong views.latest
+=> GET /api/orders/first/ = strong views.first
+=> GET /api/v2/orders/ = strong views.versioned
+=> GET /api/ = strong views.root
+=> GET /api/orders/7/ = strong views.detail
+
+### and one below an include, or written django.urls.path
+--- shop/urls.py
+import django.urls
+from django import urls
+from django.urls import include, path
+urlpatterns = [path('api/', include('shop.orders'))]
+--- shop/orders.py
+import django.urls
+from django import urls
+from . import views
+STATS = 'orders/stats/'
+LATEST = 'orders/latest/'
+urlpatterns = [django.urls.path(STATS, views.stats), urls.path(LATEST, views.latest)]
+--- shop/views.py
+def stats(request): ...
+def latest(request): ...
+=> GET /api/orders/stats/ = strong views.stats
+=> GET /api/orders/latest/ = strong views.latest
+
+### path is any function's name unless it is Django's
+--- shop/files.py
+from os import path
+STATS = 'api/orders/stats/'
+def view(): ...
+place = path(STATS, view)
+=> GET /api/orders/stats/ = no-match
+
+### a FastAPI path written with a constant
+--- main.py
+from fastapi import FastAPI
+PREFIX = '/api'
+STATS = PREFIX + '/orders/stats'
+app = FastAPI()
+@app.get(STATS)
+def stats(): ...
+@app.get(f'{PREFIX}/orders/{{number}}')
+def detail(number): ...
+@app.post(PREFIX + '/orders')
+def create(): ...
+=> GET /api/orders/stats = exact stats
+=> GET /api/orders/7 = strong detail
+=> POST /api/orders = exact create
+
+### a constant that is not known, or hidden by a parameter, is not read
+--- main.py
+import os
+from fastapi import FastAPI
+STATS = '/api/orders/stats'
+LATEST = '/api/orders/latest'
+LATEST = os.environ['LATEST']
+app = FastAPI()
+def add(app, STATS):
+    @app.get(STATS)
+    def stats(): ...
+add(app, '/elsewhere')
+@app.get(LATEST)
+def latest(): ...
+=> GET /api/orders/stats = no-match
+=> GET /api/orders/latest = no-match
+
+### a comprehension's own name is not the module's constant
+--- shop/urls.py
+from django.urls import path
+from . import views
+page = 'api/orders/'
+urlpatterns = [path(page, views.show) for page in ['about/', 'contact/']]
+--- shop/views.py
+def show(request): ...
+=> GET /api/orders/ = no-match
+
+### FastAPI's add_api_route
+--- main.py
+from fastapi import APIRouter, FastAPI
+from handlers import latest
+import handlers
+app = FastAPI()
+router = APIRouter(prefix='/orders')
+def stats(): ...
+def detail(number): ...
+app.add_api_route('/api/orders/stats', stats, methods=['GET'])
+router.add_api_route('/latest', latest, methods=['GET'])
+router.add_api_route(path='/first', endpoint=handlers.first, methods=['GET', 'POST'])
+app.include_router(router, prefix='/api')
+@app.get('/api/orders/{number}')
+def detail(number): ...
+--- handlers.py
+def latest(): ...
+def first(): ...
+=> GET /api/orders/stats = exact stats
+=> GET /api/orders/latest = exact latest
+=> POST /api/orders/first = exact handlers.first
+=> GET /api/orders/7 = strong detail
+=> GET /latest = no-match
+
+### a class that registers its own methods
+--- routes.py
+from fastapi import APIRouter
+class Orders:
+    def __init__(self):
+        self.router = APIRouter(prefix='/orders')
+        self.router.add_api_route('/list', self.all_orders, methods=['GET'])
+    def all_orders(self): ...
+--- main.py
+from fastapi import FastAPI
+from routes import Orders
+app = FastAPI()
+orders = Orders()
+app.include_router(orders.router)
+=> GET /orders/list = exact self.all_orders
+
+### Flask's add_url_rule
+--- app.py
+from flask import Blueprint, Flask
+from flask.views import MethodView
+app = Flask(__name__)
+bp = Blueprint('orders', __name__, url_prefix='/api/orders')
+def stats(): ...
+def detail(number): ...
+class Latest(MethodView):
+    def get(self): ...
+app.add_url_rule('/api/orders/stats', 'stats', stats)
+bp.add_url_rule(rule='/latest', view_func=Latest.as_view('latest'))
+bp.add_url_rule('/<number>', view_func=detail, methods=['GET'])
+app.register_blueprint(bp)
+=> GET /api/orders/stats = strong stats
+=> GET /api/orders/latest = strong Latest.as_view
+=> GET /api/orders/7 = strong detail
+
+### arguments that are not at a known place
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+RULE = ('/api/orders', 'orders')
+def orders(): ...
+app.add_url_rule(*RULE, view_func=orders)
+app.add_url_rule(view_func=orders)
+=> GET /api/orders = no-match
+
+### a mounted application
+--- main.py
+from fastapi import APIRouter, FastAPI
+app = FastAPI()
+v1 = FastAPI()
+admin = FastAPI()
+items = APIRouter(prefix='/items')
+@v1.get('/orders')
+def orders(): ...
+@admin.get('/users')
+def users(): ...
+@items.get('/{number}')
+def item(number): ...
+@app.get('/health')
+def health(): ...
+v1.include_router(items)
+v1.mount('/admin/', admin)
+app.mount('/api/v1', v1)
+=> GET /api/v1/orders = exact orders
+=> GET /orders = no-match
+=> GET /api/v1/admin/users = exact users
+=> GET /admin/users = no-match
+=> GET /api/v1/items/7 = strong item
+=> GET /health = exact health
+
+### and one of another module, by name, by attribute, or made by a function
+--- main.py
+from fastapi import FastAPI
+import second
+from first import app as first
+from third import create_app as create_third
+def create_app():
+    app = FastAPI()
+    app.mount('/one', first)
+    app.mount(path='/two', app=second.app)
+    app.mount('/three', create_third())
+    return app
+--- first.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_one(): ...
+--- second.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders_two(): ...
+--- third.py
+from fastapi import FastAPI
+def create_app():
+    app = FastAPI()
+    @app.get('/orders')
+    def orders_three(): ...
+    return app
+=> GET /one/orders = exact orders_one
+=> GET /two/orders = exact orders_two
+=> GET /three/orders = exact orders_three
+=> GET /orders = no-match
+
+### an application mounted at the root stays where it is
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+v1 = FastAPI()
+@v1.get('/orders')
+def orders(): ...
+app.mount('/', v1)
+=> GET /orders = exact orders
+
+### an application mounted at an unknown path, or at two
+--- main.py
+from fastapi import FastAPI
+from settings import settings
+app = FastAPI()
+one = FastAPI()
+two = FastAPI()
+@one.get('/orders')
+def orders(): ...
+@two.get('/items')
+def items(): ...
+app.mount(settings.API, one)
+app.mount('/a', two)
+app.mount('/b', two)
+=> GET /orders = RoutePrefixUnknown
+=> GET /items = RoutePrefixUnknown
+
+### what is mounted and is no application says nothing of any route
+--- main.py
+import requests
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from flask import Flask
+from requests.adapters import HTTPAdapter
+from starlette.middleware.wsgi import WSGIMiddleware
+from prometheus_client import make_asgi_app
+import socketio
+from routes import router
+app = FastAPI()
+legacy = Flask(__name__)
+sio = socketio.AsyncServer()
+app.mount('/static', StaticFiles(directory='static'))
+app.mount('/metrics', make_asgi_app())
+app.mount('/', socketio.ASGIApp(sio))
+app.mount('/legacy', WSGIMiddleware(legacy))
+session = requests.Session()
+session.mount('https://', HTTPAdapter())
+@app.get('/orders')
+def orders(): ...
+@legacy.route('/old')
+def old(): ...
+--- routes.py
+from fastapi import APIRouter
+router = APIRouter()
+lonely = APIRouter()
+@router.get('/items')
+def items(): ...
+@lonely.get('/lonely')
+def alone(): ...
+=> GET /orders = exact orders
+=> GET /items = exact items
+=> GET /lonely = exact alone
+=> GET /old = strong old
+
+### a mount in a test does not move the application
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders')
+def orders(): ...
+--- tests/test_main.py
+from fastapi import FastAPI
+from main import app
+outer = FastAPI()
+outer.mount('/api', app)
+=> GET /orders = exact orders
+
+### a regex in front of a parameter route
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^api/orders/(?:stats|summary)/$', views.order_stats),
+    path('api/orders/<str:number>/', views.order_detail),
+    path('api/orders/', views.orders),
+]
+--- shop/views.py
+def order_stats(request): ...
+def order_detail(request, number): ...
+def orders(request): ...
+=> GET /api/orders/stats/ = UnreadRouteMayServe
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/other/ = strong views.order_detail
+=> GET /api/orders/7/ = strong views.order_detail
+=> GET /api/orders/${id}/ = strong views.order_detail
+=> GET /api/orders/ = strong views.orders
+
+### and behind it
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    path('api/orders/<str:number>/', views.order_detail),
+    re_path(r'^api/orders/(?:stats|summary)/$', views.order_stats),
+]
+urlpatterns += [re_path(r'^.*$', views.spa)]
+--- shop/views.py
+def order_stats(request): ...
+def order_detail(request, number): ...
+def spa(request): ...
+=> GET /api/orders/stats/ = strong views.order_detail
+=> GET /api/orders/7/ = strong views.order_detail
+
+### a pattern of numbers in front
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^api/orders/(?P<pk>[0-9]+)/$', views.by_id),
+    re_path(r'^api/orders/(?P<code>[A-Z]+)/$', views.by_code),
+    re_path(r'^api/items/(?P<pk>[0-9]+)/$', views.item),
+    path('api/orders/<str:number>/', views.by_number),
+    path('api/items/<str:pk>/', views.item),
+]
+--- shop/views.py
+def by_id(request, pk): ...
+def by_code(request, code): ...
+def by_number(request, number): ...
+def item(request, pk): ...
+=> GET /api/orders/stats/ = strong views.by_number
+=> GET /api/orders/7/ = UnreadRouteMayServe
+=> GET /api/orders/${id}/ = UnreadRouteMayServe
+=> GET /api/items/7/ = strong views.item
+
+### the last route of a page, wherever it is, and one that is not understood
+--- shop/urls.py
+from django.urls import include, path, re_path
+from django.views.static import serve
+from . import views
+urlpatterns = [
+    re_path(r'^(?!api/).*$', views.spa),
+    re_path(r'^media/(?P<path>.*)$', serve),
+    path('api/', include('shop.orders')),
+    re_path(r'^(?P<path>.+)$', views.spa),
+]
+--- shop/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.order_detail), path('orders/', views.orders)]
+--- shop/views.py
+def spa(request): ...
+def orders(request): ...
+def order_detail(request, number): ...
+=> GET /api/orders/stats/ = strong views.order_detail
+=> GET /api/orders/ = strong views.orders
+
+### a pattern that takes everything, in front
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [re_path(r'^api/.*$', views.gone), path('api/orders/', views.orders), path('orders/', views.orders)]
+--- shop/views.py
+def gone(request): ...
+def orders(request): ...
+=> GET /api/orders/ = UnreadRouteMayServe
+=> GET /orders/ = strong views.orders
+
+### the order of two modules is that of their includes
+--- one/urls.py
+from django.urls import include, path
+urlpatterns = [path('api/', include('one.stats')), path('api/', include('one.orders'))]
+--- one/stats.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^orders/(stats|summary)/$', views.stats)]
+--- one/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.detail)]
+--- one/views.py
+def stats(request): ...
+def detail(request, number): ...
+=> GET /api/orders/stats/ = UnreadRouteMayServe
+
+### and the other way round
+--- one/urls.py
+from django.urls import include, path
+urlpatterns = [path('api/', include('one.orders')), path('api/', include('one.stats'))]
+--- one/stats.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^orders/(stats|summary)/$', views.stats)]
+--- one/orders.py
+from django.urls import path
+from . import views
+urlpatterns = [path('orders/<str:number>/', views.detail)]
+--- one/views.py
+def stats(request): ...
+def detail(request, number): ...
+=> GET /api/orders/stats/ = strong views.detail
+
+### a pattern of another application, or of a test
+--- a/urls.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^api/orders/(stats|summary)/$', views.stats)]
+--- a/views.py
+def stats(request): ...
+--- b/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('api/orders/<str:number>/', views.detail)]
+--- b/views.py
+def detail(request, number): ...
+--- b/tests/urls.py
+from django.urls import re_path
+from . import views
+urlpatterns = [re_path(r'^api/orders/stats/$', views.fake)]
+=> GET /api/orders/stats/ = strong views.detail
+
+### a FastAPI path with a part that is not known
+--- main.py
+from fastapi import FastAPI
+from settings import settings
+app = FastAPI()
+@app.get(settings.HEALTH_URL)
+def health(): ...
+@app.get(f'/api/{settings.X}')
+def one(): ...
+@app.get(f'/api/orders/{settings.STATS}')
+def stats(): ...
+@app.post(f'/api/items/{settings.STATS}')
+def item_stats(): ...
+@app.get('/api/orders/{number}')
+def order(number): ...
+@app.get('/api/orders')
+def orders(): ...
+@app.get('/api/items/{number}')
+def item(number): ...
+@app.get('/api/users/{name}')
+def user(name): ...
+@app.get(f'/api/users/{settings.STATS}')
+def user_stats(): ...
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/7 = strong order
+=> GET /api/orders/${id} = strong order
+=> GET /api/orders = exact orders
+=> GET /api/items/stats = strong item
+=> GET /api/users/stats = strong user
+
+### Flask, where the order does not matter
+--- app.py
+import os
+from flask import Flask
+app = Flask(__name__)
+STATS = os.environ['STATS']
+@app.get('/api/orders/<number>')
+def order(number): ...
+@app.get('/api/orders')
+def orders(): ...
+@app.get('/api/orders/' + STATS)
+def stats(): ...
+=> GET /api/orders/stats = UnreadRouteMayServe
+=> GET /api/orders/7 = strong order
+=> GET /api/orders = exact orders
+
+### a word is no number, in every framework
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('dj/<int:pk>/', views.by_id),
+    path('dj/<slug:name>/', views.by_name),
+    path('ids/<uuid:pk>/', views.by_uuid),
+]
+--- shop/views.py
+def by_id(request, pk): ...
+def by_name(request, name): ...
+def by_uuid(request, pk): ...
+--- flasks.py
+from flask import Flask
+app = Flask(__name__)
+@app.get('/fl/<int:pk>')
+def fl_id(pk): ...
+@app.get('/fl/<name>')
+def fl_name(name): ...
+--- fast.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/fa/{pk:int}')
+def fa_id(pk): ...
+@app.get('/fa/{name}')
+def fa_name(name): ...
+=> GET /dj/me/ = strong views.by_name
+=> GET /fl/me = strong fl_name
+=> GET /fa/me = strong fa_name
+=> GET /ids/me/ = no-match
+=> GET /ids/${id}/ = strong views.by_uuid
+
+### and an unread pattern in front is still asked
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^users/(?:me|you)/$', views.me),
+    path('users/<int:pk>/', views.by_id),
+    path('users/<slug:name>/', views.by_name),
+]
+--- shop/views.py
+def me(request): ...
+def by_id(request, pk): ...
+def by_name(request, name): ...
+=> GET /users/me/ = UnreadRouteMayServe
+=> GET /users/them/ = strong views.by_name
+
+### a Flask route that is given no methods serves GET
+--- app.py
+from flask import Flask
+from views import bp
+app = Flask(__name__)
+@app.route('/api/orders')
+def orders(): ...
+@app.route('/api/orders/latest')
+def latest(): ...
+@app.route('/api/orders/<number>', methods=['DELETE'])
+def remove(number): ...
+def stats(): ...
+app.add_url_rule('/api/stats', view_func=stats)
+app.register_blueprint(bp)
+--- views.py
+from flask import Blueprint
+bp = Blueprint('items', __name__, url_prefix='/api/items')
+@bp.route('/')
+def items(): ...
+=> GET /api/orders = strong orders
+=> POST /api/orders = no-match
+=> HEAD /api/orders = strong orders
+=> OPTIONS /api/orders = strong orders
+=> ? /api/orders = strong orders
+=> - /api/orders = strong orders
+=> GET /api/orders/latest = strong latest
+=> DELETE /api/orders/latest = strong remove
+=> GET /api/stats = strong stats
+=> POST /api/stats = no-match
+=> GET /api/items/ = strong items
+=> PUT /api/items/ = no-match
+
+### and so does FastAPI's api_route and add_api_route
+--- main.py
+from fastapi import APIRouter, FastAPI
+app = FastAPI()
+router = APIRouter(prefix='/items')
+@app.api_route('/orders')
+def orders(): ...
+def items(): ...
+router.add_api_route('', items)
+app.include_router(router)
+=> GET /orders = strong orders
+=> POST /orders = no-match
+=> GET /items = strong items
+=> POST /items = no-match
+
+### methods that are stated and not read, or that a class states
+--- app.py
+from bottle import Bottle
+from flask import Flask
+from flask.views import MethodView
+from flask_restx import Api
+from ours import Service
+app = Flask(__name__)
+api = Api(app)
+old = Bottle()
+own = Service()
+METHODS = ['GET', 'POST']
+OPTIONS = {'methods': METHODS}
+@app.route('/a', methods=METHODS)
+def a(): ...
+@app.route('/b', **OPTIONS)
+def b(): ...
+@api.route('/c')
+class C: ...
+@old.route('/d', method=['POST'])
+def d(): ...
+@own.route('/e')
+def e(): ...
+class F(MethodView):
+    def post(self): ...
+view = F.as_view('f')
+app.add_url_rule('/f', view_func=view)
+app.add_url_rule('/g', view_func=F.as_view('g'))
+--- ours.py
+from flask import Flask
+class Service(Flask):
+    def route(self, rule, **options):
+        options.setdefault('methods', ['GET', 'POST'])
+        return super().route(rule, **options)
+=> POST /a = strong a
+=> POST /b = strong b
+=> POST /c = strong C
+=> POST /d = strong d
+=> POST /e = strong e
+=> POST /f = strong view
+=> POST /g = strong F.as_view
+
+### the methods the decorators of a Django view let through
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('orders/', views.orders),
+    path('both/', views.both),
+    path('bare/', views.bare),
+    path('unread/', views.unread),
+    path('ours/', views.ours),
+    path('pay/', views.pay),
+    path('safe/', views.safe),
+    path('some/', views.some),
+    path('items/latest/', views.latest),
+    path('items/<str:number>/', views.item),
+]
+--- shop/views.py
+from django.views.decorators import http
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST, require_safe
+from rest_framework.decorators import api_view, permission_classes
+from . import own
+METHODS = ['GET', 'POST']
+@api_view(['GET'])
+@permission_classes([])
+def orders(request): ...
+@api_view(http_method_names=['GET', 'POST'])
+def both(request): ...
+@api_view()
+def bare(request): ...
+@api_view(METHODS)
+def unread(request): ...
+@own.api_view(['GET'])
+def ours(request): ...
+@csrf_exempt
+@require_POST
+def pay(request): ...
+@require_safe
+def safe(request): ...
+@http.require_http_methods(['GET', 'PUT'])
+def some(request): ...
+@require_GET
+def latest(request): ...
+def item(request, number): ...
+=> GET /orders/ = strong views.orders
+=> POST /orders/ = no-match
+=> OPTIONS /orders/ = strong views.orders
+=> POST /both/ = strong views.both
+=> DELETE /both/ = no-match
+=> GET /bare/ = strong views.bare
+=> POST /bare/ = no-match
+=> POST /unread/ = strong views.unread
+=> POST /ours/ = strong views.ours
+=> POST /pay/ = strong views.pay
+=> - /pay/ = no-match
+=> ? /pay/ = strong views.pay
+=> HEAD /safe/ = strong views.safe
+=> PUT /some/ = strong views.some
+=> PATCH /some/ = no-match
+=> GET /items/latest/ = strong views.latest
+=> DELETE /items/latest/ = no-match
+=> DELETE /items/7/ = strong views.item
+
+### FastAPI takes the first route that fits
+--- main.py
+from fastapi import APIRouter, FastAPI
+import late, early
+app = FastAPI()
+@app.get('/users/{user_id}')
+def read_user(user_id: int): ...
+@app.get('/users/me')
+def me(): ...
+@app.get('/items/latest')
+def latest(): ...
+@app.get('/items/{number}')
+def item(number): ...
+@app.get('/orders/{number:int}')
+def order(number): ...
+@app.get('/orders/new')
+def new(): ...
+@app.delete('/shops/{name}')
+def remove(name): ...
+@app.get('/shops/near')
+def near(): ...
+@app.get('/files/{rest:path}')
+def file(rest): ...
+@app.get('/files/readme')
+def readme(): ...
+app.include_router(late.router)
+app.include_router(early.router)
+--- early.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/routed')
+@router.get('/fixed')
+def fixed(): ...
+--- late.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/routed')
+@router.get('/{name}')
+def named(name): ...
+=> GET /users/me = strong read_user
+=> GET /users/7 = strong read_user
+=> GET /users/${id} = ambiguous
+=> GET /items/latest = exact latest
+=> GET /items/7 = strong item
+=> GET /orders/new = exact new
+=> GET /shops/near = exact near
+=> GET /files/readme = strong file
+=> GET /routed/fixed = strong named
+
+### unless the order is not known, or it is the other branch
+--- main.py
+from fastapi import APIRouter, FastAPI
+import a, b
+app = FastAPI()
+def one():
+    app.include_router(a.router)
+def two():
+    app.include_router(b.router)
+if DEBUG:
+    @app.get('/x/{name}')
+    def x_debug(name): ...
+else:
+    @app.get('/x/{name}')
+    def x_real(name): ...
+--- a.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/users')
+@router.get('/{name}')
+def named(name): ...
+--- b.py
+from fastapi import APIRouter
+router = APIRouter(prefix='/users')
+@router.get('/me')
+def me(): ...
+=> GET /users/me = exact me
+=> GET /x/y = ambiguous
+
+### a route that takes everything, in front
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/{rest:path}')
+def page(rest): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = ambiguous
+
+### Flask takes the most specific
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.get('/users/<name>')
+def user(name): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /users/me = exact me
+
+### Django takes the first path that fits
+--- shop/urls.py
+from django.urls import include, path
+from . import views
+urlpatterns = [
+    path('users/<str:name>/', views.user),
+    path('users/me/', views.me),
+    path('items/<int:pk>/', views.item),
+    path('items/new/', views.new_item),
+    path('items/<slug:name>/', views.named_item),
+    path('codes/<code:c>/', views.code),
+    path('codes/new/', views.new_code),
+    path('', include('shop.more')),
+    path('more/<str:name>/', views.other),
+]
+--- shop/more.py
+from django.urls import path
+from . import views
+urlpatterns = [path('more/new/', views.new_more)]
+--- shop/views.py
+from django.views.decorators.http import require_POST
+@require_POST
+def user(request, name): ...
+def me(request): ...
+def item(request, pk): ...
+def new_item(request): ...
+def named_item(request, name): ...
+def code(request, c): ...
+def new_code(request): ...
+def new_more(request): ...
+def other(request, name): ...
+=> POST /users/me/ = strong views.user
+=> GET /users/me/ = no-match
+=> GET /items/7/ = strong views.item
+=> GET /items/new/ = strong views.new_item
+=> GET /items/old/ = strong views.named_item
+=> GET /codes/new/ = strong views.new_code
+=> GET /more/new/ = strong views.new_more
+=> GET /more/7/ = strong views.other
+
+### a class that only has the name of Flask's, and methods set on a function
+--- app.py
+import azure.functions as func
+import flask
+import views
+from ours import Blueprint
+app = flask.Flask(__name__)
+azure = func.Blueprint()
+bp = Blueprint('a', __name__)
+@azure.route('/api/azure')
+def on_azure(req): ...
+@bp.route('/api/ours')
+def ours(): ...
+@app.route('/api/theirs')
+def theirs(): ...
+def index(): ...
+index.methods = ['GET', 'POST']
+app.add_url_rule('/api/index', view_func=index)
+app.add_url_rule('/api/other', view_func=views.other)
+app.register_blueprint(bp)
+--- ours.py
+import flask
+class Blueprint(flask.Blueprint):
+    def route(self, rule, **options):
+        options.setdefault('methods', ['GET', 'POST'])
+        return super().route(rule, **options)
+--- views.py
+def other(): ...
+other.methods = ['PUT']
+=> POST /api/azure = strong on_azure
+=> POST /api/ours = strong ours
+=> POST /api/theirs = no-match
+=> POST /api/index = strong index
+=> PUT /api/other = strong views.other
+
+### one name in two classes is two handlers
+--- server.py
+class Orders:
+    def __init__(self, app):
+        app.add_url_rule('/api/orders', view_func=self.all, methods=['GET'])
+    def all(self): ...
+class Items:
+    def __init__(self, app):
+        app.add_url_rule('/api/items', view_func=self.all, methods=['GET'])
+    def all(self): ...
+=> GET /api/orders = exact self.all
+=> GET /api/items = exact self.all
+
+### a route in an if may not be there
+--- shop/urls.py
+from django.conf import settings
+from django.urls import path
+from . import views
+urlpatterns = []
+if settings.DEBUG:
+    urlpatterns += [path('api/<str:any>/', views.debug)]
+urlpatterns += [path('api/tail/', views.tail)]
+--- shop/views.py
+def debug(request, any): ...
+def tail(request): ...
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+if DEV:
+    @app.get('/users/{name}')
+    def fake(name): ...
+@app.get('/users/me')
+def me(): ...
+=> GET /api/tail/ = strong views.tail
+=> GET /users/me = exact me
+
+### a rule that only names an endpoint leaves the page to its view
+--- flaskr/__init__.py
+from flask import Flask
+from . import blog
+def create_app():
+    app = Flask(__name__)
+    app.register_blueprint(blog.bp)
+    app.add_url_rule('/', endpoint='index')
+    app.add_url_rule('/home', endpoint='blog.index')
+    app.add_url_rule('/posts/<int:id>', None, view_func=None)
+    app.add_url_rule('/posts', endpoint='add', methods=['POST'])
+    return app
+--- flaskr/blog.py
+from flask import Blueprint
+bp = Blueprint('blog', __name__)
+@bp.route('/')
+def index(): ...
+@bp.route('/posts/<int:id>')
+def post(id): ...
+@bp.route('/posts')
+def posts(): ...
+=> GET / = strong index
+=> - / = strong index
+=> ? / = strong index
+=> GET /home = strong no handler
+=> GET /posts/7 = strong post
+=> GET /posts = strong posts
+=> POST /posts = exact no handler
+
+### a rule for url_for alone takes no request
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.route('/uploads/<name>')
+def download_file(name): ...
+app.add_url_rule('/uploads/<name>', endpoint='download_file', build_only=True)
+@app.route('/items/<id>')
+def item(id): ...
+app.add_url_rule('/items/latest', endpoint='latest', build_only=True)
+app.add_url_rule('/cdn/<name>', endpoint='cdn', build_only=True)
+app.add_url_rule('/made/<name>', 'made', item, build_only=False)
+=> GET /uploads/a.png = strong download_file
+=> GET /uploads/${id} = strong download_file
+=> GET /items/latest = strong item
+=> GET /cdn/a = no-match
+=> GET /made/a = strong item
+
+### but a rule whose view is elsewhere, or is not read, still counts
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.route('/items/<id>')
+def item(id): ...
+app.add_url_rule('/items/latest', endpoint='latest')
+@app.endpoint('latest')
+def latest(): ...
+@app.route('/a')
+def a(): ...
+app.add_url_rule('/a', view_func=lambda: 'a')
+@app.route('/b')
+def b(): ...
+app.add_url_rule('/b', **options)
+@app.route('/c')
+def c(): ...
+app.add_url_rule('/c/', endpoint='c')
+=> GET /items/latest = strong no handler
+=> GET /a = ambiguous
+=> GET /b = ambiguous
+=> GET /c = strong c
+=> GET /c/ = strong c
+
+### an application at the root of something that is not known stays where it is
+--- api.py
+from fastapi import FastAPI
+one = FastAPI()
+@one.get('/users')
+def users(): ...
+two = FastAPI()
+@two.get('/orders')
+def orders(): ...
+three = FastAPI()
+@three.get('/items')
+def items(): ...
+--- main.py
+from starlette.applications import Starlette
+from elsewhere import build
+from api import one, two, three
+app = Starlette()
+app.mount('/', one)
+def attach(server):
+    server.mount('', two)
+made = build()
+made.mount('/', three)
+=> GET /users = exact users
+=> GET /orders = exact orders
+=> GET /items = exact items
+
+### but not under a path, nor when it is mounted twice, nor on what is mounted
+--- api.py
+from fastapi import FastAPI
+one = FastAPI()
+@one.get('/users')
+def users(): ...
+two = FastAPI()
+@two.get('/orders')
+def orders(): ...
+three = FastAPI()
+@three.get('/items')
+def items(): ...
+four = FastAPI()
+@four.get('/shops')
+def shops(): ...
+--- main.py
+import os
+from fastapi import FastAPI
+from starlette.applications import Starlette
+from api import one, two, three, four
+app = Starlette()
+app.mount('/v1', one)
+app.mount(os.environ['PREFIX'], two)
+known = FastAPI()
+known.mount('/v1', three)
+app.mount('/', three)
+middle = Starlette()
+middle.mount('/', four)
+known.mount('/v2', middle)
+=> GET /users = RoutePrefixUnknown
+=> GET /orders = RoutePrefixUnknown
+=> GET /items = RoutePrefixUnknown
+=> GET /shops = RoutePrefixUnknown
+
+### of two decorators on one function the lower runs first
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/items/{item_id}')
+@app.get('/items/latest')
+def read_item(item_id='latest'): ...
+@app.get('/users/me')
+@app.get('/users/{user_id}')
+def read_user(user_id='me'): ...
+=> GET /items/latest = exact read_item
+=> GET /users/me = strong read_user
+
+### a fetch given only an address sends GET
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/{user_id}')
+def get_user(user_id): ...
+@app.get('/users/me')
+def get_me(): ...
+@app.post('/orders/{order_id}')
+def change(order_id): ...
+@app.get('/orders/latest')
+def latest(): ...
+=> - /users/me = strong get_user
+=> ? /users/me = strong get_me
+=> - /orders/latest = strong latest
+
+### Django entries that are put into another order
+--- project/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('users/<str:name>/', views.user), path('users/me/', views.me)]
+urlpatterns.sort(key=lambda entry: '<' in str(entry.pattern))
+=> GET /users/me/ = strong views.me

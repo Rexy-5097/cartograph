@@ -56,10 +56,10 @@ facts; flattening them would destroy evidence M04 needs.
 
 Converter order differs by framework — Flask and Django write
 `<converter:name>`, Starlette writes `{name:converter}` — and both are read
-correctly. Converters are preserved. Matching interprets exactly one: a call
-is never joined to an `int` parameter that faces a literal with no digit in it
-(a placeholder such as `{id}` is not such a literal), because Django,
-Starlette and Flask all match `int` against digits only
+correctly. Converters are preserved. Matching interprets two: a call
+is never joined to an `int` or `uuid` parameter that faces a literal with no
+digit in it (a placeholder such as `{id}` is not such a literal), because
+Django, Starlette and Flask all match `int` against digits only
 ([matching.md](matching.md)). Every other converter is recorded, not used to
 validate anything.
 
@@ -134,13 +134,14 @@ decoding it would invent a segment boundary the source never contained.
 becomes one `Dynamic` segment; one glued to adjacent text (`` /v${major}/x ``)
 makes that whole segment unknown rather than inventing a value. A *leading*
 substitution adds `TemplatePrefixUnknown`, because `` `${BASE}/orders` `` is
-not `/orders`. Resolving `BASE` is M05's constant propagation.
+not `/orders`. Resolving `BASE` is M05's constant propagation, which reads the
+[paths of routes](dynamic-urls.md#paths-of-routes) too.
 
 ## Unsupported cases
 
 | Case | Status | Behaviour |
 |---|---|---|
-| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted |
+| Django `re_path` regex | `Unsupported` | Not interpreted; raw pattern retained, no structure asserted. Matching [tests it](matching.md#a-route-that-was-not-read) to refuse a request it may take |
 | Dynamic path (`url`, `'/' + param`) | `Unsupported` | Not interpreted; raw source retained |
 | Client URL with no path (`''`, `?page=2`, `#top`) | `Unsupported` | Not rooted at `/`; query and fragment retained |
 | Client URL with a dot segment (`./orders`, `/a/../orders`) | `Unsupported` | Dots not resolved; segments retained as written |
