@@ -46,7 +46,7 @@
       "kind": "function",
       "name": "health",
       "file": "python/fastapi_routes.py",
-      "line": 28
+      "line": 29
     },
     {
       "id": 2,
@@ -67,14 +67,14 @@
       "kind": "function",
       "name": "replace_order",
       "file": "python/fastapi_routes.py",
-      "line": 18
+      "line": 19
     },
     {
       "id": 5,
       "kind": "function",
       "name": "remove_order",
       "file": "python/fastapi_routes.py",
-      "line": 23
+      "line": 24
     }
   ],
   "edges": [
@@ -190,7 +190,7 @@
           "kind": "function",
           "name": "health",
           "file": "python/fastapi_routes.py",
-          "line": 28
+          "line": 29
         },
         "stop": "chain-end"
       },

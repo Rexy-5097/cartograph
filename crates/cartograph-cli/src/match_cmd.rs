@@ -620,6 +620,10 @@ fn render_totals(out: &mut String, totals: &Totals, analysis: &Analysis) {
     if let Some(unsupported) = analysis.unsupported.describe() {
         let _ = writeln!(out, "Not read           {unsupported}");
     }
+    // Nor does it carry these (#343).
+    if let Some(skipped) = crate::discovery::describe_migrations(&analysis.skipped_migrations) {
+        let _ = writeln!(out, "Skipped            {skipped}");
+    }
     let _ = writeln!(out, "Backend routes     {}", totals.backend_routes);
     let _ = writeln!(out, "Client calls       {}", totals.client_calls);
     let _ = writeln!(

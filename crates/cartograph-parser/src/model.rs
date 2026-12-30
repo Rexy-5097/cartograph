@@ -1254,6 +1254,8 @@ pub struct CallSite {
     /// Python only: the callee's name, or the root of its chain, is bound by
     /// a `lambda` parameter or a comprehension's `for` target around the
     /// call, so the call reaches that binding and nothing declared elsewhere.
+    /// Not set where Python evaluates the call outside that binding: in the
+    /// comprehension's first iterable and in a parameter's default.
     ///
     /// Kept on the call rather than as a [`NameBinding`]: those scopes are
     /// narrower than a function, and a comprehension's variable does not

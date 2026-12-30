@@ -500,3 +500,59 @@ from sqlalchemy import select
 from sqlmodel import select
 from models import Order
 def h(): return select(Order) #= Order
+
+### a comprehension or lambda that binds the model's name
+--- models.py
+@django
+--- views.py
+from models import Customer, Order
+def a(ks): return [Order(1) for Order in ks] #= -
+def b(ks): return {Order(1) for Order in ks} #= -
+def c(ks): return {Order(1): Order(2) for Order in ks} #= -
+def d(ks): return list(Order(1) for Order in ks) #= -
+async def e(ks): return [Order(1) async for Order in ks] #= -
+def f(ks): return lambda Order: Order(1) #= -
+def g(ks): return lambda Order: Order.objects.count() #= -
+def h(ks): return [Order.objects.all() for Order in ks] #= -
+def i(ks): return [Order(1) for k in ks for Order in k] #= -
+def j(ks): return [[Order(i) for i in range(3)] for Order in ks] #= -
+def k(ks): return [1 for Order in ks if Order(2)] #= -
+def l(ks): return [1 for k, (Order, _) in ks if Order(2)] #= -
+def m(ks): return [x for Order in ks for x in Order.objects.all()] #= -
+def n(ks): return [x for x in ks for Order in Order.objects.all()] #= -
+def o(ks): return lambda *Order: Order.objects.count() #= -
+def p(ks): return [Customer(Order(1)) for Order in ks] #= Customer
+def aa(rows): return [Order(id=r) for r in rows] #= Order
+def ab(rows): return [Order.id for Order in Order.objects.all()] #= Order
+def ac(rows): return {Order.id: Order for Order in Order.objects.filter(x=1)} #= Order
+def ad(rows): return list(Order.id for Order in Order.objects.filter(x=1).order_by("id")) #= Order
+def ae(rows): return [Order(id=r) for r in rows if [Order for Order in rows]] #= Order
+def af(ks): return [x for x in Order.objects.all() for Order in ks] #= Order
+def ag(ks): return [x for Order in [Order(i) for i in range(3)] for x in Order] #= Order
+def ah(ks): return (lambda n=Order(1): n)() #= Order
+def ai(ks): return lambda Order=Order(1): 3 #= Order
+def aj(ks): return sorted(Order.objects.all(), key=lambda Order: Order.id) #= Order
+def ak(ks): return [Order.objects.create() for Order in ks] + [Order(id=2)] #= Order
+def al(ks): return lambda x: Order(id=x) #= Order
+def am(ks): return [Order for Order in [Order for Order in Order.objects.all()]] #= Order
+def an(ks): return [[Order for Order in Order.objects.all()] for Order in ks] #= -
+def ao(ks):
+    seen = [Order for Order in ks]
+    return Order(id=1) #= Order
+
+### a comprehension or lambda that binds the model's name in sqlalchemy
+--- models.py
+@sqlalchemy
+--- views.py
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from models import Order
+def a(s: Session): return [Order.id for Order in s.scalars(select(Order))] #= Order
+def b(s: Session): return [Order.id for Order in s.query(Order).all()] #= Order
+def c(s: Session): return sorted(s.query(Order).all(), key=lambda Order: Order.id) #= Order
+def d(s: Session, ks): return [s.query(Order) for Order in ks] #= -
+def e(s: Session, ks): return [s.scalars(select(Order)) for Order in ks] #= -
+def f(s: Session, ks): return [x for Order in ks for x in s.query(Order)] #= -
+def g(s: Session, ks): return lambda Order: s.query(Order).all() #= -
+def h(s: Session, ks): return (lambda q=s.query(Order): q)() #= Order
+def i(s: Session, ks): return [Order.query.all() for Order in ks] #= -

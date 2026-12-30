@@ -15,8 +15,10 @@
 //!
 //! # Added, removed, changed — and why the boundary sits there
 //!
-//! - **Added** — the triple exists on the right and not on the left.
-//! - **Removed** — the triple exists on the left and not on the right.
+//! - **Added** — the triple exists on the right and not on the left, or the
+//!   right makes one more claim about it; see "Parallel edges".
+//! - **Removed** — the triple exists on the left and not on the right, or the
+//!   left made one more claim about it.
 //! - **Changed** — the triple exists on both, and the evidence differs
 //!   meaningfully: confidence, provenance, HTTP contract, or the file the claim was observed
 //!   in.
@@ -66,6 +68,12 @@
 //! remainder pair in sorted order as changed, and any excess on one side is an
 //! addition or a removal. Sorting first is what keeps the pairing deterministic
 //! rather than dependent on iteration order.
+//!
+//! An excess edge whose facts equal those of an unchanged pair is neither. It
+//! is a claim both sides make, written more often on one of them: deleting one
+//! of two equal requests in a function removes no relationship (#343). Such
+//! edges pair last, so they are left over before a claim only one side makes.
+//! They do pair: a request that became a copy of the one beside it is changed.
 
 use std::collections::BTreeMap;
 
@@ -327,17 +335,28 @@ pub fn diff(before: &ArchitectureGraph, after: &ArchitectureGraph) -> GraphDiff 
         // Identical facts pair off first, so an unchanged edge is never
         // mistaken for a change against some other parallel edge.
         let mut kept_before = Vec::new();
+        let mut on_both: Vec<EdgeFacts> = Vec::new();
         for facts in before_facts.drain(..) {
             if let Some(position) = after_facts
                 .iter()
                 .position(|other| other.comparable() == facts.comparable())
             {
-                after_facts.remove(position);
+                on_both.push(after_facts.remove(position));
                 unchanged += 1;
             } else {
                 kept_before.push(facts);
             }
         }
+
+        // A claim of an unchanged pair, written once more on this side. These
+        // go last (the sort is stable), to pair only when nothing else can.
+        let is_copy = |facts: &EdgeFacts| {
+            on_both
+                .iter()
+                .any(|other| other.comparable() == facts.comparable())
+        };
+        kept_before.sort_by_key(is_copy);
+        after_facts.sort_by_key(is_copy);
 
         // Whatever remains on both sides asserts the same relationship with
         // different evidence: paired in sorted order, so the pairing is stable.
@@ -355,13 +374,15 @@ pub fn diff(before: &ArchitectureGraph, after: &ArchitectureGraph) -> GraphDiff 
             });
         }
 
-        for facts in kept_before.into_iter().skip(paired) {
+        // The same claim written more often on one side is no difference.
+        let is_new = |facts: &EdgeFacts| !is_copy(facts);
+        for facts in kept_before.into_iter().skip(paired).filter(is_new) {
             removed.push(EdgeAppearance {
                 identity: identity.clone(),
                 facts,
             });
         }
-        for facts in after_facts.into_iter().skip(paired) {
+        for facts in after_facts.into_iter().skip(paired).filter(is_new) {
             added.push(EdgeAppearance {
                 identity: identity.clone(),
                 facts,

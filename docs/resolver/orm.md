@@ -449,7 +449,11 @@ elsewhere in the file are unaffected. That covers a `class` or `def` of the
 name (#155) and an assignment (tuple, starred, annotated and augmented
 included), a `for` target, a `with … as x`, `except … as x` or `case … as x`
 target, a `:=` and a parameter
-(#167). So a Django migration test's
+(#167). A `lambda`'s parameter and a comprehension's `for` target shadow it
+inside that expression only (#343): `[Order(1) for Order in kinds]` calls what
+`kinds` holds. The first iterable of a comprehension and the defaults of a
+`lambda` are evaluated outside it and reach the model, as in
+`[Order.id for Order in Order.objects.all()]`. So a Django migration test's
 `Part = self.old_state.apps.get_model("part", "part")`, or
 `apps.get_model("part", "Part")` in a migration's `RunPython` function, stops
 the `Part.objects.create(...)` after it from being credited to the current
@@ -666,8 +670,6 @@ Raw SQL mapping is a possible future milestone.
 - Inside a function, a `del` of the model's name, a capture pattern in a
   `match` statement and a `nonlocal` declaration are not seen as shadowing it
   (a `nonlocal` name is bound in the outer function, which is seen).
-  Comprehension and lambda bindings are credited to the function around them,
-  which can hide an access but never invent one.
 - A function's parameters shadow the model in the whole `def`, including its
   default values and decorators, although Python evaluates those in the
   enclosing scope. So `def f(Part, x=Part.objects.all())` drops the default's

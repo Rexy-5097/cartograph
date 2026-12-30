@@ -648,6 +648,40 @@ fn audit_http_contract_changes_even_if_both_functions_keep_their_names() {
     }
 }
 
+/// Deleting one of two equal requests removes no relationship (#343);
+/// deleting the last one does.
+#[test]
+fn a_request_written_twice_and_then_once_is_not_a_removal() {
+    let pair = Pair::new("twice");
+    let client = |requests: &str| format!("export async function load() {{\n{requests}}}\n");
+    let one = "  await fetch('/orders');\n";
+    for side in ["before", "after"] {
+        pair.write(
+            side,
+            "app.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/orders')\ndef orders():\n    return []\n",
+        );
+    }
+    pair.write("before", "web.ts", &client(&one.repeat(2)));
+    pair.write("after", "web.ts", &client(one));
+
+    let (stdout, stderr, code) = pair.run(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("No architectural difference"), "{stdout}");
+    let result = &pair.json()["result"];
+    for list in ["added", "removed", "changed"] {
+        assert_eq!(result[list], serde_json::json!([]), "{list}");
+    }
+    let (markdown, _, _) = pair.run(&["--markdown"]);
+    assert!(!markdown.contains("orders"), "{markdown}");
+
+    pair.write("after", "web.ts", &client(""));
+    assert_eq!(
+        pair.json()["result"]["removed"].as_array().map(Vec::len),
+        Some(2)
+    );
+}
+
 #[test]
 fn audit_trace_python_helper_requires_a_unique_unshadowed_local_return() {
     let pair = Pair::new("python-return-trace");

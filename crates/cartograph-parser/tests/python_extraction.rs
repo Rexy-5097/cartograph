@@ -1538,6 +1538,30 @@ fn a_comprehension_target_does_not_mark_a_call_outside_it() {
 }
 
 #[test]
+fn what_is_evaluated_outside_a_comprehension_or_lambda_reaches_the_outer_name() {
+    // A first iterable and a parameter's default (#343). The element, a
+    // condition, a second iterable and a lambda's body are inside.
+    for (source, expected) in [
+        ("[g.x for g in g()]", &[false][..]),
+        ("{g: g for g in g.all()}", &[false]),
+        ("[g(1) for g in g(2)]", &[true, false]),
+        ("[1 for g in xs if g()]", &[true]),
+        ("[1 for x in xs for g in g()]", &[true]),
+        ("[x for x in g() for g in xs]", &[false]),
+        ("(lambda g=g(): g())", &[false, true]),
+        ("[[g.x for g in g()] for g in xs]", &[true]),
+        ("[g for g in [g.x for g in g()]]", &[false]),
+        ("[1 for g in (lambda g: g())]", &[true]),
+    ] {
+        let analysis = analyze_source(&format!("def f(xs):\n    return {source}\n"));
+        let mut marks: Vec<_> = analysis.calls.iter().collect();
+        marks.sort_by_key(|call| call.span.start_column);
+        let marks: Vec<bool> = marks.iter().map(|call| call.bound_in_expression).collect();
+        assert_eq!(marks, expected, "{source}");
+    }
+}
+
+#[test]
 fn a_call_in_a_lambda_body_or_a_generator_is_marked_deferred() {
     let analysis = analyze_source(
         "def f(xs):\n    a = lambda p=q(): g()\n    b = (h() for x in r())\n    c = [i() for x in xs]\n    d = {j(): k() for x in xs}\n    return (y for y in xs if m())\n",

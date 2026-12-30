@@ -120,13 +120,13 @@ Ask Cartograph where the frontend function leads:
 ```console
 $ cartograph trace placeOrder
 
-placeOrder  (function)  web/checkout.ts:2
+placeOrder  (function)  web/checkout.ts:1
   │
   ↓ HTTP-CALL   confidence 0.98   provenance route-matcher
   │   evidence   POST /api/orders matched POST /api/orders at api/routes.py:7 (create_order); exact HTTP method; every path segment static and equal
   │   observed   web/checkout.ts:2
   │
-create_order  (function)  api/routes.py:7
+create_order  (function)  api/routes.py:8
   │
   ↓ ORM-ACCESS   confidence 0.80   provenance orm-resolution
   │   evidence   Order(...) in create_order at api/routes.py:9
@@ -228,7 +228,7 @@ See the [complete list of limitations](docs/resolver/README.md#known-limitations
 |---|---|
 | **CLI** | Everything above. Start here. |
 | **Desktop app** | Draws your architecture as an interactive graph; click any edge to see its evidence. Lives in [`desktop/`](desktop/) and must be built from source for now. |
-| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. An answer says when a file could not be read. |
+| **AI assistants (MCP)** | `cartograph-mcp` lets an assistant such as Claude ask `trace`, `blast`, `map` and `diff` questions about one repository you choose when you launch it. The assistant reads the graph; it never builds it. `diff` names what was added, removed and changed, up to 25 of each. An answer says when a file could not be read. |
 | **Pull-request review** | Run `cartograph diff --markdown` in CI to comment on each PR with what changed in the architecture. This repo does that for its own PRs ([workflow](.github/workflows/architecture-review.yml)); there is no packaged GitHub Action yet. |
 
 To set up the MCP server:

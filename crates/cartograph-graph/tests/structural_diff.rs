@@ -502,6 +502,104 @@ fn parallel_edges_pair_off_before_anything_is_called_changed() {
     );
 }
 
+/// One function calling one handler once for each `(confidence, method)`.
+fn requests(each: &[(f32, &str)]) -> ArchitectureGraph {
+    let mut graph = ArchitectureGraph::new();
+    let mut end = |name: &str, file: &str| {
+        let at = SourceLocation::new(file, 1).expect("location");
+        graph
+            .node_for(NodeKind::Function, name, Some(at))
+            .expect("node")
+    };
+    let (source, target) = (end("load", "web.ts"), end("orders", "api.py"));
+    for (line, (confidence, method)) in (10..).zip(each) {
+        graph
+            .add_http_edge(
+                cartograph_graph::EdgeSpec {
+                    source,
+                    target,
+                    kind: EdgeKind::HttpCall,
+                    confidence: Confidence::new(*confidence).expect("confidence"),
+                    provenance: Provenance::StaticImportResolution,
+                    evidence: Evidence::new(format!("at web.ts:{line}")).expect("evidence"),
+                    location: SourceLocation::new("web.ts", line).expect("location"),
+                    commit: None,
+                },
+                format!("{method} /orders"),
+                format!("{method} /orders"),
+            )
+            .expect("edge");
+    }
+    graph
+}
+
+/// A claim both sides make is not added or removed when one of them makes it
+/// more often (#343). Another method or confidence is another claim, and the
+/// last of the equal claims is the relationship itself. A claim that became a
+/// copy of the one beside it is changed, not removed.
+#[test]
+fn a_claim_made_more_often_on_one_side_is_no_difference() {
+    let (get, post, weak) = ((0.9, "GET"), (0.9, "POST"), (0.4, "GET"));
+    // Before, after, and how many are added, removed, changed and unchanged.
+    let cases: [(&[_], &[_], [usize; 4]); 17] = [
+        (&[get, get], &[get], [0, 0, 0, 1]),
+        (&[get], &[get, get], [0, 0, 0, 1]),
+        (&[get, get, get], &[get], [0, 0, 0, 1]),
+        (&[get, get], &[get, get], [0, 0, 0, 2]),
+        (&[get, post], &[get], [0, 1, 0, 1]),
+        (&[get], &[get, post], [1, 0, 0, 1]),
+        (&[get, get], &[get, post], [0, 0, 1, 1]),
+        (&[get, get, post], &[get], [0, 1, 0, 1]),
+        (&[get, weak], &[get], [0, 1, 0, 1]),
+        (&[get, get], &[weak], [0, 1, 1, 0]),
+        (&[get, post], &[get, get], [0, 0, 1, 1]),
+        (&[get, weak], &[weak, weak], [0, 0, 1, 1]),
+        (&[get, get, post], &[get, weak], [0, 0, 1, 1]),
+        (&[get, weak], &[get, get, post], [0, 0, 1, 1]),
+        (&[get, get, post], &[get, post, post], [0, 0, 1, 2]),
+        (&[get], &[post], [0, 0, 1, 0]),
+        (&[get, get], &[], [0, 2, 0, 0]),
+    ];
+    for (before, after, expected) in cases {
+        let backwards = |each: &[_]| each.iter().rev().copied().collect::<Vec<_>>();
+        for (before, after) in [
+            (before.to_vec(), after.to_vec()),
+            (backwards(before), backwards(after)),
+        ] {
+            let found = diff(&requests(&before), &requests(&after));
+            assert_eq!(
+                [
+                    found.added.len(),
+                    found.removed.len(),
+                    found.changed.len(),
+                    found.unchanged
+                ],
+                expected,
+                "{before:?} to {after:?}"
+            );
+        }
+    }
+}
+
+/// A copy is left over before a claim that only one side makes, so the change
+/// names the request that went, whatever the order of their facts (#343).
+#[test]
+fn a_change_pairs_what_only_one_side_claims_before_a_copy() {
+    for (copy, gone) in [(0.4, 0.9), (0.9, 0.4)] {
+        let before = requests(&[(copy, "GET"), (copy, "GET"), (gone, "POST")]);
+        let after = requests(&[(copy, "GET"), (0.6, "PUT")]);
+        let found = diff(&before, &after);
+        let [entry] = found.changed.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            entry.before.http_contract.as_ref().expect("contract").0,
+            "POST /orders"
+        );
+        assert!(found.removed.is_empty(), "{found:?}");
+    }
+}
+
 // ── Degenerate inputs ───────────────────────────────────────────────────
 
 #[test]

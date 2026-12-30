@@ -187,6 +187,24 @@ impl ArchitectureGraph {
         Ok(id)
     }
 
+    /// Moves nodes to the line `line_of` gives for them, in the same file.
+    ///
+    /// [`Self::node_for`] keeps the line of whichever analysis named a node
+    /// first. The line is no part of a node's identity and the file is, so
+    /// only the line can be changed. A node for which `line_of` gives nothing,
+    /// or that has no location, keeps what it has.
+    pub fn set_lines(&mut self, line_of: impl Fn(&Node) -> Option<u32>) {
+        for node in self.inner.node_weights_mut() {
+            let moved = node.location().and_then(|at| {
+                let line = line_of(node).filter(|line| *line != at.line())?;
+                SourceLocation::new(at.file(), line).ok()
+            });
+            if let Some(location) = moved {
+                node.set_location(location);
+            }
+        }
+    }
+
     /// Asserts a relationship and returns its handle.
     ///
     /// # Errors

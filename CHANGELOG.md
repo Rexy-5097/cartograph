@@ -7,6 +7,57 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a function is shown at the line that declares it
+
+A function was shown at the place where it was first seen: at a decorator, or at a
+request or query inside it (#343). It is now shown at its `def`, or at its
+declaration in TypeScript. In the JSON documents, the `line` of function nodes
+changes for this reason, and the desktop map may place some nodes differently once.
+The `line` of an edge and the text of its evidence are the same as before.
+
+### Fixed — `SECURITY.md` describes the present code
+
+It still said that there is no network code, no AI integration and no released
+version (#343). It now says which parts use the network, what an AI explanation
+sends and where, and what the MCP server answers about. A test reads `Cargo.lock` and
+fails if the command line or the MCP server gets an HTTP client. The invariants, how
+to report a vulnerability, which versions get support and the scope are unchanged.
+
+### Changed — the MCP server's `diff` names what changed, and unknown arguments are refused
+
+- `diff` answered only with counts, so an assistant could say that a relationship
+  was removed but not which. It now lists up to 25 of the removed, added and changed
+  ones, each with both ends, the evidence and where it was seen (#343). It lists
+  fewer when the entries are long, and a note says how many there are. The counts
+  are of everything.
+- An argument a tool does not have was passed over in silence: `blast` with
+  `exclude_tests` answered with the tests in it. It is now refused, with the
+  arguments the tool takes, and every tool's schema says so.
+
+### Changed — skipped directories named `migrations` are named
+
+A directory called `migrations` is never read, and nothing said so, although a
+request or a model in it is then missing (#343). The summary, `match` text and the
+hint for a name that was not found or a path with nothing to analyse now list those
+that hold source. What is read, and every JSON result, is unchanged; the `hint` of
+a JSON error document has the line too.
+
+### Fixed — `diff` no longer reports the removal of a request that is still there
+
+A function with two equal requests that became one was shown as
+"1 removed", although the function still calls the same handler (#343). The same
+claim written more or fewer times is no difference now. The last of the equal ones
+is still a removal, and a request whose method, path or confidence became that of
+the one beside it is still "changed".
+
+### Fixed — a comprehension or lambda variable named like a model is not the model
+
+`[Order(1) for Order in kinds]`, `lambda Order: Order.objects.count()` and the
+like were drawn as accesses to the model `Order`; they reach the variable (#343).
+What Python evaluates outside the comprehension still reaches the model, so
+`[Order.id for Order in Order.objects.all()]` keeps its access, and
+`[Order.id for Order in s.query(Order).all()]`, which was missed, has one.
+
 ### Fixed — a request goes to the route that serves its path
 
 - A route that **only a test declares** no longer makes the application's own

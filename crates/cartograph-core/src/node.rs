@@ -109,6 +109,11 @@ impl Node {
     pub fn location(&self) -> Option<&SourceLocation> {
         self.location.as_ref()
     }
+
+    /// Records a better position for the same artefact.
+    pub fn set_location(&mut self, location: SourceLocation) {
+        self.location = Some(location);
+    }
 }
 
 #[cfg(test)]

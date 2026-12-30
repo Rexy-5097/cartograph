@@ -214,9 +214,9 @@ fn backend_node(
             });
     }
 
-    // The route declaration's own position. For a decorator this is the
-    // decorator line rather than the `def` line — a one-line difference that
-    // is recorded honestly rather than adjusted by guesswork.
+    // The route declaration's own position: for a decorator, the decorator's
+    // line. `show_declarations` moves a function to its `def` when the graph
+    // is complete; a route stays here.
     let location = SourceLocation::new(provenance.file.clone(), provenance.span.start_line).ok();
 
     let (kind, name) = match &provenance.handler {

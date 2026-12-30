@@ -245,7 +245,7 @@ the corresponding process status.
 | `kind` | enum | `file`, `module`, `class`, `function`, `method`, `route`, `table`, … |
 | `name` | string | The symbol, route, model or table name. |
 | `file` | string? | Repository-relative, forward slashes. Absent when the node has no location. |
-| `line` | integer? | One-based. |
+| `line` | integer? | One-based. For a function or a class, the line that declares it: the `def` and not a decorator above it. An edge's `line` is where the claim was seen instead. |
 
 Ids are **not** stable across runs or versions. Identity is
 `(kind, name, file)` — see [ADR-0011](../adr/ADR-0011-node-identity-within-a-graph.md). Two
@@ -444,6 +444,30 @@ The requests are listed in `refused`: in `blast` those of the `1.7` document
 above, in `trace` those written in a file where the walk ended, at most three a
 file. A `diff` counts in `unproved` how many of `removed` the after tree may
 still have, and its `notes` say why (#322).
+
+Beside its counts, a `diff` names the relationships, in
+`removed_relationships`, `added_relationships` and `changed_relationships`
+(#343). Each list holds at most 25; when there are more, a note says how many,
+and `cartograph diff` lists them all. A list with nothing in it is absent.
+
+```jsonc
+"removed": 1,
+"removed_relationships": [
+  { "from": { "name": "loadOrders", "kind": "function", "file": "web/client.ts" },
+    "to": { "name": "list_orders", "kind": "function", "file": "api/routes.py" },
+    "kind": "http-call", "confidence": 0.78, "provenance": "RouteMatcher",
+    "evidence": "…", "file": "web/client.ts", "line": 2 }
+]
+```
+
+A removed one the after tree may still have carries `unproved`, as in the `1.7`
+document, and comes after those without it. A changed one has `fields`, and the
+evidence of each tree in `before` and `after`. An end has no line: the trees are
+compared without it.
+
+An argument a tool does not have is refused, with the arguments it takes:
+`exclude_tests` is an option of the command line, and an answer that passed over
+it would still count the tests (#343).
 
 A not-found message says the first two as well, and why the name is absent when
 the source has it. The key is absent when there is nothing to say.
