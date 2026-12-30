@@ -213,7 +213,9 @@ makes of the resulting URLs was.
   adds nothing. `api.namespace("users")` makes a namespace and adds it.
 - **An `Api` is made on** an application or a blueprint, by `Api(app)` or by
   `api.init_app(app)`. Which one is found as for `register_blueprint`. An `Api`
-  that is never seen to be given one is taken to be on an application.
+  that is never seen to be given one is taken to be on an application. One that
+  is given something that cannot be identified is refused: `init_app(service)`,
+  where `service` is a parameter and no call that passes it is read.
 - **A decorator on a class may state several URLs**, `@ns.route("/me", "/self")`,
   each a route. `@ns.route("")` is served at the namespace's path. This is read
   in files that import the library.

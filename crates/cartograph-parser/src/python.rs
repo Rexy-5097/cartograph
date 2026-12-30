@@ -1253,11 +1253,15 @@ impl<'a> Walker<'a, '_> {
             .into_iter()
             .filter(|[_, callee, arguments]| {
                 uses_routers
+                    || self.initialises(*callee)
                     || holds_one(&telling, *arguments)
                     || (holds_one(&from_imports, *arguments)
                         && imported.contains(first_name(self.slice(*callee))))
             })
-            .filter_map(|call| self.passed(call, uses_routers, &imported))
+            .filter_map(|call| {
+                let any = uses_routers || self.initialises(call[1]);
+                self.passed(call, any, &imported)
+            })
             .collect();
         self.analysis.router_facts.referenced = referenced;
         if !uses_routers && passed.is_empty() {
@@ -1295,6 +1299,12 @@ impl<'a> Walker<'a, '_> {
         }
         self.analysis.router_facts.returns = returns;
         self.analysis.router_facts.bindings.extend(bindings);
+    }
+
+    /// Whether `callee` is `api.init_app`, which is given an application or a
+    /// blueprint whatever that is called (#326).
+    fn initialises(&self, callee: Node<'_>) -> bool {
+        self.slice(callee).ends_with(".init_app")
     }
 
     /// What `call` passes. `None` when nothing it passes is named as a router

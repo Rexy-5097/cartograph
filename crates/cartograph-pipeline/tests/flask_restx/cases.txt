@@ -139,6 +139,103 @@ app.register_blueprint(bp)
 ? /b/two/me B
 ? /two/me -
 
+### init_app in a file that builds no router, whatever its argument is called
+from init import setup
+bp = Blueprint('api', __name__, url_prefix='/api')
+setup(bp)
+app = Flask(__name__)
+app.register_blueprint(bp)
+--- ext.py
+from flask_restx import Api
+api = Api()
+--- res.py
+from flask_restx import Resource
+from ext import api
+:: Ping(get) = api.route('/ping')
+--- init.py
+from ext import api
+import res
+def setup(target):
+    api.init_app(target)
+? /api/ping Ping
+? /ping -
+
+### the same, by keyword and through a second function
+from outer import outer
+bp = Blueprint('api', __name__, url_prefix='/api')
+outer(bp)
+app = Flask(__name__)
+app.register_blueprint(bp)
+--- ext.py
+from flask_restx import Api
+api = Api()
+--- res.py
+from flask_restx import Resource
+from ext import api
+:: Ping(get) = api.route('/ping')
+--- outer.py
+from init import setup
+def outer(thing):
+    setup(thing)
+--- init.py
+from ext import api
+import res
+def setup(target):
+    api.init_app(app=target)
+? /ping refused
+
+### the same on an application
+from init import setup
+web = Flask(__name__)
+setup(web)
+--- ext.py
+from flask_restx import Api
+api = Api(prefix='/v1')
+--- res.py
+from flask_restx import Resource
+from ext import api
+:: Ping(get) = api.route('/ping')
+--- init.py
+from ext import api
+import res
+def setup(target):
+    api.init_app(target)
+? /v1/ping Ping
+
+### init_app on what a factory returns
+def make():
+    app = Flask(__name__)
+    return app
+--- ext.py
+from flask_restx import Api
+api = Api()
+--- res.py
+from flask_restx import Resource
+from ext import api
+:: Ping(get) = api.route('/ping')
+--- wsgi.py
+from app import make
+from ext import api
+import res
+service = make()
+api.init_app(service)
+? /ping Ping
+
+### init_app on what no call is seen to pass
+--- ext.py
+from flask_restx import Api
+api = Api()
+--- res.py
+from flask_restx import Resource
+from ext import api
+:: Ping(get) = api.route('/ping')
+--- init.py
+from ext import api
+import res
+def setup(target):
+    api.init_app(target)
+? /ping refused
+
 ### the layout of the library's documentation
 from apis import api
 app = Flask(__name__)

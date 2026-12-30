@@ -1786,8 +1786,8 @@ pub struct RouterFacts {
     pub parameters: Vec<RouterParameter>,
     /// What calls pass. All of them in the files the rest is kept for; in
     /// others, those passing something named as a router or an application, or
-    /// passing one imported name to another. A file with one of these has the
-    /// rest kept too.
+    /// passing one imported name to another, and those of an `init_app`. A file
+    /// with one of these has the rest kept too.
     pub passed: Vec<RouterArguments>,
     /// Functions named other than to call them, `HOOKS = [register]`: names
     /// this file imports, and in the files the rest is kept for any name or

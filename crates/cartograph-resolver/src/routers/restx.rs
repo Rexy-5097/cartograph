@@ -216,7 +216,7 @@ impl<'a> Names<'a> {
             let Some(api) = self.restx_api(file, &object.join("."), call.span) else {
                 continue;
             };
-            // What a file that builds no router passes is not always kept.
+            // `api.init_app()` gives it none, and nothing is kept of the call.
             let Some(passed) = self.scopes(file).passed.get(&call.span) else {
                 continue;
             };
