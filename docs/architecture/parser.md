@@ -176,8 +176,10 @@ upper-cases every name, so there `'patch'` is `PATCH`.
 tree-sitter yields a tree for any input. Error regions become structured
 diagnostics (capped at 25/file, then a `Truncated` marker); extraction
 continues on well-formed regions (`CompleteWithErrors`). Unreadable and
-non-UTF-8 files yield `Failed` with a diagnostic. **No file can abort a
-repository walk**, and diagnostic messages carry structural metadata only —
+non-UTF-8 files yield `Failed` with a diagnostic. So does a Python file that
+could overflow the grammar's scanner, which would end the process (#258): one
+with a quote in it that is indented to more than 510 different widths, or to
+more than 383 when it has many quotes. **No file can abort a repository walk**, and diagnostic messages carry structural metadata only —
 never source text (RULE 015).
 
 ## Known limitations (deliberate)
