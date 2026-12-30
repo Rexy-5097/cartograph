@@ -75,7 +75,10 @@ specification writes.
 deterministically so declaration order cannot change the canonical form. A
 missing method is `Methods::Unknown` — **never defaulted to GET**. Flask's
 `@app.route("/x")` does accept GET at runtime, but that is framework semantics,
-which is inference and belongs to a later milestone with evidence attached.
+which is inference and belongs to a later milestone with evidence attached. A
+flask-restx `Resource` states its methods by the functions it defines, `def get`
+and `def post` ([routers.md](routers.md#flask-restx)), so those are read, not
+inferred.
 
 **Trailing slashes** are preserved, not collapsed. `/orders` and `/orders/`
 produce different canonical paths, and `shape()` renders the difference.
@@ -168,7 +171,7 @@ needs it so clicking an eventual edge shows the original source position.
 
 ## Known limitations
 
-- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint prefixes,
+- Route mount prefixes (`APIRouter(prefix=…)`, Flask blueprint and flask-restx prefixes,
   Django `include()`) are not applied here. They are composed into the declared
   path before it is normalised: see [router prefix composition](routers.md) and
   [Django URL confs](urlconf.md).

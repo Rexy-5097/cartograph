@@ -31,6 +31,43 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `trace` say that instead of only that nothing has the name, and `blast` says
   it above the list when a subclass keeps the table in the graph.
 
+### Fixed — a flask-restx route is matched at the path the application serves
+
+The prefix of an `Api` and the path of a `Namespace` were not read. With
+`api = Api(app, prefix="/api")` and `api.add_namespace(users, path="/users")`, a
+request to `/me` was linked to `@users.route("/me")` with confidence, and one to
+`/api/users/me` matched nothing (#326). For flask-restx and flask-restplus:
+
+- The blueprint's prefix, the `Api`'s, the namespace's path and the route's are
+  now put together, also across modules, factories, `init_app` and classes
+  derived from `Api`.
+- Where one of them is not known, the route is refused as one whose mount is
+  unknown. That is so for a namespace that is added in a loop, or nowhere that
+  can be seen.
+- `@ns.route("/me", "/self")` declares both paths, and `@ns.route("")` the
+  namespace's own.
+- A resource serves the methods it defines functions for: a `POST` is no longer
+  linked to a class that only has `def get`. Where the class may have other
+  methods, from a base of the project say, any method still is.
+
+`add_resource` is still not read, and neither is flask-restful. See
+[the rules](docs/resolver/routers.md#flask-restx).
+
+### Fixed — a deeply indented Python file no longer ends the process
+
+With a string inside 511 nested blocks the Python grammar's scanner overflowed
+its state and the process ended with no output (#258). Such a file is now a
+failed file with a diagnostic, `IndentedTooDeeply`, and the rest is analysed.
+
+### Fixed — the architecture gate finds a dependency however it is declared
+
+QG-006 read manifests line by line and knew only `name = ...`. A prohibited crate
+passed when it was declared as `[dependencies.sqlx]`, `db = { package = "diesel" }`
+or `redis.workspace = true`, and so did `petgraph` in a table outside
+`cartograph-graph` (#275). The manifests are now parsed, with names given in the
+workspace's manifest followed. The gate needs Python 3.11 or newer. Nothing in the
+repository was in breach.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its
