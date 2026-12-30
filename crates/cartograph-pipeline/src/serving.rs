@@ -154,6 +154,10 @@ impl<'a> Serving<'a> {
                 );
                 placed.dispatch = Dispatch {
                     in_tests: self.in_tests.contains(analysis.path.as_str()),
+                    names_no_view: analysis
+                        .module_facts
+                        .routes_without_view
+                        .contains(&route.span),
                     is_conditional: place.as_ref().is_some_and(|p| self.is_conditional(p)),
                     place: place.clone(),
                     unread: None,

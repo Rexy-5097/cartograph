@@ -6,7 +6,9 @@
 //! the better match, which is how Flask chooses, so the order decides only where
 //! it is known and the first route is certain to take the request.
 
-use crate::canonical::{CanonicalRoute, Segment};
+use cartograph_parser::model::HttpMethodHint;
+
+use crate::canonical::{CanonicalRoute, Methods, NormalizationNote, Segment};
 use crate::dispatch::Choice;
 use crate::matching::{Candidate, MatchReason, MethodCompatibility, PathCompatibility};
 
@@ -49,7 +51,7 @@ fn is_before(one: &Candidate, other: &Candidate) -> bool {
 
 /// Whether the two are declared for the same paths. Of two such routes one is
 /// never reached, so they are likelier the two branches of an `if`.
-fn is_the_same(one: &Candidate, other: &Candidate) -> bool {
+pub(crate) fn is_the_same(one: &Candidate, other: &Candidate) -> bool {
     let (one, other) = (&one.route.path.segments, &other.route.path.segments);
     one.len() == other.len()
         && one.iter().zip(other).all(|pair| match pair {
@@ -69,7 +71,9 @@ fn takes(client: &CanonicalRoute, candidate: &Candidate) -> bool {
     let wildcard = candidate.path == PathCompatibility::WildcardSuffix;
     let by_method = match route.dispatch.place.as_ref().map(|place| place.choice) {
         Some(Choice::FirstPath) => true,
-        Some(Choice::FirstDeclared) => candidate.method == MethodCompatibility::Exact,
+        Some(Choice::FirstDeclared) => {
+            candidate.method == MethodCompatibility::Exact || is_a_get(client, candidate)
+        }
         _ => false,
     };
     let slash = route.path.trailing_slash == client.path.trailing_slash
@@ -85,6 +89,16 @@ fn takes(client: &CanonicalRoute, candidate: &Candidate) -> bool {
             }
             _ => true,
         })
+}
+
+/// Whether the request is a `fetch` given only an address, which can only send
+/// `GET`, and the route states that it serves it.
+fn is_a_get(client: &CanonicalRoute, candidate: &Candidate) -> bool {
+    let methods = &candidate.route.methods;
+    client
+        .notes
+        .contains(&NormalizationNote::FetchWithoutMethod)
+        && matches!(methods, Methods::Declared(served) if served.contains(&HttpMethodHint::Get))
 }
 
 /// Whether a converter is certain to accept `value`.

@@ -1816,7 +1816,7 @@ impl<'a> Walker<'a, '_> {
         self.extract_router_declaration(node, &name);
 
         if let (true, Some(right)) = (self.scope.is_empty(), node.child_by_field_name("right")) {
-            self.note_list_parts(&name, right, &mut true);
+            self.note_list_parts(&name, right, true);
         }
         if name == "urlpatterns" && self.scope.is_empty() {
             if let Some(right) = node.child_by_field_name("right") {
@@ -1902,7 +1902,7 @@ impl<'a> Walker<'a, '_> {
         ) {
             if left.kind() == "identifier" {
                 let list = self.text(left);
-                self.note_list_parts(&list, right, &mut false);
+                self.note_list_parts(&list, right, false);
             }
         }
         let is_urlpatterns = node
@@ -1917,47 +1917,81 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Notes what `value` adds to the list `list`: each operand of a `+`, in
-    /// order. `starts` is whether the next of them starts the list.
-    fn note_list_parts(&mut self, list: &str, value: Node<'_>, starts: &mut bool) {
-        let value = unwrap_python_value(value);
-        match value.kind() {
-            "binary_operator" if is_plus_operator(value, self.source) => {
-                // `a + b + c` is `(a + b) + c`, as deep as it is long.
-                let (mut first, mut others) = (value, Vec::new());
-                while first.kind() == "binary_operator" && is_plus_operator(first, self.source) {
-                    others.extend(first.child_by_field_name("right"));
-                    let Some(left) = first.child_by_field_name("left") else {
-                        break;
-                    };
-                    first = left;
+    /// order. `starts` is whether the first of them starts the list.
+    ///
+    /// With a stack of its own: what is generated may be nested thousands deep.
+    fn note_list_parts(&mut self, list: &str, value: Node<'_>, mut starts: bool) {
+        // `None` is where what follows starts the list again.
+        let mut waiting = vec![Some(value)];
+        while let Some(next) = waiting.pop() {
+            let Some(value) = next.map(unwrap_python_value) else {
+                starts = true;
+                continue;
+            };
+            match value.kind() {
+                "binary_operator" if is_plus_operator(value, self.source) => {
+                    waiting.push(value.child_by_field_name("right"));
+                    waiting.push(value.child_by_field_name("left"));
                 }
-                self.note_list_parts(list, first, starts);
-                for operand in others.into_iter().rev() {
-                    self.note_list_parts(list, operand, starts);
+                "string" | "concatenated_string" | "integer" | "dictionary" => {}
+                // One or the other is there, so neither comes before the other:
+                // `a if X else b`, and `X and a or b`.
+                "conditional_expression" | "boolean_operator" => {
+                    let mut cursor = value.walk();
+                    let branches: Vec<_> = value.named_children(&mut cursor).collect();
+                    waiting.push(None);
+                    for branch in branches.into_iter().rev() {
+                        waiting.extend([Some(branch), None]);
+                    }
                 }
-            }
-            "string" | "concatenated_string" | "integer" | "dictionary" => {}
-            // One or the other is there, so neither comes before the other.
-            "conditional_expression" => {
-                let mut cursor = value.walk();
-                for branch in value.named_children(&mut cursor) {
-                    *starts = true;
-                    self.note_list_parts(list, branch, starts);
+                // `urlpatterns = urlpatterns + […]` goes on with the list, and
+                // `urlpatterns = […] + urlpatterns` has put its own in front.
+                "identifier" if self.text(value) == list => starts = false,
+                _ => {
+                    let span = span_of(value, self.source);
+                    self.analysis.module_facts.url_list_parts.push(ListPart {
+                        list: list.to_owned(),
+                        starts: std::mem::take(&mut starts),
+                        span,
+                    });
                 }
-                *starts = true;
-            }
-            // `urlpatterns = urlpatterns + […]` goes on with the list, and
-            // `urlpatterns = […] + urlpatterns` has put its own in front.
-            "identifier" if self.text(value) == list => *starts = false,
-            _ => {
-                let span = span_of(value, self.source);
-                self.analysis.module_facts.url_list_parts.push(ListPart {
-                    list: list.to_owned(),
-                    starts: std::mem::take(starts),
-                    span,
-                });
             }
         }
+    }
+
+    /// Forgets the parts of a module-scope list that is put into another order,
+    /// so that the order of its entries is not known: `urlpatterns.sort(…)`,
+    /// `urlpatterns.reverse()`, and what `sorted` and `reversed` are given.
+    fn forget_reordered_lists(&mut self, callee: &Callee, call: Node<'_>) {
+        if !self.scope.is_empty() || self.analysis.module_facts.url_list_parts.is_empty() {
+            return;
+        }
+        let mut lists = std::collections::HashSet::new();
+        match callee {
+            Callee::Member { object, property } if matches!(&**property, "sort" | "reverse") => {
+                if let [list] = object.as_slice() {
+                    lists.insert(list.as_str());
+                }
+            }
+            Callee::Identifier { name } if matches!(&**name, "sorted" | "reversed") => {
+                let mut waiting = vec![call];
+                while let Some(node) = waiting.pop() {
+                    if node.kind() == "identifier" {
+                        lists.insert(self.slice(node));
+                    }
+                    let mut cursor = node.walk();
+                    waiting.extend(node.named_children(&mut cursor));
+                }
+            }
+            _ => return,
+        }
+        let at = span_of(call, self.source);
+        let holds_it = |span: Span| {
+            (span.start_line, span.start_column) <= (at.start_line, at.start_column)
+                && (at.end_line, at.end_column) <= (span.end_line, span.end_column)
+        };
+        let parts = &mut self.analysis.module_facts.url_list_parts;
+        parts.retain(|part| !lists.contains(part.list.as_str()) && !holds_it(part.span));
     }
 
     /// Notes the names a literal `__all__` lists, and whether they are all it
@@ -2176,6 +2210,7 @@ impl<'a> Walker<'a, '_> {
         self.extract_router_inclusion(&callee, arguments, node);
         self.extract_urlpatterns_extend(&callee, arguments);
         self.extract_list_growth(&callee, arguments);
+        self.forget_reordered_lists(&callee, node);
         self.observe_http(&callee, arguments, node);
     }
 
@@ -2204,7 +2239,7 @@ impl<'a> Walker<'a, '_> {
         let (Callee::Member { object, property }, Some(arguments)) = (callee, arguments) else {
             return;
         };
-        let mut starts = match property.as_str() {
+        let starts = match property.as_str() {
             "append" | "extend" => false,
             "insert" => true,
             _ => return,
@@ -2214,7 +2249,7 @@ impl<'a> Walker<'a, '_> {
         };
         let mut cursor = arguments.walk();
         if let Some(added) = arguments.named_children(&mut cursor).last() {
-            self.note_list_parts(list, added, &mut starts);
+            self.note_list_parts(list, added, starts);
         }
     }
 
@@ -2810,8 +2845,20 @@ impl<'a> Walker<'a, '_> {
         let Some(path_node) = argument(0, path_name).map(unwrap_python_value) else {
             return;
         };
-        let handler = argument(handler_place, handler_name)
-            .and_then(|handler| self.handler_reference(handler));
+        let view = argument(handler_place, handler_name).filter(|view| view.kind() != "none");
+        if property == "add_url_rule" {
+            // Such a rule is there for `url_for` and never takes a request.
+            let build_only = argument(usize::MAX, "build_only");
+            if build_only.is_some_and(|value| value.kind() == "true") {
+                return;
+            }
+            if view.is_none() && !has_splat(args) {
+                let span = span_of(call, self.source);
+                let facts = &mut self.analysis.module_facts;
+                facts.routes_without_view.push(span);
+            }
+        }
+        let handler = view.and_then(|view| self.handler_reference(view));
         self.keep_inner_handler(handler.as_deref());
         self.record_expression_bindings(path_node);
         // What `X.as_view()` returns states the methods of its class.
@@ -3919,6 +3966,14 @@ fn assigned_value(node: Node<'_>, source: &str) -> Option<AssignedValue> {
 
 /// The value inside any parentheses, and at the end of a chained assignment:
 /// `("orders")` and `x = "orders"` are the string.
+/// Whether a call is given `*args` or `**options`, which may hold anything.
+fn has_splat(arguments: Node<'_>) -> bool {
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .any(|argument| matches!(argument.kind(), "list_splat" | "dictionary_splat"))
+}
+
 fn unwrap_python_value(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {

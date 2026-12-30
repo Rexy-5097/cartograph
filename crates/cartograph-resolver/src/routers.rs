@@ -257,6 +257,24 @@ fn possible_mount(parent: Option<RouterId>, inclusion: &RouterInclusion) -> Poss
     (parent, inclusion.prefix_unresolved || !bare)
 }
 
+/// Notes that `mount` may be of any of `children`, and gives those of them that
+/// are not built as routers.
+fn mount_one_of(
+    children: Vec<Located>,
+    mount: &PossibleMount,
+    possible: &mut PossibleMounts,
+) -> Vec<RouterId> {
+    let mut unrecognised = Vec::new();
+    for child in children {
+        let (router, not_built) = child.mounted();
+        unrecognised.extend(not_built);
+        if let Some(id) = router {
+            possible.entry(id).or_default().push(mount.clone());
+        }
+    }
+    unrecognised
+}
+
 /// How deep an inclusion chain may go before it is treated as a cycle.
 const MAX_INCLUSION_DEPTH: usize = 12;
 
@@ -318,8 +336,9 @@ impl RouterIndex {
         // Included, but not built by a constructor recognised as a router.
         let mut unrecognised: HashSet<RouterId> = HashSet::new();
         let (mut unidentified_child, mut unidentified_blueprint) = (false, false);
-        // Applications known only by the name another of the file has.
-        let mut same_named = Vec::new();
+        // Applications known only by the name another of the file has, and those
+        // mounted at the root of something that is not identified.
+        let (mut same_named, mut at_a_root) = (Vec::new(), Vec::new());
         let (ninja_apis, url_mounts) = ninja_apis(&names, files, modules);
         let ninja_parents = names.ninja_parents(&mut unrecognised);
         for file in files {
@@ -369,14 +388,8 @@ impl RouterIndex {
                     // One of these is mounted here, and which is not known.
                     Located::OneOf(children) => {
                         let mount = possible_mount(parent, inclusion);
-                        for child in children {
-                            *unidentified |= child.is_unidentified() && moves;
-                            let (router, not_built) = child.mounted();
-                            unrecognised.extend(not_built);
-                            if let Some(id) = router {
-                                possible.entry(id).or_default().push(mount.clone());
-                            }
-                        }
+                        *unidentified |= moves && children.iter().any(Located::is_unidentified);
+                        unrecognised.extend(mount_one_of(children, &mount, &mut possible));
                         continue;
                     }
                     Located::Unknown | Located::Unbound => {
@@ -385,6 +398,11 @@ impl RouterIndex {
                     }
                 };
                 let Some(parent) = parent else {
+                    // `Starlette().mount("/", app)` leaves it at its own path.
+                    if is_mount_at_the_root(file, inclusion) {
+                        at_a_root.push(child);
+                        continue;
+                    }
                     *unknown_parents.entry(child).or_default() += 1;
                     continue;
                 };
@@ -397,6 +415,11 @@ impl RouterIndex {
                 let mount = names.mount(file, inclusion, parent);
                 parents.entry(child).or_default().push(mount);
             }
+        }
+
+        // One that is mounted elsewhere too is served at two paths.
+        for child in at_a_root.into_iter().filter(|c| parents.contains_key(c)) {
+            *unknown_parents.entry(child).or_default() += 1;
         }
 
         let mut mounts = Mounts {
@@ -505,6 +528,16 @@ impl RouterIndex {
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
+}
+
+/// Whether an inclusion mounts an application at the root of what is not itself
+/// mounted under a path in the same file.
+fn is_mount_at_the_root(file: &FileAnalysis, inclusion: &RouterInclusion) -> bool {
+    let parent_is_mounted = || {
+        let mut others = file.router_inclusions.iter();
+        others.any(|other| other.mounts_application && other.child == inclusion.parent)
+    };
+    inclusion.mounts_application && inclusion.prefix.as_deref() == Some("") && !parent_is_mounted()
 }
 
 /// `declared`, and the applications known only by the name another of the file
@@ -1400,6 +1433,7 @@ impl<'a> Names<'a> {
             file: file.path.clone(),
             scope: self.function_of(file, at),
             at,
+            decorates: None,
         }
     }
 
@@ -3012,6 +3046,7 @@ fn places(
             continue;
         };
         let mut found = HashMap::new();
+        let decorated = decorated_by(file);
         for (span, ids) in on {
             // A class may be given to a function that registers its routes
             // again, so theirs are in no known order.
@@ -3020,13 +3055,36 @@ fn places(
             };
             let router = known.entry(id).or_insert_with(|| place_of(id, graph));
             if let Some(mut place) = router.clone() {
-                place.steps.push(names.step(file, *span));
+                place.steps.push(Step {
+                    decorates: decorated.get(span).copied(),
+                    ..names.step(file, *span)
+                });
                 found.insert(*span, place);
             }
         }
         places.insert(file.path.clone(), found);
     }
     places
+}
+
+/// Where the function begins that each route decorator of `file` is put on: the
+/// first declared after it.
+fn decorated_by(file: &FileAnalysis) -> HashMap<Span, (u32, u32)> {
+    let mut begins: Vec<_> = file
+        .symbols
+        .iter()
+        .filter(|symbol| is_function(symbol.kind) || is_class(symbol.kind))
+        .map(|symbol| start(symbol.span))
+        .collect();
+    begins.sort_unstable();
+    file.routes
+        .iter()
+        .filter(|route| route.style != RouteDeclarationStyle::Registration)
+        .filter_map(|route| {
+            let next = begins.partition_point(|begin| *begin < start(route.span));
+            Some((route.span, *begins.get(next)?))
+        })
+        .collect()
 }
 
 /// Where the routes of `id` stand: the inclusions that lead to it from the

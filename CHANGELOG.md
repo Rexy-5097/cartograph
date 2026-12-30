@@ -13,12 +13,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   route ambiguous, nor takes its request (part of #343).
 - A path written with **constants** is read: `@app.get(STATS)`,
   `path(f"{API}orders/", view)`, `PREFIX + "/orders"`. So are routes added by a
-  call, FastAPI's `add_api_route` and Flask's `add_url_rule`. Before, a request
-  to one was refused, or linked to a route such as `/orders/{id}` beside it
-  (part of #323).
+  call, FastAPI's `add_api_route` and Flask's `add_url_rule`; one that only names
+  an endpoint gives way to the view beside it. Before, a request to one was
+  refused, or linked to a route such as `/orders/{id}` beside it (part of #323).
 - An application mounted in another, `app.mount("/api/v1", v1)`, is served
-  **under that path**. Before, a request to `/api/v1/orders` found nothing and
-  one to `/orders` was linked (part of #343).
+  **under that path**, and no longer at its own. Before, a request to
+  `/api/v1/orders` found nothing and one to `/orders` was linked (part of #343).
 - A request is refused when a route **that could not be read** may take it
   first: `re_path(r"^api/orders/(?:stats|summary)/$", …)` in front of
   `path("api/orders/<str:number>/", …)`. `match` names that route. The reason
@@ -35,7 +35,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In Django and FastAPI **the route declared first** gets the request, where the
   order is known: `/users/me` goes to `/users/{user_id}` when that stands above
   it, and `/users/7/` to the first of `<int:pk>/` and `<slug:name>/` instead of
-  being ambiguous (part of #343).
+  being ambiguous. In FastAPI the method of the request has to be known too, or
+  the request a `fetch` given only an address (part of #343).
 
 See [route matching](docs/resolver/matching.md).
 

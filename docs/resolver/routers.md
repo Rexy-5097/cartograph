@@ -125,8 +125,14 @@ module (`v1.app`) or what a function of the project returns (`create_v1()`):
 its routes, and those of the routers included in it, are served under
 `/api/v1` and not at their own path. One mounted at two paths, at a path that
 is not written out, or on a parent that cannot be identified is refused as a
-router is. Anything else that is mounted, such as `StaticFiles(...)` or
+router is. Mounted at `"/"` or `""` on such a parent (`Starlette()`, a
+parameter), it stays at its own path, unless it is mounted elsewhere too or that
+parent is itself mounted in the same file. Anything else that is mounted, such as `StaticFiles(...)` or
 `make_asgi_app()`, is no application of the project and changes nothing.
+
+Known limit: an application that also runs on its own, in a deployment beside the
+one that mounts it, is taken to be served under the mount path alone. A request to
+its own path (`/orders` of a `v1` mounted at `/api/v1`) is then not linked.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
 It cannot produce an edge. For a simple attribute on a settings instance,

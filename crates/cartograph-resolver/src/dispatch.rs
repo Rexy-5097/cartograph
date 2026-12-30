@@ -26,6 +26,9 @@ pub struct Dispatch {
     pub unread: Option<Unread>,
     /// The methods it serves, when the framework says so and the route does not.
     pub allowed: Option<Allowed>,
+    /// Whether it names an endpoint and no view: Flask's
+    /// `add_url_rule("/", endpoint="index")`.
+    pub names_no_view: bool,
     /// Whether it, or what mounts it, is in an `if`, and so may not be there.
     pub is_conditional: bool,
 }
@@ -132,6 +135,9 @@ pub struct Step {
     pub scope: Option<Span>,
     /// Where it is.
     pub at: Span,
+    /// Where the function begins that it decorates, when it is a decorator. Of
+    /// several on one function the lowest runs first.
+    pub decorates: Option<(u32, u32)>,
 }
 
 impl Step {
@@ -173,8 +179,9 @@ impl Place {
         let mut steps = self.steps.iter().zip(&other.steps);
         let (ours, theirs) = steps.find(|(ours, theirs)| ours != theirs)?;
         let start = |step: &Step| (step.at.start_line, step.at.start_column);
+        let on_one_function = ours.decorates.is_some() && ours.decorates == theirs.decorates;
         (ours.file == theirs.file && ours.scope == theirs.scope && start(ours) != start(theirs))
-            .then(|| start(ours) < start(theirs))
+            .then(|| (start(ours) < start(theirs)) != on_one_function)
     }
 
     /// Whether the two are known to be routes of different applications.
@@ -270,6 +277,7 @@ mod tests {
             file: file.to_owned(),
             scope: scope.map(span),
             at: span(line),
+            decorates: None,
         }
     }
 

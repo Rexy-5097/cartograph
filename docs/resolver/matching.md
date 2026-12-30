@@ -37,6 +37,14 @@ test's by its name (a folder `test`, `tests` or `__tests__`, `test_*.py`,
 `include("…")` of the application leads to it: the folder `tests` of a project
 about examinations is a part of the application.
 
+**A Flask rule that names no view gives way to the route that has one.**
+`app.add_url_rule("/", endpoint="index")` beside the blueprint's
+`@bp.route("/")` gives the page a second name for `url_for`. It is left out when
+another route that fits the request is declared for the same path, with or
+without the slash at the end. Where there is none it is a route like any other,
+and the edge ends at the route, since the view is not looked up by its endpoint.
+A rule with `build_only=True` takes no requests and is no route.
+
 ## Compatibility rules
 
 ### Method
@@ -185,7 +193,8 @@ All of this has to hold:
 - the request is written in full, and the route is certain to take it: it is not
   in an `if`, its parameters have no converter, or `str`, `int` or `slug` with a
   value that fits, and it ends in a slash when the request does;
-- in FastAPI both state the same method. Django chooses by the path alone;
+- in FastAPI both state the same method, or the route serves `GET` and the
+  request is a `fetch` given only an address. Django chooses by the path alone;
 - no other candidate is declared for the same paths: that is more likely the
   other branch of an `if`.
 
@@ -264,9 +273,12 @@ all of this has to hold:
 - **It is not known to stand behind the route that fits.** Django and FastAPI
   serve a request by the first route that fits, in the order of the list or of
   the decorators, and an `include` stands for all that it brings. The order is
-  known within one list, one module and one function. A list put together by a
-  call, `insert`, or a list put in front of another leaves it unknown. Flask
-  does not go by the order at all.
+  known within one list, one module and one function. Of several decorators on
+  one function the lowest comes first. A list put together by a call, `insert`,
+  or a list put in front of another leaves it unknown, and so does putting a list
+  into another order in its own module (`urlpatterns.sort(…)`, `reverse()`,
+  `sorted(…)`, `reversed(…)`). A slice such as `urlpatterns[::-1]` is not seen.
+  Flask does not go by the order at all.
 - **It serves the request's method, is not declared for tests only, belongs to
   no other application, and has another handler.**
 - **Its path fits.** A pattern is tested on the path, without and with the slash

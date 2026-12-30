@@ -78,6 +78,36 @@ fn a_url_conf_is_read_in_the_order_of_its_list() {
             "urlpatterns = [path('a', a)] if X else [path('b', b)]",
             None,
         ),
+        (
+            "urlpatterns = (X and [path('a', a)] or []) + [path('b', b)]",
+            None,
+        ),
+        // Put into another order.
+        (
+            "urlpatterns = [path('a', a), path('b', b)]\nurlpatterns.sort(key=k)",
+            None,
+        ),
+        (
+            "urlpatterns = [path('a', a), path('b', b)]\nurlpatterns.reverse()",
+            None,
+        ),
+        (
+            "urlpatterns = list(reversed([path('a', a), path('b', b)]))",
+            None,
+        ),
+        (
+            "urls = [path('a', a), path('b', b)]\nurlpatterns = sorted(urls, key=k)",
+            None,
+        ),
+        // Another list, and what is added afterwards.
+        (
+            "urlpatterns = [path('a', a), path('b', b)]\nnames.sort()\nx = sorted(names)",
+            first,
+        ),
+        (
+            "urlpatterns = [path('c', c)]\nurlpatterns.sort()\nurlpatterns += [path('a', a), path('b', b)]",
+            first,
+        ),
         // The list that is spliced decides, not where it is written.
         (
             "late = [path('a', a)]\nurlpatterns = [path('b', b)] + late",
@@ -151,6 +181,8 @@ fn a_fastapi_route_stands_where_it_is_added_to_the_application() {
             format!("sub = FastAPI()\n{b}@sub.get('/a')\ndef a(): ...\napp.mount('/s', sub)\n"),
             second,
         ),
+        // A decorator is applied after the one below it.
+        (format!("@app.get('/x')\n{a}{b}"), first),
         // Not included where it is seen, or at a time that is not known.
         (format!("{on_router}{b}"), None),
         (

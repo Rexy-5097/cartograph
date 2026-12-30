@@ -498,6 +498,7 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
     if leave_out_refused(client, &mut candidates) && candidates.is_empty() {
         return MatchResult::new(client, MatchStatus::NoMatch, candidates);
     }
+    set_aside_endpoint_rules(&mut candidates);
 
     // Most specific path first, then strongest evidence; ties broken on the
     // route's own path so ordering cannot depend on index insertion order.
@@ -602,6 +603,28 @@ fn set_aside_routes_of_tests(client: &CanonicalRoute, candidates: &mut Vec<Candi
     {
         candidates.retain(|candidate| !in_tests(candidate));
     }
+}
+
+/// Leaves out the rules that name an endpoint and no view, where another route
+/// is declared for the same paths.
+///
+/// `app.add_url_rule("/", endpoint="index")` beside the blueprint's
+/// `@bp.route("/")` gives the page a second name, for `url_for`, and
+/// `add_url_rule("/orders/", "orders")` beside `/orders` a second form, so the
+/// trailing slash does not count. Where no other route is for its path, such a
+/// rule is a route like any other.
+fn set_aside_endpoint_rules(candidates: &mut Vec<Candidate>) {
+    let (rules, mut left): (Vec<_>, Vec<_>) = std::mem::take(candidates)
+        .into_iter()
+        .partition(|candidate| candidate.route.dispatch.names_no_view);
+    let views = left.len();
+    for rule in rules {
+        let has_a_view = |view| declared_first::is_the_same(&rule, view);
+        if !left[..views].iter().any(has_a_view) {
+            left.push(rule);
+        }
+    }
+    *candidates = left;
 }
 
 /// Leaves out the routes whose converter does not accept the request (#343),

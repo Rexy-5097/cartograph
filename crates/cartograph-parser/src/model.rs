@@ -329,6 +329,10 @@ pub struct ModuleFacts {
     /// by their spans: `@app.route("/x")`, but not `methods=NAMES`. What that
     /// means is the framework's to say (#343).
     pub routes_without_methods: Vec<Span>,
+    /// The `add_url_rule` calls that are given no view function, by their spans:
+    /// `app.add_url_rule("/", endpoint="index")`. What the endpoint names serves
+    /// them, and it is nearly always one that a route beside it declares.
+    pub routes_without_view: Vec<Span>,
     /// The functions that a decorator of Django's or of Django REST Framework's
     /// restricts to some methods: `@require_POST`, `@api_view(["GET"])`.
     pub view_methods: Vec<ViewMethods>,

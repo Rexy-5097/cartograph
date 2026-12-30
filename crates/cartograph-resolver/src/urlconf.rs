@@ -279,6 +279,7 @@ impl UrlConfIndex {
                 file: file.to_owned(),
                 scope: Some(self.list_around(file, at)?),
                 at,
+                decorates: None,
             });
             match self.place(file, at).1.as_slice() {
                 [] => {

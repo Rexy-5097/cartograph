@@ -1050,3 +1050,171 @@ if DEV:
 def me(): ...
 => GET /api/tail/ = strong views.tail
 => GET /users/me = exact me
+
+### a rule that only names an endpoint leaves the page to its view
+--- flaskr/__init__.py
+from flask import Flask
+from . import blog
+def create_app():
+    app = Flask(__name__)
+    app.register_blueprint(blog.bp)
+    app.add_url_rule('/', endpoint='index')
+    app.add_url_rule('/home', endpoint='blog.index')
+    app.add_url_rule('/posts/<int:id>', None, view_func=None)
+    app.add_url_rule('/posts', endpoint='add', methods=['POST'])
+    return app
+--- flaskr/blog.py
+from flask import Blueprint
+bp = Blueprint('blog', __name__)
+@bp.route('/')
+def index(): ...
+@bp.route('/posts/<int:id>')
+def post(id): ...
+@bp.route('/posts')
+def posts(): ...
+=> GET / = strong index
+=> - / = strong index
+=> ? / = strong index
+=> GET /home = strong no handler
+=> GET /posts/7 = strong post
+=> GET /posts = strong posts
+=> POST /posts = exact no handler
+
+### a rule for url_for alone takes no request
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.route('/uploads/<name>')
+def download_file(name): ...
+app.add_url_rule('/uploads/<name>', endpoint='download_file', build_only=True)
+@app.route('/items/<id>')
+def item(id): ...
+app.add_url_rule('/items/latest', endpoint='latest', build_only=True)
+app.add_url_rule('/cdn/<name>', endpoint='cdn', build_only=True)
+app.add_url_rule('/made/<name>', 'made', item, build_only=False)
+=> GET /uploads/a.png = strong download_file
+=> GET /uploads/${id} = strong download_file
+=> GET /items/latest = strong item
+=> GET /cdn/a = no-match
+=> GET /made/a = strong item
+
+### but a rule whose view is elsewhere, or is not read, still counts
+--- app.py
+from flask import Flask
+app = Flask(__name__)
+@app.route('/items/<id>')
+def item(id): ...
+app.add_url_rule('/items/latest', endpoint='latest')
+@app.endpoint('latest')
+def latest(): ...
+@app.route('/a')
+def a(): ...
+app.add_url_rule('/a', view_func=lambda: 'a')
+@app.route('/b')
+def b(): ...
+app.add_url_rule('/b', **options)
+@app.route('/c')
+def c(): ...
+app.add_url_rule('/c/', endpoint='c')
+=> GET /items/latest = strong no handler
+=> GET /a = ambiguous
+=> GET /b = ambiguous
+=> GET /c = strong c
+=> GET /c/ = strong c
+
+### an application at the root of something that is not known stays where it is
+--- api.py
+from fastapi import FastAPI
+one = FastAPI()
+@one.get('/users')
+def users(): ...
+two = FastAPI()
+@two.get('/orders')
+def orders(): ...
+three = FastAPI()
+@three.get('/items')
+def items(): ...
+--- main.py
+from starlette.applications import Starlette
+from elsewhere import build
+from api import one, two, three
+app = Starlette()
+app.mount('/', one)
+def attach(server):
+    server.mount('', two)
+made = build()
+made.mount('/', three)
+=> GET /users = exact users
+=> GET /orders = exact orders
+=> GET /items = exact items
+
+### but not under a path, nor when it is mounted twice, nor on what is mounted
+--- api.py
+from fastapi import FastAPI
+one = FastAPI()
+@one.get('/users')
+def users(): ...
+two = FastAPI()
+@two.get('/orders')
+def orders(): ...
+three = FastAPI()
+@three.get('/items')
+def items(): ...
+four = FastAPI()
+@four.get('/shops')
+def shops(): ...
+--- main.py
+import os
+from fastapi import FastAPI
+from starlette.applications import Starlette
+from api import one, two, three, four
+app = Starlette()
+app.mount('/v1', one)
+app.mount(os.environ['PREFIX'], two)
+known = FastAPI()
+known.mount('/v1', three)
+app.mount('/', three)
+middle = Starlette()
+middle.mount('/', four)
+known.mount('/v2', middle)
+=> GET /users = RoutePrefixUnknown
+=> GET /orders = RoutePrefixUnknown
+=> GET /items = RoutePrefixUnknown
+=> GET /shops = RoutePrefixUnknown
+
+### of two decorators on one function the lower runs first
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/items/{item_id}')
+@app.get('/items/latest')
+def read_item(item_id='latest'): ...
+@app.get('/users/me')
+@app.get('/users/{user_id}')
+def read_user(user_id='me'): ...
+=> GET /items/latest = exact read_item
+=> GET /users/me = strong read_user
+
+### a fetch given only an address sends GET
+--- main.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/users/{user_id}')
+def get_user(user_id): ...
+@app.get('/users/me')
+def get_me(): ...
+@app.post('/orders/{order_id}')
+def change(order_id): ...
+@app.get('/orders/latest')
+def latest(): ...
+=> - /users/me = strong get_user
+=> ? /users/me = strong get_me
+=> - /orders/latest = strong latest
+
+### Django entries that are put into another order
+--- project/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path('users/<str:name>/', views.user), path('users/me/', views.me)]
+urlpatterns.sort(key=lambda entry: '<' in str(entry.pattern))
+=> GET /users/me/ = strong views.me
