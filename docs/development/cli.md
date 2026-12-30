@@ -231,14 +231,15 @@ A table is one artefact per name. When more than one model names it, `blast`
 says so above the list, and which they are (#327):
 
 ```text
-Blast radius of Table users
+blast radius of Table users
+
   4 artefacts depend on it, up to 2 hops away
 
   `users` is named by 2 models: CrmUser (crm/models.py:6), ShopUser
-  (shop/models.py:6). Whether they share one Base, one database and one schema is
-  not read. If they do not, these are different tables, and some of what is listed
-  depends on another `users`. To ask about one of them, name its model: `cartograph
-  blast CrmUser`.
+  (shop/models.py:6). Whether they share one Base, one database and one schema
+  is not read. If they do not, these are different tables, and some of what is
+  listed depends on another `users`. To ask about one of them, name its model:
+  `cartograph blast CrmUser`.
 ```
 
 `--json` has them as `named_by`, and the MCP tool says it in `notes`. When every
