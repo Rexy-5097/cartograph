@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — `diff` no longer reports the removal of a request that is still there
+
+A function with two equal requests that became one was shown as
+"1 removed", although the function still calls the same handler (#343). The same
+claim written more or fewer times is no difference now. A request with another
+method, path or confidence, and the last of the equal ones, are reported as before.
+
 ### Fixed — a comprehension or lambda variable named like a model is not the model
 
 `[Order(1) for Order in kinds]`, `lambda Order: Order.objects.count()` and the

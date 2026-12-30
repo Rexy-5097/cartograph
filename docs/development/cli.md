@@ -265,6 +265,9 @@ after the result:
 Compares two checked-out trees and reports what changed architecturally:
 relationships added, removed and changed, and how many were unchanged.
 
+Two equal requests in one function state one relationship. Deleting one of them,
+or writing a third, is no difference; deleting the last one is a removal (#343).
+
 A relationship the later tree may still have is listed apart, as **no longer
 proved**, with the reason (#322): the request is still there and was refused, a
 second model now has the class's name, or a file has a syntax error it had not.
