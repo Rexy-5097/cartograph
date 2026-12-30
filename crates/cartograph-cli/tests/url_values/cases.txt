@@ -84,6 +84,12 @@ export function l(kind: string) {
     default: url = "/y"; return fetch(url); //= ClientPathNotCanonical
   }
 }
+export function m(kind: string) {
+  switch (kind) {
+    case "a": const url = "/api/orders"; return fetch(url); //= orders
+    default: return fetch(url); //= ClientPathNotCanonical
+  }
+}
 
 ### a name is read where it is written, not where the request is
 --- a.ts
@@ -380,6 +386,33 @@ OUTER.inner.orders = "/x";
 export const o = () => fetch(INNER.orders); //= ClientPathNotCanonical
 export const p = () => fetch(OUTER.inner.orders); //= ClientPathNotCanonical
 
+### an object that is changed through a part of it
+--- a.ts
+const ONE: any = { v1: { list: "/api/orders" }, v2: { list: "/api/customers" }, orders: "/api/orders" };
+const { v1, orders } = ONE;
+v1.list = "/x";
+export const a = () => fetch(ONE.v1.list); //= ClientPathNotCanonical
+export const b = () => fetch(ONE.v2.list); //= customers
+export const c = () => fetch(ONE.orders); //= orders
+const EACH: any = { v1: { list: "/api/orders" }, orders: "/api/orders" };
+Object.values(EACH).forEach((group: any) => { group.list = "/x"; });
+export const d = () => fetch(EACH.v1.list); //= ClientPathNotCanonical
+export const e = () => fetch(EACH.orders); //= orders
+const REST: any = { v1: { list: "/api/orders" }, orders: "/api/orders" };
+export function change() { const { orders, ...rest } = REST; rest.v1.list = "/x"; }
+export const f = () => fetch(REST.v1.list); //= ClientPathNotCanonical
+export const g = () => fetch(REST.orders); //= orders
+const COPY: any = { v1: { list: "/api/orders" }, orders: "/api/orders" };
+export function copy() { const mine = { ...COPY }; mine.v1.list = "/x"; mine.orders = "/x"; return mine; }
+export const h = () => fetch(COPY.v1.list); //= ClientPathNotCanonical
+export const i = () => fetch(COPY.orders); //= orders
+const CAST = { orders: "/api/orders" };
+(CAST as any).orders = "/x";
+export const j = () => fetch(CAST.orders); //= ClientPathNotCanonical
+const SAVED: any = { orders: "/api/orders" };
+SAVED.orders ??= "/x";
+export const k = () => fetch(SAVED.orders); //= ClientPathNotCanonical
+
 ### an object that is only read
 --- a.ts
 declare const key: string;
@@ -478,3 +511,169 @@ export const a = () => fetch(A); //= ClientPathNotCanonical
 export const b = () => fetch(A.orders); //= ClientPathNotCanonical
 const C: any = { ...C, orders: `${C.orders}/x` };
 export const c = () => fetch(C.orders); //= ClientPathNotCanonical
+
+### a helper that builds the address
+--- urls.ts
+const BASE = "/api";
+export const itemsUrl = (id: string) => `${BASE}/orders/${id}/items`;
+export function ordersUrl(): string { return BASE + "/orders"; }
+export const urls = {
+  orders: { items: (id: string) => `${BASE}/orders/${id}/items`, all: () => "/api/orders" },
+  items(id: string) { return `${BASE}/orders/${id}/items`; },
+  make: function (id: string) { return `${BASE}/orders/${id}/items`; },
+} as const;
+--- a.ts
+import axios from "axios";
+import { itemsUrl, ordersUrl, urls } from "./urls";
+import * as all from "./urls";
+const BASE = "/public";
+const http = axios.create({ baseURL: "/api" });
+const arrow = (id: string) => `/api/orders/${id}/items`;
+function declared(id: string) { return `/api/orders/${id}/items`; }
+const root = () => "/api/orders";
+const under = id => `/orders/${id}/items`;
+const api = (path: string) => `/api${path}`;
+const listed = (p: any) => { const q = new URLSearchParams(p); return `/api/orders?${q}`; };
+const checked = (id?: string) => { if (!id) { throw new Error("no id"); } return arrow(id); };
+const long = (id: string): string => { const base = "/api/orders"; return `${base}/${encodeURIComponent(id)}/items`; };
+const paged = (id: string, page?: number) => `/api/orders/${id}/items?page=${page}`;
+export const a = (id: string) => fetch(arrow(id)); //= items
+export const b = (id: string) => fetch(declared(id)); //= items
+export const c = (id: string) => fetch(itemsUrl(id)); //= items
+export const d = () => fetch(ordersUrl()); //= orders
+export const e = (id: string) => fetch(urls.orders.items(id)); //= items
+export const f = (id: string) => fetch(urls.items(id)); //= items
+export const g = (id: string) => fetch(urls["make"](id)); //= items
+export const h = (id: string) => fetch(all.urls.orders.items(id)); //= items
+export const i = (id: string) => fetch(`${root()}/${id}/items`); //= items
+export const j = () => fetch(api("/customers")); //= customers
+export const k = (p: any) => fetch(listed(p)); //= orders
+export const l = (id: string) => fetch(checked(id)); //= items
+export const m = (id: string) => fetch(long(id)); //= items
+export const n = (id: string) => http.get(under(id)); //= items
+export const o = () => fetch(arrow("1")); //= items
+export const p = (id: string) => fetch(paged(id)); //= items
+export function q(id: string) { const url = itemsUrl(id); return fetch(url); } //= items
+export function r(id: string) { const url = (x: string) => `/api/orders/${x}/${"items"}`; return fetch(url(id)); } //= items
+export function s(id: string) { return fetch(url(id)); function url(x: string) { return `/api/orders/${x}/items`; } } //= items
+export const t = () => fetch(ordersUrl(), { method: "POST" }); //= create
+export const u = (id: string) => fetch(ordersUrl() + "/" + id + "/items"); //= items
+export const v = (id: string) => fetch(all.itemsUrl?.(id)!); //= items
+export const w = (id: string) => fetch(api(`/orders/${id}/items`)); //= items
+
+### the argument of a helper is text where it stands
+--- a.ts
+const one = (id: string) => `/api/orders/${id}`;
+const BASE = "/api/orders";
+const hides = (BASE: string) => `${BASE}/1/items`;
+const id = "/admin";
+const second = (_: string, path: string) => `/api${path}`;
+const swap = (a: string, b: string) => second(b, a);
+export const a = () => fetch(one("1/items")); //= items
+export const b = () => fetch(hides("/other")); //= no-match
+export const c = () => fetch(hides(BASE)); //= items
+export const d = () => fetch(second("/customers", "/orders")); //= orders
+export const e = () => fetch(swap("/customers", "/orders")); //= customers
+export function f(id: string) { const url = (x: string) => `/api/${id}/${x}`; return fetch(url("items")); } //= ambiguous
+const outer = (x: string) => { const inner = (y: string) => `/api${y}`; return inner(x); };
+export const g = () => fetch(outer("/customers")); //= customers
+export const h = () => fetch(second("/customers")); //= ClientPathNotCanonical
+const wrong = (x: string) => { const inner = (y: string) => `/api/orders/${y}${x}`; return inner("1"); };
+export const i = () => fetch(wrong("/items")); //= ClientPathNotCanonical
+
+### a helper that may give something else
+--- a.ts
+declare const flag: boolean;
+declare const html: any;
+declare const rest: string[];
+const two = (id: string) => { if (flag) return "/api/customers"; return `/api/orders/${id}`; };
+const either = (id: string) => (flag ? "/api/customers" : "/api/orders");
+const later = async (id: string) => "/api/customers";
+function* many() { return "/api/customers"; }
+let changing = () => "/api/customers";
+function replaced() { return "/api/customers"; }
+replaced = () => "/other";
+const caught = () => { try { return "/api/customers"; } catch { } };
+const none = () => { "/api/customers"; };
+const curried = (id: string) => () => "/api/customers";
+const again = (id: string): string => `/api/customers/${again(id)}`;
+const tagged = (parts: any) => "/api/customers";
+const URLS: any = { list: () => "/api/customers", get item() { return "/api/customers"; }, kept: () => "/api/customers" };
+URLS.list = () => "/other";
+const table: any = { list: () => "/api/customers", base: "/x", self() { return this.base; } };
+export const a = () => fetch(two("1")); //= ClientPathNotCanonical
+export const b = () => fetch(either("1")); //= ClientPathNotCanonical
+export const c = () => fetch(later("1") as any); //= ClientPathNotCanonical
+export const d = () => fetch(many() as any); //= ClientPathNotCanonical
+export const e = () => fetch(changing()); //= ClientPathNotCanonical
+export const f = () => fetch(replaced()); //= ClientPathNotCanonical
+export const g = () => fetch(caught()!); //= ClientPathNotCanonical
+export const h = () => fetch(none() as any); //= ClientPathNotCanonical
+export const i = () => fetch(curried("1") as any); //= ClientPathNotCanonical
+export const j = () => fetch(again("1")); //= ClientPathNotCanonical
+export const k = () => fetch(tagged`x`); //= ClientPathNotCanonical
+export const l = () => fetch(URLS.list()); //= ClientPathNotCanonical
+export const m = () => fetch(URLS.item()); //= ClientPathNotCanonical
+export const n = () => fetch(URLS.kept()); //= customers
+export const o = () => fetch(URLS.kept); //= ClientPathNotCanonical
+export const p = () => fetch(table.self()); //= ClientPathNotCanonical
+export const q = (tagged: any) => fetch(tagged()); //= ClientPathNotCanonical
+export const r = () => fetch(useMemo(() => "/api/customers", [])); //= ClientPathNotCanonical
+export function s() { function url() { return "/api/customers"; } url = html; return fetch(url()); } //= ClientPathNotCanonical
+export const t = () => fetch(new tagged("1")); //= ClientPathNotCanonical
+export const u = () => fetch(tagged.call(null, "1")); //= ClientPathNotCanonical
+export const v = () => fetch(html + tagged<string>("1")); //= ClientPathNotCanonical
+
+### a parameter that is not the argument
+--- a.ts
+declare const ids: string[];
+const usual = (id = "1/items") => `/api/orders/${id}/items`;
+const taken = ({ id }: any) => `/api/orders/${id}/items`;
+const all = (...ids: string[]) => `/api/orders/${ids}/items`;
+const written = (id: string) => { id = "x/" + id; return `/api/orders/${id}/items`; };
+const pieces = (id: string) => { ({ id } = { id: "x" }); return `/api/orders/${id}/items`; };
+function typed(this: any, id: string) { return `/api/orders/${id}/items`; }
+export const a = () => fetch(usual("a/b")); //= items
+export const b = () => fetch(taken("a/b")); //= items
+export const c = () => fetch(all("a/b")); //= items
+export const d = () => fetch(written("a/b")); //= items
+export const e = () => fetch(pieces("a/b")); //= items
+export const f = () => fetch(typed("a/b")); //= items
+const arrow = (id: string) => `/api/orders/${id}/items`;
+export const g = () => fetch(arrow("a/b")); //= no-match
+export const h = () => fetch(arrow(...ids)); //= items
+export const i = (path: string) => fetch(((p: string) => `/api${p}`)(path)); //= ClientPathNotCanonical
+const api = (path: string) => `/api${path}`;
+export const j = (path: string) => fetch(api(path)); //= ClientPathNotCanonical
+const whole = (path: string) => path;
+export const k = (path: string) => fetch(whole(path)); //= ClientPathNotCanonical
+export const l = () => fetch(whole("/api/customers")); //= customers
+
+### a helper another file replaces
+--- urls.ts
+export const urls: any = { items: () => "/api/customers", kept: () => "/api/customers" };
+export const given: any = { items: () => "/api/customers" };
+function hidden() { return "/api/customers"; }
+export { hidden as shown };
+export const api = (path: string) => `/api${path}`;
+--- main.ts
+import { urls, given } from "./urls";
+declare function patch(value: any): void;
+urls.items = () => "/other";
+patch(given);
+patch(urls.kept);
+--- a.ts
+import { urls, given, shown, api } from "./urls";
+export const a = () => fetch(urls.items()); //= ClientPathNotCanonical
+export const b = () => fetch(urls.kept()); //= customers
+export const c = () => fetch(given.items()); //= ClientPathNotCanonical
+export const d = () => fetch(shown()); //= customers
+export const e = () => fetch(api("/customers")); //= customers
+export const f = (path: string) => fetch(api(path)); //= ClientPathNotCanonical
+
+### a part of a word in a constant of another file
+--- urls.ts
+export const ITEMS = `/api/orders/no${process.env.NUMBER}`;
+--- a.ts
+import { ITEMS } from "./urls";
+export const a = () => fetch(ITEMS + "/items"); //= items

@@ -38,6 +38,7 @@ mod outline;
 mod path_uses;
 mod senders;
 mod url_changes;
+mod url_helpers;
 mod url_values;
 
 use axios_through::Target;
@@ -441,6 +442,8 @@ struct ScopeIndex<'t> {
     bindings: std::cell::RefCell<
         std::collections::HashMap<String, std::collections::HashMap<usize, Option<Node<'t>>>>,
     >,
+    /// Every name the file assigns to, once asked.
+    assigned: std::cell::OnceCell<std::collections::HashSet<String>>,
 }
 
 impl<'t> ScopeIndex<'t> {
@@ -449,6 +452,7 @@ impl<'t> ScopeIndex<'t> {
             root,
             parents: std::cell::OnceCell::new(),
             bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
+            assigned: std::cell::OnceCell::new(),
         }
     }
 
@@ -5278,6 +5282,10 @@ mod tests {
                      function go(d) {\n  const e = f(d);\n  for (const g of e) { g.h = a; }\n  \
                      c = 3;\n  e.i = c;\n}\n";
         assert_eq!(built(plain), 0);
+        // Nor does a helper that may build an address ask one (#343).
+        let helper = "const base = '/api';\nexport const url = (id) => {\n  const at = `${base}/${id}`;\n  \
+                      return at + '/items';\n};\n";
+        assert_eq!(built(helper), 0);
         assert_eq!(built("var a = 1;\nfunction go() { var b = 2; }\n"), 1);
     }
 

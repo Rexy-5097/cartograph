@@ -15,7 +15,7 @@ pub struct UrlValues {
     /// sorted by where the request is.
     pub requests: Vec<RequestUrl>,
     /// The module's own `const`s that text, or an object holding text, may be
-    /// read from, in source order.
+    /// read from, and its functions that give text, in source order.
     pub named: Vec<NamedUrlValue>,
     /// What the file does to the objects its module-level names hold that may
     /// leave another value in them.
@@ -60,7 +60,7 @@ fn place(span: Span) -> (u32, u32, u32, u32) {
     )
 }
 
-/// A `const` of the module.
+/// A `const` or a function of the module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedUrlValue {
     /// Its name.
@@ -140,6 +140,20 @@ pub enum UrlValue {
     },
     /// An object literal, by its entries in source order.
     Object(Vec<UrlEntry>),
+    /// A function that gives this value, whatever it is called with.
+    Function(Box<UrlValue>),
+    /// The argument in this place, in what a [`Function`](Self::Function)
+    /// gives.
+    Argument(u32),
+    /// What a function gives for these arguments.
+    Call {
+        /// The function.
+        of: Box<UrlValue>,
+        /// The arguments, in order.
+        args: Vec<UrlValue>,
+        /// The whole call, as the source writes it.
+        written: String,
+    },
     /// Something that is not read, as the source writes it.
     Unread(String),
 }

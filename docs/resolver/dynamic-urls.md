@@ -48,16 +48,16 @@ a plausible-looking URL into the graph.
 | a bound module constant | that constant's value, resolved transitively |
 | a local `const` in scope at the request, in TypeScript | the value it is declared as (below) |
 | a member of a module `const` object, `URLS.orders`, or of a string enum, in TypeScript | the text its literal gives it, unless something may change it (below) |
+| a call of a helper with one `return`, `itemsUrl(id)`, in TypeScript | what the helper returns, with the arguments in it (below) |
 | `q ? "?q=" + q : ""` at the end of a TypeScript request's URL | a query; the path is unchanged (below) |
 | `process.env.NAME`, `import.meta.env.NAME`, `os.environ["NAME"]` | `EnvVar` |
 | an unbound identifier, `a.b` | `Unknown` |
-| a call, an index, parentheses, any other operator | `Unsupported`; in a TypeScript request's URL that starts with text, one unknown piece |
+| any other call, an index, parentheses, any other operator | `Unsupported`; in a TypeScript request's URL that starts with text, one unknown piece |
 
 Everything else is `Unsupported`. **This is not a JavaScript engine**: it does
-not execute code, call functions, read the environment, touch the network, or
-consult a model. An interpreter that handled "most"
-expressions by approximating the rest would produce URLs that look right and
-are not.
+not execute code, read the environment, touch the network, or consult a model.
+An interpreter that handled "most" expressions by approximating the rest would
+produce URLs that look right and are not.
 
 Besides **module-scope** constants, only a TypeScript local `const` is read
 ([below](#local-constants-and-chains-in-a-typescript-request)): any other
@@ -164,8 +164,8 @@ The result is used only when it **starts with text**. Otherwise the URL is
 handled as the call writes it, and refused for the same reason as before. A URL
 the call does not write as a template is refused too when something that is not
 read follows a letter or digit, `"/api/orders" + suffix(id)`: it may be a
-query, more of the path, or the rest of the word. At most 64 values, 16 deep,
-are read for one URL; past that nothing is.
+query, more of the path, or the rest of the word. At most 256 values, 16
+deep, are read for one URL; past that nothing is.
 
 A URL that starts with text is a string, so the global `fetch` sends a GET when
 it is given no method, however the URL is written
@@ -196,9 +196,10 @@ A member is refused when some file may change it. What counts is a write, by
 assignment, `delete`, a destructuring or `Object.assign` and its like, to that
 member, to a computed one, or to what it is in; and the object itself being
 handed to other code: as an argument, under a local name, in another object, by
-`return` or as a JSX property. Reading a member, spreading or destructuring the
-object, exporting it, and `Object.keys`, `values` and `entries` leave it as it
-is. `as const` rules out what is handed on, and `Object.freeze` does for the
+`return` or as a JSX property. Reading a member, exporting the object and
+`Object.keys` leave it as it is. A spread, a destructuring, `Object.values` and
+`Object.entries` leave its own texts as they are, and hand on the objects in it.
+`as const` rules out what is handed on, and `Object.freeze` does for the
 object's own members. A change that only a test file makes counts for the
 requests of tests alone.
 
@@ -209,6 +210,37 @@ both by name and by default, when it is imported by default and handed on.
 Not read: an object below module level, a static field of a class,
 `this.base`, an object that is a file's default export, a destructured member
 (`const { orders } = URLS`), and `URLS.order.replace(":id", id)`.
+
+## Helpers that build an address
+
+In TypeScript, a call of a project function that can give only one thing is read
+as what it returns (#343):
+
+```ts
+export const itemsUrl = (id: string) => `${BASE}/orders/${id}/items`;
+export const urls = { orders: { items: (id: string) => itemsUrl(id) } };
+
+fetch(urls.orders.items(id));   // /api/orders/{*}/items
+```
+
+- The function has **one `return`, as its last statement**, or is an arrow with
+  an expression. Local `const`s and a check that throws may come before it. Two
+  `return`s, a choice between two addresses, `async`, a generator and a getter
+  are not read.
+- It is a `const`, a function declaration, a member of an object, or one of
+  those imported or declared in a function around the request. One that is
+  replaced, `urls.items = other`, is refused as a changed member is. A `let`, a
+  parameter, a method of a class and what a call gives
+  (`useCallback(() => …)`) are not followed.
+- **Its names are read in its own file, and the arguments where the call is.** A
+  parameter is the argument only when it is a plain name that the function never
+  writes to. A default, a destructured or a rest parameter, an argument left out
+  and one after a spread are one unknown piece.
+- Calls are read 8 deep, which also ends a helper that calls itself.
+
+What it gives still has to start with text: with a `path` that is not known,
+`` (path) => `/api${path}` `` is refused, and with `"/customers"` it is
+`/api/customers`.
 
 ## Cross-file constants
 
@@ -357,8 +389,9 @@ reason for each gap — never a value that was not determined.
   [above](#objects-of-addresses).
 - No `tsconfig` path aliases, no `node_modules` resolution, no index-file
   resolution beyond the common extensions.
-- Local variables other than a TypeScript `const`, and function parameters, are
-  never bound.
+- Local variables other than a TypeScript `const` are never bound, nor are
+  function parameters, except those of a
+  [helper](#helpers-that-build-an-address) at a call of it.
 - Conditional expressions (`a ?? b`, `a ? b : c`) are `Unsupported` rather than
   explored as alternatives, except a TypeScript choice between a query and
   nothing at the end of the URL.

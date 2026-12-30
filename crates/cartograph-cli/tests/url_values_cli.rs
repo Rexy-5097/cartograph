@@ -188,3 +188,28 @@ fn a_large_object_and_one_read_often_end() {
     let linked = matches.iter().filter(|m| outcome(m) == "customers").count();
     assert_eq!(linked, 1_000);
 }
+
+/// Helpers that each use the one before twice would give a text that doubles
+/// with every one of them.
+#[test]
+fn helpers_that_grow_with_each_other_end() {
+    use std::fmt::Write as _;
+
+    let mut source = String::from("const u0 = (x: string) => `${x}${x}`;\n");
+    for at in 1..40 {
+        let before = at - 1;
+        let _ = writeln!(
+            source,
+            "const u{at} = (x: string) => `${{u{before}(x)}}${{u{before}(x)}}`;"
+        );
+    }
+    source.push_str("export const grown = () => fetch(u39(\"/api\"));\n");
+    source.push_str("export const local = (id: string) => {\n");
+    source.push_str("  function url(x: string) { return `/api/orders/${x}/items`; }\n");
+    source.push_str(&"  fetch(url(id));\n".repeat(2_000));
+    source.push_str("};\n");
+    let matches = Tree::new("helpers", &[("a.ts".to_owned(), source)]).matches();
+    assert_eq!(matches.len(), 2_001);
+    assert_eq!(outcome(&matches[0]), "ClientPathNotCanonical");
+    assert!(matches[1..].iter().all(|m| outcome(m) == "items"));
+}

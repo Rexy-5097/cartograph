@@ -36,6 +36,10 @@ const DEEPEST: usize = 8;
 /// How many values are followed for one URL.
 const MOST: usize = 256;
 
+/// How many calls are read inside one another, which also ends a helper that
+/// calls itself.
+const MOST_CALLS: usize = 8;
+
 /// A `const` of the project: the file that declares it, and its name.
 type Constant<'a> = (&'a str, &'a str);
 
@@ -90,6 +94,10 @@ struct Reading<'r> {
     /// Whose changes count.
     changes: Changes,
     left: usize,
+    /// How many calls what is read is inside.
+    calls: usize,
+    /// Whether a helper was read.
+    called: bool,
     /// Whether a value of another file was read.
     left_home: bool,
 }
@@ -264,15 +272,18 @@ impl<'a> UrlValueIndex<'a> {
                 Changes::OfTheApplication
             },
             left: MOST,
+            calls: 0,
+            called: false,
             left_home: false,
         };
-        self.collect(read, file, 0, &mut reading, &mut pieces)?;
+        self.collect(read, file, (0, &[]), &mut reading, &mut pieces)?;
         let value = join(pieces);
         // A template is read this way whatever it holds. Anything else keeps
         // what is said of it as written: `"/api/orders" + suffix(id)` is
         // refused.
         let is_template = matches!(call.url, UrlObservation::Template { .. });
-        let is_read = starts_with_text(&value) && (is_template || !goes_on_unread(&value));
+        let is_glued = !is_template && starts_with_text(&value) && goes_on_unread(&value);
+        let is_read = starts_with_text(&value) && !is_glued;
         // What another file writes is not read again in the scope of this one,
         // whose names may be the same and mean something else.
         if !is_read && !reading.left_home {
@@ -287,7 +298,9 @@ impl<'a> UrlValueIndex<'a> {
             }
             _ => Vec::new(),
         };
-        let observation = if is_template || has_determined_text(&value) {
+        // A constant with such a part was read before, and a call was not.
+        let is_refused = is_glued && reading.called;
+        let observation = if is_template || (!is_refused && has_determined_text(&value)) {
             to_observation(&value, call.span)
         } else {
             call.url.clone()
@@ -300,11 +313,14 @@ impl<'a> UrlValueIndex<'a> {
     }
 
     /// Adds the pieces of a value; `None` when there are too many.
+    ///
+    /// `given` is what the call of the function being read is given, and
+    /// `depth` how deep the value is.
     fn collect(
         &self,
         value: &'a UrlValue,
         file: &'a FileAnalysis,
-        depth: usize,
+        (depth, given): (usize, &[Vec<Piece>]),
         reading: &mut Reading<'_>,
         pieces: &mut Vec<Piece>,
     ) -> Option<()> {
@@ -319,7 +335,7 @@ impl<'a> UrlValueIndex<'a> {
             }
             UrlValue::Joined(parts) => {
                 for part in parts {
-                    self.collect(part, file, depth + 1, reading, pieces)?;
+                    self.collect(part, file, (depth + 1, given), reading, pieces)?;
                 }
                 return Some(());
             }
@@ -327,9 +343,23 @@ impl<'a> UrlValueIndex<'a> {
                 pieces.push(Piece::QueryOrNothing(written.clone()));
                 return Some(());
             }
+            UrlValue::Argument(position) => {
+                let argument = usize::try_from(*position).ok().and_then(|at| given.get(at));
+                let Some(argument) = argument else {
+                    pieces.push(Piece::Value(unread("undefined")));
+                    return Some(());
+                };
+                reading.left = reading.left.checked_sub(argument.len())?;
+                pieces.extend(argument.iter().cloned());
+                return Some(());
+            }
+            UrlValue::Call { of, args, written } => {
+                return self.call((of, args, written), file, (depth, given), reading, pieces);
+            }
             UrlValue::Unread(written) | UrlValue::Member { written, .. } => written,
             UrlValue::Name(name) => name,
             UrlValue::Object(_) => "{}",
+            UrlValue::Function(_) => "() => {}",
         };
         let place = matches!(value, UrlValue::Name(_) | UrlValue::Member { .. })
             .then(|| self.place(value, file, 0, reading))
@@ -345,8 +375,9 @@ impl<'a> UrlValueIndex<'a> {
                     Content::Value(
                         read @ (UrlValue::Text(_)
                         | UrlValue::Joined(_)
-                        | UrlValue::QueryOrNothing(_)),
-                    ) => return self.collect(read, place.file, depth + 1, reading, pieces),
+                        | UrlValue::QueryOrNothing(_)
+                        | UrlValue::Call { .. }),
+                    ) => return self.collect(read, place.file, (depth + 1, &[]), reading, pieces),
                     _ => unread(written),
                 }
             }
@@ -358,6 +389,49 @@ impl<'a> UrlValueIndex<'a> {
             None => unread(written),
         };
         pieces.push(Piece::Value(piece));
+        Some(())
+    }
+
+    /// Adds what a call of a helper gives: what the helper returns, read in
+    /// the file that declares it, with the arguments, read where the call is.
+    fn call(
+        &self,
+        (of, args, written): (&'a UrlValue, &'a [UrlValue], &str),
+        file: &'a FileAnalysis,
+        (depth, given): (usize, &[Vec<Piece>]),
+        reading: &mut Reading<'_>,
+        pieces: &mut Vec<Piece>,
+    ) -> Option<()> {
+        let helper = self.place(of, file, 0, reading).filter(|place| {
+            // `function url() {…}` may be given another function.
+            !place
+                .views
+                .iter()
+                .any(|(constant, path)| self.is_changed(*constant, path, reading.changes))
+        });
+        let Some(Place {
+            content: Content::Value(UrlValue::Function(result)),
+            file: declaring,
+            ..
+        }) = helper
+        else {
+            pieces.push(Piece::Value(unread(written)));
+            return Some(());
+        };
+        if reading.calls == MOST_CALLS {
+            return None;
+        }
+        let mut arguments = Vec::with_capacity(args.len());
+        for argument in args {
+            let mut read = Vec::new();
+            self.collect(argument, file, (depth + 1, given), reading, &mut read)?;
+            arguments.push(read);
+        }
+        reading.left_home |= declaring.path != reading.home;
+        reading.called = true;
+        reading.calls += 1;
+        self.collect(result, declaring, (depth + 1, &arguments), reading, pieces)?;
+        reading.calls -= 1;
         Some(())
     }
 
@@ -536,14 +610,16 @@ impl<'a> UrlValueIndex<'a> {
             })
     }
 
-    /// Whether the member at `path` of a constant is text by its literal, which
-    /// no code it is given to can change.
+    /// Whether the member at `path` of a constant is text or a function by its
+    /// literal, which no code it is given to can change.
     fn is_text(&self, constant: Constant<'a>, path: &'a [String]) -> bool {
         let mut reading = Reading {
             scope: &Scope::new(),
             home: "",
             changes: Changes::None,
             left: MOST,
+            calls: 0,
+            called: false,
             left_home: false,
         };
         let mut place = self
@@ -569,7 +645,10 @@ impl<'a> UrlValueIndex<'a> {
             Some(Place {
                 content: Content::Text(_)
                     | Content::Value(
-                        UrlValue::Text(_) | UrlValue::Joined(_) | UrlValue::QueryOrNothing(_)
+                        UrlValue::Text(_)
+                            | UrlValue::Joined(_)
+                            | UrlValue::QueryOrNothing(_)
+                            | UrlValue::Function(_)
                     ),
                 ..
             })
@@ -705,6 +784,7 @@ pub fn is_text(url: &UrlObservation) -> bool {
 }
 
 /// A part of a URL.
+#[derive(Clone)]
 enum Piece {
     Value(SymbolicValue),
     /// A query, or nothing; as the source writes it.

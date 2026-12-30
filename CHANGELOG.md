@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a request whose URL a helper builds is read
+
+`` const itemsUrl = (id) => `/api/orders/${id}/items` `` and
+`fetch(itemsUrl(id))` was refused (#343). In TypeScript, a call of a project
+function with one `return` at its end is now what that function returns, with
+the arguments in place of its parameters. The function may be an arrow, a
+declaration or a member of an object, `urls.orders.items(id)`, and may be
+imported.
+
+A function that may give two addresses, is `async`, is replaced somewhere, or is
+a parameter, a `let` or a method of a class is refused as before.
+
 ### Fixed — a request whose URL is a member of an object is read
 
 `fetch(URLS.orders)` was refused (#343). In TypeScript, a member of a

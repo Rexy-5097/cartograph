@@ -58,23 +58,23 @@ impl Walker<'_> {
             if own.is_none() && !imports.contains(name) {
                 continue;
             }
-            let Some(change) = self.url_change(*at, name, outline) else {
-                continue;
-            };
-            // What is handed on is text, unless it holds something. Of an
-            // import that is not known here, and only the whole of it counts.
-            let may_hold = own.map_or(change.path.len() == 1, |value| {
-                holds_more(value, &change.path[1..])
-            });
-            if (change.how != UrlChangeKind::Written && !may_hold)
-                // `(urls) => urls.push(url)` uses a name of its own.
-                || (self.hidden_names.contains(*name)
-                    && self.is_shadowed(name, outline.nodes[*at]))
-            {
-                continue;
-            }
-            if seen.insert(change.clone()) {
-                changes.push(change);
+            for change in self.changes_at(*at, name, outline) {
+                // What is handed on is text, unless it holds something. Of an
+                // import that is not known here, and only the whole of it
+                // counts.
+                let may_hold = own.map_or(change.path.len() == 1, |value| {
+                    holds_more(value, &change.path[1..])
+                });
+                if (change.how != UrlChangeKind::Written && !may_hold)
+                    // `(urls) => urls.push(url)` uses a name of its own.
+                    || (self.hidden_names.contains(*name)
+                        && self.is_shadowed(name, outline.nodes[*at]))
+                {
+                    continue;
+                }
+                if seen.insert(change.clone()) {
+                    changes.push(change);
+                }
             }
         }
         changes.extend(self.changed_by_themselves(root, &objects, outline));
@@ -109,12 +109,12 @@ impl Walker<'_> {
                 let Some(at) = outline.find(declarator) else {
                     continue;
                 };
-                let writes = |change: UrlChange| {
+                let writes = |change: &UrlChange| {
                     change.how == UrlChangeKind::Written || change.path.len() == 1
                 };
                 if outline.range(at).any(|at| {
                     outline.kinds[at] == "this"
-                        && self.url_change(at, "this", outline).is_some_and(writes)
+                        && self.changes_at(at, "this", outline).iter().any(writes)
                 }) {
                     changes.push(UrlChange {
                         path: vec![name],
@@ -127,9 +127,32 @@ impl Walker<'_> {
     }
 
     /// What this use of a name may change of the object it holds.
-    fn url_change(&self, at: usize, name: &str, outline: &Outline<'_, '_>) -> Option<UrlChange> {
+    fn changes_at(&self, at: usize, name: &str, outline: &Outline<'_, '_>) -> Vec<UrlChange> {
+        let Some((change, members)) = self.change_at(at, name, outline) else {
+            return Vec::new();
+        };
+        let Some(members) = members else {
+            return vec![change];
+        };
+        let of_the_member = |member| {
+            let mut change = change.clone();
+            change.path.push(member);
+            change
+        };
+        members.into_iter().map(of_the_member).collect()
+    }
+
+    /// See [`Self::changes_at`]. With members, it is what those hold that is
+    /// concerned, and not the object: `const { orders } = urls`.
+    fn change_at(
+        &self,
+        at: usize,
+        name: &str,
+        outline: &Outline<'_, '_>,
+    ) -> Option<(UrlChange, Option<Vec<String>>)> {
         let mut path = vec![name.to_owned()];
         let mut at = at;
+        let mut members = None;
         let how = loop {
             let node = outline.nodes[at];
             let parent = outline.parent_node(at)?;
@@ -165,11 +188,19 @@ impl Walker<'_> {
                 | "update_expression" => break UrlChangeKind::Written,
                 "unary_expression" if is_delete(parent) => break UrlChangeKind::Written,
                 "for_in_statement" if field_is("left") => break UrlChangeKind::Written,
-                "arguments" => break self.given(at, outline)?,
+                "arguments" => {
+                    let (how, gives_members) = self.given(at, outline)?;
+                    members = gives_members.then(|| vec!["*".to_owned()]);
+                    break how;
+                }
                 "variable_declarator" => {
                     let target = parent.child_by_field_name("name")?;
-                    if !field_is("value") || target.kind() != "identifier" {
-                        return None; // its declaration, or a destructuring
+                    if !field_is("value") {
+                        return None; // its declaration
+                    }
+                    if target.kind() != "identifier" {
+                        members = Some(self.taken_members(target));
+                        break UrlChangeKind::Handed;
                     }
                     break held(outline.parent(at), outline, self.source)?;
                 }
@@ -177,11 +208,15 @@ impl Walker<'_> {
                     break held(outline.parent(at), outline, self.source)?;
                 }
                 "object" => break held(outline.parent(at), outline, self.source)?,
-                // `{ ...urls }` copies what the object has.
-                "spread_element" => match held(outline.parent(at), outline, self.source)? {
-                    held @ UrlChangeKind::Held(_) => break held,
-                    _ => return None,
-                },
+                // `{ ...urls }` copies what the object has, and shares what
+                // that holds.
+                "spread_element" => {
+                    let how = held(outline.parent(at), outline, self.source)?;
+                    if how == UrlChangeKind::Handed {
+                        members = Some(vec!["*".to_owned()]);
+                    }
+                    break how;
+                }
                 "binary_expression" => {
                     // `given ?? urls` is the object itself.
                     let operator = parent.child_by_field_name("operator")?;
@@ -200,11 +235,36 @@ impl Walker<'_> {
                 _ => break UrlChangeKind::Handed,
             }
         };
-        Some(UrlChange { path, how })
+        Some((UrlChange { path, how }, members))
     }
 
-    /// What a call may do to the argument at `at`.
-    fn given(&self, at: usize, outline: &Outline<'_, '_>) -> Option<UrlChangeKind> {
+    /// The members a pattern takes out of an object, `*` for any.
+    fn taken_members(&self, pattern: Node<'_>) -> Vec<String> {
+        let any = || "*".to_owned();
+        if pattern.kind() != "object_pattern" {
+            return vec![any()];
+        }
+        let mut cursor = pattern.walk();
+        let taken = pattern
+            .named_children(&mut cursor)
+            .map(|part| match part.kind() {
+                "shorthand_property_identifier_pattern" => self.text(part),
+                "object_assignment_pattern" => part
+                    .child_by_field_name("left")
+                    .filter(|left| left.kind() == "shorthand_property_identifier_pattern")
+                    .map_or_else(any, |left| self.text(left)),
+                "pair_pattern" => part
+                    .child_by_field_name("key")
+                    .and_then(|key| self.property_name(key))
+                    .unwrap_or_else(any),
+                _ => any(),
+            });
+        taken.collect()
+    }
+
+    /// What a call may do to the argument at `at`, and whether it is to what
+    /// the argument's members hold only.
+    fn given(&self, at: usize, outline: &Outline<'_, '_>) -> Option<(UrlChangeKind, bool)> {
         let arguments = outline.parent_node(at)?;
         let call = outline.parent_node(outline.parent(at))?;
         let mut cursor = arguments.walk();
@@ -216,14 +276,23 @@ impl Walker<'_> {
             .then(|| self.global_method(call))
             .flatten();
         let Some((object, method)) = method else {
-            return Some(UrlChangeKind::Handed);
+            return Some((UrlChangeKind::Handed, false));
         };
         if is_first && WRITERS.contains(&(object.as_str(), method.as_str())) {
-            return Some(UrlChangeKind::Written);
+            return Some((UrlChangeKind::Written, false));
         }
-        // `Object.keys(urls)`, `JSON.stringify(urls)`.
-        let reads = matches!(object.as_str(), "Object" | "Reflect" | "JSON" | "console");
-        (!reads).then_some(UrlChangeKind::Handed)
+        match (object.as_str(), method.as_str()) {
+            // They give what the object holds, `Object.values(urls)`, or the
+            // object with its own members fixed.
+            ("Object", "values" | "entries" | "assign" | "freeze") => {
+                Some((UrlChangeKind::Handed, true))
+            }
+            // These give the object itself.
+            ("Object", "seal" | "preventExtensions") => Some((UrlChangeKind::Handed, false)),
+            // `Object.keys(urls)`, `JSON.stringify(urls)`.
+            ("Object" | "Reflect" | "JSON" | "console", _) => None,
+            _ => Some((UrlChangeKind::Handed, false)),
+        }
     }
 }
 
@@ -315,6 +384,9 @@ fn holds_more(value: &UrlValue, path: &[String]) -> bool {
         UrlValue::Text(_)
         | UrlValue::Joined(_)
         | UrlValue::QueryOrNothing(_)
+        | UrlValue::Function(_)
+        | UrlValue::Argument(_)
+        | UrlValue::Call { .. }
         | UrlValue::Unread(_) => false,
     }
 }
