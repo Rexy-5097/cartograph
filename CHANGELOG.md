@@ -78,6 +78,14 @@ Results are unchanged.
 The JSON documents that carry one of these declare schema
 [`1.7`](docs/architecture/json-schema.md#versioning).
 
+### Fixed — the Windows release binary runs without the Visual C++ runtime
+
+`cartograph.exe` imported `VCRUNTIME140.dll`, which a Windows without the Visual
+C++ Redistributable does not have, so it would not start there. The release
+workflow now builds the C runtime in, and fails if the binary imports a file of
+the redistributable. No Windows binary had been released before this. A build
+from source with plain `cargo build` still needs that file.
+
 ### Added — everyday Django and SQLAlchemy queries reach their table
 
 Only 12 Django manager methods, and for SQLAlchemy only `Order(...)`, gave an
