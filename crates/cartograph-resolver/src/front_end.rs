@@ -18,12 +18,14 @@
 //!   `app/api/[resource]/route.ts` may be the same.
 //! - A file with a `[param]` is asked only after the **rewrites** of
 //!   `next.config.*`, and one without only after those in `beforeFiles`.
+//! - A **generated client** is given its server's address apart from the path,
+//!   `request(OpenAPI, { url })`, and may send past the application.
 
 use std::collections::BTreeMap;
 
 use cartograph_parser::model::SourceLanguage;
 
-use crate::canonical::{NormalizationNote, Segment};
+use crate::canonical::{CanonicalRoute, NormalizationNote, Segment};
 use crate::imports::{ModuleIndex, is_python};
 use crate::matching::{MatchResult, MatchStatus, UnsupportedReason};
 use crate::packages::relative_to;
@@ -135,11 +137,25 @@ impl<'m> FrontEndRoutes<'m> {
         }
         let request = &client.path.segments;
         let file = files.iter().find(|file| file.serves(request, route))?;
+        if self.is_given_settings(client) {
+            return None;
+        }
         let config = self.modules.config().next_config(app);
         let rewritten = config.is_some_and(|config| {
-            config.moved || ((config.before_files || file.has_param()) && config.covers(request))
+            config.unclear || ((config.before_files || file.has_param()) && config.covers(request))
         });
         (!rewritten).then_some(file.path)
+    }
+
+    /// Whether the request is described after something else that its sender is
+    /// given, as generated clients do: in `request(OpenAPI, { url })` the first
+    /// holds the server's address, which may be Python's.
+    fn is_given_settings(&self, client: &CanonicalRoute) -> bool {
+        let from = self.modules.file(&client.provenance.file);
+        from.is_some_and(|file| {
+            let described = &file.handed_on.described_second;
+            described.contains(&client.provenance.span)
+        })
     }
 }
 

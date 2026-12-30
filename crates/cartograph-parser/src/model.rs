@@ -571,6 +571,9 @@ pub struct HandedOn {
     pub functions: Vec<NamedFunction>,
     /// The names that hold something other than a function written there.
     pub made: Vec<Made>,
+    /// The requests, by [`HttpCallObservation::span`], whose description comes
+    /// after something else: `request(OpenAPI, { url })` (#325).
+    pub described_second: Vec<Span>,
 }
 
 /// A call given a request's URL or description: `request` in

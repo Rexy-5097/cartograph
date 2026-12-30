@@ -407,3 +407,71 @@ export const load = (id: string, p: string) => fetch("/api/orders");
 --- web/app/api/orders/route.ts
 import { http } from "backend-client";
 export const load = (id: string, p: string) => http.get("/api/orders");
+
+### rewrites in another file beside headers here: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+const rewrites = require("./config/rewrites");
+module.exports = { rewrites, async headers() { return [{ source: "/fonts/:path*", headers: [] }]; } };
+--- web/config/rewrites.js
+module.exports = async () => ({ beforeFiles: [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }] });
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a configuration that is another file: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+module.exports = require("../config/next.shared");
+--- config/next.shared.js
+module.exports = { rewrites: async () => ({ beforeFiles: [{ source: "/api/:path*", destination: "http://localhost:8000/api/:path*" }] }) };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a configuration that checks the environment: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/next.config.js
+import { env } from "./src/env.js";
+export default { async rewrites() { return [{ source: "/ingest/:p*", destination: env.POSTHOG }]; } };
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/app/page.tsx
+export const load = (id: string, p: string) => fetch("/api/orders");
+
+### a generated client that is given its address: linked
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/orders.ts
+import { OpenAPI } from "./core/OpenAPI";
+import { request as __request } from "./core/request";
+export const load = () => __request(OpenAPI, { method: "GET", url: "/api/orders" });
+--- web/lib/core/OpenAPI.ts
+export const OpenAPI = { BASE: "http://localhost:8000" };
+--- web/lib/core/request.ts
+export const request = (config, options) => fetch(config.BASE + options.url, { method: options.method });
+
+### a request that is only described: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+export const load = () => axios.request({ method: "GET", url: "/api/orders" });
+
+### a body that has a url: refused
+--- web/package.json
+{ "dependencies": { "next": "15" } }
+--- web/app/api/orders/route.ts
+export async function GET() { return Response.json([]); }
+--- web/lib/api.ts
+import axios from "axios";
+export const load = () => axios.post("/api/orders", { method: "POST", url: "/a.png" }); // "POST"

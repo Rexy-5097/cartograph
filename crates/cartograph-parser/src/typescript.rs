@@ -3649,14 +3649,17 @@ impl<'src> Walker<'src> {
                 return;
             }
             self.note_url_shadows(url_node);
-            let method = config_method(stated, property);
+            let span = request_location(call_node, self.source);
+            if config != first {
+                self.analysis.handed_on.described_second.push(span);
+            }
             self.analysis.http_calls.push(HttpCallObservation {
                 request_context: axios_context.or(sender.context()),
                 callee: callee.to_string(),
-                method_hint: method,
+                method_hint: config_method(stated, property),
                 url,
                 enclosing: self.scope.last().cloned(),
-                span: request_location(call_node, self.source),
+                span,
             });
             return;
         }

@@ -17,9 +17,10 @@ pub(crate) fn is_next_config(name: &str) -> bool {
 /// the application gets.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NextConfig {
-    /// The application is served under a `basePath`, so none of its files has
-    /// the path its place says; or the file could not be read.
-    pub(crate) moved: bool,
+    /// Its files may not have the path their place says, or not get what is sent
+    /// there: the application is served under a `basePath`, or the file could
+    /// not be read, or takes from another file what may be either, or rewrites.
+    pub(crate) unclear: bool,
     /// Some rewrites come before every file, and not only before those with a
     /// `[param]`.
     pub(crate) before_files: bool,
@@ -33,7 +34,7 @@ impl NextConfig {
     pub(crate) fn read(contents: Option<&str>) -> Self {
         let Some(text) = contents else {
             return Self {
-                moved: true,
+                unclear: true,
                 ..Self::default()
             };
         };
@@ -42,13 +43,14 @@ impl NextConfig {
             rewritten.extend(
                 values(text, "source").map(|source| source.map_or_else(Vec::new, fixed_segments)),
             );
-            // They are written in another file.
+            // They come from a package.
             if rewritten.is_empty() {
                 rewritten.push(Vec::new());
             }
         }
         Self {
-            moved: values(text, "basePath").any(|base| base.is_some_and(|base| !base.is_empty())),
+            unclear: values(text, "basePath").any(|base| base.is_some_and(|base| !base.is_empty()))
+                || takes_from_a_file(text),
             before_files: text.contains("beforeFiles"),
             rewritten,
         }
@@ -63,6 +65,35 @@ impl NextConfig {
                 })
         })
     }
+}
+
+/// Whether the configuration is given what another file of the project holds:
+/// `const rewrites = require("./rewrites")`, `export { default } from "../next"`.
+///
+/// A file that checks the environment is imported by many, and one called `env`
+/// is taken to hold variables only. So is `package.json`.
+fn takes_from_a_file(text: &str) -> bool {
+    ["from", "require", "import"].iter().any(|word| {
+        text.match_indices(word).any(|(at, _)| {
+            let rest = text[at + word.len()..].trim_start();
+            let rest = match (*word, rest.strip_prefix('(')) {
+                ("from", None) => rest,
+                ("require" | "import", Some(given)) => given.trim_start(),
+                _ => return false,
+            };
+            let Some(quote) = rest
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\'' | '`'))
+            else {
+                return false;
+            };
+            let named = rest[1..].split(quote).next().unwrap_or_default();
+            let file = named.rsplit('/').next().unwrap_or_default();
+            named.starts_with('.')
+                && !(file == "env" || file.starts_with("env.") || file == "package.json")
+        })
+    })
 }
 
 /// What `text` gives `key` in each object: the text of a string, or `None` for
@@ -138,7 +169,7 @@ mod tests {
             // Any of these may name the path.
             ("rewrites: [{ source, destination }]", "/api/orders", true),
             ("rewrites: [{ source: PREFIX + '/x' }]", "/api/orders", true),
-            ("rewrites: require('./rewrites')", "/api/orders", true),
+            ("rewrites: acme.rewrites", "/api/orders", true),
             // Other keys, and no rewrites.
             (
                 "rewrites: [{ source: '/ingest' }], sourceMaps: 1, m: { resource: /x/ }",
@@ -153,16 +184,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stated_base_path_moves_the_application() {
-        for (contents, moved) in [
+    fn a_base_path_or_another_file_leaves_the_paths_unclear() {
+        for (contents, unclear) in [
             (Some("module.exports = { basePath: '/docs' }"), true),
             (Some("module.exports = { basePath: '' }"), false),
             (Some("module.exports = { basePath: process.env.B }"), false),
             (Some("module.exports = { basePath }"), false),
             (Some("module.exports = {}"), false),
             (None, true),
+            (Some("module.exports = require('../next.shared')"), true),
+            (
+                Some("module.exports = { ...require( \"./shared\" ) }"),
+                true,
+            ),
+            (Some("export { default } from './config/next'"), true),
+            (
+                Some("const { rewrites } = await import('./rewrites')"),
+                true,
+            ),
+            // These bring no rewrites.
+            (Some("import { env } from './src/env.mjs'"), false),
+            (Some("import './src/env.js'"), false),
+            (Some("await import('./env')"), false),
+            (Some("const { version } = require('./package.json')"), false),
+            (Some("import analyze from '@next/bundle-analyzer'"), false),
+            (Some("const intl = plugin('./src/i18n/request.ts')"), false),
+            (Some("loader: require.resolve('./loader')"), false),
         ] {
-            assert_eq!(NextConfig::read(contents).moved, moved, "{contents:?}");
+            assert_eq!(NextConfig::read(contents).unclear, unclear, "{contents:?}");
         }
     }
 

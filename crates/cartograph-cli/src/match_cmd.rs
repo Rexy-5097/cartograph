@@ -470,10 +470,11 @@ fn render_refusal(out: &mut String, result: &MatchResult) {
         );
     }
     if let Some(file) = served_by(result) {
+        // The path with the client's base, which may not be the one written.
         let _ = writeln!(
             out,
-            "      url `{}` is served by the front end itself, in {file}",
-            one_line(&result.client.provenance.raw_path)
+            "      path `{}` is served by the front end itself, in {file}",
+            result.client.path
         );
     }
     if let Some(doubt) = route_doubt(result) {

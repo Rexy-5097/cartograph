@@ -184,12 +184,23 @@ fn the_text_names_the_file_and_the_route() {
     assert!(
         text.contains(
             "web/app/page.tsx:2  UNKNOWN /api/orders\n    ↓ UNSUPPORTED — ServedByFrontEnd\n      \
-             url `/api/orders` is served by the front end itself, in web/app/api/orders/route.ts\n      \
+             path `/api/orders` is served by the front end itself, in web/app/api/orders/route.ts\n      \
              route service/main.py:5  GET /api/orders  → list_orders  (same path, reached only if \
              that file passes the request on)\n"
         ),
         "{text}"
     );
+}
+
+/// The path is the one that is served, and not what is written after a base.
+#[test]
+fn the_text_gives_the_path_with_the_base() {
+    let page = "import axios from \"axios\";\nconst api = axios.create({ baseURL: \"/api\" });\n\
+        export const load = () => api.get(\"/orders\");\n";
+    let tree = Tree::new(&[NEXT, ROUTE, ("web/lib/api.ts", page)]);
+    let text = cartograph(&["match"], &[&tree.root]);
+    let served = "path `/api/orders` is served by the front end itself";
+    assert!(text.contains(served), "{text}");
 }
 
 /// The route file may pass the request on, so whoever changes the handler is
