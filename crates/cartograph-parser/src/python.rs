@@ -31,6 +31,7 @@
 //! - **Exports** are [`ExportStatus::NotApplicable`] unless the module declares
 //!   `__all__`, which is Python's genuine export list.
 
+mod indentation;
 mod query_calls;
 
 use tree_sitter::{Node, Parser};
@@ -135,6 +136,17 @@ impl PythonExtractor {
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
+
+        if indentation::may_overflow_the_scanner(source) {
+            analysis.status = ParseStatus::Failed;
+            analysis.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                kind: DiagnosticKind::IndentedTooDeeply,
+                message: "not parsed: indented too deeply for the Python grammar".to_owned(),
+                span: None,
+            });
+            return analysis;
+        }
 
         let Some(tree) = self.parser.parse(source, None) else {
             analysis.status = ParseStatus::Failed;
