@@ -236,7 +236,7 @@ the corresponding process status.
 | `kind` | enum | `file`, `module`, `class`, `function`, `method`, `route`, `table`, … |
 | `name` | string | The symbol, route, model or table name. |
 | `file` | string? | Repository-relative, forward slashes. Absent when the node has no location. |
-| `line` | integer? | One-based. |
+| `line` | integer? | One-based. For a function or a class, the line that declares it: the `def` and not a decorator above it. An edge's `line` is where the claim was seen instead. |
 
 Ids are **not** stable across runs or versions. Identity is
 `(kind, name, file)` — see [ADR-0011](../adr/ADR-0011-node-identity-within-a-graph.md). Two

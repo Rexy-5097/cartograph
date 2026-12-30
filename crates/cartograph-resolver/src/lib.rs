@@ -109,6 +109,7 @@ pub mod axios;
 pub mod canonical;
 pub mod client_trace;
 pub mod clients;
+mod declared_at;
 pub mod dependencies;
 pub mod dynamic;
 pub mod edge;
@@ -142,6 +143,7 @@ pub use canonical::{
 };
 pub use client_trace::{ClientFunction, add_client_call_edges, client_functions};
 pub use clients::ClientBases;
+pub use declared_at::show_declarations;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };

@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a function is shown at the line that declares it
+
+A function was shown at the place where it was first seen: at a decorator, or at a
+request or query inside it (#343). It is now shown at its `def`, or at its
+declaration in TypeScript. In the JSON documents, the `line` of function nodes
+changes for this reason, and the desktop map may place some nodes differently once.
+The `line` of an edge and the text of its evidence are the same as before.
+
 ### Fixed — `SECURITY.md` describes the present code
 
 It still said that there is no network code, no AI integration and no released

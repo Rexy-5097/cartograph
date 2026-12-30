@@ -120,13 +120,13 @@ Ask Cartograph where the frontend function leads:
 ```console
 $ cartograph trace placeOrder
 
-placeOrder  (function)  web/checkout.ts:2
+placeOrder  (function)  web/checkout.ts:1
   │
   ↓ HTTP-CALL   confidence 0.98   provenance route-matcher
   │   evidence   POST /api/orders matched POST /api/orders at api/routes.py:7 (create_order); exact HTTP method; every path segment static and equal
   │   observed   web/checkout.ts:2
   │
-create_order  (function)  api/routes.py:7
+create_order  (function)  api/routes.py:8
   │
   ↓ ORM-ACCESS   confidence 0.80   provenance orm-resolution
   │   evidence   Order(...) in create_order at api/routes.py:9

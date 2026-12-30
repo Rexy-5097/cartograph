@@ -30,7 +30,7 @@ use cartograph_resolver::{
     RouteIndex, RouterIndex, UrlConfIndex, add_client_call_edges, add_edge_for_match_with,
     add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
     normalize_client_call, normalize_route_declaration, resolve_url, scope_for_file_in,
-    with_composed_prefix, with_resolved_url,
+    show_declarations, with_composed_prefix, with_resolved_url,
 };
 use serde::Serialize;
 
@@ -1080,6 +1080,7 @@ fn resolve(
     // published counts are frozen, and the graph's own edge count holds it.
     add_python_call_edges(&mut graph, analyses, &modules, &orm, None)
         .map_err(|e| graph_failure(&e))?;
+    show_declarations(&mut graph, analyses);
     Ok(Resolved {
         graph,
         results,

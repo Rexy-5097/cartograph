@@ -437,7 +437,7 @@ fn symbols_lists_every_name_in_the_graph_by_kind() {
     assert!(
         text.starts_with(
             "CLASS (1)\n  Order  models.py:3\n\n\
-             FUNCTION (2)\n  listOrders   web.ts:1\n  list_orders  main.py:5\n\n\
+             FUNCTION (2)\n  listOrders   web.ts:1\n  list_orders  main.py:6\n\n\
              TABLE (1)\n  orders\n\n4 symbols in the graph."
         ),
         "{text}"
