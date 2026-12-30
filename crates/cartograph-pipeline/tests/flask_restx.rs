@@ -1,5 +1,6 @@
 //! Issue #326, through the real pipeline: a flask-restx route is joined to the
-//! path the application serves it on, or is refused as an unresolved mount. The projects are in `flask_restx/cases.txt`.
+//! path the application serves it on, by the methods its class defines, or is
+//! refused as an unresolved mount. The projects are in `flask_restx/cases.txt`.
 //!
 //! The library was not at hand when these were written. What it serves is as
 //! known from its source, not checked against a running copy; what Flask makes
@@ -124,6 +125,6 @@ fn every_request_comes_to_what_the_cases_say() {
             }
         }
     }
-    assert!(requests > 100, "only {requests} requests were read");
+    assert!(requests > 150, "only {requests} requests were read");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

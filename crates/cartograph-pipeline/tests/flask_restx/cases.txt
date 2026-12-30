@@ -19,6 +19,7 @@ api.add_namespace(users, path='/users')
 ? /api/users/me Me
 ? /me -
 ? /users/me -
+? POST /api/users/me -
 
 ### a namespace is served under its name
 app = Flask(__name__)
@@ -211,6 +212,7 @@ api = dto.AuthDto.api
 :: Login(post) = api.route('/login')
 ? /user/ Users
 ? POST /auth/login Login
+? GET /auth/login -
 ? POST /login -
 
 ### everything in a factory
@@ -377,6 +379,7 @@ api = Api(Flask(__name__), prefix='/three')
 ns = api.namespace('users')
 :: Three(get) = ns.route('/me')
 ? /one/users/me One
+? POST /one/users/me -
 ? /two/users/me Two
 ? /three/users/me Three
 ? /me -
@@ -671,6 +674,38 @@ class Me(Resource):
 api.add_resource(Me, '/me')
 ? /me -
 
+### the methods a resource defines
+app = Flask(__name__)
+api = Api(app)
+ns = api.namespace('todos')
+:: List(get, post) = ns.route('/')
+:: Item(get, put, delete) = ns.route('/<int:id>')
+@api.route('/decorated')
+@api.doc('x')
+class Decorated(Resource):
+    """Text."""
+    method_decorators = [login]
+    limit: int = 3
+
+    # The two it serves.
+    @api.marshal_with({})
+    def get(self): return {}
+    @api.expect({})
+    async def put(self): return {}
+    def DELETE(self): return {}
+    def helper(self): return {}
+    class Meta:
+        pass
+? GET /todos/ List
+? POST /todos/ List
+? DELETE /todos/ -
+? PUT /todos/5 Item
+? POST /todos/5 -
+? GET /decorated Decorated
+? PUT /decorated Decorated
+? POST /decorated -
+? DELETE /decorated -
+
 ### the methods the decorator states
 app = Flask(__name__)
 api = Api(app)
@@ -681,3 +716,45 @@ api = Api(app)
 ? GET /me -
 ? POST /any Any
 ? POST /splat Splat
+
+### methods that may come from elsewhere
+app = Flask(__name__)
+api = Api(app)
+class Base(Resource):
+    def post(self): return {}
+@api.route('/base')
+class A(Base):
+    def get(self): return {}
+@api.route('/mixin')
+class B(Mixin, Resource):
+    def get(self): return {}
+@api.route('/assigned')
+class C(Resource):
+    def get(self): return {}
+    post = get
+@api.route('/both')
+class D(Resource):
+    get = post = view
+@api.route('/if')
+class E(Resource):
+    def get(self): return {}
+    if WRITABLE:
+        def post(self): return {}
+@api.route('/listed')
+class F(Resource):
+    methods = ['GET', 'POST']
+    def get(self): return {}
+@api.route('/meta')
+class G(Resource, metaclass=Verbs):
+    def get(self): return {}
+@api.route('/none')
+class H(Resource):
+    pass
+? POST /base A
+? POST /mixin B
+? POST /assigned C
+? POST /both D
+? POST /if E
+? POST /listed F
+? POST /meta G
+? POST /none H

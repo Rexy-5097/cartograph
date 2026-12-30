@@ -22,6 +22,9 @@ request to `/me` was linked to `@users.route("/me")` with confidence, and one to
   can be seen.
 - `@ns.route("/me", "/self")` declares both paths, and `@ns.route("")` the
   namespace's own.
+- A resource serves the methods it defines functions for: a `POST` is no longer
+  linked to a class that only has `def get`. Where the class may have other
+  methods, from a base of the project say, any method still is.
 
 `add_resource` is still not read, and neither is flask-restful. See
 [the rules](docs/resolver/routers.md#flask-restx).

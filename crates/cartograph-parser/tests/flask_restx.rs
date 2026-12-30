@@ -1,8 +1,8 @@
-//! What is read of flask-restx (#326): the declarations, `add_namespace` and
-//! one route for each URL.
+//! What is read of flask-restx (#326): the declarations, `add_namespace`, one
+//! route for each URL, and the methods a resource defines.
 
 use cartograph_parser::Analyzer;
-use cartograph_parser::model::{FileAnalysis, RouterDeclaration, UrlObservation};
+use cartograph_parser::model::{FileAnalysis, HttpMethodHint, RouterDeclaration, UrlObservation};
 
 fn analyze(source: &str) -> FileAnalysis {
     Analyzer::new()
@@ -116,26 +116,64 @@ fn add_namespace_is_an_inclusion() {
     );
 }
 
-/// The path of every route.
-fn routes(source: &str) -> Vec<String> {
+/// The path and the methods of every route.
+fn routes(source: &str) -> Vec<(String, Vec<HttpMethodHint>)> {
     let analysis = analyze(source);
     let routes = analysis.routes.into_iter();
     routes
         .map(|r| match r.path {
-            UrlObservation::Literal { value } => value,
-            other => format!("{other:?}"),
+            UrlObservation::Literal { value } => (value, r.methods),
+            other => (format!("{other:?}"), r.methods),
         })
         .collect()
 }
 
 #[test]
 fn a_resource_has_a_route_for_each_url() {
+    use HttpMethodHint::{Get, Post};
     let class = "class Me(Resource):\n    def get(self): ...\n    def post(self): ...\n";
     let several = format!("@ns.route('/me', '', 'word', URL, '/self', doc=False)\n{class}");
-    assert_eq!(routes(&format!("{IMPORT}{several}")), ["/me", "", "/self"]);
+    let expected = ["/me", "", "/self"].map(|path| (path.to_owned(), vec![Get, Post]));
+    assert_eq!(routes(&format!("{IMPORT}{several}")), expected);
     // Without the import it is the decorator of any library, and so it is on a
     // function.
-    assert_eq!(routes(&several), ["/me"]);
+    let first = [("/me".to_owned(), Vec::new())];
+    assert_eq!(routes(&several), first);
     let function = "@ns.route('/me')\ndef get(): ...\n";
-    assert_eq!(routes(&format!("{IMPORT}{function}")), ["/me"]);
+    assert_eq!(routes(&format!("{IMPORT}{function}")), first);
+}
+
+#[test]
+fn only_a_class_that_can_have_no_other_methods_states_them() {
+    let methods = |bases: &str, body: &str| {
+        let source = format!("{IMPORT}@ns.route('/me')\nclass Me({bases}):\n{body}\n");
+        let [(_, methods)]: [_; 1] = routes(&source).try_into().expect("one route");
+        methods
+    };
+    let get = "    def get(self): ...\n";
+    let none: Vec<HttpMethodHint> = Vec::new();
+    assert_eq!(methods("Resource", get), [HttpMethodHint::Get]);
+    let documented = format!("    '''Text.'''\n    limit = 3\n{get}");
+    assert_eq!(methods("Resource", &documented), [HttpMethodHint::Get]);
+    for bases in ["", "Base", "Mixin, Resource", "Resource, metaclass=M", "*B"] {
+        assert_eq!(methods(bases, get), none, "{bases}");
+    }
+    for other in [
+        "post = get",
+        "get = post = view",
+        "a, post = views",
+        "methods = ['POST']",
+        "post: object = view",
+        "if X: post = get",
+        "from views import post",
+        "locals()['post'] = view",
+        "add_methods(locals())",
+    ] {
+        let body = format!("{get}    {other}");
+        assert_eq!(methods("Resource", &body), none, "{other}");
+    }
+    // The file's own class of that name may define some.
+    let own = "class Resource(Resource):\n    def post(self): ...\n";
+    let source = format!("{IMPORT}{own}@ns.route('/me')\nclass Me(Resource):\n{get}");
+    assert_eq!(routes(&source), [("/me".to_owned(), none)]);
 }

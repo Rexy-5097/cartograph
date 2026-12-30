@@ -16,7 +16,8 @@ use tree_sitter::Node;
 
 use super::{Walker, first_name, is_known_registrar};
 use crate::model::{
-    RouteDeclarationStyle, RouteObservation, RouterDeclaration, Span, SymbolKind, UrlObservation,
+    HttpMethodHint, RouteDeclarationStyle, RouteObservation, RouterDeclaration, Span, SymbolKind,
+    UrlObservation,
 };
 use crate::syntax::span_of;
 
@@ -40,6 +41,12 @@ impl MadeAs {
             class.ends_with("Namespace").then_some(Self::Namespace)
         }
     }
+}
+
+/// The HTTP method a function of a class called `name` serves: `get`, and not
+/// `GET`, which Flask does not look for.
+fn served(name: &str) -> Option<HttpMethodHint> {
+    HttpMethodHint::from_name(name).filter(|_| name.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 impl Walker<'_, '_> {
@@ -219,7 +226,7 @@ impl Walker<'_, '_> {
             return false;
         }
         let known_registrar = is_known_registrar(object);
-        let methods = self.route_decorator_methods(Some(arguments));
+        let methods = self.resource_methods(arguments, class);
         let handler = class.child_by_field_name("name").map(|n| self.text(n));
         for url in urls {
             let path = self.url_observation(url);
@@ -242,4 +249,85 @@ impl Walker<'_, '_> {
         }
         true
     }
+
+    /// The methods a resource serves: those the decorator states, or the ones
+    /// its class defines functions for, as Flask reads it. Empty when the class
+    /// may have others: from another base, or put there by anything but a plain
+    /// `def`.
+    fn resource_methods(&self, arguments: Node<'_>, class: Node<'_>) -> Vec<HttpMethodHint> {
+        let mut cursor = arguments.walk();
+        let stated = arguments.named_children(&mut cursor).any(|n| {
+            n.kind() == "dictionary_splat"
+                || n.child_by_field_name("name")
+                    .is_some_and(|name| self.slice(name) == "methods")
+        });
+        if stated {
+            return self.route_decorator_methods(Some(arguments));
+        }
+        let (Some(bases), Some(body)) = (
+            class.child_by_field_name("superclasses"),
+            class.child_by_field_name("body"),
+        ) else {
+            return Vec::new();
+        };
+        let mut bases = bases.named_children(&mut cursor).peekable();
+        if bases.peek().is_none() || !bases.all(|base| self.is_the_resource(base)) {
+            return Vec::new();
+        }
+        let mut methods = Vec::new();
+        for statement in body.named_children(&mut body.walk()) {
+            let defined = match statement.kind() {
+                "decorated_definition" => statement.child_by_field_name("definition"),
+                _ => Some(statement),
+            };
+            let name = defined.and_then(|d| match d.kind() {
+                "function_definition" | "class_definition" => d.child_by_field_name("name"),
+                "expression_statement" => plainly_bound(d),
+                _ => None,
+            });
+            match (name.map(|n| self.slice(n)), defined.map(|d| d.kind())) {
+                (_, Some("comment" | "pass_statement")) => {}
+                (Some(name), Some("function_definition")) => methods.extend(served(name)),
+                (Some(name), _) if name != "methods" && served(name).is_none() => {}
+                (None, Some("expression_statement")) if binds_nothing(statement) => {}
+                _ => return Vec::new(),
+            }
+        }
+        methods
+    }
+
+    /// Whether a base class is flask-restx's `Resource`, which serves no method
+    /// itself, and not one of the file's own under that name.
+    fn is_the_resource(&self, base: Node<'_>) -> bool {
+        base.kind() == "comment"
+            || self
+                .library_class(base)
+                .is_some_and(|(library, class)| is_restx(library) && class == "Resource")
+                && !self
+                    .analysis
+                    .symbols
+                    .iter()
+                    .any(|s| s.enclosing.is_none() && s.name == self.slice(base))
+    }
+}
+
+/// The one name a statement such as `method_decorators = [login]` binds.
+fn plainly_bound(statement: Node<'_>) -> Option<Node<'_>> {
+    let assignment = statement
+        .named_child(0)
+        .filter(|n| n.kind() == "assignment")?;
+    // `get = post = view` binds two.
+    let right = assignment.child_by_field_name("right");
+    if right.is_some_and(|right| right.kind() == "assignment") {
+        return None;
+    }
+    let left = assignment.child_by_field_name("left")?;
+    (left.kind() == "identifier").then_some(left)
+}
+
+/// Whether a statement is a docstring or `...`.
+fn binds_nothing(statement: Node<'_>) -> bool {
+    let only = statement.named_child(0);
+    statement.named_child_count() == 1
+        && only.is_some_and(|n| matches!(n.kind(), "string" | "concatenated_string" | "ellipsis"))
 }

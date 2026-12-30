@@ -231,6 +231,14 @@ namespace is added to, is not identified; when its namespace is added nowhere
 that can be seen; and when one name is given to two namespaces with different
 paths in one file. A namespace added at two different paths is `Ambiguous`.
 
+**Methods.** A resource serves the methods it defines functions for, `def get`,
+`def post`, unless the decorator states `methods=`. They are known only when
+`Resource` is the class's one base and everything else in its body is a plain
+definition or assignment. With a base of the project, a mixin, `post = get` or a
+function under an `if`, they are not known, and the route may answer any.
+Flask also answers `HEAD` and `OPTIONS` where there is a `get`; neither is
+listed, as for `methods=["GET"]`.
+
 Not read:
 
 - `for ns in namespaces: api.add_namespace(ns)`. The namespaces are refused, one

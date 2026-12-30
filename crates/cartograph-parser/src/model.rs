@@ -1894,7 +1894,8 @@ pub struct RouteObservation {
     /// Flask's `@app.route("/x")` implies GET only through framework
     /// semantics, which is inference, not observation (RULE 009). A Flask
     /// `methods=["GET", "POST"]` list yields both entries, which is why this
-    /// is a list rather than an `Option`.
+    /// is a list rather than an `Option`. A flask-restx `Resource` states them
+    /// by the functions its class defines, `def get`, `def post` (#326).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<HttpMethodHint>,
     /// The declared path, exactly as written — `{id}`, `<int:id>` and regex
