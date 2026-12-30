@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 
 use cartograph_parser::model::{
-    FileAnalysis, IncludedUrlConf, RouteObservation, Span, TemplatePart, UrlObservation,
+    FileAnalysis, HttpMethodHint, IncludedUrlConf, RouteObservation, Span, TemplatePart,
+    UrlObservation,
 };
 
 use crate::imports::{ModuleIndex, PythonModule, is_python};
@@ -22,6 +23,42 @@ pub struct Dispatch {
     pub place: Option<Place>,
     /// What is known of its path, when that was not read.
     pub unread: Option<Unread>,
+    /// The methods it serves, when the framework says so and the route does not.
+    pub allowed: Option<Allowed>,
+}
+
+/// The methods a route serves that does not state them (#343). They only rule
+/// requests out: the route still counts as one that declares none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowed {
+    /// The methods.
+    pub methods: Vec<HttpMethodHint>,
+    /// Whether a request with another method goes on to the next route that
+    /// fits, as in Flask and Starlette. Django answers it with an error.
+    pub passes_on: bool,
+}
+
+impl Allowed {
+    /// What Flask and `FastAPI` serve on a route that is given no methods.
+    #[must_use]
+    pub fn by_default() -> Self {
+        Self {
+            methods: vec![HttpMethodHint::Get],
+            passes_on: true,
+        }
+    }
+
+    /// Whether a request with `method` is not served. `HEAD` goes where `GET`
+    /// does, and a server or a layer in front of it answers `OPTIONS`.
+    #[must_use]
+    pub fn refuses(&self, method: HttpMethodHint) -> bool {
+        let same = match method {
+            HttpMethodHint::Options => return false,
+            HttpMethodHint::Head => self.methods.contains(&HttpMethodHint::Get),
+            _ => false,
+        };
+        !same && !self.methods.contains(&method)
+    }
 }
 
 /// The path of a route that is not read: a regular expression, or text with a

@@ -45,7 +45,7 @@ use crate::model::{
     RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
     RouterNames, RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span,
     StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
-    UrlObservation,
+    UrlObservation, ViewMethods,
 };
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
@@ -998,9 +998,11 @@ impl<'a> Walker<'a, '_> {
 
     fn extract_decorated(&mut self, node: Node<'a>, next: &mut Vec<Step<'a>>) {
         let mut decorators = Vec::new();
+        let mut nodes = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "decorator" {
+                nodes.push(child);
                 if let Some(name) = self.decorator_callee(child) {
                     decorators.push(name);
                 }
@@ -1010,7 +1012,10 @@ impl<'a> Walker<'a, '_> {
 
         if let Some(definition) = node.child_by_field_name("definition") {
             match definition.kind() {
-                "function_definition" => self.extract_function(definition, decorators, next),
+                "function_definition" => {
+                    self.note_view_methods(&nodes, definition);
+                    self.extract_function(definition, decorators, next);
+                }
                 "class_definition" => self.extract_class(definition, decorators, next),
                 _ => next.push(Step::Visit(definition)),
             }
@@ -2737,10 +2742,18 @@ impl<'a> Walker<'a, '_> {
             return; // `@app.middleware("http")` and friends declare no route
         };
 
-        let handler = decorated
-            .child_by_field_name("definition")
+        let definition = decorated.child_by_field_name("definition");
+        let handler = definition
             .and_then(|d| d.child_by_field_name("name"))
             .map(|n| self.text(n));
+        // A class states its methods by what it defines: Flask-RESTX's
+        // `@api.route("/x")` is put on one.
+        if style == RouteDeclarationStyle::RouteDecorator
+            && definition.is_some_and(|d| d.kind() == "function_definition")
+            && self.states_no_methods(arguments, 1)
+        {
+            self.note_route_without_methods(decorator);
+        }
 
         self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
@@ -2781,6 +2794,11 @@ impl<'a> Walker<'a, '_> {
             .and_then(|handler| self.handler_reference(handler));
         self.keep_inner_handler(handler.as_deref());
         self.record_expression_bindings(path_node);
+        // What `X.as_view()` returns states the methods of its class.
+        let is_class = handler.as_ref().is_some_and(|h| h.ends_with(".as_view"));
+        if !is_class && self.states_no_methods(arguments, handler_place + 1) {
+            self.note_route_without_methods(call);
+        }
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::Registration,
             methods: self.route_decorator_methods(arguments),
@@ -2878,32 +2896,123 @@ impl<'a> Walker<'a, '_> {
             let Some(value) = arg.child_by_field_name("value") else {
                 return Vec::new();
             };
-            if !matches!(value.kind(), "list" | "tuple") {
-                return Vec::new(); // a variable: unknown, not guessed
-            }
-            let mut list_cursor = value.walk();
-            let mut methods = Vec::new();
-            for element in value.named_children(&mut list_cursor) {
-                if element.kind() == "comment" {
-                    continue;
-                }
-                // Adjacent literals in a method list are a joined name
-                // (`"GET" "POST"` is `GETPOST`), almost surely a missing
-                // comma: refused with the rest, not read.
-                let method = match (element.kind(), self.url_observation(element)) {
-                    ("string", UrlObservation::Literal { value }) => {
-                        HttpMethodHint::from_name(&value)
-                    }
-                    _ => None,
-                };
-                let Some(method) = method else {
-                    return Vec::new();
-                };
-                methods.push(method);
-            }
-            return methods;
+            return self.method_list(value);
         }
         Vec::new()
+    }
+
+    /// The methods a list names; none when any of it is not read.
+    fn method_list(&self, value: Node<'_>) -> Vec<HttpMethodHint> {
+        if !matches!(value.kind(), "list" | "tuple") {
+            return Vec::new(); // a variable: unknown, not guessed
+        }
+        let mut list_cursor = value.walk();
+        let mut methods = Vec::new();
+        for element in value.named_children(&mut list_cursor) {
+            if element.kind() == "comment" {
+                continue;
+            }
+            // Adjacent literals in a method list are a joined name
+            // (`"GET" "POST"` is `GETPOST`), almost surely a missing
+            // comma: refused with the rest, not read.
+            let method = match (element.kind(), self.url_observation(element)) {
+                ("string", UrlObservation::Literal { value }) => HttpMethodHint::from_name(&value),
+                _ => None,
+            };
+            let Some(method) = method else {
+                return Vec::new();
+            };
+            methods.push(method);
+        }
+        methods
+    }
+
+    fn note_route_without_methods(&mut self, route: Node<'_>) {
+        let span = span_of(route, self.source);
+        self.analysis.module_facts.routes_without_methods.push(span);
+    }
+
+    /// Whether a call that declares a route is given no methods, nor anything
+    /// that may hold them. `most` is how many arguments it may have by place.
+    fn states_no_methods(&self, arguments: Option<Node<'_>>, most: usize) -> bool {
+        let Some(args) = arguments else { return false };
+        let mut cursor = args.walk();
+        let mut placed = 0;
+        for argument in args.named_children(&mut cursor) {
+            match argument.kind() {
+                "comment" => {}
+                "keyword_argument" => {
+                    let name = argument.child_by_field_name("name");
+                    if name.is_none_or(|n| matches!(&*self.text(n), "methods" | "method")) {
+                        return false;
+                    }
+                }
+                "dictionary_splat" | "list_splat" => return false,
+                _ => placed += 1,
+            }
+        }
+        placed <= most
+    }
+
+    /// The module and the name an imported callee is known by there:
+    /// `require_GET`, or `http.require_GET`.
+    fn imported_callee(&self, callee: &Callee) -> Option<(String, String)> {
+        match callee {
+            Callee::Identifier { name } => {
+                let (module, name) = self.imported_as(name)?;
+                Some((module.to_owned(), name.to_owned()))
+            }
+            Callee::Member { object, property } => {
+                let object = object.join(".");
+                let module = match self.imported_as(&object) {
+                    Some((module, name)) => format!("{module}.{name}"),
+                    None => object,
+                };
+                Some((module, property.clone()))
+            }
+        }
+    }
+
+    /// The methods a decorator lets through to a view function (#343).
+    fn methods_let_through(&self, decorator: Node<'_>) -> Option<Vec<HttpMethodHint>> {
+        use HttpMethodHint::{Get, Head, Post};
+        let mut cursor = decorator.walk();
+        let inner = decorator.named_children(&mut cursor).next()?;
+        let function = inner.child_by_field_name("function");
+        let callee = self.callee_shape(function.unwrap_or(inner))?;
+        let (module, name) = self.imported_callee(&callee)?;
+        let arguments = inner.child_by_field_name("arguments");
+        let methods = match (module.as_str(), name.as_str()) {
+            ("django.views.decorators.http", "require_GET") => vec![Get],
+            ("django.views.decorators.http", "require_POST") => vec![Post],
+            ("django.views.decorators.http", "require_safe") => vec![Get, Head],
+            ("django.views.decorators.http", "require_http_methods") => {
+                self.method_list(self.argument_at(arguments?, 0, "request_method_list")?)
+            }
+            ("rest_framework.decorators", "api_view") => {
+                let arguments = arguments?;
+                match self.argument_at(arguments, 0, "http_method_names") {
+                    Some(list) => self.method_list(list),
+                    None if arguments.named_child_count() == 0 => vec![Get],
+                    None => return None,
+                }
+            }
+            _ => return None,
+        };
+        (!methods.is_empty()).then_some(methods)
+    }
+
+    /// Notes the methods all of `decorators` let through to `function`.
+    fn note_view_methods(&mut self, decorators: &[Node<'_>], function: Node<'_>) {
+        let methods = decorators
+            .iter()
+            .filter_map(|decorator| self.methods_let_through(*decorator))
+            .reduce(|some, others| some.into_iter().filter(|m| others.contains(m)).collect());
+        if let Some(methods) = methods {
+            let line = span_of(function, self.source).start_line;
+            let known = &mut self.analysis.module_facts.view_methods;
+            known.push(ViewMethods { line, methods });
+        }
     }
 
     /// Django URL conf: `path("orders/", create_order)` / `re_path(r"^x$", view)`.
@@ -2981,19 +3090,8 @@ impl<'a> Walker<'a, '_> {
     /// Whether `path` or `re_path` is Django's: imported from it by name, or
     /// `django.urls.path` and `urls.path` written out.
     fn is_djangos_path(&self, callee: &Callee) -> bool {
-        let is_djangos = |module: &str| matches!(module, "django.urls" | "django.conf.urls");
-        match callee {
-            Callee::Identifier { name } => self
-                .imported_as(name)
-                .is_some_and(|(module, _)| is_djangos(module)),
-            Callee::Member { object, .. } => {
-                let object = object.join(".");
-                is_djangos(&object)
-                    || self
-                        .imported_as(&object)
-                        .is_some_and(|(module, name)| is_djangos(&format!("{module}.{name}")))
-            }
-        }
+        self.imported_callee(callee)
+            .is_some_and(|(module, _)| matches!(&*module, "django.urls" | "django.conf.urls"))
     }
 
     /// The handler a URL-conf entry or a registration is given, as written.

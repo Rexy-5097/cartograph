@@ -28,6 +28,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/users/me/` is no `<int:pk>/` and no `<uuid:pk>/`, so it goes to the
   `<slug:name>/` **beside it** instead of being ambiguous, and to nothing when
   there is no other (part of #343).
+- A request with **a method that the route does not serve** is not linked to it:
+  a `POST` to a bare `@app.route("/x")` of Flask or `api_route` of FastAPI, which
+  serve `GET`, or to a Django view under `@require_GET` or `@api_view(["GET"])`
+  (part of #343).
 
 See [route matching](docs/resolver/matching.md).
 

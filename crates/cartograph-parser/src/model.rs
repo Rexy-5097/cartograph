@@ -325,6 +325,22 @@ pub struct ModuleFacts {
     /// What the module-scope lists that hold URL-conf entries are built from,
     /// in source order (#323).
     pub url_list_parts: Vec<ListPart>,
+    /// The routes that are stated to serve a function and are given no methods,
+    /// by their spans: `@app.route("/x")`, but not `methods=NAMES`. What that
+    /// means is the framework's to say (#343).
+    pub routes_without_methods: Vec<Span>,
+    /// The functions that a decorator of Django's or of Django REST Framework's
+    /// restricts to some methods: `@require_POST`, `@api_view(["GET"])`.
+    pub view_methods: Vec<ViewMethods>,
+}
+
+/// The methods the decorators of a view function let through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewMethods {
+    /// The line its `def` is on.
+    pub line: u32,
+    /// The methods.
+    pub methods: Vec<HttpMethodHint>,
 }
 
 /// One part of a module-scope list: `[…]` and `api_urls` in

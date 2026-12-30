@@ -884,10 +884,10 @@ fn resolve(
     let modules = ModuleIndex::build(analyses)
         .with_javascript_files(javascript.iter().cloned())
         .with_project_config(config);
-    let serving = Serving::build(analyses, &modules);
     // A URL-conf entry names its view by reference; the view is declared
     // elsewhere, and the edge must end at the declaration (T-002).
     let handlers = HandlerIndex::build(analyses, &modules);
+    let serving = Serving::build(analyses, &modules, &handlers);
     // An axios base may be decided by another module: an imported instance,
     // or a write to one's defaults elsewhere (#175).
     let axios = AxiosOf::build(analyses, &modules);

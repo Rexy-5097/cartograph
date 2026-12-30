@@ -51,8 +51,8 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    Callee, FileAnalysis, RouteDeclarationStyle, RouteObservation, RouterBindingSource,
-    RouterValue, SourceLanguage, Span, Symbol, SymbolKind,
+    Callee, FileAnalysis, HttpMethodHint, RouteDeclarationStyle, RouteObservation,
+    RouterBindingSource, RouterValue, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
@@ -88,6 +88,9 @@ pub struct HandlerIndex {
     /// name in the URL conf, and would join its model accesses (second
     /// review, S-01).
     refused: HashSet<(String, String)>,
+    /// The methods a decorator lets through to a view function, by where the
+    /// function is declared: its file, and the line of its `def` (#343).
+    methods: HashMap<(String, u32), Vec<HttpMethodHint>>,
 }
 
 impl HandlerIndex {
@@ -109,7 +112,9 @@ impl HandlerIndex {
                     continue;
                 };
                 let key = (file.path.clone(), reference.clone());
-                if declarations.contains_key(&key) || refused.contains(&key) {
+                // `self.orders` is another method in each class.
+                let own = registered && reference.starts_with("self.");
+                if refused.contains(&key) || (!own && declarations.contains_key(&key)) {
                     continue;
                 }
                 let declaration = if registered {
@@ -118,22 +123,42 @@ impl HandlerIndex {
                     resolve(modules, file, reference)
                 };
                 match declaration {
-                    Some(declaration) => {
+                    Some(declaration)
+                        if declarations.get(&key).is_none_or(|d| *d == declaration) =>
+                    {
                         declarations.insert(key, declaration);
                     }
                     // A route decorated in this file has the node its function
                     // names, whatever a registration of the same name means.
                     None if registered && decorates(file, reference) => {}
-                    None => {
+                    _ => {
+                        declarations.remove(&key);
                         refused.insert(key);
                     }
                 }
             }
         }
+        let methods = files
+            .iter()
+            .flat_map(|file| {
+                let views = file.module_facts.view_methods.iter();
+                views.map(|view| ((file.path.clone(), view.line), view.methods.clone()))
+            })
+            .collect();
         Self {
             declarations,
             refused,
+            methods,
         }
+    }
+
+    /// The methods that decorators let through to the view function `reference`
+    /// names in `url_conf`, when any restricts them.
+    #[must_use]
+    pub fn methods_of(&self, url_conf: &str, reference: &str) -> Option<&[HttpMethodHint]> {
+        let view = self.declaration(url_conf, reference)?;
+        let methods = self.methods.get(&(view.file.clone(), view.line))?;
+        (view.kind == NodeKind::Function).then_some(methods)
     }
 
     /// Whether `reference` in `url_conf` is a URL-conf handler reference that

@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
+use cartograph_core::NodeKind;
 use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation};
 use cartograph_resolver::{
-    CanonicalRoute, Dispatch, ModuleIndex, NormalizationNote, Place, PrefixResolution, RouterIndex,
-    Scope, Unread, UrlConfIndex, normalize_route_declaration, read_route_path, test_only_files,
-    with_composed_prefix,
+    Allowed, CanonicalRoute, Dispatch, HandlerIndex, ModuleIndex, NormalizationNote, Place,
+    PrefixResolution, RouterIndex, Scope, Unread, UrlConfIndex, normalize_route_declaration,
+    read_route_path, test_only_files, with_composed_prefix,
 };
 
 use crate::pipeline::Totals;
@@ -23,14 +24,21 @@ pub(crate) struct Serving<'a> {
     urlconfs: UrlConfIndex,
     /// The files whose routes only tests declare (#343).
     in_tests: HashSet<&'a str>,
+    /// The views that the entries of a URL conf name.
+    handlers: &'a HandlerIndex,
 }
 
 impl<'a> Serving<'a> {
-    pub(crate) fn build(analyses: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> Self {
+    pub(crate) fn build(
+        analyses: &'a [FileAnalysis],
+        modules: &ModuleIndex<'a>,
+        handlers: &'a HandlerIndex,
+    ) -> Self {
         Self {
             routers: RouterIndex::build(analyses, modules),
             urlconfs: UrlConfIndex::build(analyses, modules),
             in_tests: test_only_files(analyses, modules),
+            handlers,
         }
     }
 
@@ -40,6 +48,30 @@ impl<'a> Serving<'a> {
         } else {
             self.routers.place_of(&file.path, route).cloned()
         }
+    }
+
+    /// The methods of a route that does not state them (#343).
+    fn allowed(&self, file: &FileAnalysis, route: &RouteObservation) -> Option<Allowed> {
+        let handler = route.handler.as_deref();
+        if route.style == RouteDeclarationStyle::UrlConfEntry {
+            let methods = self.handlers.methods_of(&file.path, handler?)?;
+            return Some(Allowed {
+                methods: methods.to_vec(),
+                passes_on: false,
+            });
+        }
+        // `view = Orders.as_view("orders")`, then `view_func=view`: the methods
+        // are those of the class.
+        let is_function = route.style != RouteDeclarationStyle::Registration
+            || self
+                .handlers
+                .declaration(&file.path, handler?)
+                .is_some_and(|view| view.kind == NodeKind::Function);
+        let unstated = &file.module_facts.routes_without_methods;
+        (is_function
+            && unstated.contains(&route.span)
+            && self.routers.defaults_to_get(&file.path, route))
+        .then(Allowed::by_default)
     }
 
     /// What is known of the path of a route that is not read (#323). `None` also
@@ -98,6 +130,7 @@ impl<'a> Serving<'a> {
                     in_tests: self.in_tests.contains(analysis.path.as_str()),
                     place: self.place_of(analysis, route),
                     unread: None,
+                    allowed: self.allowed(analysis, route),
                 };
                 placed
             };

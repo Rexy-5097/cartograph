@@ -43,12 +43,13 @@
 use std::collections::HashMap;
 
 use cartograph_core::Confidence;
+use cartograph_parser::model::HttpMethodHint;
 
 use crate::canonical::{
     CanonicalRoute, Methods, NormalizationNote, NormalizationStatus, ObservationKind,
     RouteProvenance, Segment,
 };
-use crate::dispatch::is_named_as_a_test;
+use crate::dispatch::{Allowed, is_named_as_a_test};
 use crate::unread::{self, UnreadRoute};
 
 /// How a client observation relates to the backend routes it was compared with.
@@ -562,6 +563,17 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
             ..MatchResult::unsupported(client, candidates, UnsupportedReason::UnreadRouteMayServe)
         };
     }
+    // Django has chosen the view by the path, and answers a method that the view
+    // does not let through with an error. It does not try the next one.
+    let refused = |best: &Candidate| {
+        let allowed = best.route.dispatch.allowed.as_ref();
+        allowed.is_some_and(|allowed| is_refused_by(client, allowed))
+    };
+    if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
+        && candidates.first().is_some_and(refused)
+    {
+        return MatchResult::new(client, MatchStatus::NoMatch, Vec::new());
+    }
     MatchResult::new(client, status, candidates)
 }
 
@@ -646,12 +658,30 @@ pub(crate) fn methods_of(
     if client
         .notes
         .contains(&NormalizationNote::FetchWithoutMethod)
-        && matches!(&route.methods, Methods::Declared(methods) if !methods.contains(&cartograph_parser::model::HttpMethodHint::Get))
+        && matches!(&route.methods, Methods::Declared(methods) if !methods.contains(&HttpMethodHint::Get))
     {
+        return None;
+    }
+    let allowed = route.dispatch.allowed.as_ref();
+    if allowed.is_some_and(|allowed| allowed.passes_on && is_refused_by(client, allowed)) {
         return None;
     }
     let method = MethodCompatibility::of(&client.methods, &route.methods);
     method.is_possible().then_some(method)
+}
+
+/// Whether a route that serves only `allowed` does not serve the request. A
+/// method that is not known rules nothing out.
+fn is_refused_by(client: &CanonicalRoute, allowed: &Allowed) -> bool {
+    match &client.methods {
+        Methods::Declared(sent) => sent.iter().all(|method| allowed.refuses(*method)),
+        Methods::Unknown => {
+            client
+                .notes
+                .contains(&NormalizationNote::FetchWithoutMethod)
+                && allowed.refuses(HttpMethodHint::Get)
+        }
+    }
 }
 
 /// Assesses one client/route pair, or rejects it.

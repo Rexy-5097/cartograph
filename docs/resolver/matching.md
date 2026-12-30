@@ -52,8 +52,27 @@ about examinations is a part of the application.
 
 **An undeclared method is never read as GET.** Flask's `@app.route("/x")` does
 accept GET at runtime, but that is framework semantics — inference, not
-observation. It excludes nothing, so it weakens the claim rather than
-constraining it.
+observation. The route still counts as one that states no method, and the claim
+is weaker for it.
+
+**What the framework says of such a route only rules requests out (#343):**
+
+- A function under `@app.route("/x")` or `@router.api_route("/x")`, or given to
+  `add_url_rule` or `add_api_route`, serves `GET` when it is given no methods.
+  This is used for an object of Flask's, Quart's or FastAPI's own classes. A
+  request with another method goes on to the next route that fits, as it does
+  there: beside `@app.route("/orders/<id>", methods=["DELETE"])`, a `DELETE` of
+  `/orders/latest` is that route's.
+- A Django view under `@require_GET`, `@require_POST`, `@require_safe`,
+  `@require_http_methods([…])` or Django REST Framework's `@api_view([…])` serves
+  the methods these let through. For any other the call is `NoMatch`: Django has
+  chosen the view by then and answers with an error.
+
+`HEAD` goes where `GET` does, and `OPTIONS` is never ruled out. Methods that are
+stated and not read (`methods=NAMES`, `**options`), those of a class
+(`X.as_view()`, Flask-RESTX's `@api.route` on a class) and those of a class
+derived from the frameworks' rule nothing out. So a `POST` to a Django
+`ListView` is still linked.
 
 A string passed to the global fetch (bare, or as `window.fetch`,
 `globalThis.fetch` or `self.fetch`) with no method option rules out

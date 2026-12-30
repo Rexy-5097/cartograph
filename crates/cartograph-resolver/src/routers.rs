@@ -190,6 +190,8 @@ impl RouterId {
 }
 
 /// What a router's declaration says.
+// Independent facts, not a state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Declared {
     /// The router's own prefix.
@@ -208,6 +210,8 @@ struct Declared {
     /// How the framework it is of chooses between its routes, when it is one
     /// this analysis knows by its constructor.
     choice: Option<Choice>,
+    /// Whether its class is Flask's, Quart's or `FastAPI`'s own.
+    plain: bool,
     /// Whether this is django-ninja's, an API or a router; see
     /// [`compose_ninja`].
     ninja: Option<Ninja>,
@@ -293,6 +297,8 @@ pub struct RouterIndex {
     routes: HashMap<String, HashMap<Span, Vec<RouterId>>>,
     /// The URL-conf entries that mount a django-ninja API, by file.
     url_mounts: HashMap<String, HashSet<Span>>,
+    /// The routers of Flask's and `FastAPI`'s own classes.
+    plain: HashSet<RouterId>,
     /// Where each route stands among those of its application, by file.
     places: HashMap<String, HashMap<Span, Place>>,
 }
@@ -410,6 +416,7 @@ impl RouterIndex {
         let routes = receivers(&names, &mut prefixes);
         Self {
             places: places(&names, &mounts, &routes),
+            plain: plain_routers(&names),
             routes,
             prefixes,
             defaults: conditional,
@@ -455,6 +462,15 @@ impl RouterIndex {
     #[must_use]
     pub fn place_of(&self, file: &str, route: &RouteObservation) -> Option<&Place> {
         self.places.get(file)?.get(&route.span)
+    }
+
+    /// Whether a route declared in `file` that is given no methods serves `GET`
+    /// alone (#343): it is on an object of Flask's or `FastAPI`'s own classes. A
+    /// class derived from them may have another default.
+    #[must_use]
+    pub fn defaults_to_get(&self, file: &str, route: &RouteObservation) -> bool {
+        let on = self.routers_of(file, route);
+        !on.is_empty() && on.iter().all(|id| self.plain.contains(id))
     }
 
     /// Prefix using a declared settings default, for refused candidates only.
@@ -1235,6 +1251,11 @@ impl<'a> Names<'a> {
                     blueprint: router.is_blueprint(),
                     application,
                     choice: choice_of(router),
+                    plain: !sets_its_own
+                        && matches!(
+                            router.constructor.as_str(),
+                            "FastAPI" | "APIRouter" | "Flask" | "Quart" | "Blueprint"
+                        ),
                     ninja: if router.is_ninja_api() {
                         Some(Ninja::Api)
                     } else {
@@ -2942,6 +2963,12 @@ fn choice_of(router: &RouterDeclaration) -> Option<Choice> {
         _ if router.is_blueprint() => Some(Choice::MostSpecific),
         _ => None,
     }
+}
+
+/// The routers built by a class of Flask, Quart or `FastAPI` itself.
+fn plain_routers(names: &Names<'_>) -> HashSet<RouterId> {
+    let plain = names.declared.iter().filter(|(_, declared)| declared.plain);
+    plain.map(|(id, _)| id.clone()).collect()
 }
 
 /// Where each route on a router stands among those of its application.

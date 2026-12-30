@@ -692,3 +692,155 @@ def by_id(request, pk): ...
 def by_name(request, name): ...
 => GET /users/me/ = UnreadRouteMayServe
 => GET /users/them/ = strong views.by_name
+
+### a Flask route that is given no methods serves GET
+--- app.py
+from flask import Flask
+from views import bp
+app = Flask(__name__)
+@app.route('/api/orders')
+def orders(): ...
+@app.route('/api/orders/latest')
+def latest(): ...
+@app.route('/api/orders/<number>', methods=['DELETE'])
+def remove(number): ...
+def stats(): ...
+app.add_url_rule('/api/stats', view_func=stats)
+app.register_blueprint(bp)
+--- views.py
+from flask import Blueprint
+bp = Blueprint('items', __name__, url_prefix='/api/items')
+@bp.route('/')
+def items(): ...
+=> GET /api/orders = strong orders
+=> POST /api/orders = no-match
+=> HEAD /api/orders = strong orders
+=> OPTIONS /api/orders = strong orders
+=> ? /api/orders = strong orders
+=> - /api/orders = strong orders
+=> GET /api/orders/latest = strong latest
+=> DELETE /api/orders/latest = strong remove
+=> GET /api/stats = strong stats
+=> POST /api/stats = no-match
+=> GET /api/items/ = strong items
+=> PUT /api/items/ = no-match
+
+### and so does FastAPI's api_route and add_api_route
+--- main.py
+from fastapi import APIRouter, FastAPI
+app = FastAPI()
+router = APIRouter(prefix='/items')
+@app.api_route('/orders')
+def orders(): ...
+def items(): ...
+router.add_api_route('', items)
+app.include_router(router)
+=> GET /orders = strong orders
+=> POST /orders = no-match
+=> GET /items = strong items
+=> POST /items = no-match
+
+### methods that are stated and not read, or that a class states
+--- app.py
+from bottle import Bottle
+from flask import Flask
+from flask.views import MethodView
+from flask_restx import Api
+from ours import Service
+app = Flask(__name__)
+api = Api(app)
+old = Bottle()
+own = Service()
+METHODS = ['GET', 'POST']
+OPTIONS = {'methods': METHODS}
+@app.route('/a', methods=METHODS)
+def a(): ...
+@app.route('/b', **OPTIONS)
+def b(): ...
+@api.route('/c')
+class C: ...
+@old.route('/d', method=['POST'])
+def d(): ...
+@own.route('/e')
+def e(): ...
+class F(MethodView):
+    def post(self): ...
+view = F.as_view('f')
+app.add_url_rule('/f', view_func=view)
+app.add_url_rule('/g', view_func=F.as_view('g'))
+--- ours.py
+from flask import Flask
+class Service(Flask):
+    def route(self, rule, **options):
+        options.setdefault('methods', ['GET', 'POST'])
+        return super().route(rule, **options)
+=> POST /a = strong a
+=> POST /b = strong b
+=> POST /c = strong C
+=> POST /d = strong d
+=> POST /e = strong e
+=> POST /f = strong view
+=> POST /g = strong F.as_view
+
+### the methods the decorators of a Django view let through
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('orders/', views.orders),
+    path('both/', views.both),
+    path('bare/', views.bare),
+    path('unread/', views.unread),
+    path('ours/', views.ours),
+    path('pay/', views.pay),
+    path('safe/', views.safe),
+    path('some/', views.some),
+    path('items/latest/', views.latest),
+    path('items/<str:number>/', views.item),
+]
+--- shop/views.py
+from django.views.decorators import http
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST, require_safe
+from rest_framework.decorators import api_view, permission_classes
+from . import own
+METHODS = ['GET', 'POST']
+@api_view(['GET'])
+@permission_classes([])
+def orders(request): ...
+@api_view(http_method_names=['GET', 'POST'])
+def both(request): ...
+@api_view()
+def bare(request): ...
+@api_view(METHODS)
+def unread(request): ...
+@own.api_view(['GET'])
+def ours(request): ...
+@csrf_exempt
+@require_POST
+def pay(request): ...
+@require_safe
+def safe(request): ...
+@http.require_http_methods(['GET', 'PUT'])
+def some(request): ...
+@require_GET
+def latest(request): ...
+def item(request, number): ...
+=> GET /orders/ = strong views.orders
+=> POST /orders/ = no-match
+=> OPTIONS /orders/ = strong views.orders
+=> POST /both/ = strong views.both
+=> DELETE /both/ = no-match
+=> GET /bare/ = strong views.bare
+=> POST /bare/ = no-match
+=> POST /unread/ = strong views.unread
+=> POST /ours/ = strong views.ours
+=> POST /pay/ = strong views.pay
+=> - /pay/ = no-match
+=> ? /pay/ = strong views.pay
+=> HEAD /safe/ = strong views.safe
+=> PUT /some/ = strong views.some
+=> PATCH /some/ = no-match
+=> GET /items/latest/ = strong views.latest
+=> DELETE /items/latest/ = no-match
+=> DELETE /items/7/ = strong views.item

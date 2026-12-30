@@ -150,7 +150,7 @@ pub use clients::ClientBases;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };
-pub use dispatch::{Choice, Dispatch, Place, Step, Unread, Written, test_only_files};
+pub use dispatch::{Allowed, Choice, Dispatch, Place, Step, Unread, Written, test_only_files};
 pub use dynamic::{
     ExportedConstants, ResolvedUrl, collect_exported_constants, read_route_path, resolve_url,
     scope_for_file, scope_for_file_in, with_resolved_url,
