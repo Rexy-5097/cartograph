@@ -150,7 +150,7 @@ fn a_map_in_a_test_file_is_not_taken_off_the_total() {
     }
 }
 
-/// A row that a SQLAlchemy session reads was also listed as a refused request
+/// A row that a `SQLAlchemy` session reads was also listed as a refused request
 /// (#343). What the handler uses is found as before.
 #[test]
 fn a_row_that_a_session_reads_is_no_request() {

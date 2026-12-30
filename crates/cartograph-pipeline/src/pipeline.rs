@@ -995,13 +995,7 @@ fn resolve(
         .routes()
         .map(|route| Endpoint::of(route, &handlers))
         .collect();
-    // What a Next.js application answers itself does not reach a Python route
-    // with the same path (#325).
-    let front_end = cartograph_resolver::FrontEndRoutes::build(&modules);
-    let results: Vec<MatchResult> = clients
-        .iter()
-        .map(|c| front_end.refuse(match_client(c, &index)))
-        .collect();
+    let results = decide(&clients, &index, &modules);
 
     // Edges are built only from accepted matches; the graph is the product of
     // the decisions, never an input to them.
@@ -1086,6 +1080,21 @@ fn resolve(
         url_evaluations,
         client_call_edges,
     })
+}
+
+/// What becomes of each request, in order.
+fn decide(
+    clients: &[cartograph_resolver::CanonicalRoute],
+    routes: &RouteIndex,
+    modules: &ModuleIndex<'_>,
+) -> Vec<MatchResult> {
+    // What a Next.js application answers itself does not reach a Python route
+    // with the same path (#325).
+    let front_end = cartograph_resolver::FrontEndRoutes::build(modules);
+    clients
+        .iter()
+        .map(|client| front_end.refuse(match_client(client, routes)))
+        .collect()
 }
 
 pub use cartograph_resolver::routers::is_test_path;

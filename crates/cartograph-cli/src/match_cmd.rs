@@ -427,66 +427,70 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                     );
                 }
             }
-            MatchStatus::Unsupported => {
-                let _ = writeln!(
-                    out,
-                    "    ↓ UNSUPPORTED — {}",
-                    result
-                        .unsupported_reason
-                        .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
-                );
-                // A URL that is an uninterpreted expression has no canonical
-                // path to print above (it shows as `/`), so name the
-                // expression: it is what was not followed (#165).
-                if result
-                    .client
-                    .notes
-                    .contains(&NormalizationNote::DynamicPathNotInterpreted)
-                {
-                    let _ = writeln!(
-                        out,
-                        "      url `{}` is an expression Cartograph does not interpret",
-                        one_line(&result.client.provenance.raw_path)
-                    );
-                }
-                // A URL with no path also prints as `/`, and one with a dot
-                // segment prints a path the client never requests, so say
-                // which the URL is (#219).
-                if let Some(why) = unresolved_text(result) {
-                    let _ = writeln!(
-                        out,
-                        "      url `{}` {why}",
-                        one_line(&result.client.provenance.raw_path)
-                    );
-                }
-                if let Some(file) = served_by(result) {
-                    let _ = writeln!(
-                        out,
-                        "      url `{}` is served by the front end itself, in {file}",
-                        one_line(&result.client.provenance.raw_path)
-                    );
-                }
-                if let Some(doubt) = route_doubt(result) {
-                    if let Some(best) = result.candidates.first() {
-                        let _ = writeln!(
-                            out,
-                            "      route {}:{}  {}{}  ({doubt})",
-                            best.route.provenance.file,
-                            best.route.provenance.span.start_line,
-                            best.route,
-                            best.route
-                                .provenance
-                                .handler
-                                .as_ref()
-                                .map(|h| format!("  → {h}"))
-                                .unwrap_or_default()
-                        );
-                    }
-                }
-            }
+            MatchStatus::Unsupported => render_refusal(out, result),
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");
             }
+        }
+    }
+}
+
+/// Why a request was refused, and the route it fits when that is what is in
+/// doubt.
+fn render_refusal(out: &mut String, result: &MatchResult) {
+    let _ = writeln!(
+        out,
+        "    ↓ UNSUPPORTED — {}",
+        result
+            .unsupported_reason
+            .map_or_else(|| "not comparable".to_owned(), |r| format!("{r:?}"))
+    );
+    // A URL that is an uninterpreted expression has no canonical
+    // path to print above (it shows as `/`), so name the
+    // expression: it is what was not followed (#165).
+    if result
+        .client
+        .notes
+        .contains(&NormalizationNote::DynamicPathNotInterpreted)
+    {
+        let _ = writeln!(
+            out,
+            "      url `{}` is an expression Cartograph does not interpret",
+            one_line(&result.client.provenance.raw_path)
+        );
+    }
+    // A URL with no path also prints as `/`, and one with a dot
+    // segment prints a path the client never requests, so say
+    // which the URL is (#219).
+    if let Some(why) = unresolved_text(result) {
+        let _ = writeln!(
+            out,
+            "      url `{}` {why}",
+            one_line(&result.client.provenance.raw_path)
+        );
+    }
+    if let Some(file) = served_by(result) {
+        let _ = writeln!(
+            out,
+            "      url `{}` is served by the front end itself, in {file}",
+            one_line(&result.client.provenance.raw_path)
+        );
+    }
+    if let Some(doubt) = route_doubt(result) {
+        if let Some(best) = result.candidates.first() {
+            let _ = writeln!(
+                out,
+                "      route {}:{}  {}{}  ({doubt})",
+                best.route.provenance.file,
+                best.route.provenance.span.start_line,
+                best.route,
+                best.route
+                    .provenance
+                    .handler
+                    .as_ref()
+                    .map(|h| format!("  → {h}"))
+                    .unwrap_or_default()
+            );
         }
     }
 }
