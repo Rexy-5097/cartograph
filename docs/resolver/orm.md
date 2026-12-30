@@ -43,7 +43,8 @@ decides. What is traced:
 | a class decorated `@as_declarative()` or `@reg.as_declarative_base()` | declarative base |
 | `from app.db import Base`, followed to what binds `Base` in that project module, including a re-export from `sqlalchemy` (`app/db.py: from sqlalchemy.orm import DeclarativeBase as Base`), through any number of modules | whatever that binding is |
 | bound more than once (`if`/`else`, `try`/`except`, assigned twice), every binding a declarative base | declarative base |
-| `class Base(DeclarativeBase)` or `class Base(models.Model)` | a model by its own base; subclasses take its ORM (below) |
+| `class Base(models.Model)` | a model by its own base; subclasses take its ORM (below) |
+| `class Base(DeclarativeBase)`, under any name, `DeclarativeBase` imported from `sqlalchemy` | the base that models are built on, not a model itself (#343); its subclasses are SQLAlchemy models. One that names a table is read as a model |
 
 What is not, and makes nothing a model: a `Base` bound by nothing; imported
 from outside the project and outside `sqlalchemy`; bound only by a star

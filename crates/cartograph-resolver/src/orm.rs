@@ -437,6 +437,9 @@ impl OrmAnalysis {
         analysis.unresolved_candidates =
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         for mut model in discovered {
+            if is_the_declarative_base(&model, &index) {
+                continue;
+            }
             derive_django_default_table(&mut model, &python, &index);
             derive_default_table(&mut model, &index, &mut trace);
             by_name.entry(model.name.clone()).or_default().push(model);
@@ -506,6 +509,39 @@ fn is_stub(path: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pyi"))
+}
+
+/// Whether a class found as a model is the base that models are built on:
+/// `class Base(DeclarativeBase)` (#343). `SQLAlchemy` maps no class that derives
+/// from `DeclarativeBase` directly, so it is no model, and two services that
+/// each have a `Base` do not have two models of one name.
+///
+/// It is discovered all the same, since its subclasses are found through it.
+/// One that names a table keeps it: that is written as a model.
+fn is_the_declarative_base(model: &OrmModel, index: &ModuleIndex<'_>) -> bool {
+    model.table.name().is_none()
+        && index
+            .file(&model.file)
+            .and_then(|file| Some((file, class_at(file, &model.name, model.span.start_line)?)))
+            .is_some_and(|(file, class)| {
+                class
+                    .bases
+                    .iter()
+                    .any(|base| is_sqlalchemys_own_base(file, base))
+            })
+}
+
+/// Whether `base`, as written in `file`, is `DeclarativeBase` itself, by the
+/// file's imports. A project's own `DeclarativeBase = automap_base()` is not.
+pub(crate) fn is_sqlalchemys_own_base(file: &FileAnalysis, base: &str) -> bool {
+    let written: Vec<String> = base.split('.').map(str::to_owned).collect();
+    object_module(file, &written)
+        .as_deref()
+        .and_then(|path| path.rsplit_once('.'))
+        .is_some_and(|(module, name)| {
+            module_is_in(module, "sqlalchemy")
+                && matches!(name, "DeclarativeBase" | "DeclarativeBaseNoMeta")
+        })
 }
 
 /// R7-C4: Django's documented default table, `<app_label>_<modelname>`, for a

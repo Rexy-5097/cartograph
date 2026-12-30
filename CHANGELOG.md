@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — models and the tables they share
+
+- SQLAlchemy's **`class Base(DeclarativeBase)`** is no longer counted as a model
+  (#343). Two services with a `Base` each no longer report the name as claimed by
+  two classes, and a real model called `Base` keeps its table and its links beside
+  one.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its
