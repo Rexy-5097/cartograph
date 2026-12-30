@@ -17,7 +17,7 @@ ORM base is the evidence; a name that looks like a model is not.
 
 | Framework | Recognised bases |
 |---|---|
-| SQLAlchemy | `DeclarativeBase`; `db.Model`, unless it is shown to be something else; `Base` or `Model`, when it is shown to be a declarative base (below) |
+| SQLAlchemy | `DeclarativeBase`; `db.Model`, unless it is shown to be something else; `<object>.Model`, when the object is shown to be a Flask-SQLAlchemy one (below); `Base` or `Model`, when it is shown to be a declarative base (below) |
 | Django | `models.Model`, unless it is shown to be something else; `Model`, when it is shown to be Django's (below) |
 
 Only module-scope classes are considered; a model defined inside a function is
@@ -95,6 +95,14 @@ binding shown to be something else, and, for `models.Model`, an import of
 `models` from a library that is not Django (`from corp.library import
 models`). That import says which module it is, while `from corp.library import
 db` does not say what the object is, and `db.Model` stays SQLAlchemy's.
+
+**`database.Model`, `extensions.db.Model`** and any other `<object>.Model` is a
+SQLAlchemy base only when every binding of the object that runs is an instance
+of `flask_sqlalchemy`'s `SQLAlchemy`, of `flask_appbuilder`'s `SQLA`, or of a
+project class inheriting one, through any number of modules (#343). Its spelling
+says nothing: `keras.Model`, `ml.Model` of a project module and `store.Model`
+from a factory that is not read make nothing a model. An object kept on another
+one, `ext.db.Model` with `ext = Extensions()`, is not followed.
 
 **A class that names its own table is a model** under any base written this way
 that is not shown to be something else: `from mycompany.db import Model`,
@@ -245,7 +253,7 @@ library would do so and nothing else can have named the table:
 
 | Written | Table |
 |---|---|
-| `class A(db.Model)`, where `db` is traced, through any number of modules, to `SQLAlchemy(...)` from `flask_sqlalchemy` | derived |
+| `class A(db.Model)`, `class A(database.Model)` or `class A(extensions.db.Model)`, where the object is traced, through any number of modules, to `SQLAlchemy(...)` from `flask_sqlalchemy` | derived |
 | `db.Model` that is SQLAlchemy's by its spelling only: nothing binds `db`, `db = make_db()` | **Unresolved** |
 | `SQLAlchemy(model_class=Base)`, `Base` a class of the project that derives from `DeclarativeBase`, `DeclarativeBaseNoMeta` or the library's own `Model`, or has no base | derived |
 | a `model_class` that names a table itself, has an `__init_subclass__` or a decorator, such as `@as_declarative()`, is `declarative_base()`'s result, or is not read | **Unresolved** |
@@ -631,6 +639,8 @@ Raw SQL mapping is a possible future milestone.
   field and sets `abstract = True`, is therefore not reported. On InvenTree
   `d96174c` the only class reported is `AuditLogEntry`
   (`audit/models.py:322`).
+- A database object's `Model` under a bare name other than `Model`,
+  `BaseModel = db.Model` with `class Order(BaseModel)`, makes nothing a model.
 - What `declarative_base(cls=...)` or `declarative_base(metaclass=...)` is given is
   not read. One whose `__init_subclass__` or metaclass names tables gives a
   subclass of a model a table of its own, where the parent's is shown.

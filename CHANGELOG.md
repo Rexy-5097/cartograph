@@ -17,6 +17,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that one's table, so a query on `Manager` reaches `employees` (#343). Under
   Flask-SQLAlchemy it has it unless a primary key of its own gives it a table of
   its own. Where that cannot be read, `trace` says what is in the way.
+- A Flask-SQLAlchemy model is recognised whatever its database object is called:
+  `class Order(database.Model)` and `class Order(extensions.db.Model)`, when the
+  object is traced to `SQLAlchemy(...)` (#343). A project written that way had no
+  model at all. As with `db.Model`, such a model and a Django one of the same
+  class name are now both refused as ambiguous.
 
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
