@@ -50,15 +50,21 @@
 
 use std::path::{Path, PathBuf};
 
+use cartograph_core::NodeId;
 use cartograph_pipeline::authorization::{
     AuthorizationError, AuthorizedRepository, AuthorizedTree, RepositoryIdentity, SessionCache,
 };
-use cartograph_pipeline::error::CliError;
+use cartograph_pipeline::error::{CliError, ErrorCode};
 use cartograph_pipeline::incremental::CacheStats;
 use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
+use cartograph_pipeline::refused::Refused;
 
+mod notes;
+pub mod parsing;
 pub mod server;
+
+use parsing::{DiffParsing, Parsing};
 
 /// What the launcher granted this process.
 ///
@@ -180,6 +186,84 @@ impl Session {
         self.authorized.tree_count()
     }
 
+    /// The granted trees by a name that can be shown, in the order of the
+    /// grant: a folder name, or `tree-1`. Never a path.
+    #[must_use]
+    pub fn tree_names(&self) -> Vec<String> {
+        self.authorized.tree_names()
+    }
+
+    /// The granted tree a request means, or a refusal before anything is read.
+    /// `None` is a request that names no tree, which is a question about the
+    /// granted tree when there is only one.
+    ///
+    /// The path is the one granted at launch, for the queries below. It must
+    /// not reach a client.
+    ///
+    /// # Errors
+    ///
+    /// Refused when `named` selects no granted tree; invalid when no tree was
+    /// named and several were granted.
+    pub fn resolve(&self, named: Option<&str>) -> Result<PathBuf, QueryError> {
+        let tree = match named {
+            Some(named) => self.authorized.select(named)?,
+            None => self
+                .authorized
+                .only_tree()
+                .ok_or_else(|| self.tree_required("tree"))?,
+        };
+        Ok(tree.to_path_buf())
+    }
+
+    /// The error for a tree argument that is missing or is not a string.
+    pub(crate) fn tree_required(&self, argument: &str) -> QueryError {
+        QueryError::Invalid(match (self.tree_count(), argument) {
+            (1, "tree") => {
+                format!(
+                    "`tree` must be a string, or left out. {}",
+                    self.tree_advice()
+                )
+            }
+            (1, _) => format!(
+                "`{argument}` is required: a diff compares two trees, and this session was \
+                 granted one. A second is granted at launch."
+            ),
+            _ => format!(
+                "`{argument}` is required and must be a string. {}",
+                self.tree_advice()
+            ),
+        })
+    }
+
+    /// Which trees there are to ask about, and how to name them.
+    ///
+    /// One tree needs no name, so none is shown: a folder's name can say more
+    /// than its owner means to, and the client has no use for it.
+    #[must_use]
+    pub fn tree_advice(&self) -> String {
+        if self.tree_count() == 1 {
+            "This session was granted one tree: leave `tree` out to ask about it. `diff` needs a \
+             second tree, granted at launch."
+                .to_owned()
+        } else {
+            format!(
+                "This session was granted {} trees, in this order: {}. Name one of them.",
+                self.tree_count(),
+                quoted(&self.tree_names(), "and")
+            )
+        }
+    }
+
+    /// The text a client gets for `error`: its message, and after a refusal
+    /// which trees it can ask about instead (#306).
+    #[must_use]
+    pub fn explain(&self, error: &QueryError) -> String {
+        match error {
+            QueryError::Refused(_) => format!("{}. {}", error.message(), self.tree_advice()),
+            _ => error.message(),
+        }
+    }
+
     /// Admits a tree, or refuses before anything is read.
     fn admit(&self, tree: &Path) -> Result<AuthorizedTree, QueryError> {
         Ok(self.authorized.authorize(tree)?)
@@ -188,7 +272,49 @@ impl Session {
     /// Analyses an admitted tree.
     fn analyse(&self, tree: &Path) -> Result<Analysis, QueryError> {
         let admitted = self.admit(tree)?;
-        Ok(self.cache.analyze(&admitted, Options { quiet: true })?)
+        self.analyse_admitted(&admitted, tree)
+    }
+
+    fn analyse_admitted(
+        &self,
+        admitted: &AuthorizedTree,
+        tree: &Path,
+    ) -> Result<Analysis, QueryError> {
+        self.cache
+            .analyze(admitted, Options { quiet: true })
+            .map_err(|error| self.without_path(error, tree).into())
+    }
+
+    /// The pipeline's error, without the granted path.
+    ///
+    /// The pipeline names the path it was given back to the person who typed
+    /// it, a relative one in full. Here the launcher gave it and a client
+    /// reads the error, and a granted path is never an MCP response
+    /// (ADR-0020, Amendment 2).
+    fn without_path(&self, error: CliError, tree: &Path) -> CliError {
+        let which = if self.tree_count() == 1 {
+            "the granted tree".to_owned()
+        } else {
+            self.authorized.name_of(tree).map_or_else(
+                || "a granted tree".to_owned(),
+                |name| format!("the granted tree `{name}`"),
+            )
+        };
+        match error.code {
+            ErrorCode::InvalidPath => CliError::new(
+                error.code,
+                format!(
+                    "{which} cannot be analysed: it does not exist, cannot be read, or is \
+                     neither a folder nor a source file"
+                ),
+            )
+            .with_hint("the path is fixed when this server is launched, so it is put right there"),
+            ErrorCode::NoSupportedSources => CliError {
+                message: format!("no TypeScript, TSX or Python source files were found in {which}"),
+                ..error
+            },
+            _ => error,
+        }
     }
 
     /// **map** — what is this system?
@@ -197,8 +323,14 @@ impl Session {
     ///
     /// Refused when the tree was not granted; otherwise whatever the pipeline
     /// could not do.
-    pub fn map(&self, tree: &Path) -> Result<map::SystemMap, QueryError> {
-        Ok(map::system_map(&self.analyse(tree)?.graph))
+    pub fn map(&self, tree: &Path) -> Result<MapAnswer, QueryError> {
+        let analysis = self.analyse(tree)?;
+        Ok(MapAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
+            notes: notes::notes(&analysis),
+            map: map::system_map(&analysis.graph),
+        })
     }
 
     /// **trace** — follow one symbol's relationships outward.
@@ -223,31 +355,25 @@ impl Session {
         // Refused rather than clamped: an answer for a depth other than the
         // one asked for, without saying so, is the quiet kind of wrong.
         if max_depth > trace::MAX_DEPTH_LIMIT {
-            return Err(QueryError::Invalid(format!(
-                "`max_depth` may be at most {}",
-                trace::MAX_DEPTH_LIMIT
-            )));
+            return Err(not_an_integer_up_to("max_depth", trace::MAX_DEPTH_LIMIT));
         }
 
         let analysis = self.analyse(tree)?;
         let graph = &analysis.graph;
 
-        let start = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
-            trace::SymbolError::NotFound { near } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}{}",
-                describe_candidates(graph, &near, "; near matches: "),
-                miscased_kind_note(symbol)
-            )),
-            trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}",
-                matches.len(),
-                describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches)
-            )),
-        })?;
+        let start = select(&analysis, symbol)?;
 
         let walk = trace::trace(graph, start, max_depth);
+        let refused = refused_beside_ends(&analysis, &walk);
+        let mut notes = notes::notes(&analysis);
+        if !refused.is_empty() {
+            notes.insert(0, notes::REFUSED_BESIDE.to_owned());
+        }
         Ok(TraceAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
+            notes,
+            refused,
             from: describe_node(graph, walk.from),
             max_depth: walk.max_depth,
             reaches_table: reaches_table(graph, &walk.steps),
@@ -264,27 +390,28 @@ impl Session {
     ///
     /// Refused, not found, or an analysis failure.
     pub fn blast(&self, tree: &Path, symbol: &str) -> Result<BlastAnswer, QueryError> {
-        use cartograph_graph::{blast, trace};
+        use cartograph_graph::blast;
 
         let analysis = self.analyse(tree)?;
         let graph = &analysis.graph;
 
-        let target = trace::resolve_symbol(graph, symbol).map_err(|error| match error {
-            trace::SymbolError::NotFound { .. } => QueryError::NotFound(format!(
-                "no symbol named `{symbol}` is in the graph{}",
-                miscased_kind_note(symbol)
-            )),
-            trace::SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
-                "`{symbol}` matches {} symbols{}{}",
-                matches.len(),
-                describe_candidates(graph, &matches, ": "),
-                qualifier_advice(graph, &matches)
-            )),
-        })?;
+        let target = select(&analysis, symbol)?;
 
         let radius = blast::blast_radius(graph, target);
+        let refused = analysis.refused_into(target, &radius);
+        let mut notes = notes::notes(&analysis);
+        if !refused.is_empty() {
+            notes.insert(0, notes::may_be_reached(refused.len()));
+        } else if radius.is_empty() {
+            let refused = analysis.refused_elsewhere(target);
+            notes.insert(0, notes::no_dependent(refused.as_deref()));
+        }
         Ok(BlastAnswer {
+            warning: parsing::warning(&analysis),
+            parsing: parsing::parsing(&analysis),
+            notes,
             target: describe_node(graph, target),
+            refused,
             dependents: radius
                 .reached
                 .iter()
@@ -303,6 +430,10 @@ impl Session {
     /// one repository and `after` from another is refused whole, in either
     /// position, because the second was never granted.
     ///
+    /// A file one tree could not parse is missing from that side, so its
+    /// relationships are counted as added or removed whatever the code did.
+    /// [`DiffAnswer::warning`] says so.
+    ///
     /// # Errors
     ///
     /// Refused when either tree was not granted; otherwise an analysis failure.
@@ -311,16 +442,60 @@ impl Session {
 
         // Both, first. This ordering is the diff rule.
         let pair = self.authorized.authorize_pair(before, after)?;
-        let (left, right) = self.cache.analyze_pair(&pair, Options { quiet: true })?;
+        let left = self.analyse_admitted(&pair.0, before)?;
+        let right = self.analyse_admitted(&pair.1, after)?;
 
         let result = diff::diff(&left.graph, &right.graph);
+        let why = |gone| right.why_unproved(&left, gone);
+        let unproved: Vec<_> = result.removed.iter().filter_map(why).collect();
         Ok(DiffAnswer {
+            warning: parsing::diff_warning(&left, &right),
+            parsing: parsing::diff_parsing(&left, &right),
             added: result.added.len(),
             removed: result.removed.len(),
+            unproved: unproved.len(),
+            notes: notes::unproved(&unproved),
             changed: result.changed.len(),
             unchanged: result.unchanged,
         })
     }
+}
+
+/// `` `a` ``, `` `a` and `b` ``, or `` `a`, `b` and `c` ``.
+pub(crate) fn quoted(names: &[String], last: &str) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [first @ .., end] if !first.is_empty() => {
+            format!("{} {last} {end}", first.join(", "))
+        }
+        _ => quoted.concat(),
+    }
+}
+
+/// The one node `symbol` names, or why there is none, for `trace` and `blast`.
+fn select(analysis: &Analysis, symbol: &str) -> Result<NodeId, QueryError> {
+    use cartograph_graph::trace::{self, SymbolError};
+
+    let graph = &analysis.graph;
+    trace::resolve_symbol(graph, symbol).map_err(|error| match error {
+        SymbolError::NotFound { near } => QueryError::NotFound(format!(
+            "no symbol named `{symbol}` is in the graph{}{}{}{}{}",
+            describe_candidates(graph, &near, "; near matches: "),
+            miscased_kind_note(symbol),
+            analysis
+                .why_absent(symbol)
+                .map_or_else(String::new, |why| format!(". {why}")),
+            parsing::error_note(analysis),
+            notes::error_note(analysis),
+        )),
+        SymbolError::Ambiguous { matches } => QueryError::NotFound(format!(
+            "`{symbol}` matches {} symbols{}{}{}",
+            matches.len(),
+            describe_candidates(graph, &matches, ": "),
+            qualifier_advice(graph, &matches),
+            parsing::error_note(analysis)
+        )),
+    })
 }
 
 // ── answer shapes ───────────────────────────────────────────────────
@@ -365,13 +540,47 @@ pub struct Step {
     pub stop: Option<&'static str>,
 }
 
+/// A system map, with what the analysis could not read.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MapAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The map itself. Its fields are the answer's own.
+    #[serde(flatten)]
+    pub map: map::SystemMap,
+}
+
 /// A completed trace.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TraceAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Where the walk began.
     pub from: NodeRef,
     /// The hops.
     pub steps: Vec<Step>,
+    /// Requests that were refused, written in a file where the walk ended:
+    /// where it might have gone on. Absent when there is none (#317).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     /// Whether any branch reached a database table.
     pub reaches_table: bool,
     /// Why the walk stopped immediately, when it did.
@@ -401,25 +610,67 @@ pub struct Dependent {
 }
 
 /// A blast radius.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct BlastAnswer {
+    /// Says that part of the tree was not read, so the answer may be missing
+    /// relationships. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The tree's parse problems. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<Parsing>,
+    /// What the answer cannot show although every file was read. Absent when
+    /// there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The artefact asked about.
     pub target: NodeRef,
+    /// Requests that were refused and may reach the artefact or one of
+    /// `dependents`: each may add a dependent that is not listed. Absent when
+    /// there is none (#317).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     /// What depends on it, most-affected first.
     pub dependents: Vec<Dependent>,
 }
 
 /// A structural diff, in counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DiffAnswer {
+    /// Says that part of either tree was not read, so the counts are not a
+    /// clean comparison. Absent when everything was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Both trees' parse problems. Absent when neither has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing: Option<DiffParsing>,
     /// Relationships only in the after tree.
     pub added: usize,
     /// Relationships only in the before tree.
     pub removed: usize,
+    /// How many of `removed` the after tree may still have: what would show
+    /// it was refused, or could not be read. Absent when zero (#322).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unproved: usize,
+    /// Why, for each reason. Absent when there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Relationships in both, with different evidence.
     pub changed: usize,
     /// Relationships in both, unchanged.
     pub unchanged: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// The refusal of an integer argument that is out of range or not an integer.
+///
+/// One wording for both, so the range is stated whatever was sent.
+fn not_an_integer_up_to(name: &str, max: usize) -> QueryError {
+    QueryError::Invalid(format!("`{name}` must be an integer from 0 to {max}"))
 }
 
 // ── shaping helpers ─────────────────────────────────────────────────
@@ -539,6 +790,44 @@ fn steps_of(
             })
         })
         .collect()
+}
+
+/// The refused requests written in the files where the walk came to an end
+/// that is no table.
+fn refused_beside_ends(analysis: &Analysis, walk: &cartograph_graph::trace::Trace) -> Vec<Refused> {
+    use cartograph_core::NodeKind;
+    use cartograph_graph::trace::{Stop, TraceStep};
+
+    const EACH: usize = 3;
+    fn ends(steps: &[TraceStep], out: &mut Vec<NodeId>) {
+        for step in steps {
+            if step.stop == Some(Stop::ChainEnd) {
+                out.push(step.to);
+            }
+            ends(&step.next, out);
+        }
+    }
+    let mut at = Vec::new();
+    if walk.steps.is_empty() {
+        at.push(walk.from);
+    }
+    ends(&walk.steps, &mut at);
+    let mut refused: Vec<Refused> = Vec::new();
+    for node in at {
+        let is_table = analysis
+            .graph
+            .node(node)
+            .is_some_and(|node| node.kind() == NodeKind::Table);
+        if is_table {
+            continue;
+        }
+        for request in analysis.refused_beside(node, EACH) {
+            if !refused.contains(&request) {
+                refused.push(request);
+            }
+        }
+    }
+    refused
 }
 
 fn reaches_table(

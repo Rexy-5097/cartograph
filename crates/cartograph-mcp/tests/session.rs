@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cartograph_mcp::server::dispatch;
+use cartograph_mcp::server::{dispatch, instructions, tools};
 use cartograph_mcp::{Grant, QueryError, Session};
 use rmcp::model::CallToolRequestParams;
 
@@ -113,8 +113,11 @@ fn the_authorized_repository_answers() {
     let session = session(vec![repo.clone()]);
 
     let map = session.map(&repo).expect("the granted tree is analysed");
-    assert!(map.totals.artefacts > 0, "the fixture must produce a graph");
-    assert!(!map.languages.is_empty());
+    assert!(
+        map.map.totals.artefacts > 0,
+        "the fixture must produce a graph"
+    );
+    assert!(!map.map.languages.is_empty());
 }
 
 #[test]
@@ -295,20 +298,30 @@ fn an_unknown_tool_is_refused_and_names_what_is_offered() {
 
 #[test]
 fn a_malformed_request_is_refused_without_analysing_anything() {
+    // `tree` missing, with two it could mean.
+    let two = session(vec![PathBuf::from("before"), PathBuf::from("after")]);
+    let error = dispatch(&two, "map", &call("map", &serde_json::json!({}))).expect_err("bad");
+    assert!(matches!(error, QueryError::Invalid(_)));
+    assert!(
+        refusal(&error).contains("`before` and `after`"),
+        "{error:?}"
+    );
+
+    // `tree` present but the wrong type: never read as left out.
     let session = session(vec![PathBuf::from("granted")]);
-
-    // `tree` missing entirely.
-    let error = dispatch(&session, "map", &call("map", &serde_json::json!({}))).expect_err("bad");
-    assert!(matches!(error, QueryError::Invalid(_)));
-
-    // `tree` present but the wrong type.
-    let error = dispatch(
-        &session,
-        "map",
-        &call("map", &serde_json::json!({ "tree": 42 })),
-    )
-    .expect_err("bad");
-    assert!(matches!(error, QueryError::Invalid(_)));
+    for wrong in [serde_json::json!(42), serde_json::Value::Null] {
+        let error = dispatch(
+            &session,
+            "map",
+            &call("map", &serde_json::json!({ "tree": wrong })),
+        )
+        .expect_err("bad");
+        assert!(matches!(error, QueryError::Invalid(_)));
+        assert!(
+            refusal(&error).starts_with("`tree` must be a string, or left out."),
+            "{error:?}"
+        );
+    }
 
     // `symbol` missing.
     let error = dispatch(
@@ -788,4 +801,554 @@ fn the_tools_say_how_to_select_an_ambiguous_symbol() {
             .expect_err("not found"),
     );
     assert!(miscased.contains("kind tokens are lowercase"), "{miscased}");
+}
+
+// ── a tree that was not read in full (#257) ─────────────────────────
+
+/// A repository with a TypeScript caller, and one whose routes file holds a
+/// byte that is not UTF-8.
+fn read_and_unread(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let trees = ["before", "after"].map(|name| {
+        let repo = fixture.repo(name);
+        std::fs::create_dir_all(repo.join("web")).expect("create");
+        std::fs::write(
+            repo.join("web/client.ts"),
+            "export async function loadOrders() {\n  return fetch('/api/orders');\n}\n",
+        )
+        .expect("write");
+        repo
+    });
+    let [before, after] = trees;
+    let mut routes = std::fs::read(after.join("api/routes.py")).expect("read");
+    routes.extend_from_slice(b"# caf\xe9\n");
+    std::fs::write(after.join("api/routes.py"), routes).expect("write");
+    (before, after)
+}
+
+fn answer(session: &Session, tool: &str, args: &serde_json::Value) -> serde_json::Value {
+    let result = dispatch(session, tool, &call(tool, args)).expect("answers");
+    let value = serde_json::to_value(&result).expect("serialises");
+    serde_json::from_str(value["content"][0]["text"].as_str().expect("text")).expect("JSON")
+}
+
+#[test]
+fn a_diff_over_an_unparsed_file_is_not_a_clean_comparison() {
+    let fixture = Fixture::new("unparsed-diff");
+    let (before, after) = read_and_unread(&fixture);
+    let session = session(vec![before.clone(), after.clone()]);
+    let (before, after) = (before.to_str().unwrap(), after.to_str().unwrap());
+
+    let value = answer(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": before, "after": after }),
+    );
+    assert_eq!(value["removed"], 2, "{value:#}");
+    let warning = value["warning"].as_str().expect("warned");
+    assert!(
+        warning.contains("incomplete") && warning.contains("in the after tree"),
+        "{warning}"
+    );
+    assert_eq!(value["parsing"]["before"]["files_failed"], 0, "{value:#}");
+    assert_eq!(
+        value["parsing"]["after"],
+        serde_json::json!({
+            "files_failed": 1,
+            "directories_not_listed": 0,
+            "diagnostics": [{
+                "file": "api/routes.py",
+                "severity": "error",
+                "kind": "NotUtf8",
+                "message": "file is not valid UTF-8",
+            }],
+            "diagnostics_omitted": 0,
+        }),
+        "{value:#}"
+    );
+
+    // The other way round, the before tree is the one named.
+    let value = answer(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": after, "after": before }),
+    );
+    let warning = value["warning"].as_str().expect("warned");
+    assert!(warning.contains("in the before tree"), "{warning}");
+    assert_eq!(value["parsing"]["before"]["files_failed"], 1, "{value:#}");
+}
+
+#[test]
+fn every_answer_over_an_unparsed_file_says_so() {
+    let fixture = Fixture::new("unparsed-answers");
+    let (_, after) = read_and_unread(&fixture);
+    let session = session(vec![after.clone()]);
+    let tree = after.to_str().expect("UTF-8");
+
+    for (tool, symbol) in [("map", ""), ("trace", "Order"), ("blast", "Order")] {
+        let value = answer(
+            &session,
+            tool,
+            &serde_json::json!({ "tree": tree, "symbol": symbol }),
+        );
+        assert!(
+            value["warning"].as_str().is_some_and(|w| w.contains("1 ")),
+            "{tool}: {value:#}"
+        );
+        assert_eq!(value["parsing"]["files_failed"], 1, "{tool}: {value:#}");
+        assert_eq!(
+            value["parsing"]["diagnostics"][0]["file"], "api/routes.py",
+            "{tool}: {value:#}"
+        );
+        if tool == "blast" {
+            assert_eq!(value["dependents"], serde_json::json!([]));
+        }
+    }
+
+    // A tool error is text alone, so the text names the file.
+    for message in [
+        refusal(&session.trace(&after, "loadOrders", 10).expect_err("none")),
+        refusal(&session.blast(&after, "loadOrders").expect_err("none")),
+    ] {
+        assert!(message.contains("is in the graph"), "{message}");
+        assert!(
+            message.contains("api/routes.py (file is not valid UTF-8)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(fixture.root.to_str().expect("UTF-8")),
+            "{message}"
+        );
+    }
+}
+
+/// The document of a tree read in full has neither key, and the map's own
+/// fields stay at the top of it.
+#[test]
+fn an_answer_over_a_tree_read_in_full_carries_no_parsing_block() {
+    let fixture = Fixture::new("parsed");
+    let (before, _) = read_and_unread(&fixture);
+    let session = session(vec![before.clone()]);
+    let tree = before.to_str().expect("UTF-8");
+
+    for (tool, args) in [
+        ("map", serde_json::json!({ "tree": tree })),
+        (
+            "trace",
+            serde_json::json!({ "tree": tree, "symbol": "loadOrders" }),
+        ),
+        (
+            "blast",
+            serde_json::json!({ "tree": tree, "symbol": "Order" }),
+        ),
+        ("diff", serde_json::json!({ "before": tree, "after": tree })),
+    ] {
+        let value = answer(&session, tool, &args);
+        let keys = value.as_object().expect("an object");
+        assert!(
+            !keys.contains_key("warning") && !keys.contains_key("parsing"),
+            "{tool}: {value:#}"
+        );
+        assert!(tool != "map" || keys.contains_key("totals"), "{value:#}");
+    }
+    let message = refusal(&session.trace(&before, "nowhere", 10).expect_err("none"));
+    assert_eq!(message, "no symbol named `nowhere` is in the graph");
+}
+
+// ── what an answer cannot show (#299, #302, #303, #304) ─────────────
+
+fn notes(value: &serde_json::Value) -> Vec<&str> {
+    value["notes"]
+        .as_array()
+        .map(|notes| notes.iter().map(|n| n.as_str().expect("text")).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_empty_list_of_dependents_is_not_offered_as_proof() {
+    let fixture = Fixture::new("notes-empty");
+    let (tree, _) = read_and_unread(&fixture);
+    let session = session(vec![tree.clone()]);
+    let ask = |symbol: &str| {
+        answer(
+            &session,
+            "blast",
+            &serde_json::json!({ "tree": tree.to_str().expect("UTF-8"), "symbol": symbol }),
+        )
+    };
+    let empty = ask("loadOrders");
+    assert_eq!(empty["dependents"], serde_json::json!([]));
+    assert!(
+        notes(&empty)[0].contains("does not prove there is none"),
+        "{empty:#}"
+    );
+    assert!(notes(&ask("Order")).is_empty());
+}
+
+#[test]
+fn an_answer_says_what_it_could_not_read_and_that_no_back_end_was_found() {
+    let fixture = Fixture::new("notes-front");
+    let tree = fixture.root.join("front");
+    std::fs::create_dir_all(&tree).expect("create");
+    for (name, text) in [
+        (
+            "web.ts",
+            "export const load = () => fetch('/api/orders');\n",
+        ),
+        ("Page.vue", "<template></template>\n"),
+        ("server.js", "module.exports = 1;\n"),
+    ] {
+        std::fs::write(tree.join(name), text).expect("write");
+    }
+    let session = session(vec![tree.clone()]);
+    let value = answer(
+        &session,
+        "map",
+        &serde_json::json!({ "tree": tree.to_str().expect("UTF-8") }),
+    );
+    let said = notes(&value);
+    assert_eq!(said.len(), 2, "{value:#}");
+    assert!(
+        said[0].contains("1 .js, 1 .vue (language not supported)"),
+        "{value:#}"
+    );
+    assert!(
+        said[1].contains("No backend routes were found"),
+        "{value:#}"
+    );
+
+    // An error is text alone, so the text says it, and why the name is absent.
+    for error in [
+        session.trace(&tree, "load", 10).expect_err("not a node"),
+        session.blast(&tree, "load").expect_err("not a node"),
+    ] {
+        let message = refusal(&error);
+        for expected in [
+            "`load` is declared in the source (web.ts:1)",
+            "1 .js, 1 .vue (language not supported)",
+            "No backend routes were found",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+}
+
+// ── an argument of the wrong kind (#268) ────────────────────────────
+
+/// Only an absent `max_depth` takes the default. Anything else that is not an
+/// integer in range is refused with the range, before the tree is read.
+#[test]
+fn a_depth_that_is_not_an_integer_in_range_is_refused() {
+    let fixture = Fixture::new("depth-kind");
+    let repo = fixture.repo("granted");
+    let session = session(vec![repo.clone()]);
+    let tree = repo.to_str().expect("UTF-8");
+
+    for depth in [
+        serde_json::json!("1"),
+        serde_json::json!("501"),
+        serde_json::json!(1.0),
+        serde_json::json!(1.5),
+        serde_json::json!(-1),
+        serde_json::json!(501),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!([1]),
+    ] {
+        let args = serde_json::json!({
+            "tree": tree, "symbol": "list_orders", "max_depth": depth,
+        });
+        let error = dispatch(&session, "trace", &call("trace", &args)).expect_err("refused");
+        assert!(matches!(error, QueryError::Invalid(_)), "{depth}");
+        assert_eq!(
+            refusal(&error),
+            "`max_depth` must be an integer from 0 to 500",
+            "{depth}"
+        );
+    }
+    assert_eq!(session.last_analysis(&repo), None, "nothing was analysed");
+
+    for depth in [0, 1, 500] {
+        let args = serde_json::json!({
+            "tree": tree, "symbol": "list_orders", "max_depth": depth,
+        });
+        assert_eq!(answer(&session, "trace", &args)["max_depth"], depth);
+    }
+    let args = serde_json::json!({ "tree": tree, "symbol": "list_orders" });
+    assert_eq!(
+        answer(&session, "trace", &args)["max_depth"],
+        cartograph_graph::trace::DEFAULT_MAX_DEPTH
+    );
+}
+
+// ── which tree to ask about (#306) ──────────────────────────────────
+
+fn text_of(session: &Session, tool: &str, args: &serde_json::Value) -> String {
+    dispatch(session, tool, &call(tool, args)).map_or_else(
+        |error| session.explain(&error),
+        |result| {
+            let value = serde_json::to_value(&result).expect("serialises");
+            value["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .to_owned()
+        },
+    )
+}
+
+/// With one granted tree a client that knows nothing gets an answer: leaving
+/// `tree` out, naming it as the server does, and its path all ask the same.
+#[test]
+fn one_granted_tree_need_not_be_named() {
+    let fixture = Fixture::new("optional");
+    let repo = fixture.repo("granted");
+    let session = session(vec![repo.clone()]);
+    let path = repo.to_str().expect("UTF-8");
+
+    for (tool, mut args) in [
+        ("map", serde_json::json!({})),
+        ("trace", serde_json::json!({ "symbol": "list_orders" })),
+        ("blast", serde_json::json!({ "symbol": "orders" })),
+    ] {
+        let answer = text_of(&session, tool, &args);
+        assert!(answer.starts_with('{'), "{tool}: {answer}");
+        for tree in [path, "granted"] {
+            args["tree"] = tree.into();
+            assert_eq!(text_of(&session, tool, &args), answer, "{tool}");
+        }
+    }
+}
+
+/// A diff compares two trees, so neither may be left out: the granted tree
+/// against itself would report that nothing changed.
+#[test]
+fn a_diff_never_guesses_a_tree() {
+    let fixture = Fixture::new("diff-named");
+    let session = session(vec![fixture.repo("granted")]);
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({ "before": "granted" }),
+        serde_json::json!({ "before": "granted", "after": null }),
+    ] {
+        let error = dispatch(&session, "diff", &call("diff", &args)).expect_err("refused");
+        assert!(matches!(error, QueryError::Invalid(_)), "{error:?}");
+        let message = refusal(&error);
+        assert!(
+            message.contains("compares two trees, and this session was granted one"),
+            "{message}"
+        );
+    }
+}
+
+/// Two checkouts are asked about by folder name, in either position.
+#[test]
+fn several_granted_trees_are_told_apart_by_name() {
+    let fixture = Fixture::new("named");
+    let (before, after) = (fixture.repo("base"), fixture.repo("head"));
+    std::fs::remove_file(after.join("api/routes.py")).expect("remove");
+    let session = session(vec![before, after]);
+
+    let one = text_of(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": "base", "after": "head" }),
+    );
+    let other = text_of(
+        &session,
+        "diff",
+        &serde_json::json!({ "before": "head", "after": "base" }),
+    );
+    assert!(one.starts_with('{') && other.starts_with('{'), "{one}");
+    assert_ne!(one, other);
+    let refused = text_of(&session, "map", &serde_json::json!({ "tree": "elsewhere" }));
+    assert!(refused.contains("`base` and `head`"), "{refused}");
+}
+
+/// The instructions, every schema and the refusal say what to pass, and none
+/// of them says where the tree is or whose it is.
+#[test]
+fn a_client_is_told_what_to_pass_and_never_the_path_or_the_identity() {
+    let place = if cfg!(windows) {
+        r"C:\workspace\clients\acme-secret"
+    } else {
+        "/srv/clients/acme-secret"
+    };
+    let open = |names: &[&str]| {
+        let trees = names.iter().map(|name| Path::new(place).join(name));
+        Session::new(
+            Grant::new("s3cr3t-identity-value", trees.collect())
+                .authorize()
+                .expect("grant"),
+        )
+    };
+    for (names, shown) in [
+        (vec!["shop"], vec![]),
+        (vec!["base", "head"], vec!["`base`", "`head`"]),
+        (vec!["base/shop", "head/shop"], vec!["`tree-1`", "`tree-2`"]),
+    ] {
+        let session = open(&names);
+        let refused = [place, "s3cr3t-identity-value", "..", "no/such/tree"]
+            .map(|tree| text_of(&session, "map", &serde_json::json!({ "tree": tree })));
+        let offered = tools(&session);
+        let schemas = offered
+            .iter()
+            .map(|tool| serde_json::to_string(&tool.input_schema).expect("JSON"));
+        for text in refused
+            .into_iter()
+            .chain(schemas)
+            .chain([instructions(&session)])
+        {
+            for name in &shown {
+                assert!(text.contains(name), "{names:?}: {text}");
+            }
+            // One tree is not named: nothing needs its name.
+            assert!(!shown.is_empty() || !text.contains("shop"), "{text}");
+            assert!(!shown.is_empty() || text.contains("one"), "{text}");
+            for leak in [
+                "acme-secret",
+                "clients",
+                "workspace",
+                "base/shop",
+                "s3cr3t",
+                "no/such",
+            ] {
+                assert!(!text.contains(leak), "{leak:?} in {text}");
+            }
+        }
+    }
+}
+
+/// `tree` is required only when there is more than one it could mean; a diff
+/// always needs both of its trees.
+#[test]
+fn the_schemas_require_a_tree_only_when_there_is_a_choice() {
+    let required = |names: &[&str]| -> Vec<serde_json::Value> {
+        tools(&session(names.iter().map(PathBuf::from).collect()))
+            .iter()
+            .map(|tool| tool.input_schema["required"].clone())
+            .collect()
+    };
+    let json = |value: serde_json::Value| value.as_array().expect("a list").clone();
+    assert_eq!(
+        required(&["one"]),
+        json(serde_json::json!([
+            [],
+            ["symbol"],
+            ["symbol"],
+            ["before", "after"]
+        ]))
+    );
+    assert_eq!(
+        required(&["one", "two"]),
+        json(serde_json::json!([
+            ["tree"],
+            ["tree", "symbol"],
+            ["tree", "symbol"],
+            ["before", "after"]
+        ]))
+    );
+}
+
+/// The issue's table: the server started inside the folder with `.`, or with
+/// its absolute path, and asked with the other.
+#[test]
+fn the_working_directory_is_one_tree_however_it_is_written() {
+    let here = std::env::current_dir().expect("a working directory");
+    let absolute = here.to_str().expect("UTF-8").to_owned();
+    for (granted, asked) in [(".", absolute.as_str()), (absolute.as_str(), ".")] {
+        let session = session(vec![PathBuf::from(granted)]);
+        let tree = session.resolve(Some(asked)).expect("the same folder");
+        // The grant's own spelling is what gets analysed.
+        assert_eq!(tree.as_os_str(), granted);
+        assert!(session.resolve(Some("..")).is_err());
+        assert!(session.resolve(Some("src")).is_err());
+    }
+}
+
+/// The pipeline repeats a relative path to the person who typed it. Here the
+/// launcher typed it, so an error about a missing or empty tree must not.
+#[test]
+fn an_error_about_a_granted_tree_does_not_say_where_it_is() {
+    let empty = Path::new("target").join(format!("cartograph-mcp-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).expect("create");
+    let empty_name = empty.file_name().unwrap().to_str().unwrap().to_owned();
+    let missing = PathBuf::from("../acme-client/secret/app");
+
+    let alone = [&missing, &empty].map(|tree| {
+        let session = session(vec![tree.clone()]);
+        (text_of(&session, "map", &serde_json::json!({})), None)
+    });
+    let two = session(vec![missing.clone(), empty.clone()]);
+    let named = [("app", empty_name.as_str()), (empty_name.as_str(), "app")].map(|(a, b)| {
+        let args = serde_json::json!({ "before": a, "after": b });
+        (text_of(&two, "diff", &args), Some(format!("`{a}`")))
+    });
+    std::fs::remove_dir_all(&empty).expect("remove");
+
+    for (text, name) in alone.into_iter().chain(named) {
+        assert!(text.contains("the granted tree"), "{text}");
+        assert!(name.is_none_or(|name| text.contains(&name)), "{text}");
+        for leak in ["acme", "secret", "../", "target/", r"target\"] {
+            assert!(!text.contains(leak), "{leak:?} in {text}");
+        }
+    }
+}
+
+// ── what was held back (#317, #320, #322) ───────────────────────────────
+
+/// Two trees that differ in where a client's base URL comes from.
+fn a_base_url_that_moves(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let server = "from fastapi import FastAPI\nfrom models import Order\napp = FastAPI()\n\n\
+                  @app.get('/api/orders')\ndef list_orders(session):\n    \
+                  return session.query(Order).all()\n";
+    let models = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+                  class Order(Base):\n    __tablename__ = 'orders'\n";
+    let tree = |name: &str, base: &str| {
+        let root = fixture.root.join(name);
+        std::fs::create_dir_all(&root).expect("create");
+        let client = format!(
+            "import axios from 'axios';\nconst api = axios.create({{ baseURL: {base} }});\n\
+             export const load = () => api.get('/orders');\n"
+        );
+        for (file, text) in [
+            ("main.py", server),
+            ("models.py", models),
+            ("a.ts", &client),
+        ] {
+            std::fs::write(root.join(file), text).expect("write");
+        }
+        root
+    };
+    (tree("before", "'/api'"), tree("after", "process.env.API"))
+}
+
+#[test]
+fn answers_say_which_refused_requests_may_add_to_them() {
+    let fixture = Fixture::new("held-back");
+    let (before, after) = a_base_url_that_moves(&fixture);
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let blast = as_json(&session.blast(&after, "list_orders").expect("answers"));
+    assert_eq!(blast["dependents"], serde_json::json!([]));
+    assert_eq!(blast["refused"][0]["file"], "a.ts");
+    assert_eq!(blast["refused"][0]["may_reach"][0], "list_orders");
+    let note = blast["notes"][0].as_str().expect("a note");
+    assert!(note.contains("Do not take it for unused"), "{note}");
+
+    let blast = as_json(&session.blast(&before, "list_orders").expect("answers"));
+    assert!(blast.get("refused").is_none(), "{blast}");
+
+    let diff = as_json(&session.diff(&before, &after).expect("answers"));
+    assert_eq!(
+        (&diff["removed"], &diff["unproved"]),
+        (&1.into(), &1.into())
+    );
+    let note = diff["notes"][0].as_str().expect("a note");
+    assert!(note.contains("the request was refused: a.ts:3"), "{note}");
+    let same = as_json(&session.diff(&before, &before).expect("answers"));
+    assert!(same.get("unproved").is_none() && same.get("notes").is_none());
+}
+
+fn as_json(answer: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(answer).expect("serialises")
 }

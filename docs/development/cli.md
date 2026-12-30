@@ -20,6 +20,7 @@ developer actually asks.
 |---|---|
 | Can I analyse this repository? | `cartograph .` |
 | What did Cartograph find? | `cartograph .` |
+| Which names can I ask about? | `cartograph symbols` |
 | Why does Cartograph believe a relationship exists? | `cartograph trace <symbol>` |
 | What depends on this, across the stack? | `cartograph blast <symbol>` |
 | What did a change do to the architecture? | `cartograph diff <before> <after>` |
@@ -51,7 +52,9 @@ are used precisely:
   that resolved to a table; a call that matched a route.
 - **refused** — the resolver declined to claim a relationship, because the
   candidates were ambiguous or absent, or the call could not be linked safely
-  (not comparable, or its route not known to be served there).
+  (not comparable, or its route not known to be served there). `ambiguous
+  models` counts the ORM model names that more than one class has; none of those
+  classes is in the graph, and `cartograph match` names their files (#302).
 
 Refusals are printed at the same weight as results. A tool that shows its
 successes prominently and its refusals in small type is misrepresenting its own
@@ -60,6 +63,44 @@ reliability.
 The summary never uses the word *verified*. Confidence values are the
 specification's uncalibrated priors, not measured probabilities — see
 [the confidence policy](../benchmarks/m08-confidence-policy.md).
+
+It ends with the commands to run next, with names from this graph in them, so
+the first `trace` and `blast` can be copied (#305). A name a shell would not
+pass on unchanged is left as `<symbol>`, and an absolute path as `<path>`.
+
+### `cartograph symbols [PATH]`
+
+Lists the symbols in the graph: the names `trace` and `blast` accept (#305).
+
+```bash
+cartograph symbols
+cartograph symbols ../repo --kind table
+cartograph symbols --json
+```
+
+```text
+CLASS (1)
+  Order  models.py:3
+
+FUNCTION (2)
+  listOrders   web.ts:1
+  list_orders  main.py:5
+
+TABLE (1)
+  orders
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `[PATH]` | `.` | Repository to analyse. |
+| `--kind <KIND>` | every kind | List one kind: a kind token such as `table`, `class`, `function` or `file`. |
+| `--exclude-tests` | off | List the graph without what test paths assert. See [Leaving test code out](#leaving-test-code-out). |
+
+Each name is written the way that selects it and nothing else, so it can be
+used as it stands: `Order` when one symbol has the name, and
+`shop/models.py:Order` or `table:Order` when several do. A symbol that no
+relationship touches cannot be traced, so it is not listed. `--json` puts the
+list in `result.symbols` and declares schema `1.6`.
 
 ### `cartograph trace <symbol>`
 
@@ -87,7 +128,9 @@ cartograph trace CheckoutButton --exclude-tests
 **Only symbols in the graph can be traced.** The graph holds the symbols that
 take part in a resolved relationship. A function the parser saw but the
 resolver connected to nothing is not in it, and naming one exits `5`; run
-`cartograph .` to see what was found.
+`cartograph symbols` to list the names that are. The error's hint says when it
+knows why a name is missing: two model classes have it, so it was refused, or
+the source declares it and no relationship touches it, each with the files.
 
 **Ambiguity is not resolved by choosing.** If two symbols share a name, both are
 listed and the command exits `6`. Qualify the name with its file to pick one —
@@ -96,7 +139,9 @@ listed and the command exits `6`. Qualify the name with its file to pick one —
 selects nothing. It may be written with `/` or `\` and with a leading `./` or
 `.\` — `.\api\orders.py:create_order`, as PowerShell and `cmd` complete
 it, selects the same file as `api/orders.py:create_order` on every platform
-(#207).
+(#207). A file's complete path selects that file, even where another's path ends
+with it: with `models.py` and `shop/models.py`, `models.py:Order` is the first
+(#305).
 
 Some symbols have no file: a table found through an ORM model is named by its
 model, not by a line of SQL. Qualify those with their kind instead —
@@ -129,6 +174,18 @@ edge, the depth limit, a cycle, or `--exclude-tests`. Where the chain stops in
 a file that also contains refused observations, those are listed and labelled
 as being in the same file rather than attributed to the symbol.
 
+**A walk over a tree that was not read in full says so.** When a file could not
+be parsed, a directory could not be listed, or a source name is not valid
+UTF-8, a hop may be missing because it was never looked for. The text then ends
+with an `Incomplete:` line that counts them by reason and names up to five of
+each, and the sentence about a table not being reached says the analysis is
+incomplete (#256). `--json` adds
+`"incomplete": true` to the result and declares schema `1.5`; each path is in
+`diagnostics`. A `chain-end` in such a document is the end of what was read. A
+file with only a recoverable diagnostic was read, and does not count; see
+[what strict mode keys on](#what-strict-mode-actually-keys-on). When a symbol is
+not found, the hint names what was not read as well.
+
 **The walk is bounded, and says when the bound cut it.** A node reached by two
 routes is shown on both, so the number of paths — routes from the symbol to
 where the walk stopped — grows with every branch: a module of 60 functions
@@ -142,8 +199,9 @@ unchanged. `--max-depth` is capped at `500`: the walk keeps its own stack, but
 every renderer of its tree nests once per hop, and a value past the cap exits
 `2` rather than risking a crash. The MCP `trace` tool uses the same walk and
 the same default path limit, reports a cut walk with the same two keys, and
-refuses a `max_depth` past `500`; the desktop trace uses the same walk and
-limits too.
+refuses a `max_depth` that is not an integer from `0` to `500`, a string or
+`null` included: only an absent one takes the default. The desktop trace uses
+the same walk and limits too.
 
 ### `cartograph blast <symbol>`
 
@@ -169,10 +227,51 @@ A route's confidence is its **weakest step**, not the product of its steps
 and ambiguity work exactly as for `trace`: a symbol not in the graph exits `5`,
 and an ambiguous one lists its candidates and exits `6`.
 
+Over a tree that was not read in full, `blast` ends with the same `Incomplete:`
+line and `"incomplete": true` as `trace`, and an empty result reads `no
+dependent was found, but the analysis is incomplete`. It still exits `0`.
+
+### What an empty result means
+
+`blast` that finds no dependent, and `trace` that reaches no table, report what
+was found. Neither proves that there is nothing to find (#299).
+
+Cartograph records a relationship when it can prove one, and a refusal when it
+sees a request it cannot link. A use written in a form it does not read leaves
+neither, so the output has nothing to show for it: a model passed to a
+dependency-injection helper, a table named in a raw SQL string, a function
+called through a variable. Before removing code because nothing was found to
+use it, search for its name.
+
+When the output knows of something that may hold the missing use, it says so
+after the result:
+
+- `1 request was refused, and may reach list_orders`: requests `blast` could not
+  link, whose known path fits the endpoint, or one the target is used by (#317).
+  Their base URL may come from the environment, for example. A request to a
+  public host is not one of them: most go to another company's server;
+- `3 requests in this project were refused, and none is known to fit it`: there
+  are others, and `cartograph match` says why each was refused;
+- `Incomplete:` a file or directory could not be read (#256);
+- `Not read:` source files in a language Cartograph does not read (#303), or view
+  sets on a Django REST Framework router, whose routes are not read (#320);
+- `No backend routes were found`: there were client calls and nothing to match
+  them with (#304);
+- `Tests excluded:` relationships `--exclude-tests` left out;
+- `Skipped:` a build-output directory was not analysed.
+
 ### `cartograph diff <before> <after>`
 
 Compares two checked-out trees and reports what changed architecturally:
 relationships added, removed and changed, and how many were unchanged.
+
+A relationship the later tree may still have is listed apart, as **no longer
+proved**, with the reason (#322): the request is still there and was refused, a
+second model now has the class's name, or a file has a syntax error it had not.
+The later code has to show it: a request that was refused before as well, or a
+model the function no longer names, explains nothing, and the relationship is
+listed as removed. So is one in a file that had a syntax error before, when the
+parser takes a new error for part of the old one.
 
 ```bash
 # the commit this branch started from, beside this one
@@ -217,7 +316,10 @@ A file either tree could not parse is reported for that tree in every form,
 because whatever it holds is missing from that side of the comparison. The
 text and Markdown forms name each tree's unparsed files, five at most, with
 the rest counted, and when nothing differs they call the comparison
-incomplete rather than saying the trees agree. A file with only a
+incomplete rather than saying the trees agree. The same holds for a directory
+that could not be listed and for source under a name that is not valid UTF-8
+(#270, #271). `--json` marks all three with `"incomplete": true` in the
+result. A file with only a
 recoverable diagnostic was still read, so it is neither named nor counted
 there. The `--json` document's `summary` and `diagnostics` are the
 after tree's; `result.parsing` carries both trees' `files_failed` and
@@ -322,6 +424,32 @@ Every command reads the same files, found the same way
   `site-packages`, `venv`, `migrations` or `cdk.out` (AWS CDK's cloud
   assembly, which holds a copy of each Lambda function), whatever it holds.
 
+Source in another language is not read, and the output says how much of it
+there is, because a front end in plain JavaScript or Vue otherwise gives an
+empty result with no reason (#303):
+
+```text
+  not read        3 .js, 1 .vue (language not supported)
+```
+
+Counted, by extension, are `.js`, `.jsx`, `.mjs`, `.cjs`, `.vue`, `.svelte` and
+`.astro`, and the languages a web back end is often written in: `.cs`, `.go`,
+`.java`, `.kt`, `.php`, `.rb` and `.rs`. Left out are files that are evidently
+not the project's own source: configuration and build scripts
+(`vite.config.js`, `karma.conf.js`, `gulpfile.js`), minified and bundled output
+(`*.min.js`), JavaScript beside a TypeScript file of the same name, everything
+under a folder named `vendor`, `vendored`, `vendors`, `third_party`,
+`third-party`, `bower_components`, `jspm_packages` or `staticfiles`, and
+everything in a directory that is never entered. The line is in the summary, in
+`match`, `symbols`, `trace` and `blast` text, and in the not-found hint; the
+summary, `symbols`, `trace` and `blast` documents carry
+`summary.unsupported_files` (schema `1.6`). `match --json` does not, because its
+payload is frozen, and neither does `diff`. An unread language is not a failed
+read, so `--strict` passes.
+
+When client calls were found and no backend route was, the text says so, once:
+every call is then a `no-match`, and the reason is not the calls (#304).
+
 A directory below the path given that cannot be listed, such as a database
 volume a container created as another user, is skipped and named in a
 warning on stderr; nothing in it is analysed, and the run goes on and exits
@@ -331,12 +459,32 @@ text and `--json` runs alike; the operating system's reason shows only with
 missing relationship near it is not a finding, so the result says so too:
 the summary, `match`, `trace` and `blast` list the directory in
 `diagnostics`, with severity `warning` and kind `UnlistableDirectory`, and
-count it in `summary.diagnostics`; `diff` names it in its text and Markdown
-notes for either tree, since everything below it looks removed or added; and
-`--strict` exits `7` on it, as on a file that could not be read. `diff
---json` reports the after tree's diagnostics only, as it always has, and
-`parse` and `normalize` only the warning and `--strict`. Only the path given
-fails when it cannot be listed: that is `invalid-path`, exit `3`.
+count it in `summary.diagnostics`; `trace` and `blast` text names it as well;
+`diff` names it in its text and Markdown notes for either tree, since
+everything below it looks removed or added; and `--strict` exits `7` on it, as
+on a file that could not be read.
+
+A file or directory whose name is not valid UTF-8, such as a latin-1 name from
+an old archive, has no repository-relative path to report facts under, so it is
+not analysed. It is reported in all the same places, as a diagnostic of kind
+`NonUtf8Name` whose `file` has U+FFFD in place of what is not UTF-8 (#271).
+Only a loss of source is reported: a file whose extension Cartograph reads, or
+a directory with such a file somewhere below it. An image, a file in another
+language, a hidden directory, or a directory whose only source is in a skipped
+one such as `node_modules` is passed over silently, as it is under any other
+name. The look below a directory stops at the first source file. A directory
+is also reported when that look cannot rule source out: something below it
+cannot be listed, or its first 100,000 entries hold no source and there are
+more.
+
+In `diff --json`, the top-level `summary` and `diagnostics` describe the
+after tree. If either tree has a parse problem, a directory that could
+not be listed or a source name that is not valid UTF-8, `result.parsing.before` and `result.parsing.after` report
+each tree's `files_failed` count and `diagnostics` (schema `1.5`).
+`parse` and `normalize` report such directories and names on a `Not read` line
+in their text, through the warning, and through `--strict`; their `--json`
+documents do not carry them. If the path given on the command line cannot be
+listed, the command fails with `invalid-path` (exit `3`).
 
 A directory named `build`, `dist`, `coverage` or `target` is read only when
 `__init__.py`, or a TypeScript file that is not a declaration and has no
@@ -443,7 +591,7 @@ Not reported:
 | Flag | Meaning |
 |---|---|
 | `--json` | Emit a JSON document instead of a human summary. Valid after the subcommand, or before the path when there is no subcommand: `cartograph --json .`, `cartograph trace --json <symbol>`. |
-| `--strict` | Exit `7` when some files could not be parsed, or a directory below the path could not be listed. Off by default. |
+| `--strict` | Exit `7` when some files could not be parsed, a directory below the path could not be listed, or a source file or directory name is not valid UTF-8. Off by default. |
 | `-v`, `-vv` | Increase log verbosity. Logs always go to stderr. |
 | `-h`, `--help` | Usage. |
 | `-V`, `--version` | Version string. |
@@ -461,12 +609,12 @@ Scripts branch on these. They are a contract; changing one is a breaking change.
 | Code | Name | Meaning |
 |---:|---|---|
 | `0` | success | The analysis completed. Diagnostics may still have been reported. |
-| `2` | usage | Unknown flag, missing argument, bad value. Also `cartograph` with no arguments. |
+| `2` | usage | Unknown flag, missing argument, bad value, an option before a subcommand. Also `cartograph` with no arguments. |
 | `3` | input | The path given is missing, unreadable, or holds no supported source. A directory below it that cannot be listed is skipped with a warning instead. |
 | `4` | analysis | The analyser failed. A defect or an environment problem, not user error. |
 | `5` | not found | `trace` or `blast` was given a symbol the graph does not contain. |
 | `6` | ambiguous | `trace` or `blast` was given a symbol matching more than one node. Nothing was chosen. |
-| `7` | partial | Some files could not be parsed, or a directory could not be listed, and `--strict` asked for that to be a failure. |
+| `7` | partial | Some files could not be parsed, a directory could not be listed, or a source name is not valid UTF-8, and `--strict` asked for that to be a failure. |
 
 `1` is deliberately unused. It is what a panicking process produces, so an
 unexpected `1` is always a bug report rather than an ambiguous signal.
@@ -517,8 +665,9 @@ change to what the analysis finds can move them; update them with it.
 ### What strict mode actually keys on
 
 `--strict` fires on `files_failed` — files that could not be read or parsed
-**at all**, such as one that is not valid UTF-8 — and on any directory below
-the path that could not be listed, whose files were never read. It does **not** fire on syntax
+**at all**, such as one that is not valid UTF-8 — on any directory below
+the path that could not be listed, whose files were never read, and on source
+under a name that is not valid UTF-8, which was not read either. It does **not** fire on syntax
 errors, because tree-sitter is error-tolerant: a file full of unbalanced braces
 still yields symbols, imports and call sites, and those facts are real.
 
@@ -543,7 +692,10 @@ emits `{"schema_version": …, "command": …, "errors": [...]}`.
 **The one exception is a usage error.** A command line that cannot be parsed —
 an unknown flag, a missing argument, `--json` placed before a subcommand — is
 rejected by the argument parser before any output mode exists. It exits `2`,
-reports on stderr, and writes nothing to stdout, `--json` or not.
+reports on stderr, and writes nothing to stdout, `--json` or not. A subcommand
+name after an option is this error even where a path could stand:
+`cartograph --json version` does not analyse a directory called `version`
+(#269). Write `./version`, or put `--` before it, to name the directory.
 
 In text mode a failure writes nothing to stdout, so a pipe receives nothing.
 

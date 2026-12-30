@@ -1,0 +1,547 @@
+What becomes of a request through the project's own client (#316). Each case is
+a project: a line starting with three hashes names it, `--- path` starts a
+file, and `//= orders` at the end of a line says which handler the request on
+that line reaches, `//= -` that it reaches none because something is put before
+its path. The back end serves `/orders` as `page` and `/api/orders` as `orders`.
+
+### a constant before the path
+--- http.ts
+const BASE = "/api";
+async function call(method: string, path: string) {
+  const r = await fetch(BASE + path, { method });
+  return r.json();
+}
+export const api = { get: (path: string) => call("GET", path) };
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/orders"); //= -
+
+### the path as it is
+--- http.ts
+async function call(method: string, path: string, body?: unknown) {
+  const r = await fetch(path, { method, body: JSON.stringify(body) });
+  return r.json();
+}
+export const api = {
+  get: (path: string) => call("GET", path),
+  post(path: string, body: unknown) { return call("POST", path, body); },
+};
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/api/orders"); //= orders
+export const b = (id: string) => api.get("/orders"); //= page
+
+### a setting before the path
+--- http.ts
+export const api = {
+  get: async (path: string) => (await fetch(`${import.meta.env.VITE_API_URL}${path}`)).json(),
+};
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/api/orders"); //= -
+
+### a setting that may be absent
+--- http.ts
+const BASE = process.env.API_URL ?? "";
+export const api = { get: (path: string) => fetch(BASE + path) };
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/api/orders"); //= -
+
+### nothing before the path
+--- http.ts
+const BASE = "";
+const ORIGIN = window.location.origin;
+export const one = { get: (path: string) => fetch(BASE + path) };
+export const two = { get: (path: string) => fetch(`${ORIGIN}${path}`) };
+export const three = { get: (path: string) => fetch(new URL(path, window.location.origin)) };
+export const four = { get: (path: string) => fetch(path.startsWith("/") ? path : `/${path}`) };
+export const five = { get: (path: string, q: string) => fetch(`${path}?${q}`) };
+export const six = { get: (path: string) => fetch(String(path).trim(), { headers: { a: "b" + path } }) };
+export const seven = { get: (path: string, q?: string) => { let url = path; if (q) url += "?" + q; return fetch(url); } };
+export const eight = { get: (path: string) => { console.log("GET " + path); return fetch(path); } };
+--- a.ts
+import { one, two, three, four, five, six, seven, eight } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/api/orders"); //= orders
+export const d = () => four.get("/api/orders"); //= orders
+export const e = () => five.get("/api/orders", "x=1"); //= orders
+export const f = () => six.get("/api/orders"); //= orders
+export const g = () => seven.get("/api/orders"); //= orders
+export const h = () => eight.get("/api/orders"); //= orders
+
+### something before the path, by way of a name or a function
+--- http.ts
+const BASE = "/v2";
+const withBase = (path: string) => `${BASE}${path}`;
+function join(...parts: string[]) { return parts.join("/"); }
+export const one = { get: (path: string) => { const url = BASE + path; return fetch(url); } };
+export const two = { get: (path: string) => { let url = path; url = `${BASE}${url}`; return fetch(url); } };
+export const three = { get: (path: string) => { path = BASE + path; return fetch(path); } };
+export const four = { get: (path: string) => fetch(withBase(path)) };
+export const five = { get: (path: string) => fetch(join(BASE, path)) };
+export const six = { get: (path: string) => fetch(new URL(path, BASE)) };
+export const seven = { get: (path: string) => fetch(path.startsWith("http") ? path : BASE + path) };
+export const eight = { get: (path: string) => { const request = new Request(BASE + path); return fetch(request); } };
+export const nine = { get: (path: string) => fetch(path.replace(/^/, "/v2")) };
+export const ten = { get: (path: string) => { const url = new URL(BASE + path); url.searchParams.set("a", "1"); return fetch(url.toString()); } };
+--- a.ts
+import { one, two, three, four, five, six, seven, eight, nine, ten } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/orders"); //= -
+export const c = () => three.get("/orders"); //= -
+export const d = () => four.get("/orders"); //= -
+export const e = () => five.get("/orders"); //= -
+export const f = () => six.get("/orders"); //= -
+export const g = () => seven.get("/orders"); //= -
+export const h = () => eight.get("/orders"); //= -
+export const i = () => nine.get("/orders"); //= -
+export const j = () => ten.get("/orders"); //= -
+
+### a function that hands on what it is given
+--- http.ts
+const same = (path: string) => path;
+const query = (path: string, q: string) => { if (!q) return path; return `${path}?${q}`; };
+export const one = { get: (path: string) => fetch(same(path)) };
+export const two = { get: (path: string, q: string) => fetch(query(path, q)) };
+--- a.ts
+import { one, two } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/api/orders", "x"); //= orders
+
+### a class
+--- http.ts
+export class Http {
+  private base = "/api";
+  constructor(private token: string) {}
+  get(path: string) { return this.request("GET", path); }
+  post = (path: string) => this.request("POST", path);
+  private async request(method: string, path: string) {
+    return fetch(`${this.base}${path}`, { method });
+  }
+}
+export class Plain {
+  get(path: string) { return this.request("GET", path); }
+  post = (path: string) => this.request("POST", path);
+  private async request(method: string, path: string) { return fetch(path, { method }); }
+}
+export const http = new Http("t");
+export const plain = new Plain();
+--- a.ts
+import { http, plain } from "./http";
+export const a = () => http.get("/orders"); //= -
+export const c = () => plain.get("/api/orders"); //= orders
+
+### a class that extends the client
+--- base.ts
+export abstract class Base {
+  protected get(path: string) { return fetch(process.env.API + path); }
+}
+export abstract class Same {
+  protected get(path: string) { return fetch(path); }
+}
+--- a.ts
+import { Base, Same } from "./base";
+export class Orders extends Base {
+  list() { return this.get("/orders"); } //= -
+}
+export class Others extends Same {
+  list() { return this.get("/api/orders"); } //= orders
+}
+
+### a described request
+--- http.ts
+type Options = { path: string; method?: string };
+async function send({ path, method }: Options) { return fetch(`/api${path}`, { method }); }
+async function same(options: Options) { return fetch(options.path, { method: options.method }); }
+export const one = { get: (path: string) => send({ path }) };
+export const two = { get: (path: string) => same({ path, method: "GET" }) };
+--- a.ts
+import { one, two } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/api/orders"); //= orders
+
+### a client made by a function
+--- http.ts
+export function createClient(base: string) {
+  const request = (path: string) => fetch(base + path);
+  return { get: (path: string) => request(path) };
+}
+export const api = createClient("/api");
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/orders"); //= -
+
+### the default export
+--- http.ts
+const api = { get: (path: string) => fetch("/api" + path) };
+export default api;
+--- same.ts
+const api = { get: (path: string) => fetch(path) };
+export default api;
+--- a.ts
+import api from "./http";
+import same from "./same";
+export const a = () => api.get("/orders"); //= -
+export const b = () => same.get("/api/orders"); //= orders
+
+### a default export written in place
+--- http.ts
+class Http { get(path: string) { return fetch("/api" + path); } }
+export default new Http();
+--- object.ts
+export default { get: (path: string) => fetch("/api" + path) };
+--- a.ts
+import api from "./http";
+import object from "./object";
+export const a = () => api.get("/orders"); //= -
+export const b = () => object.get("/orders"); //= -
+
+### another module's functions
+--- request.ts
+export async function request(path: string) { return fetch("/api" + path); }
+export async function same(path: string) { return fetch(path); }
+--- http.ts
+import { request, same as plain } from "./request";
+import * as all from "./request";
+export const one = { get: (path: string) => request(path) };
+export const two = { get: (path: string) => plain(path) };
+export const three = { get: (path: string) => all.request(path) };
+--- a.ts
+import { one, two, three } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/orders"); //= -
+
+### a client the project did not write
+--- a.ts
+import { api } from "@company/http";
+import { http } from "./missing";
+export const a = () => api.get("/api/orders"); //= orders
+export const c = (client: { get(path: string): unknown }) => client.get("/api/orders"); //= orders
+
+### a request that is not made with the path
+--- http.ts
+const BASE = "/v2";
+export const api = {
+  get: async (path: string) => {
+    await fetch(BASE + "/session");
+    const key = "cache:" + path;
+    return store(key, () => fetch(path));
+  },
+};
+declare function store(key: string, load: () => unknown): unknown;
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/api/orders"); //= orders
+
+### names that repeat
+--- http.ts
+export const one = { get: (path: string) => fetch("/api" + path) };
+export const two = { get: (path: string) => fetch(path) };
+--- a.ts
+import { one, two } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/api/orders"); //= orders
+
+### resolved against the page
+--- http.ts
+export const one = { get: (path: string) => fetch(new URL(path, location.href)) };
+export const two = { get: (path: string) => fetch(new URL(path, document.baseURI).toString()) };
+export const three = { get: (path: string) => fetch(location.href + path) };
+--- a.ts
+import { one, two, three } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/orders"); //= -
+
+### options taken apart
+--- http.ts
+type Options = { path: string; query?: string };
+const BASE = "/v2";
+function send(options: Options) { const { path } = options; return fetch(BASE + path); }
+function plain(options: Options) { const { path: to } = options; return fetch(to); }
+function spread(options: Options) { return send({ ...options, query: "a" }); }
+function config(options: Options) { const request = { url: BASE + options.path }; return fetch(request.url); }
+export const one = { get: (path: string) => send({ path }) };
+export const two = { get: (path: string) => plain({ path }) };
+export const three = { get: (path: string) => spread({ path }) };
+export const four = { get: (path: string) => config({ path }) };
+--- a.ts
+import { one, two, three, four } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/orders"); //= -
+export const d = () => four.get("/orders"); //= -
+
+### a client that goes on to itself
+--- http.ts
+export const api = {
+  get(path: string): unknown { return path ? api.get(path) : fetch(path); },
+};
+export class Loop { get(path: string): unknown { return this.next(path); } next(path: string) { return this.get(path); } }
+export const loop = new Loop();
+--- a.ts
+import { api, loop } from "./http";
+export const a = () => api.get("/api/orders"); //= orders
+export const b = () => loop.get("/api/orders"); //= orders
+
+### an old-style request
+--- http.ts
+export const api = {
+  get(path: string) { const xhr = new XMLHttpRequest(); xhr.open("GET", "/api" + path); xhr.send(); },
+};
+export const same = {
+  get(path: string) { const xhr = new XMLHttpRequest(); xhr.open("GET", path); xhr.send(); },
+};
+--- a.ts
+import { api, same } from "./http";
+export const a = () => api.get("/orders"); //= -
+export const b = () => same.get("/api/orders"); //= orders
+
+### a method that keeps the path
+--- http.ts
+export class Http {
+  get(path: string, query?: string) { return fetch(this.buildUrl(path, query)); }
+  post(path: string) { return fetch(this.clean(path), { method: "POST" }); }
+  private buildUrl(path: string, query?: string) { return query ? `${path}?${query}` : path; }
+  private clean(path: string) { return path; }
+}
+export class Based {
+  get(path: string) { return fetch(this.buildUrl(path)); }
+  private buildUrl(path: string) { return `/v2${path}`; }
+}
+const urls = { withQuery: (path: string, q: string) => `${path}?${q}`, based: (path: string) => "/v2" + path };
+export const one = { get: (path: string) => fetch(urls.withQuery(path, "a=1")) };
+export const two = { get: (path: string) => fetch(urls.based(path)) };
+export const own = {
+  url(path: string) { return path; },
+  get(path: string) { return fetch(this.url(path)); },
+};
+export const http = new Http();
+export const based = new Based();
+--- a.ts
+import { http, based, one, two, own } from "./http";
+export const a = () => http.get("/api/orders", "x=1"); //= orders
+export const b = () => http.post("/api/orders"); //= orders
+export const c = () => based.get("/orders"); //= -
+export const d = () => one.get("/api/orders"); //= orders
+export const e = () => two.get("/orders"); //= -
+export const f = () => own.get("/api/orders"); //= orders
+
+### a function of another file that keeps the path
+--- url.ts
+export const withQueryOf = (path: string, q: Record<string, string>) => `${path}?${new URLSearchParams(q)}`;
+export function withBase(path: string) { return "/v2" + path; }
+export function described({ path, q }: { path: string; q: string }) { return `${path}?${q}`; }
+--- http.ts
+import { withQueryOf, withBase, described } from "./url";
+import * as url from "./url";
+import { format } from "some-package";
+export const one = { get: (path: string) => fetch(withQueryOf(path, {})) };
+export const two = { get: (path: string) => fetch(withBase(path)) };
+export const three = { get: (path: string) => fetch(url.withQueryOf(path, {})) };
+export const four = { get: (path: string) => fetch(described({ path, q: "a" })) };
+export const five = { get: (path: string) => fetch(format(path)) };
+--- a.ts
+import { one, two, three, four, five } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/orders"); //= -
+export const c = () => three.get("/api/orders"); //= orders
+export const d = () => four.get("/api/orders"); //= orders
+export const e = () => five.get("/api/orders"); //= -
+
+### slashes and segments put right
+--- http.ts
+export const one = { get: (path: string) => fetch(path.replace(/\/?$/, "/")) };
+export const two = { get: (path: string) => fetch(path.replace(/\/{2,}/g, "/")) };
+export const three = { get: (path: string) => fetch(path.endsWith("/") ? path.slice(0, -1) : path) };
+export const four = { get: (path: string) => fetch("/" + (path.startsWith("/") ? path.slice(1) : path)) };
+export const five = { get: (path: string) => fetch(path.split("/").map(encodeURIComponent).join("/")) };
+export const six = { get: (path: string) => fetch("/" + path.replace(/^\/+/, "")) };
+export const seven = { get: (path: string, id: string) => fetch(path.replace(":id", id).replace(/([^/])$/, "$1/")) };
+--- a.ts
+import { one, two, three, four, five, six, seven } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/api/orders"); //= orders
+export const d = () => four.get("/api/orders"); //= orders
+export const e = () => five.get("/api/orders"); //= orders
+export const f = () => six.get("/api/orders"); //= orders
+export const g = () => seven.get("/api/orders", "1"); //= orders
+
+### another start put in place of the path's own
+--- http.ts
+export const one = { get: (path: string) => fetch(path.replace("/", "/v2/")) };
+export const two = { get: (path: string) => fetch(path.replace(/^\//, "/v2/")) };
+export const three = { get: (path: string, to: string) => fetch(path.replace(/^/, to)) };
+export const four = { get: (path: string) => fetch(["/v2", path].join("")) };
+export const five = { get: (path: string) => fetch([path, "x=1"].join("?")) };
+--- a.ts
+import { one, two, three, four, five } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/orders"); //= -
+export const c = () => three.get("/orders", "/v2"); //= -
+export const d = () => four.get("/orders"); //= -
+export const e = () => five.get("/api/orders"); //= orders
+
+### a base that is seen to be empty
+--- config.ts
+export const API_BASE = "";
+export const V2 = "/v2";
+export const config = { base: "", v2: "/v2" };
+--- http.ts
+import { API_BASE, V2, config } from "./config";
+export class Field { private base = ""; get(path: string) { return fetch(this.base + path); } }
+export class Given { constructor(private base: string = "") {} get(path: string) { return fetch(this.base + path); } }
+export class Taken { private base: string; constructor(base = "") { this.base = base; } get(path: string) { return fetch(this.base + path); } }
+export class Set { private base = ""; use(base: string) { this.base = base; } get(path: string) { return fetch(this.base + path); } }
+export const field = new Field();
+export const given = new Given();
+export const taken = new Taken();
+export const set = new Set();
+const origin = typeof window !== "undefined" ? window.location.origin : "";
+export const one = { get: (path: string) => fetch(API_BASE + path) };
+export const two = { get: (path: string) => fetch(V2 + path) };
+export const three = { get: (path: string) => fetch(config.base + path) };
+export const four = { get: (path: string) => fetch(config.v2 + path) };
+export const five = { get: (path: string) => fetch(origin + path) };
+export const six = { get: (path: string) => fetch(new URL(path, `${window.location.origin}`)) };
+--- a.ts
+import { field, given, taken, set, one, two, three, four, five, six } from "./http";
+export const a = () => field.get("/api/orders"); //= orders
+export const b = () => given.get("/api/orders"); //= orders
+export const c = () => taken.get("/api/orders"); //= orders
+export const d = () => set.get("/orders"); //= -
+export const e = () => one.get("/api/orders"); //= orders
+export const f = () => two.get("/orders"); //= -
+export const g = () => three.get("/api/orders"); //= orders
+export const h = () => four.get("/orders"); //= -
+export const i = () => five.get("/api/orders"); //= orders
+export const j = () => six.get("/api/orders"); //= orders
+
+### a base that a call may give
+--- http.ts
+export class Given { constructor(private base: string = "") {} get(path: string) { return fetch(this.base + path); } }
+export const given = new Given("/v2");
+function createClient(base = "") { return { get: (path: string) => fetch(base + path) }; }
+export const plain = createClient();
+function createOther(base = "") { return { get: (path: string) => fetch(base + path) }; }
+export const other = createOther("/v2");
+--- a.ts
+import { given, plain, other } from "./http";
+export const a = () => given.get("/orders"); //= -
+export const b = () => plain.get("/api/orders"); //= orders
+export const c = () => other.get("/orders"); //= -
+
+### another request that only names the path
+--- http.ts
+const logger = { debug: (message: string) => fetch("/logs?m=" + message) };
+export const one = {
+  get: async (path: string) => {
+    const r = await fetch(path);
+    if (!r.ok) fetch("/log?from=" + path);
+    return r;
+  },
+};
+export const two = { get: (path: string) => { logger.debug("GET " + path); return fetch(path); } };
+--- a.ts
+import { one, two } from "./http";
+export const a = () => one.get("/api/orders"); //= orders
+export const b = () => two.get("/api/orders"); //= orders
+
+### functions that share a name
+--- http.ts
+function request(path: string) { return fetch(path); }
+export function legacy() {
+  const request = (path: string) => fetch("/v0" + path);
+  return request("/x");
+}
+export const api = { get: (path: string) => request(path) };
+export function factory() {
+  function build(path: string) { return path; }
+  return { get: (path: string) => fetch(build(path)) };
+}
+function other() { function build(path: string) { return "/v2" + path; } return build("/x"); }
+export const made = factory();
+--- mirror.ts
+function request(path: string) { return fetch("/v2" + path); }
+export function legacy() {
+  const request = (path: string) => fetch(path);
+  return request("/x");
+}
+export const api = { get: (path: string) => request(path) };
+--- a.ts
+import { api, made } from "./http";
+import { api as mirror } from "./mirror";
+export const a = () => api.get("/api/orders"); //= orders
+export const b = () => made.get("/api/orders"); //= orders
+export const c = () => mirror.get("/orders"); //= -
+
+### a base put on in steps
+--- http.ts
+const BASE = "/v2";
+export const one = { get: (path: string) => { let url = BASE; url += path; return fetch(url); } };
+export const two = { get: (path: string) => { let url = path; url += "?a=1"; return fetch(url); } };
+export const three = { get: (path: string) => { let url = ""; url += path; return fetch(url); } };
+export const four = { get: (path: string) => $fetch(path, { baseURL: "/v2" }) };
+export const five = { get: (path: string) => { const url = new URL(window.location.href); url.pathname = "/v2" + path; return fetch(url); } };
+export const six = { get: (path: string) => { const url = new URL(window.location.href); url.pathname = path; return fetch(url); } };
+--- a.ts
+import { one, two, three, four, five, six } from "./http";
+export const a = () => one.get("/orders"); //= -
+export const b = () => two.get("/api/orders"); //= orders
+export const c = () => three.get("/api/orders"); //= orders
+export const d = () => four.get("/orders"); //= -
+export const e = () => five.get("/orders"); //= -
+export const f = () => six.get("/api/orders"); //= orders
+
+### the class it extends puts the base on
+--- http.ts
+class Base { get(path: string) { return fetch("/v2" + path); } }
+class Same { get(path: string) { return fetch(path); } }
+class Client extends Base { get(path: string) { return super.get(path); } }
+class Plain extends Same { get(path: string) { return super.get(path); } }
+export const client = new Client();
+export const plain = new Plain();
+--- a.ts
+import { client, plain } from "./http";
+export const a = () => client.get("/orders"); //= -
+export const b = () => plain.get("/api/orders"); //= orders
+
+### a default export by another name
+--- client.ts
+const api = { get: (path: string) => fetch("/v2" + path) };
+export default api;
+--- index.ts
+export { default as api } from "./client";
+--- a.ts
+import { api } from "./index";
+export const a = () => api.get("/orders"); //= -
+
+### a receiver of the function's own
+--- http.ts
+export const api = { get: (path: string) => fetch("/v2" + path) };
+--- a.ts
+import { api } from "./http";
+export const a = () => api.get("/orders"); //= -
+export const b = (api: { get(path: string): unknown }) => api.get("/orders"); //= page
+
+### parameters written into the path
+--- http.ts
+type Params = Record<string, string>;
+function one(path: string, params: Params) { return Object.entries(params).reduce((p, [k, v]) => p.replace(`:${k}`, v), path); }
+function two(path: string, params: Params) { let out = path; for (const k in params) out = out.replace(`:${k}`, params[k]); return out; }
+function three(path: string, params: Params) { return path.replace(/:(\w+)/g, (_, k) => encodeURIComponent(params[k])); }
+function four(path: string, parts: string[]) { return parts.reduce((all, part) => part + all, path); }
+export const a1 = { get: (path: string, p = {}) => fetch(one(path, p)) };
+export const a2 = { get: (path: string, p = {}) => fetch(two(path, p)) };
+export const a3 = { get: (path: string, p = {}) => fetch(three(path, p)) };
+export const a4 = { get: (path: string) => fetch(four(path, ["/v2"])) };
+--- a.ts
+import { a1, a2, a3, a4 } from "./http";
+export const a = () => a1.get("/api/orders"); //= orders
+export const b = () => a2.get("/api/orders"); //= orders
+export const c = () => a3.get("/api/orders"); //= orders
+export const d = () => a4.get("/orders"); //= -

@@ -24,7 +24,7 @@
 //! contradictory or not a literal, or when the model is abstract or a proxy.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
@@ -32,12 +32,16 @@ use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 
 use crate::access_cache::{AccessCache, AccessCacheError, GlobalFingerprints};
 use crate::dependencies::ResolutionContext;
+use crate::flask_tables::derive_default_table;
+use crate::generic_views::{LibraryBase, library_base, named_by_model};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::model_base::{
     BaseEvidence, BaseVerdict, ModelTrace, conventional_evidence, is_model_spelling,
 };
+use crate::model_queries::{Access, Queries};
 use cartograph_parser::model::{
-    CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact, Symbol, SymbolKind,
+    AssignedValue, CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact,
+    Symbol, SymbolKind, TypeCheckingBlock,
 };
 use serde::{Deserialize, Serialize};
 
@@ -161,7 +165,9 @@ pub struct OrmAccessSite {
     /// would be a guess.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
-    /// The call as written, e.g. `Order.objects.create`.
+    /// What is called, e.g. `Order.objects.create`. For a call that is given
+    /// the model, the argument too: `session.get(Order)`. For a view's `model`
+    /// attribute, the assignment: `model = Order`.
     pub expression: String,
     /// Whether the access reads or writes through a query.
     pub kind: AccessKind,
@@ -170,17 +176,32 @@ pub struct OrmAccessSite {
     /// Where the access is.
     pub span: Span,
     /// What `handler` names: a function or method, or a class whose body
-    /// assigns `queryset` (a Django or DRF class-based view, issue #126).
+    /// assigns `queryset` (a Django or DRF class-based view, issue #126) or
+    /// `model` (a Django generic view, #333).
     #[serde(default, skip_serializing_if = "AccessOwner::is_function")]
     pub owner: AccessOwner,
-    /// For a class that inherits its `queryset`, the class body that assigns
-    /// it. `None` when the access is written where `handler` is declared.
+    /// For a class that inherits its `queryset` or `model`, the class body
+    /// that assigns it. `None` when the access is written where `handler` is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<InheritedQueryset>,
     /// What reaching the model, or the class the `queryset` is inherited
     /// from, took for granted; see [`OrmModel::assumes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumes: Option<String>,
+}
+
+impl OrmAccessSite {
+    /// The call, with `arguments` standing for what it is given unless
+    /// [`expression`](Self::expression) says it.
+    #[must_use]
+    pub fn call(&self, arguments: &str) -> String {
+        let written = &self.expression;
+        if written.ends_with(')') || written.contains(" = ") {
+            written.clone()
+        } else {
+            format!("{written}{arguments}")
+        }
+    }
 }
 
 /// What an [`OrmAccessSite`]'s `handler` names.
@@ -190,7 +211,7 @@ pub enum AccessOwner {
     /// A function or method that makes the call.
     #[default]
     Function,
-    /// A class whose `queryset` attribute is the access. `line` is where the
+    /// A class whose `queryset` or `model` attribute is the access. `line` is where the
     /// class is declared, which is where its graph node is.
     Class {
         /// Line the class declaration starts on.
@@ -226,16 +247,10 @@ pub enum AccessKind {
     Query,
     /// Construction or persistence: `Order(...)`, `session.add`, `create`.
     Persist,
+    /// Through a manager method of the project's own, which is not read:
+    /// `Order.objects.published()`.
+    Unknown,
 }
-
-/// `Django` queryset methods that express a query.
-const DJANGO_QUERY_METHODS: [&str; 8] = [
-    "get", "filter", "all", "exclude", "count", "exists", "first", "last",
-];
-/// `Django` queryset methods that write.
-const DJANGO_WRITE_METHODS: [&str; 4] = ["create", "update", "delete", "bulk_create"];
-/// `SQLAlchemy` session methods taking a model as their first argument.
-const SQLALCHEMY_SESSION_METHODS: [&str; 5] = ["query", "get", "add", "merge", "delete"];
 
 /// One file's ORM access contribution, with what producing it depended on.
 ///
@@ -256,12 +271,14 @@ pub struct PerFileAccessAnalysis {
 /// Identity of the merged model set **as Stage C sees it**.
 ///
 /// Deliberately narrow. Tracing `discover_accesses` proves that access
-/// resolution consults exactly two things about a model: whether its name is a
-/// key of the merged map (`classify_access`), and which file declares it
-/// (`resolves_to_the_model`, comparing `declared.file`). It never reads
-/// `flavor`, `base`, `table` or the model's span.
+/// resolution consults exactly three things about a model: whether its name is
+/// a key of the merged map, which file declares it (`resolves_to_the_model`,
+/// comparing `declared.file`), and which ORM it is of, since `select(Order)`
+/// reads only a `SQLAlchemy` model (#309). It never reads `base` or `table`.
+/// The one use of the model's span is with the declaring file, which is
+/// recorded as read.
 ///
-/// So the fingerprint covers `(name, declaring file)` and nothing else.
+/// So the fingerprint covers `(name, declaring file, ORM)` and nothing else.
 /// Including the table would be an oversized dependency: renaming a table
 /// changes the model-to-table edge, which `add_table_edges` builds, but cannot
 /// change which accesses resolve — and folding it in would spuriously
@@ -296,7 +313,7 @@ impl ModelSetFingerprint {
     }
 }
 
-/// The merged model set in canonical form: `name@file`, sorted.
+/// The merged model set in canonical form: `name@file (ORM)`, sorted.
 ///
 /// Sorted rather than map-ordered, so two runs over the same repository agree
 /// regardless of hash iteration order. Repository-relative paths only.
@@ -304,7 +321,7 @@ impl ModelSetFingerprint {
 pub fn canonical_model_set<S: BuildHasher>(models: &HashMap<String, OrmModel, S>) -> Vec<String> {
     let mut out: Vec<String> = models
         .values()
-        .map(|m| format!("{}@{}", m.name, m.file))
+        .map(|m| format!("{}@{} ({:?})", m.name, m.file, m.flavor))
         .collect();
     out.sort();
     out
@@ -320,6 +337,11 @@ pub struct OrmAnalysis {
     pub models: HashMap<String, OrmModel>,
     /// Model names that more than one class claimed.
     pub ambiguous: Vec<String>,
+    /// The classes behind [`ambiguous`](Self::ambiguous): every model whose
+    /// name another shares, sorted by name, file and line. Kept so that the
+    /// refusal can say which classes it is about (#302); nothing resolves to
+    /// one, and they get no node or edge.
+    pub rivals: Vec<OrmModel>,
     /// Classes that may be models, but whose base is outside the analysed
     /// tree, so whether they are cannot be read (issue #162).
     ///
@@ -382,7 +404,7 @@ impl OrmAnalysis {
         cache: Option<(&mut AccessCache, &HashMap<String, u64, S>)>,
     ) -> Result<Self, AccessCacheError> {
         let mut analysis = Self::default();
-        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut by_name: BTreeMap<String, Vec<OrmModel>> = BTreeMap::new();
 
         // A Python ORM model cannot be declared in, or used from, a
         // TypeScript file. Before this filter `new Theme({...})` in a Superset
@@ -416,17 +438,25 @@ impl OrmAnalysis {
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         for mut model in discovered {
             derive_django_default_table(&mut model, &python, &index);
-            *seen.entry(model.name.clone()).or_insert(0) += 1;
-            analysis.models.insert(model.name.clone(), model);
+            derive_default_table(&mut model, &index, &mut trace);
+            by_name.entry(model.name.clone()).or_default().push(model);
         }
-        // A class name claimed twice cannot identify one table.
-        for (name, count) in seen {
-            if count > 1 {
-                analysis.models.remove(&name);
-                analysis.ambiguous.push(name);
+        for (name, mut classes) in by_name {
+            match classes.pop() {
+                Some(only) if classes.is_empty() => {
+                    analysis.models.insert(name, only);
+                }
+                last => {
+                    // A class name claimed twice cannot identify one table.
+                    classes.extend(last);
+                    classes.sort_by(|a, b| {
+                        (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line))
+                    });
+                    analysis.rivals.extend(classes);
+                    analysis.ambiguous.push(name);
+                }
             }
         }
-        analysis.ambiguous.sort();
 
         analysis.model_fingerprint = ModelSetFingerprint::of(&analysis.models);
 
@@ -495,7 +525,7 @@ fn derive_django_default_table(
     if model.flavor != OrmFlavor::Django || !matches!(model.table, TableName::Unresolved { .. }) {
         return;
     }
-    if model_declares_attribute(python, model, "db_table") {
+    if model_meta_option(python, model, "db_table").is_some() {
         return; // declared but not a literal: unresolved stays unresolved
     }
     // R7-C4 iteration 2: an abstract model has no table, a proxy model shares
@@ -557,11 +587,10 @@ fn derive_django_default_table(
 /// literal: the label is then known to be overridden, and not known to what.
 fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<String, String>> {
     let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, "app_label")?;
-    if meta_assignments(file, model, "app_label") > 1 {
-        return Some(Err("Meta.app_label is assigned more than once".to_owned()));
-    }
-    let literal = assigned_literal(file, declaration);
+    let literal = match model_meta_option(python, model, "app_label")? {
+        Ok(declaration) => assigned_literal(file, declaration),
+        Err(reason) => return Some(Err(format!("Meta.{reason}"))),
+    };
     Some(match literal {
         Some(label) if !label.is_empty() => Ok(label),
         _ => Err("Meta.app_label is not a string literal".to_owned()),
@@ -578,18 +607,14 @@ fn meta_app_label(python: &[&FileAnalysis], model: &OrmModel) -> Option<Result<S
 /// that the source does not settle. So is an option assigned twice: which
 /// assignment Django sees depends on control flow.
 fn meta_flag_refusal(python: &[&FileAnalysis], model: &OrmModel, flag: &str) -> Option<String> {
-    let file = python.iter().find(|f| f.path == model.file)?;
-    let declaration = meta_declaration(file, model, flag)?;
-    if meta_assignments(file, model, flag) > 1 {
-        return Some(format!("Meta.{flag} is assigned more than once"));
-    }
-    // The parser records a binding it does not read as a plain assignment
-    // (under `if`/`try`, a tuple target, `:=`, `|=`) with no value at all.
-    if declaration.value_span.is_none() {
-        return Some(format!(
-            "Meta.{flag} is bound conditionally or in a form not read: whether the model has a table of its own is unknown"
-        ));
-    }
+    let declaration = match model_meta_option(python, model, flag)? {
+        Ok(declaration) => declaration,
+        Err(reason) => {
+            return Some(format!(
+                "Meta.{reason}: whether the model has a table of its own is unknown"
+            ));
+        }
+    };
     match declaration.value_bool {
         Some(true) => Some(format!(
             "Meta declares `{flag} = True`: no table of its own is derived"
@@ -709,7 +734,7 @@ fn inherited_table_options(
 }
 
 /// What a base class written in `at` refers to.
-enum BaseKind {
+pub(crate) enum BaseKind {
     /// Declared in the project: walk it.
     Project(String, String),
     /// Bound by an import that leaves the project: not readable here.
@@ -718,7 +743,7 @@ enum BaseKind {
     Unreadable,
 }
 
-fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> BaseKind {
+pub(crate) fn classify_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) -> BaseKind {
     if let Some((declared_in, name, _, _)) = crate::handlers::resolve_reference(index, at, base) {
         return BaseKind::Project(declared_in, name);
     }
@@ -790,7 +815,7 @@ fn star_imported_base(index: &ModuleIndex<'_>, at: &FileAnalysis, base: &str) ->
 type ProjectBase = ((String, String), Option<String>);
 
 /// `first` and `second`, as one clause of an edge's evidence.
-fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
+pub(crate) fn both_assumed(first: Option<String>, second: Option<&String>) -> Option<String> {
     match (first, second) {
         (Some(first), Some(second)) if !first.contains(second.as_str()) => {
             Some(format!("{first}; {second}"))
@@ -909,30 +934,18 @@ pub(crate) fn import_binds(import: &Import, name: &str) -> bool {
 }
 
 /// The `Meta` classes nested directly in `class`.
-fn metas_of<'f>(file: &'f FileAnalysis, class: &Symbol) -> impl Iterator<Item = &'f Symbol> {
-    let (start, end, owner) = (
-        class.span.start_line,
-        class.span.end_line,
-        class.name.clone(),
-    );
-    file.symbols.iter().filter(move |s| {
-        s.kind == SymbolKind::Class
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(owner.as_str())
-            && s.span.start_line >= start
-            && s.span.end_line <= end
-    })
+fn metas_of<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> impl Iterator<Item = &'f Symbol> {
+    class_bindings(file, class, "Meta").filter(|s| s.kind == SymbolKind::Class)
 }
 
 /// A `Meta` this analysis cannot read completely: one that extends a class
 /// other than its owner's own base's `Meta`, or `Meta` bound by assignment.
 fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
-    let assigned = file.symbols.iter().any(|s| {
+    // `class Meta` under an `if` is recorded as a variable too, inside it. Its
+    // options are read, and refused one by one (`meta_option`).
+    let assigned = class_bindings(file, class, "Meta").any(|s| {
         s.kind == SymbolKind::Variable
-            && s.name == "Meta"
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && s.span.start_line >= class.span.start_line
-            && s.span.end_line <= class.span.end_line
+            && !metas_of(file, class).any(|meta| within(s.span, meta.span))
     });
     assigned
         || metas_of(file, class).any(|meta| {
@@ -955,55 +968,69 @@ fn meta_is_unreadable(file: &FileAnalysis, class: &Symbol) -> bool {
 /// with `class Meta(Base.Meta)`, inherits it and has no table of its own.
 fn meta_sets_table_option(file: &FileAnalysis, class: &Symbol) -> bool {
     metas_of(file, class).any(|meta| {
-        file.symbols.iter().any(|s| {
-            s.kind == SymbolKind::Variable
-                && (s.name == "app_label"
-                    || s.name == "db_table"
-                    || (s.name == "proxy" && s.value_bool != Some(false)))
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= meta.span.start_line
-                && s.span.end_line <= meta.span.end_line
-        })
+        let binds = |option| class_bindings(file, meta, option);
+        binds("app_label").chain(binds("db_table")).next().is_some()
+            || binds("proxy").any(|s| s.value_bool != Some(false))
     })
 }
 
-/// How many times `attribute` is assigned inside a model's own `Meta`.
-fn meta_assignments(file: &FileAnalysis, model: &OrmModel, attribute: &str) -> usize {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            s.kind == SymbolKind::Variable
-                && s.name == attribute
-                && s.enclosing.as_deref() == Some("Meta")
-                && s.span.start_line >= model.span.start_line
-                && s.span.end_line <= model.span.end_line
-        })
-        .count()
-}
-
-/// The assignment to `attribute` inside a model's own `Meta`, if there is one.
+/// The one assignment that gives a `Meta` option its value in the class's own
+/// `Meta`; see [`one_assignment`]. An error too when which `Meta` the class
+/// has is not known: two of them, or one under an `if`.
 ///
 /// Inside `Meta`, not merely inside the model: a *field* called `abstract`,
 /// `proxy` or `app_label` is a column, and says nothing about the table.
-fn meta_declaration<'f>(
+fn meta_option<'f>(
     file: &'f FileAnalysis,
-    model: &OrmModel,
-    attribute: &str,
-) -> Option<&'f Symbol> {
-    file.symbols.iter().find(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing.as_deref() == Some("Meta")
-            && s.span.start_line >= model.span.start_line
-            && s.span.end_line <= model.span.end_line
+    class: &'f Symbol,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let bindings = metas_of(file, class).flat_map(|meta| class_bindings(file, meta, option));
+    let assignment = one_assignment(option, bindings)?;
+    if class_bindings(file, class, "Meta").nth(1).is_some() {
+        return Some(Err(format!(
+            "{option} is in a Meta bound conditionally or more than once"
+        )));
+    }
+    Some(assignment)
+}
+
+/// The assignment a class body gives `name` its value with, out of every
+/// binding of it there; `None` when there is none.
+///
+/// An error, saying why, when the value is not that of one plain assignment.
+/// Bound twice, the value is whatever the last one to run says, and reading
+/// the first named a table Django does not use (second review, S-06). The
+/// parser records a binding it does not read (under `if`/`try`, a tuple
+/// target, `:=`, `+=`, `del`) with no value at all.
+fn one_assignment<'f>(
+    name: &str,
+    mut bindings: impl Iterator<Item = &'f Symbol>,
+) -> Option<Result<&'f Symbol, String>> {
+    let first = bindings.next()?;
+    Some(if bindings.next().is_some() {
+        Err(format!("{name} is assigned more than once"))
+    } else if first.value_span.is_none() {
+        Err(format!(
+            "{name} is bound conditionally or in a form not read"
+        ))
+    } else {
+        Ok(first)
     })
 }
 
-fn model_declares_attribute(python: &[&FileAnalysis], model: &OrmModel, attribute: &str) -> bool {
-    python
+/// [`meta_option`] of a model's class.
+fn model_meta_option<'f>(
+    python: &[&'f FileAnalysis],
+    model: &OrmModel,
+    option: &'f str,
+) -> Option<Result<&'f Symbol, String>> {
+    let file = python.iter().copied().find(|f| f.path == model.file)?;
+    let class = file
+        .symbols
         .iter()
-        .filter(|f| f.path == model.file)
-        .any(|f| meta_declaration(f, model, attribute).is_some())
+        .find(|s| s.kind == SymbolKind::Class && s.name == model.name && s.span == model.span)?;
+    meta_option(file, class, option)
 }
 
 fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String, String> {
@@ -1038,12 +1065,8 @@ fn django_app_label(model_file: &str, python: &[&FileAnalysis]) -> Result<String
     }) {
         // Assigned twice, the label is whatever the last assignment says;
         // which one that is depends on control flow, so two refuse.
-        let attr = |name: &str| {
-            let mut found = apps.symbols.iter().filter(|s| {
-                s.kind == SymbolKind::Variable
-                    && s.name == name
-                    && s.enclosing.as_deref() == Some(config.name.as_str())
-            });
+        let attr = |name| {
+            let mut found = class_bindings(apps, config, name);
             match (found.next(), found.next()) {
                 (Some(only), None) => Some(Ok(only)),
                 (Some(_), Some(_)) => Some(Err(())),
@@ -1724,22 +1747,15 @@ fn speaks_django_vocabulary(file: &FileAnalysis, class: &Symbol) -> bool {
         || metas_of(file, class).any(|meta| {
             file.symbols.iter().any(|s| {
                 s.kind == SymbolKind::Variable
-                    && s.enclosing.as_deref() == Some("Meta")
-                    && s.span.start_line >= meta.span.start_line
-                    && s.span.end_line <= meta.span.end_line
                     && MODEL_ONLY_META_OPTIONS.contains(&s.name.as_str())
+                    && binds_in(file, meta, s)
             })
         })
 }
 
 /// Whether a class assigns `__tablename__` in its body.
 fn declares_tablename(file: &FileAnalysis, class: &Symbol) -> bool {
-    file.symbols.iter().any(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == "__tablename__"
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && within(s.span, class.span)
-    })
+    class_bindings(file, class, "__tablename__").any(|s| s.kind == SymbolKind::Variable)
 }
 
 /// Whether a call constructs a Django model field: `models.CharField(…)`,
@@ -1781,7 +1797,7 @@ fn is_field_module(module: &str) -> bool {
 ///
 /// `None` unless exactly one import binds the object's first name and no
 /// module-level declaration rebinds it.
-fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
+pub(crate) fn object_module(file: &FileAnalysis, object: &[String]) -> Option<String> {
     let (head, rest) = object.split_first()?;
     if file
         .symbols
@@ -1909,12 +1925,10 @@ fn names_its_table(file: &FileAnalysis, class: &Symbol) -> bool {
 
 /// The `__tablename__` or `__table__` a class body binds, by assignment or by
 /// a method (`@declared_attr`).
-fn table_member<'f>(file: &'f FileAnalysis, class: &Symbol) -> Option<&'f Symbol> {
-    file.symbols.iter().find(|s| {
-        matches!(s.name.as_str(), "__tablename__" | "__table__")
-            && s.enclosing.as_deref() == Some(class.name.as_str())
-            && within(s.span, class.span)
-    })
+pub(crate) fn table_member<'f>(file: &'f FileAnalysis, class: &'f Symbol) -> Option<&'f Symbol> {
+    class_bindings(file, class, "__tablename__")
+        .chain(class_bindings(file, class, "__table__"))
+        .min_by_key(|s| (s.span.start_line, s.span.start_column))
 }
 
 /// Whether `name`, as bound in `file`, is a `SQLAlchemy` declarative base
@@ -2020,14 +2034,42 @@ pub(crate) fn runtime_declarations<'f>(
 /// Whether `span` lies inside an `if TYPE_CHECKING:` block whose guard is
 /// `typing`'s (or `typing_extensions`'), by the file's imports.
 pub(crate) fn checker_only(file: &FileAnalysis, span: Span) -> bool {
-    file.type_checking_blocks.iter().any(|block| {
-        within(span, block.body) && {
-            let root = block.guard.split('.').next().unwrap_or(&block.guard);
-            ["typing", "typing_extensions"]
-                .iter()
-                .any(|package| imported_from_package(file, root, package))
-        }
-    })
+    file.type_checking_blocks
+        .iter()
+        .any(|block| within(span, block.body) && is_typing_guard(file, block))
+}
+
+fn is_typing_guard(file: &FileAnalysis, block: &TypeCheckingBlock) -> bool {
+    let root = block.guard.split('.').next().unwrap_or(&block.guard);
+    ["typing", "typing_extensions"]
+        .iter()
+        .any(|package| imported_from_package(file, root, package))
+}
+
+/// Every binding of `name` in the body of the class `owner`, of any kind: an
+/// assignment, a method, a nested class, or one recorded with no value.
+pub(crate) fn class_bindings<'f>(
+    file: &'f FileAnalysis,
+    owner: &'f Symbol,
+    name: &'f str,
+) -> impl Iterator<Item = &'f Symbol> {
+    file.symbols
+        .iter()
+        .filter(move |s| s.name == name && binds_in(file, owner, s))
+}
+
+/// Whether `symbol` is bound in the body of the class `owner` when that runs.
+///
+/// One in an `if TYPE_CHECKING:` block of the body never is
+/// (`__tablename__: str`, for the checker, beside the real one).
+fn binds_in(file: &FileAnalysis, owner: &Symbol, symbol: &Symbol) -> bool {
+    symbol.enclosing.as_deref() == Some(owner.name.as_str())
+        && within(symbol.span, owner.span)
+        && !file.type_checking_blocks.iter().any(|block| {
+            within(block.body, owner.span)
+                && within(symbol.span, block.body)
+                && is_typing_guard(file, block)
+        })
 }
 
 /// Whether a module-level declaration in `file` is a declarative base.
@@ -2204,52 +2246,24 @@ fn resolve_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Tabl
 
 /// An explicitly declared table name, if the class states one.
 fn declared_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Option<TableName> {
-    let attribute = match flavor {
-        OrmFlavor::SqlAlchemy => "__tablename__",
-        OrmFlavor::Django => "db_table",
+    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
+    let (attribute, assignment) = match flavor {
+        // A method alone (`@declared_attr`) declares no name to read.
+        OrmFlavor::SqlAlchemy if !declares_tablename(file, class) => return None,
+        OrmFlavor::SqlAlchemy => (
+            "__tablename__",
+            one_assignment(
+                "__tablename__",
+                class_bindings(file, class, "__tablename__"),
+            )?,
+        ),
+        OrmFlavor::Django => ("db_table", meta_option(file, class, "db_table")?),
         OrmFlavor::Unspecified => return None,
     };
-
-    // SQLAlchemy declares on the class; Django declares inside a nested Meta.
-    //
-    // Ownership is decided by *span containment*, not by the owning class's
-    // name. Every Django model nests a class called `Meta`, so matching on the
-    // name alone attributes the first `db_table` in the file to every model —
-    // a real defect this rule replaced, in which a model with a dynamic
-    // `db_table` inherited an unrelated model's table.
-    let within_class = |s: &Symbol| {
-        s.span.start_line >= class.span.start_line && s.span.end_line <= class.span.end_line
+    let declaration = match assignment {
+        Ok(declaration) => declaration,
+        Err(reason) => return Some(TableName::Unresolved { reason }),
     };
-    let owner_names: Vec<String> = match flavor {
-        OrmFlavor::SqlAlchemy | OrmFlavor::Unspecified => vec![class.name.clone()],
-        OrmFlavor::Django => file
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.kind == SymbolKind::Class
-                    && s.enclosing.as_deref() == Some(class.name.as_str())
-                    && within_class(s)
-            })
-            .map(|s| s.name.clone())
-            .collect(),
-    };
-
-    let mut declarations = file.symbols.iter().filter(|s| {
-        s.kind == SymbolKind::Variable
-            && s.name == attribute
-            && s.enclosing
-                .as_ref()
-                .is_some_and(|e| owner_names.contains(e))
-            && within_class(s)
-    });
-    let declaration = declarations.next()?;
-    // Assigned twice, the table is whatever the last assignment says. Reading
-    // the first named a table Django does not use (second review, S-06).
-    if declarations.next().is_some() {
-        return Some(TableName::Unresolved {
-            reason: format!("{attribute} is assigned more than once"),
-        });
-    }
 
     // The value must *be* a string literal, not merely contain one.
     let literal = assigned_literal(file, declaration);
@@ -2305,37 +2319,38 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
         .map(|s| (s.span.start_line, s.span.start_column))
         .collect();
 
+    let queries = Queries::new(file, models, index);
+    let mut accesses: Vec<(Span, Access)> = Vec::new();
     for call in &file.calls {
         if claimed.contains(&(call.span.start_line, call.span.start_column)) {
             continue;
         }
-        let Some((model, kind)) = classify_access(&call.callee, models) else {
+        let Some(access) = queries.on_a_model(&call.callee, call.span, deps) else {
             continue;
         };
-        // A local binding of the same name shadows the model; the access can no
-        // longer be attributed to it safely.
-        if shadows_model(file, &model, call.span) {
+        if matches!(&call.callee, Callee::Identifier { name }
+            if is_the_builtin(file, name, models, index, deps))
+        {
             continue;
         }
-        // The name has to resolve to *this* model's declaration. Airflow's
-        // architecture diagrams call `User("DAG Author")` having imported User
-        // from the `diagrams` package; matching on the name alone attributed
-        // 218 of those to the Flask-AppBuilder User model.
-        if !resolves_to_the_model(file, &model, models, index, deps) {
-            continue;
-        }
-        sites.push(OrmAccessSite {
-            handler: enclosing_symbol(file, call.span),
-            expression: call.callee.to_string(),
-            model,
-            kind,
-            file: file.path.clone(),
-            span: call.span,
-            owner: AccessOwner::Function,
-            inherited_from: None,
-            assumes: None,
-        });
+        accesses.push((call.span, access));
     }
+    for call in &file.query_facts.calls {
+        let given = queries.given_a_model(call, deps);
+        accesses.extend(given.into_iter().map(|access| (call.span, access)));
+    }
+    accesses.sort_by_key(|(span, _)| (span.start_line, span.start_column));
+    sites.extend(accesses.into_iter().map(|(span, access)| OrmAccessSite {
+        handler: enclosing_symbol(file, span),
+        expression: access.expression,
+        model: access.model,
+        kind: access.kind,
+        file: file.path.clone(),
+        span,
+        owner: AccessOwner::Function,
+        inherited_from: None,
+        assumes: access.assumes,
+    }));
     sites
 }
 
@@ -2345,15 +2360,18 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
 // `queryset = Company.objects.all()`, often on a mixin it inherits. That
 // assignment is how the view reaches its table, and the class is the node a
 // URL conf's `CompanyList.as_view()` already resolves to, so the access is
-// drawn from the class.
+// drawn from the class. A Django generic view may say `model = Company`
+// instead, which `crate::generic_views` reads.
 
 /// The deepest inheritance chain followed before giving up.
 const MAX_INHERITANCE_DEPTH: usize = 24;
 
 /// What a class body says about `queryset`.
-enum OwnQueryset {
+pub(crate) enum OwnQueryset {
     /// The body does not assign it.
     Absent,
+    /// It assigns `None`: the class has none, whatever its bases assign.
+    Nothing,
     /// It assigns a queryset of a known model, in one statement.
     Model {
         model: String,
@@ -2373,7 +2391,7 @@ enum OwnQueryset {
 /// `queryset = wrap(Company.objects.all())` is unknown: what `wrap` returns
 /// is not read here. Any manager method counts, `none()` included: the
 /// attribute names the view's model whatever the view later does with it.
-fn own_queryset<S: BuildHasher>(
+pub(crate) fn own_queryset<S: BuildHasher>(
     file: &FileAnalysis,
     class: &Symbol,
     models: &HashMap<String, OrmModel, S>,
@@ -2396,6 +2414,9 @@ fn own_queryset<S: BuildHasher>(
     let Some(value) = assignment.value_span else {
         return OwnQueryset::Unknown;
     };
+    if matches!(&assignment.assigned, Some(AssignedValue::Name { name }) if name == "None") {
+        return OwnQueryset::Nothing;
+    }
     let root = file.calls.iter().find(|call| {
         (call.span.start_line, call.span.start_column) == (value.start_line, value.start_column)
             && within(call.span, value)
@@ -2430,36 +2451,20 @@ fn own_queryset<S: BuildHasher>(
     if another {
         return OwnQueryset::Unknown;
     }
-    let (model, assumes) = match &object[..object.len() - 1] {
-        // `Company.objects`: the rule every other access follows.
-        [name] => {
-            if !models.contains_key(name)
-                || shadows_model(file, name, call.span)
-                || !resolves_to_the_model(file, name, models, index, deps)
-            {
-                return OwnQueryset::Unknown;
-            }
-            (name.clone(), None)
-        }
-        // `models.Company.objects`: the module, then the model inside it,
-        // which must be the model of that name.
-        path => {
-            let Some((declared_in, name, _, route)) =
-                crate::handlers::resolve_reference_tracked(index, file, &path.join("."), deps)
-            else {
-                return OwnQueryset::Unknown;
-            };
-            match models.get(&name) {
-                Some(m) if m.file == declared_in && m.name == name => (name, route.assumes),
-                _ => return OwnQueryset::Unknown,
-            }
-        }
+    // `Company.objects`, or `models.Company.objects`: the rule every other
+    // access follows.
+    let named = &object[..object.len() - 1];
+    let Some(reached) = Queries::new(file, models, index)
+        .reached(named, call.span, deps)
+        .filter(|reached| reached.names == named.len())
+    else {
+        return OwnQueryset::Unknown;
     };
     OwnQueryset::Model {
-        model,
+        model: reached.model,
         expression: call.callee.to_string(),
         span: call.span,
-        assumes,
+        assumes: reached.assumes,
     }
 }
 
@@ -2504,11 +2509,13 @@ fn class_queryset_sites<S: BuildHasher>(
                 assumes,
             }),
             OwnQueryset::Unknown => {}
-            OwnQueryset::Absent => {
-                if let Some(site) = inherited_queryset(file, class, models, index, deps, &mut memo)
-                {
-                    sites.push(site);
-                }
+            own @ (OwnQueryset::Absent | OwnQueryset::Nothing) => {
+                let inherited = matches!(own, OwnQueryset::Absent)
+                    .then(|| inherited_queryset(file, class, models, index, deps, &mut memo));
+                let site = inherited
+                    .flatten()
+                    .or_else(|| named_by_model(file, class, models, index, deps, &mut memo));
+                sites.extend(site);
             }
         }
     }
@@ -2518,10 +2525,11 @@ fn class_queryset_sites<S: BuildHasher>(
 /// A class in the inheritance walk: one this analysis can read, or a base it
 /// cannot (a library class, a dotted name, a name it cannot resolve).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Ancestor {
+pub(crate) enum Ancestor {
     /// Keyed by file, name and declaration line.
     Class(String, String, u32),
-    /// A base as written, whose attributes are unknown.
+    /// A base whose attributes are not read: the path it is imported by, or as
+    /// written when no one import says.
     Opaque(String),
 }
 
@@ -2531,7 +2539,8 @@ enum Ancestor {
 ///
 /// Refused — `None` — when an ancestor this analysis cannot read comes first:
 /// DRF's `GenericAPIView` assigns `queryset = None`, so a library base ahead
-/// of a mixin hides the mixin's queryset. Also refused when the first
+/// of a mixin hides the mixin's queryset. One of Django's own that is known to
+/// have none, `LoginRequiredMixin`, does not. Also refused when the first
 /// ancestor that assigns it assigns something unreadable, when the order is
 /// inconsistent, and past [`MAX_INHERITANCE_DEPTH`].
 fn inherited_queryset<S: BuildHasher>(
@@ -2548,15 +2557,17 @@ fn inherited_queryset<S: BuildHasher>(
     let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
     let (order, reached) = linearize(index, file, class, &me, &mut Vec::new(), deps, memo)?;
     for ancestor in order.iter().skip(1) {
-        let Ancestor::Class(path, name, line) = ancestor else {
-            return None;
+        let (path, name, line) = match ancestor {
+            Ancestor::Class(path, name, line) => (path, name, line),
+            Ancestor::Opaque(base) if library_base(base) == LibraryBase::HasNoModel => continue,
+            Ancestor::Opaque(_) => return None,
         };
         let holder = index.file(path)?;
         deps.record_file(path);
         let declared = class_at(holder, name, *line)?;
         match own_queryset(holder, declared, models, index, deps) {
             OwnQueryset::Absent => {}
-            OwnQueryset::Unknown => return None,
+            OwnQueryset::Nothing | OwnQueryset::Unknown => return None,
             OwnQueryset::Model {
                 model,
                 expression,
@@ -2591,10 +2602,10 @@ fn inherited_queryset<S: BuildHasher>(
 }
 
 /// A class's ancestors in order, itself first, and what reaching them assumes.
-type Linearized = (Vec<Ancestor>, BTreeSet<String>);
+pub(crate) type Linearized = (Vec<Ancestor>, BTreeSet<String>);
 
 /// The C3 linearisation of a class, with unreadable bases as opaque leaves.
-fn linearize(
+pub(crate) fn linearize(
     index: &ModuleIndex<'_>,
     file: &FileAnalysis,
     class: &Symbol,
@@ -2673,11 +2684,17 @@ fn resolve_base<'a>(
     Option<(&'a FileAnalysis, &'a Symbol)>,
     Option<String>,
 ) {
-    let opaque = || (Ancestor::Opaque(base.to_owned()), None, None);
+    // `ListView` and `generic.ListView` are one class.
+    let opaque = || {
+        let names: Vec<String> = base.split('.').map(str::to_owned).collect();
+        let path = object_module(file, &names).unwrap_or_else(|| base.to_owned());
+        (Ancestor::Opaque(path), None, None)
+    };
     // `Mixin` and `mixins.Mixin` alike; a library base such as
     // `generics.ListAPIView` names no file in the repository and stays opaque.
     let Some((path, name, line, route)) =
         crate::handlers::resolve_reference_tracked(index, file, base, deps)
+            .or_else(|| crate::handlers::star_imported(index, file, base, deps))
     else {
         return opaque();
     };
@@ -2696,7 +2713,7 @@ fn resolve_base<'a>(
 }
 
 /// The module-level class `name` declared on `line` of `file`.
-fn class_at<'f>(file: &'f FileAnalysis, name: &str, line: u32) -> Option<&'f Symbol> {
+pub(crate) fn class_at<'f>(file: &'f FileAnalysis, name: &str, line: u32) -> Option<&'f Symbol> {
     file.symbols.iter().find(|s| {
         s.kind == SymbolKind::Class
             && s.name == name
@@ -2727,41 +2744,6 @@ pub(crate) fn within(inner: Span, outer: Span) -> bool {
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
-/// Classifies a call as an ORM access against a known model, or not at all.
-fn classify_access<S: std::hash::BuildHasher>(
-    callee: &Callee,
-    models: &HashMap<String, OrmModel, S>,
-) -> Option<(String, AccessKind)> {
-    match callee {
-        // `Order(...)` — construction, but only for a name that is a model.
-        Callee::Identifier { name } if models.contains_key(name) => {
-            Some((name.clone(), AccessKind::Persist))
-        }
-        Callee::Identifier { .. } => None,
-
-        Callee::Member { object, property } => {
-            // `Order.objects.<method>` — Django.
-            if object.len() == 2 && object[1] == "objects" && models.contains_key(&object[0]) {
-                let kind = if DJANGO_WRITE_METHODS.contains(&property.as_str()) {
-                    AccessKind::Persist
-                } else if DJANGO_QUERY_METHODS.contains(&property.as_str()) {
-                    AccessKind::Query
-                } else {
-                    // An unrecognised manager method: not part of the
-                    // supported subset, so no edge.
-                    return None;
-                };
-                return Some((object[0].clone(), kind));
-            }
-            // `session.query(Order)` and friends are handled by argument
-            // inspection, which M02 does not record; those are recognised via
-            // `select(Order)`-style identifier calls instead.
-            let _ = (object, property, SQLALCHEMY_SESSION_METHODS);
-            None
-        }
-    }
-}
-
 /// Does the name at this access site resolve to this model's declaration?
 ///
 /// Answered by [`ModuleIndex::resolve_python`], which walks the file's own
@@ -2771,8 +2753,9 @@ fn classify_access<S: std::hash::BuildHasher>(
 /// The one permissive case is [`Resolution::NotBound`]: a star import, a
 /// conditional import or a name bound by machinery this analysis does not
 /// model. Refusing those would trade M07's false positives for false
-/// negatives, so they are allowed and the reason is recorded here.
-fn resolves_to_the_model<S: std::hash::BuildHasher>(
+/// negatives, so they are allowed and the reason is recorded here. A builtin's
+/// name is the exception: see [`is_the_builtin`].
+pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
     models: &HashMap<String, OrmModel, S>,
@@ -2802,6 +2785,97 @@ fn resolves_to_the_model<S: std::hash::BuildHasher>(
         Resolution::NotBound => true,
     }
 }
+
+/// Whether `name(...)` in `file` calls Python's builtin of that name rather
+/// than the model: `raise Warning("...")`, where a model is called `Warning`
+/// (#266).
+///
+/// A builtin needs no import, so nothing in the file binding the name, which
+/// [`resolves_to_the_model`] lets through for any other name, means the
+/// builtin here. Only a star import that brings the model in says otherwise.
+/// `Warning.objects` is not asked: the builtin has no `objects`.
+fn is_the_builtin<S: std::hash::BuildHasher>(
+    file: &FileAnalysis,
+    name: &str,
+    models: &HashMap<String, OrmModel, S>,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    if PYTHON_BUILTINS.binary_search(&name).is_err()
+        || index.resolve_python_tracked(file, name, deps) != Resolution::NotBound
+    {
+        return false;
+    }
+    let Some(model) = models.get(name) else {
+        return true;
+    };
+    match index.resolve_python_star_tracked(file, name, deps) {
+        Resolution::Declared {
+            file: at,
+            name: declared,
+            ..
+        } => model.file != at || model.name != declared,
+        Resolution::NotBound => true,
+        // Another star import may bind the name too, or an `__all__` cannot be
+        // read. The model is still taken when its module is star-imported.
+        _ => !star_imports(file, &model.file, index, &mut HashSet::new(), deps),
+    }
+}
+
+/// Whether the star imports of `file`, and of the modules they name, lead to
+/// the module at `target`.
+fn star_imports(
+    file: &FileAnalysis,
+    target: &str,
+    index: &ModuleIndex<'_>,
+    visited: &mut HashSet<String>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    deps.record_file(&file.path);
+    deps.record_path_set();
+    file.imports
+        .iter()
+        .filter(|import| import.namespace_name.as_deref() == Some("*"))
+        .filter_map(|import| index.resolve_python_module(&import.specifier, &file.path))
+        .any(|path| {
+            path == target
+                || visited.insert(path.clone())
+                    && index
+                        .file(&path)
+                        .is_some_and(|module| star_imports(module, target, index, visited, deps))
+        })
+}
+
+/// The names in Python 3.13's `builtins` module, with the ones `site` adds
+/// and Windows' `WindowsError`. Sorted.
+#[rustfmt::skip]
+const PYTHON_BUILTINS: [&str; 148] = [
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException",
+    "BaseExceptionGroup", "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning",
+    "ChildProcessError", "ConnectionAbortedError", "ConnectionError",
+    "ConnectionRefusedError", "ConnectionResetError", "DeprecationWarning", "EOFError",
+    "Ellipsis", "EncodingWarning", "EnvironmentError", "Exception", "ExceptionGroup",
+    "FileExistsError", "FileNotFoundError", "FloatingPointError", "FutureWarning",
+    "GeneratorExit", "IOError", "ImportError", "ImportWarning", "IndentationError",
+    "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
+    "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError",
+    "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
+    "PendingDeprecationWarning", "PermissionError", "ProcessLookupError",
+    "PythonFinalizationError", "RecursionError", "ReferenceError", "ResourceWarning",
+    "RuntimeError", "RuntimeWarning", "StopAsyncIteration", "StopIteration", "SyntaxError",
+    "SyntaxWarning", "SystemError", "SystemExit", "TabError", "TimeoutError", "TypeError",
+    "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+    "UnicodeTranslateError", "UnicodeWarning", "UserWarning", "ValueError", "Warning",
+    "WindowsError", "ZeroDivisionError", "abs", "aiter", "all", "anext", "any", "ascii",
+    "bin", "bool", "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod",
+    "compile", "complex", "copyright", "credits", "delattr", "dict", "dir", "divmod",
+    "enumerate", "eval", "exec", "exit", "filter", "float", "format", "frozenset", "getattr",
+    "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+    "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview",
+    "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit",
+    "range", "repr", "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
+    "str", "sum", "super", "tuple", "type", "vars", "zip",
+];
 
 /// Is a model name rebound where this access can see it?
 ///
@@ -2889,7 +2963,7 @@ fn bound_in_the_class_body(file: &FileAnalysis, name: &str, at: Span) -> bool {
 /// Models are module-scope classes, so a model's own declaration never
 /// matches. Scope names alone cannot tell two same-named methods apart, so
 /// the binding must also lie inside the function's span.
-fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
+pub(crate) fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at: Span) -> bool {
     let contains = |outer: Span, inner: Span| {
         outer.start_line <= inner.start_line && outer.end_line >= inner.end_line
     };
@@ -3104,12 +3178,19 @@ fn add_access_edges(
             provenance: Provenance::OrmResolution,
             evidence: Evidence::new(match &access.inherited_from {
                 None => format!(
-                    "{}(...) in {} at {}:{}{assumes}",
-                    access.expression, handler, access.file, access.span.start_line
+                    "{} in {} at {}:{}{assumes}",
+                    access.call("(...)"),
+                    handler,
+                    access.file,
+                    access.span.start_line
                 ),
                 Some(from) => format!(
-                    "{}(...) in {} at {}:{}, inherited by {}{assumes}",
-                    access.expression, from.class, from.file, from.line, handler
+                    "{} in {} at {}:{}, inherited by {}{assumes}",
+                    access.call("(...)"),
+                    from.class,
+                    from.file,
+                    from.line,
+                    handler
                 ),
             })
             .map_err(|_| bad_node())?,

@@ -226,6 +226,12 @@ jobs:
           }
           echo "head tree: $(find trees/head -type f | wc -l) files, no .git: $([ -d trees/head/.git ] && echo NO || echo yes)"
 
+      # The two intentional invalid UTF-8 fixtures would mark every review
+      # incomplete. Only the temporary trees are prepared, by trusted code.
+      - name: Omit known invalid UTF-8 parser fixtures from the review copies
+        if: steps.pr.outputs.found == 'true'
+        run: node .github/scripts/prepare-review.js
+
       # 3. The binary produces the review. Nothing downstream reformats it.
       - name: Render the architecture review
         if: steps.pr.outputs.found == 'true'

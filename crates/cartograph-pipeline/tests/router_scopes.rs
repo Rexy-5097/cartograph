@@ -1347,10 +1347,10 @@ fn a_route_added_by_a_call_is_not_observed() {
     );
 }
 
-/// Flask's `url_prefix` and `register_blueprint` are not read, at module
-/// scope or in a factory: the route keeps the path in its decorator.
+/// Flask's `url_prefix` is read, at module scope and in a factory (#285);
+/// `flask_blueprints.rs` has the rest.
 #[test]
-fn a_flask_blueprint_prefix_is_not_read() {
+fn a_flask_blueprint_prefix_is_read() {
     for source in [
         "from flask import Blueprint, Flask\n\nbp = Blueprint('users', __name__, url_prefix='/users')\n\n@bp.route('/me')\ndef read_me(): ...\n",
         "from flask import Blueprint, Flask\n\ndef create_app():\n    app = Flask(__name__)\n    bp = Blueprint('users', __name__, url_prefix='/users')\n    @bp.route('/me')\n    def read_me(): ...\n    app.register_blueprint(bp)\n    return app\n",
@@ -1358,7 +1358,7 @@ fn a_flask_blueprint_prefix_is_not_read() {
         check(
             "blueprint",
             &[("app/main.py", source)],
-            &[("/me", Edge("read_me")), ("/users/me", Nothing)],
+            &[("/users/me", Edge("read_me")), ("/me", Nothing)],
         );
     }
 }

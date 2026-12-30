@@ -29,14 +29,17 @@
 //! - the symbol names nothing → [`ExitCode::NotFound`];
 //! - the symbol names several things → [`ExitCode::Ambiguous`], listing them,
 //!   choosing none;
-//! - the symbol names one thing that nothing depends on → **success with an
-//!   empty result**. "Nothing depends on this" is a true answer, and reporting
-//!   it as a failure would make a correct result look like an error.
+//! - the symbol names one thing that no relationship reaches → **success with
+//!   an empty result**. Reporting it as a failure would make a correct result
+//!   look like an error. It is worded as what was found, not as "nothing
+//!   depends on this": a use in a form no extractor reads leaves neither a
+//!   relationship nor a refusal (#299).
 
 use cartograph_core::NodeId;
 use cartograph_graph::blast::{BlastRadius, blast_radius};
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
+use cartograph_pipeline::refused::Refused;
 use serde::Serialize;
 
 use crate::json::{self, Envelope, JsonNode, Summary};
@@ -80,6 +83,16 @@ pub struct BlastJson {
     /// reading only JSON would otherwise be entitled to assume the paths are
     /// exhaustive.
     pub routes: &'static str,
+    /// Whether something under the path was not read, so a dependent may be
+    /// missing from `reached`. Each path is in the envelope's `diagnostics`.
+    /// Present, as `true`, only then. Added in 1.5 (#256).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// Requests that were refused and may reach the target, or something in
+    /// `reached`: each may add a dependent that is not there. Present only
+    /// when there is one. Added in 1.7 (#317).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
 }
 
 /// Runs a blast query.
@@ -103,19 +116,18 @@ pub fn run(
 
     // The one call that matters. Everything below is presentation.
     let radius = blast_radius(&analysis.graph, target);
+    let refused = analysis.refused_into(target, &radius);
 
-    let complaint = crate::partial_error(
-        strict,
-        analysis.totals.files_failed,
-        analysis.unlistable_directories.len(),
-    );
+    let complaint = crate::partial_error(strict, &analysis.unread());
     let text = if as_json {
-        render_json(&analysis, target, &radius, complaint.as_ref())?
+        let result = payload(&analysis, target, &radius, refused);
+        render_json(&analysis, &result, complaint.as_ref())?
     } else {
-        trace_cmd::with_skipped(
-            trace_cmd::with_exclusion(render_text(&analysis, symbol, target, &radius), &analysis),
-            &analysis,
-        )
+        {
+            let mut text = render_text(&analysis, symbol, target, &radius, &refused);
+            text.push_str(&render_refused(&refused));
+            trace_cmd::with_notes(text, &analysis)
+        }
     };
 
     // An empty radius is a successful query. See the module documentation.
@@ -123,7 +135,12 @@ pub fn run(
 }
 
 /// Shapes the core result for the wire, adding nothing to it.
-fn payload(analysis: &Analysis, target: NodeId, radius: &BlastRadius) -> BlastJson {
+fn payload(
+    analysis: &Analysis,
+    target: NodeId,
+    radius: &BlastRadius,
+    refused: Vec<Refused>,
+) -> BlastJson {
     BlastJson {
         target: trace_cmd::node_json(&analysis.graph, target),
         reached: radius
@@ -139,27 +156,37 @@ fn payload(analysis: &Analysis, target: NodeId, radius: &BlastRadius) -> BlastJs
             .collect(),
         calibrated: cartograph_core::confidence::CALIBRATED,
         routes: "representative",
+        incomplete: analysis.is_partial(),
+        refused,
     }
 }
 
 fn render_json(
     analysis: &Analysis,
-    target: NodeId,
-    radius: &BlastRadius,
+    result: &BlastJson,
     complaint: Option<&CliError>,
 ) -> Result<String, CliError> {
-    let result = payload(analysis, target, radius);
+    let otherwise = if result.incomplete {
+        json::SCHEMA_VERSION_INCOMPLETE
+    } else {
+        json::schema_version(analysis.test_exclusion.as_ref())
+    };
+    let schema_version = if result.refused.is_empty() {
+        json::schema_version_with_gaps(analysis, otherwise)
+    } else {
+        json::SCHEMA_VERSION_HELD_BACK
+    };
     let envelope = Envelope {
-        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
+        schema_version,
         command: "blast",
         repository: &analysis.repository,
         languages: &analysis.languages,
-        summary: Summary::of(analysis),
+        summary: Summary::with_gaps(analysis),
         nodes: json::nodes(&analysis.graph),
         edges: json::edges(&analysis.graph),
         diagnostics: &analysis.diagnostics,
         errors: complaint.into_iter().collect(),
-        result: Some(&result),
+        result: Some(result),
     };
 
     let mut text = serde_json::to_string_pretty(&envelope).map_err(|error| {
@@ -177,7 +204,13 @@ fn render_json(
 ///
 /// Ordered by the core, not re-sorted here: a reader comparing the text and
 /// the JSON must see the same sequence.
-fn render_text(analysis: &Analysis, query: &str, target: NodeId, radius: &BlastRadius) -> String {
+fn render_text(
+    analysis: &Analysis,
+    query: &str,
+    target: NodeId,
+    radius: &BlastRadius,
+    refused: &[Refused],
+) -> String {
     use std::fmt::Write as _;
 
     let graph = &analysis.graph;
@@ -194,13 +227,31 @@ fn render_text(analysis: &Analysis, query: &str, target: NodeId, radius: &BlastR
 
     let _ = writeln!(out, "blast radius of {described}");
 
-    if radius.is_empty() {
-        let _ = writeln!(out, "\n  nothing depends on it");
+    if radius.is_empty() && analysis.is_partial() {
+        // Not an answer: a dependent may be in what was not read.
         let _ = writeln!(
             out,
-            "\n  that is an answer, not a failure: no relationship in this analysis\n  \
-             reaches it."
+            "\n  no dependent was found, but the analysis is incomplete"
         );
+        let _ = writeln!(out, "\n  one may be in what was not read, named below.");
+        return out;
+    }
+    if radius.is_empty() && !refused.is_empty() {
+        let _ = writeln!(out, "\n  no dependent was proved, but it may be in use");
+        return out;
+    }
+    if radius.is_empty() {
+        let _ = writeln!(out, "\n  no dependent was found");
+        let _ = writeln!(
+            out,
+            "\n  no relationship in this analysis reaches it. That does not prove it is\n  \
+             unused: a use written in a form Cartograph does not read is neither shown\n  \
+             nor counted as refused. See \"What an empty result means\" in\n  \
+             docs/development/cli.md."
+        );
+        if let Some(refused) = analysis.refused_elsewhere(target) {
+            let _ = writeln!(out, "\n  {refused}:\n  `cartograph match` lists them.");
+        }
         return out;
     }
 
@@ -259,6 +310,55 @@ fn render_text(analysis: &Analysis, query: &str, target: NodeId, radius: &BlastR
         "  one representative route is shown per artefact; others may exist"
     );
     out
+}
+
+/// The refused requests that may add a dependent (#317), empty when there is
+/// none.
+fn render_refused(refused: &[Refused]) -> String {
+    use std::fmt::Write as _;
+
+    const SHOWN: usize = 5;
+    let mut out = String::new();
+    if refused.is_empty() {
+        return out;
+    }
+    let one = refused.len() == 1;
+    let _ = writeln!(
+        out,
+        "\n  {} request{} refused, and may reach {}:",
+        refused.len(),
+        if one { " was" } else { "s were" },
+        several(refused)
+    );
+    for request in refused.iter().take(SHOWN) {
+        let _ = writeln!(out, "    {}", request.describe());
+    }
+    if refused.len() > SHOWN {
+        let _ = writeln!(out, "    and {} more", refused.len() - SHOWN);
+    }
+    let _ = writeln!(out, "  `cartograph match` says why each was refused.");
+    out
+}
+
+/// The handlers refused requests may reach: `list_orders`, or `list_orders,
+/// get_order and 3 more`.
+fn several(refused: &[Refused]) -> String {
+    const SHOWN: usize = 3;
+    let mut names: Vec<&str> = Vec::new();
+    for name in refused.iter().flat_map(|request| &request.may_reach) {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    match names.as_slice() {
+        [only] => (*only).to_owned(),
+        [first @ .., last] if names.len() <= SHOWN => format!("{} or {last}", first.join(", ")),
+        _ => format!(
+            "{} or {} more",
+            names[..SHOWN].join(", "),
+            names.len() - SHOWN
+        ),
+    }
 }
 
 /// Trims a name to fit the column without pretending it was shorter.

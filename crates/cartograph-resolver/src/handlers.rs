@@ -47,7 +47,8 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
 use cartograph_parser::model::{
-    Callee, FileAnalysis, RouteDeclarationStyle, SourceLanguage, Span, Symbol, SymbolKind,
+    Callee, FileAnalysis, RouteDeclarationStyle, RouterBindingSource, RouterValue, SourceLanguage,
+    Span, Symbol, SymbolKind,
 };
 
 use crate::dependencies::ResolutionContext;
@@ -173,7 +174,14 @@ fn resolve(
     {
         return None;
     }
-    let (file, name, line, route) = resolve_reference(modules, from, target)?;
+    let (file, name, line, route) = resolve_reference(modules, from, target).or_else(|| {
+        // A parameter, a local or a loop's name is not the star import's.
+        let mut inner = from.module_facts.inner_handlers.iter();
+        if inner.any(|name| name == target) {
+            return None;
+        }
+        star_imported(modules, from, target, &mut ResolutionContext::new())
+    })?;
 
     // The name must mean one thing in the declaring file. Nodes are
     // identified by `(kind, name, file)`, so a method called `detail` shares
@@ -298,10 +306,49 @@ pub(crate) fn resolve_reference_tracked(
                     let how = format!("{} then {then}", route.how);
                     (file, name, line, Route { how, ..route })
                 }
+                // `from .orders import *` in the package's `__init__.py`.
+                Resolution::NotBound => {
+                    let (file, name, line, then) = star_imported(modules, module, attribute, deps)?;
+                    let how = format!("{} then {}", route.how, then.how);
+                    (file, name, line, Route { how, ..route })
+                }
                 _ => return None,
             }
         }
     })
+}
+
+/// The declaration that only the star imports of `module` can bind `name` to
+/// (#335), under the rules of [`ModuleIndex::resolve_python_star`]: one
+/// declaration, and no star import that is not read.
+///
+/// `None` too when the module binds the name in some way that is no
+/// declaration, such as `import x as name` or `for name in …`.
+pub(crate) fn star_imported(
+    modules: &ModuleIndex<'_>,
+    module: &FileAnalysis,
+    name: &str,
+    deps: &mut ResolutionContext,
+) -> Option<(String, String, u32, Route)> {
+    if name.contains('.')
+        || declares(module, name)
+        || module.module_facts.bindings.iter().any(|b| b.name == name)
+        || module
+            .imports
+            .iter()
+            .any(|import| import_binds(import, name))
+    {
+        return None;
+    }
+    match modules.resolve_python_star_tracked(module, name, deps) {
+        Resolution::Declared {
+            file,
+            name,
+            line,
+            route: how,
+        } => Some((file, name, line, Route { how, assumes: None })),
+        _ => None,
+    }
 }
 
 /// The file a module reference in `from` names, and how it was bound.
@@ -442,6 +489,7 @@ fn package_binds(
     let question = Attribute {
         name,
         submodule: submodule.as_deref(),
+        may_be_literal: true,
     };
     packages
         .iter()
@@ -460,11 +508,67 @@ fn package_binds(
             if modules.in_another_tree((specifier, package), (&dotted, submodule), &from.path))
 }
 
+/// The package `specifier` names, imported in `from`, when it is one file and
+/// binds `name` to something other than its own submodule of that name; see
+/// [`package_binds`]. A star import from outside the project is taken not to,
+/// and a literal is not counted: see [`is_literal`].
+pub(crate) fn package_rebinding<'a>(
+    modules: &ModuleIndex<'a>,
+    from: &FileAnalysis,
+    specifier: &str,
+    name: &str,
+) -> Option<&'a FileAnalysis> {
+    let PythonModule::File(path) = modules.python_module(specifier, &from.path) else {
+        return None;
+    };
+    let package = modules.file(&path)?;
+    let submodule = modules.resolve_python_module(&join_specifier(specifier, name), &from.path);
+    binds_at_run_time(
+        modules,
+        package,
+        &Attribute {
+            name,
+            submodule: submodule.as_deref(),
+            may_be_literal: false,
+        },
+        &mut Vec::new(),
+        &mut HashSet::new(),
+        &mut ResolutionContext::new(),
+    )
+    .then_some(package)
+}
+
 /// The attribute [`binds_at_run_time`] asks about, and the file of the
 /// package's submodule of that name.
 struct Attribute<'q> {
     name: &'q str,
     submodule: Option<&'q str>,
+    /// Whether a literal is an answer.
+    may_be_literal: bool,
+}
+
+/// Whether `symbol` is a variable of `file` that is given a literal: `users =
+/// None`, `users = []`.
+///
+/// Where an attribute of `users` is mounted, `users.router`, the literal is not
+/// what it was: it has none, and the application would not start. So the
+/// fallback of `try: from . import users` / `except ImportError: users = None`
+/// says nothing against the import.
+///
+/// The parser keeps what each module-level assignment gives a name, except a
+/// value with no name in it.
+pub(crate) fn is_literal(file: &FileAnalysis, symbol: &Symbol) -> bool {
+    let start = |span: Span| (span.start_line, span.start_column);
+    let given = || {
+        let mut bindings = file.router_facts.bindings.iter();
+        bindings.find(|b| b.name == symbol.name && start(b.span) == start(symbol.span))
+    };
+    symbol.kind == SymbolKind::Variable
+        && symbol.enclosing.is_none()
+        && symbol.value_span.is_some()
+        && given().is_none_or(|binding| {
+            matches!(&binding.source, RouterBindingSource::Assigned(RouterValue::Name(name)) if name == "None")
+        })
 }
 
 /// Whether running `module` binds the attribute at its top level to something
@@ -484,7 +588,11 @@ fn binds_at_run_time(
     visited: &mut HashSet<String>,
     deps: &mut ResolutionContext,
 ) -> bool {
-    let Attribute { name, submodule } = *attribute;
+    let Attribute {
+        name,
+        submodule,
+        may_be_literal,
+    } = *attribute;
     deps.record_file(&module.path);
     if !visited.insert(module.path.clone()) {
         return false; // a cycle adds nothing new
@@ -495,6 +603,7 @@ fn binds_at_run_time(
             && s.enclosing.is_none()
             && (s.kind != SymbolKind::Variable || s.value_span.is_some())
             && runs(s.span)
+            && (may_be_literal || !is_literal(module, s))
     });
     let bound = module
         .module_facts

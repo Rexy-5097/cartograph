@@ -33,6 +33,14 @@ import router` in `items/__init__.py`, `items.router` is the router
 star import, assign it (`router = views.router`) or pass through several
 packages.
 
+`from app.routers import users` takes what `app/routers/__init__.py` binds
+`users` to, and the submodule `users.py` only when it binds nothing else
+(#286). After `from . import admin as users` there, `users.router` is the router
+of `admin.py`. A binding that is not one import of a module (`users, other =
+make()`, a function, a router) makes the mount one of an unidentified child. A
+literal is no binding here, in the package or in the file of the mount: after
+`except ImportError: users = None`, `users.router` can only be the import's.
+
 A decorator is resolved the same way. A route declared with
 `@router.get(...)` on a `router` imported from another module gets that
 router's prefix and every mount above it (#201).
@@ -68,6 +76,9 @@ function outside the tests.
 
 `app.router`, an application's own router, is the application.
 
+A `register_blueprint` follows Flask's rules instead: see
+[Flask blueprints](#flask-blueprints).
+
 A parent that is a parameter or a variable this analysis cannot follow is
 still taken as the application when the same file builds a `FastAPI()` under
 that name: `def register(app)` beside `app = FastAPI()`. An application has no
@@ -81,7 +92,7 @@ prefix, so which one it is changes no path.
 | `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
-| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. An instance of another library's class, such as a Flask `Blueprint` or aiohttp's `RouteTableDef`, is not one |
+| `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
 | `Unresolved` | the inclusion chain cycles, or is deeper than twelve |
 | `Ambiguous` | a router is mounted more than once, or the helper that builds it is called for more than one mount |
 | `Unresolved` | the router is included by a parent this analysis cannot identify — a name bound to something other than a router, an object attribute such as `self.app`, a call such as `get_app()` |
@@ -128,14 +139,93 @@ A trailing slash survives composition, because M03 keeps `/items` and `/items/`
 distinct: `@router.post("")` under `/pools` serves `/pools`, and
 `@router.get("/")` serves `/pools/`.
 
+## Flask blueprints
+
+```text
+api = Blueprint("api", __name__, url_prefix="/api")
+auth = Blueprint("auth", __name__, url_prefix="/auth")
+@auth.route("/login")                         the decorator states "/login"
+api.register_blueprint(auth)
+app.register_blueprint(api, url_prefix="/v2")
+                                              ─► /v2/auth/login
+```
+
+A blueprint is a router, and `register_blueprint` mounts it (#285). Names are
+followed as they are for a router, and the refusals above hold, with these
+differences:
+
+- **The registration's `url_prefix` replaces the blueprint's own.** `FastAPI`
+  joins the two. `url_prefix=None` is the same as none, and an empty string
+  replaces.
+- **Nested blueprints are joined with a single slash**, whatever slashes the
+  two prefixes have.
+- **Any class whose name ends in `Blueprint` counts**, by whatever name it is
+  imported: Flask's, Quart's, flask-smorest's `Blueprint`, a project's own
+  `ApiBlueprint`. One of the project's that has or inherits an `__init__` of the
+  project's may set a prefix there, so it is `Unresolved` unless the
+  registration states one. Sanic's blueprints follow other rules and are not
+  read.
+- **What registers it is taken for the application** when it is one, when it is
+  an object of a library's class that is not a blueprint's (flask-smorest's
+  `Api`) or of a project class derived from `Flask`, or when nothing says what
+  it is and it is named as one: `app`, `self.app`, `current_app`,
+  `create_app()`, `server`. Registering is nearly always done in
+  a function that is handed the application. Where the function's calls are
+  read and pass a blueprint, that is the parent. Any other parent is
+  `Unresolved`.
+- **Registered several times at the same prefix**, by two application
+  factories, it is served there. At different prefixes it is `Ambiguous`.
+- **A registration of something unidentified** (a loop variable) refuses the
+  blueprints not seen registered only when it states a `url_prefix`, or is on
+  another blueprint. `for bp in blueprints: app.register_blueprint(bp)` leaves
+  each at its own prefix. The loop's `bp` is not a `bp` the module declares.
+
+A blueprint no registration is seen for is taken to be served at its own
+prefix, one built in a function too. Not read, so that the route stays at the blueprint's own prefix: one
+set later (`bp.url_prefix = "/x"`), and a registration made through a value
+(`partial(app.register_blueprint, url_prefix="/x")`). `add_url_rule` declares
+no route here.
+
+## django-ninja
+
+```text
+router = Router()
+@router.get("/{event_id}")                    events/api.py
+api = NinjaAPI()
+api.add_router("/events", router)             project/api.py
+path("api/", api.urls)                        project/urls.py
+                                              ─► /api/events/{event_id}
+```
+
+The `path(...)` entry is a mount, not a route, and the routes of the API are
+served under it (#262). Its own prefix is the one the [URL conf](urlconf.md)
+gives an entry there, every `include(...)` above it included. The API is any
+object built by `NinjaAPI`, by django-ninja-extra's `NinjaExtraAPI` or by a class
+whose name ends in `NinjaAPI`.
+
+`add_router` takes a router by name, as an attribute, or as an import path,
+`"events.api.router"`. Its prefix and those of the routers around it are joined
+with single slashes. It is read only when what it is called on, or the router it
+is given, is django-ninja's.
+
+An API or a router is not served until it is mounted, so the refusals are
+stricter than for `FastAPI`. A route is `Unresolved` when no URL conf is seen to
+mount its API, when its router is added to nothing that can be seen, when a
+prefix is not a literal, and when the mount's pattern does not end in a slash:
+Django would then run `api` and `users` into `apiusers`. An API mounted, or a
+router added, at two different paths is `Ambiguous`.
+
+Not read: django-ninja-extra's class-based controllers
+(`register_controllers`); an API built by a class with another name, by a
+function (`api = make_api()`) or in a conditional expression, whose mount is still
+recorded as a route and whose routes are matched with no prefix; and a mount
+through a variable, `api_urls = api.urls` then `path("api/", api_urls)`, whose
+routes are refused.
+
 ## What is out of scope
 
 Only decorators declare a route. One added by a call, such as
 `router.add_api_route("/me", read_me)`, is not read and matches nothing.
-
-Flask blueprints are not composed. The `url_prefix` of a `Blueprint` or of
-`register_blueprint` is not read, so a blueprint's route is matched at the path
-in its decorator.
 
 A route on a parameter that is neither annotated as a router nor named like
 one is taken for a route on the application when the function's calls are not

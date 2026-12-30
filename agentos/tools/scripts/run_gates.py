@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cartograph quality gates QG-001 … QG-008, executable.
+"""Cartograph quality gates QG-001 … QG-009, executable.
 
 Run from anywhere: resolves the repository root relative to this file.
 Exit 0 only if every gate passes. CI runs exactly this script, so a local
@@ -38,7 +38,11 @@ def gate(gate_id, name):
 
 
 def run(cmd, timeout=1200):
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    # cargo writes UTF-8 whatever the console's code page. Decoded with that
+    # page, a failure's output could be lost, and the gate crashed instead of
+    # saying what failed.
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
 
 
 def read_text(path):
@@ -177,8 +181,74 @@ SECRET_PATTERNS = [
 # Machine-specific path detectors. Placeholder/example paths that documentation
 # legitimately uses are allowed; a real user home or this project's real volume
 # is not.
-MACHINE_PATH = re.compile(r"(/Users/[a-z][a-z0-9_.-]+/|/home/[a-z][a-z0-9_.-]+/|C:\\Users\\[A-Za-z][^\\]*\\)")
+#
+# A separator as text holds it: one or more backslashes (a JSON or Rust string
+# doubles them), or a slash, which JSON may escape.
+_SEP = r"(?:\\*/|\\+)"
+# A drive letter on its own: not the end of a scheme (`http:/`) or a word
+# (`GET:/`), a variable (`$X:/`), a format (`%s:/`) or a key (`{a:/`), unless a
+# string's escape is what precedes it.
+_DRIVE = r"(?:(?<![A-Za-z0-9_$%{,?])|(?<=\\[nrt]))[A-Za-z]"
+# One folder name, spaces allowed. Characters no folder has, and those only
+# code and patterns put there, end it.
+_FOLDER = r"""[^\\/\s"'`<>|:*?+{}\[\]^=;,](?:[^\\/\r\n\t"'`<>|:*?+{}\[\]^=;,]*)"""
+MACHINE_PATH = re.compile(
+    rf"""
+    # A home, as macOS and Linux name one, anywhere in the text.
+      /Users/[a-z][a-z0-9_.-]+/ | /home/[a-z][a-z0-9_.-]+/
+    # The same with any letters. `src/Users/Models/` and a web address such as
+    # `example.org/Users/List/` are not homes, so no longer name may precede
+    # it: one letter may (`/c/Users/`, `-I/Users/`), and `@fs`, under which a
+    # development server serves the disk.
+    | (?:(?<![A-Za-z0-9_.][A-Za-z0-9_.])(?<!\.)|(?<=@fs))
+      (?: /Users\\?/(?!Shared\b)[^\W\d_][\w.-]+(?=\\?/)
+        | /home\\?/[^\W\d_][\w.-]+(?=\\?/)
+        | /Volumes\\?/(?=[^\W_]){_FOLDER}(?=/) )
+    # A Windows home, on any drive, whether or not anything follows the name.
+    # `C:\Users\` is one whatever precedes it.
+    | (?:{_DRIVE}|C(?=:\\Users\\)):{_SEP}(?i:Users){_SEP}
+      [^\W_](?:[^\\/\r\n"'`<>|:*?]*(?=[\\/])|(?:[\w.-]*\w)?)
+    # Any other folder on a drive.
+    | {_DRIVE}:{_SEP}
+      (?! (?i:Users){_SEP}
+        # On every Windows machine alike.
+        | (?i:Windows|ProgramData|Program\ Files(?:\ \(x86\))?){_SEP}
+        # `..`, or `...` standing for a folder.
+        | \.+[\\/]
+        # An escape in a string or a pattern (`x:\n  y`, `\d:\d\d`), not a
+        # folder.
+        | [nrt]\s | [dDwWsSnrt0]\\ | u[0-9a-fA-F]{{4}} | x[0-9a-fA-F]{{2}} )
+      {_FOLDER}(?={_SEP})
+    """,
+    re.VERBOSE,
+)
 ALLOWED_PATH_HINTS = ("dev/", "External/", "user/", "username/", "example", "<", "you/")
+# Made-up roots that the redaction and authorization tests, and the prose about
+# them, are written with. Compared from the start of the path, in lower case.
+PLACEHOLDER_PATHS = (
+    "c:/workspace/secret",
+    "c:/workspace/acme-secret",
+    "c:/workspace/clients/acme-secret",
+    "d:/work/repos",
+)
+# `C:/path/to/repo`, whatever the drive.
+PATH_TO = re.compile(r"[a-z]:/path/to/")
+
+
+def machine_paths(text):
+    """The machine-specific paths in `text`, as written, placeholders left out."""
+    found = []
+    for m in MACHINE_PATH.finditer(text):
+        # Normalise separators so `C:\Users\dev\` and `/home/dev/` hit the
+        # same placeholder allowlist.
+        frag = re.sub(r"[\\/]+", "/", m.group(0)).rstrip("/") + "/"
+        rest = re.sub(r"[\\/]+", "/", text[m.start():m.start() + 80]).lower()
+        if any(h in frag for h in ALLOWED_PATH_HINTS) or rest.startswith(PLACEHOLDER_PATHS):
+            continue
+        if PATH_TO.match(rest):
+            continue
+        found.append(m.group(0))
+    return found
 
 
 @gate("QG-005", "Security & secrets")
@@ -228,12 +298,8 @@ def qg005():
         for pat, label in SECRET_PATTERNS:
             if pat.search(text):
                 problems.append(f"{label} pattern in {f}")
-        for m in MACHINE_PATH.finditer(text):
-            # Normalise separators so `C:\Users\dev\` and `/home/dev/`
-            # hit the same placeholder allowlist.
-            frag = m.group(0).replace("\\", "/")
-            if not any(h in frag for h in ALLOWED_PATH_HINTS):
-                problems.append(f"machine-specific path `{m.group(0)}` in {f}")
+        for path in machine_paths(text):
+            problems.append(f"machine-specific path `{path}` in {f}")
     if skipped:
         shown = ", ".join(skipped[:5]) + (", ..." if len(skipped) > 5 else "")
         print(f"       · {len(skipped)} tracked file(s) deleted in the working tree, "
@@ -285,25 +351,40 @@ def qg006():
     return problems
 
 
+def names_milestone(text, milestone):
+    """Whether `text` names the milestone itself.
+
+    A range (`M00 – M17`) names the plan's extent, not the milestone, and was
+    in the changelog before M17 had any work.
+    """
+    text = re.sub(r"\bM\d\d\s*(?:–|-|…|\.{2,3}|to|through)\s*M\d\d\b", "", text)
+    return re.search(rf"\b{re.escape(milestone)}\b", text) is not None
+
+
 @gate("QG-007", "Documentation & change tracking")
 def qg007():
     problems = []
-    for f, needle in [
-        ("CHANGELOG.md", "M04"),
-        ("CHECKPOINTS.md", "M04"),
-        ("agentos/context/state.md", "M04"),
-    ]:
+    milestone = current_milestone()
+    if not milestone:
+        return ["cannot determine the current milestone from project-state.yaml"]
+    for f in ("CHANGELOG.md", "CHECKPOINTS.md", "agentos/context/state.md"):
         path = os.path.join(ROOT, f)
         if not os.path.exists(path):
             problems.append(f"missing {f}")
             continue
-        if True:
-            if needle not in read_text(path):
-                problems.append(f"{f} has no entry for the active milestone")
+        # Nothing has changed yet for a milestone not started, but the state
+        # file still says which one it is.
+        if current_status() == "NOT_STARTED" and f != "agentos/context/state.md":
+            continue
+        if not names_milestone(read_text(path), milestone):
+            problems.append(f"{f} has no entry for the active milestone, {milestone}")
     return problems
 
 
-@gate("QG-008", "Milestone acceptance (M07)")
+# Frozen: it holds what M04 to M07 delivered, and the boundaries they set, in
+# place. It does not read the active milestone and says nothing about that
+# milestone's acceptance, which is the owner's decision; QG-009 checks its work.
+@gate("QG-008", "Frozen M04-M07 deliverables")
 def qg008():
     problems = []
     resolver_src = os.path.join(ROOT, "crates/cartograph-resolver/src")
@@ -333,7 +414,7 @@ def qg008():
         "docs/benchmarks/m07-report.md",
     ):
         if not os.path.exists(os.path.join(ROOT, required)):
-            problems.append(f"milestone deliverable missing: {required}")
+            problems.append(f"M04-M07 deliverable missing: {required}")
 
     # M08+ capability must be absent. These names would each mean a later
     # milestone had started: Git co-change, incremental invalidation, blast
@@ -404,9 +485,17 @@ def qg008():
 
 
 # Test files each milestone owns. QG-009 measures the milestone under
-# development, so it needs to know which files that milestone brought.
+# development, so it needs to know which files that milestone brought. Rust
+# integration tests, because the refusal ratio is read from `#[test]` bodies.
+#
+# `registration_problems` keeps the table true: every accepted milestone and
+# the current one have an entry, every path in it exists, and once a milestone
+# is no longer in progress no test file is left without one.
 MILESTONE_TESTS = {
-    "M00": ["crates/cartograph-core/src", "crates/cartograph-graph/tests"],
+    "M00": [
+        "crates/cartograph-core/src",
+        "crates/cartograph-graph/tests/architecture_graph.rs",
+    ],
     "M01": ["crates/cartograph-parser/tests/typescript_extraction.rs"],
     "M02": ["crates/cartograph-parser/tests/python_extraction.rs"],
     "M03": ["crates/cartograph-resolver/tests/canonicalization.rs"],
@@ -425,8 +514,117 @@ MILESTONE_TESTS = {
     ],
     # M07 is a validation milestone. Its regression fixtures live beside the
     # tests of the milestones whose defects they pin, so the files it owns are
-    # the CLI's graph export and the benchmark harness itself.
-    "M07": ["crates/cartograph-cli/tests/cli.rs"],
+    # the CLI's graph export, the resolution its remediation added and the
+    # benchmark harness itself.
+    "M07": [
+        "crates/cartograph-cli/tests/cli.rs",
+        "crates/cartograph-resolver/tests/client_trace.rs",
+        "crates/cartograph-resolver/tests/imports.rs",
+        "crates/cartograph-resolver/tests/routers.rs",
+    ],
+    # M08 measured the engine and changed none of it: its tests are the
+    # calibration's own, in Python.
+    "M08": [
+        "benchmarks/m08/test_calibration.py",
+    ],
+    "M09": [
+        "crates/cartograph-cli/tests/golden.rs",
+        "crates/cartograph-cli/tests/schema.rs",
+    ],
+    "M10": [
+        "crates/cartograph-resolver/tests/read_dependencies.rs",
+    ],
+    "M11": [
+        "crates/cartograph-desktop/tests/evidence.rs",
+        "crates/cartograph-desktop/tests/fixture_10k.rs",
+        "crates/cartograph-desktop/tests/lifecycle.rs",
+        "crates/cartograph-desktop/tests/scene.rs",
+        "crates/cartograph-graph/tests/layout_contract.rs",
+    ],
+    "M12": [
+        "crates/cartograph-cli/tests/blast_cli.rs",
+        "crates/cartograph-desktop/tests/blast.rs",
+        "crates/cartograph-graph/tests/blast_radius.rs",
+        "crates/cartograph-pipeline/tests/blast_real.rs",
+    ],
+    "M13": [
+        "crates/cartograph-cli/tests/diff_cli.rs",
+        "crates/cartograph-core/tests/identity.rs",
+        "crates/cartograph-graph/tests/stable_layout.rs",
+        "crates/cartograph-graph/tests/structural_diff.rs",
+        "crates/cartograph-pipeline/tests/identity_real_repository.rs",
+        "crates/cartograph-pipeline/tests/identity_under_edit.rs",
+        "crates/cartograph-pipeline/tests/stable_layout_real.rs",
+    ],
+    "M14": [
+        "crates/cartograph-cli/tests/review_markdown.rs",
+    ],
+    "M15": [
+        "crates/cartograph-mcp/tests/session.rs",
+        "crates/cartograph-pipeline/tests/authorization_real.rs",
+    ],
+    "M16": [
+        "crates/cartograph-ask/tests/citation_contract.rs",
+        "crates/cartograph-ask/tests/groq_provider.rs",
+        "crates/cartograph-ask/tests/groq_wire.rs",
+        "crates/cartograph-ask/tests/transport_seam.rs",
+        "crates/cartograph-desktop/tests/ask.rs",
+        "crates/cartograph-desktop/tests/ask_wiring.rs",
+        "crates/cartograph-desktop/tests/keychain.rs",
+        "crates/cartograph-desktop/tests/live_groq.rs",
+        "crates/cartograph-desktop/tests/optin.rs",
+        "crates/cartograph-pipeline/tests/evidence_bundle_real.rs",
+        "crates/cartograph-pipeline/tests/redaction.rs",
+    ],
+    "M17": [
+        "crates/cartograph-cli/tests/ambiguity_text_cli.rs",
+        "crates/cartograph-cli/tests/ambiguous_modules_cli.rs",
+        "crates/cartograph-cli/tests/axios_bases_cli.rs",
+        "crates/cartograph-cli/tests/axios_call_and_import_forms_cli.rs",
+        "crates/cartograph-cli/tests/client_bases_cli.rs",
+        "crates/cartograph-cli/tests/deep_syntax.rs",
+        "crates/cartograph-cli/tests/exclude_tests.rs",
+        "crates/cartograph-cli/tests/export_alias_and_js_imports_cli.rs",
+        "crates/cartograph-cli/tests/fetch_identity_cli.rs",
+        "crates/cartograph-cli/tests/outside_star_cli.rs",
+        "crates/cartograph-cli/tests/python_calls_cli.rs",
+        "crates/cartograph-cli/tests/python_route_literals_cli.rs",
+        "crates/cartograph-cli/tests/request_overrides_cli.rs",
+        "crates/cartograph-cli/tests/symbol_selection_cli.rs",
+        "crates/cartograph-cli/tests/trace_limits.rs",
+        "crates/cartograph-cli/tests/trace_summary.rs",
+        "crates/cartograph-cli/tests/url_reference_forms_cli.rs",
+        "crates/cartograph-core/tests/sensitive_redaction.rs",
+        "crates/cartograph-desktop/tests/browser.rs",
+        "crates/cartograph-desktop/tests/overview_api.rs",
+        "crates/cartograph-desktop/tests/overview_cut.rs",
+        "crates/cartograph-desktop/tests/overview_layout.rs",
+        "crates/cartograph-desktop/tests/overview_session.rs",
+        "crates/cartograph-graph/tests/aggregate.rs",
+        "crates/cartograph-graph/tests/overview_layout.rs",
+        "crates/cartograph-parser/tests/deep_nesting.rs",
+        "crates/cartograph-parser/tests/export_aliases.rs",
+        "crates/cartograph-parser/tests/fetch_identity.rs",
+        "crates/cartograph-parser/tests/python_route_literals.rs",
+        "crates/cartograph-parser/tests/request_overrides.rs",
+        "crates/cartograph-pipeline/tests/discovery_inventory.rs",
+        "crates/cartograph-pipeline/tests/flask_blueprints.rs",
+        "crates/cartograph-pipeline/tests/initial_cut.rs",
+        "crates/cartograph-pipeline/tests/overview_tree.rs",
+        "crates/cartograph-pipeline/tests/package_and_ninja_mounts.rs",
+        "crates/cartograph-pipeline/tests/path_test_rule.rs",
+        "crates/cartograph-pipeline/tests/router_mounts.rs",
+        "crates/cartograph-pipeline/tests/router_scopes.rs",
+        "crates/cartograph-pipeline/tests/urlconf_marking.rs",
+        "crates/cartograph-resolver/tests/export_alias_and_js_imports.rs",
+        "crates/cartograph-resolver/tests/handlers.rs",
+        "crates/cartograph-resolver/tests/orm_base_identity.rs",
+        "crates/cartograph-resolver/tests/orm_model_base_identity.rs",
+        "crates/cartograph-resolver/tests/python_calls.rs",
+        "crates/cartograph-resolver/tests/shadowed_url_constants.rs",
+        "crates/cartograph-resolver/tests/url_reference_forms.rs",
+        "crates/cartograph-resolver/tests/urlconf.rs",
+    ],
 }
 
 # Milestones whose logic can silently produce wrong output, so synthetic
@@ -459,6 +657,59 @@ def current_milestone():
     state = read_text(os.path.join(ROOT, "agentos/artifacts/project-state.yaml"))
     m = re.search(r"^current_milestone:\s*(\S+)", state, re.M)
     return m.group(1) if m else None
+
+
+def current_status():
+    """The status of `current_milestone`, from the project state artifact."""
+    state = read_text(os.path.join(ROOT, "agentos/artifacts/project-state.yaml"))
+    m = re.search(r"^status:\s*([A-Za-z_]+)", state, re.M)
+    return m.group(1) if m else None
+
+
+def accepted_milestones():
+    """The milestones the project state artifact records as accepted."""
+    state = read_text(os.path.join(ROOT, "agentos/artifacts/project-state.yaml"))
+    return re.findall(r"^  (M\d\d):\s*\n    status:\s*ACCEPTED\b", state, re.M)
+
+
+def unregistered_tests():
+    """Rust integration-test files that MILESTONE_TESTS gives to no milestone."""
+    registered = {entry for entries in MILESTONE_TESTS.values() for entry in entries}
+    crates = os.path.join(ROOT, "crates")
+    found = []
+    for crate in sorted(os.listdir(crates)) if os.path.isdir(crates) else []:
+        tests = os.path.join(crates, crate, "tests")
+        for name in sorted(os.listdir(tests)) if os.path.isdir(tests) else []:
+            path = f"crates/{crate}/tests/{name}"
+            if name.endswith(".rs") and not is_sidecar(name) and path not in registered:
+                found.append(path)
+    return found
+
+
+def shortened(paths):
+    return ", ".join(paths[:5]) + (", ..." if len(paths) > 5 else "")
+
+
+def registration_problems(milestone, status, unregistered):
+    """Where MILESTONE_TESTS no longer describes the tree."""
+    problems = []
+    for owner, entries in sorted(MILESTONE_TESTS.items()):
+        missing = [e for e in entries if not os.path.exists(os.path.join(ROOT, e))]
+        if missing:
+            problems.append(f"{owner} declares test files that do not exist: {shortened(missing)}")
+    for owner in accepted_milestones():
+        if owner != milestone and owner not in MILESTONE_TESTS:
+            problems.append(f"{owner} is accepted but has no test files in MILESTONE_TESTS")
+    if milestone not in MILESTONE_TESTS:
+        problems.append(f"{milestone} is {status or 'the current milestone'} but has no test files in MILESTONE_TESTS")
+    # While a milestone is in progress a new file is its own, and is counted as
+    # such. Afterwards nothing says whose it is.
+    if unregistered and status != "IN_PROGRESS":
+        problems.append(
+            f"{len(unregistered)} test file(s) belong to no milestone in MILESTONE_TESTS: "
+            f"{shortened(unregistered)}"
+        )
+    return problems
 
 
 def milestone_test_sources(milestone):
@@ -686,25 +937,35 @@ def qg009():
     if not milestone:
         return ["cannot determine the current milestone from project-state.yaml"]
 
+    status = current_status()
     sources = milestone_test_sources(milestone)
     entry = checkpoint_entry(milestone)
+    unregistered = unregistered_tests()
     problems += benchmark_problems()
     problems += calibration_problems()
 
-    # A milestone that has been unlocked but not started has neither
-    # registered tests nor a checkpoint entry. Demanding verification findings
-    # from work that does not exist is the paperwork this protocol exists to
-    # avoid (see docs/development/continuous-verification.md, "Proportionality").
+    if not status:
+        problems.append(f"project-state.yaml gives no status for {milestone}")
+
+    # A milestone that has been unlocked but not started has no registered
+    # tests, no checkpoint entry and no test file of its own. Demanding
+    # verification findings from work that does not exist is the paperwork this
+    # protocol exists to avoid (see
+    # docs/development/continuous-verification.md, "Proportionality").
     #
-    # This is not a loophole: registering the milestone's test files in
-    # MILESTONE_TESTS is part of doing the work, and doing so turns every check
-    # below on. A milestone cannot ship code while claiming not to have started.
-    if milestone not in MILESTONE_TESTS and not entry:
+    # Only the state file saying NOT_STARTED ends the gate here. An absent
+    # registration is not evidence that nothing was done: read that way, it let
+    # M17 through with merged work and nothing checked.
+    if status == "NOT_STARTED" and milestone not in MILESTONE_TESTS \
+            and not entry and not unregistered:
         print(f"       · {milestone} not yet started (no registered tests, no checkpoint entry)")
         return problems
 
-    if milestone in MILESTONE_TESTS and not sources:
-        problems.append(f"{milestone} declares test files that do not exist")
+    problems += registration_problems(milestone, status, unregistered)
+    if status == "IN_PROGRESS" and unregistered:
+        print(f"       · {len(unregistered)} test file(s) in no milestone yet, counted as "
+              f"{milestone}'s; register them before it is accepted: {shortened(unregistered)}")
+        sources += [(p, read_text(os.path.join(ROOT, p))) for p in unregistered]
 
     # 1 + 2. The milestone has tests, and enough of them assert refusals.
     bodies = [b for _, text in sources for b in split_tests(text)]
@@ -737,7 +998,14 @@ def qg009():
             if not any(m in all_tests for m in markers):
                 problems.append(f"no test covers the invariant: {name}")
 
-    if not entry:
+    if not entry and status == "IN_PROGRESS":
+        # The entry is written when the owner accepts the milestone, so what is
+        # read from it cannot be checked yet. Said, so this is not a silent pass.
+        due = "its CHECKPOINTS.md entry and verification findings"
+        if milestone in HIGH_RISK:
+            due += ", with real-repository validation"
+        print(f"       · {milestone} is in progress; not checked, due at acceptance: {due}")
+    elif not entry:
         problems.append(f"CHECKPOINTS.md has no entry for {milestone}")
     else:
         # 4. High-risk milestones show real-repository validation.
@@ -772,6 +1040,9 @@ def qg009():
 
 
 def main():
+    # A console whose code page lacks a character of a file name or of cargo's
+    # output shows a mark for it, rather than ending the run.
+    sys.stdout.reconfigure(errors="replace")
     print(f"Cartograph quality gates — root: {ROOT}\n")
     for fn in [qg001, qg002, qg003, qg004, qg005, qg006, qg007, qg008, qg009]:
         fn()

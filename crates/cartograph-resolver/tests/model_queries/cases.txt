@@ -1,0 +1,502 @@
+Which models each function reaches (#308, #309). Each case is a project: a
+line starting with three hashes names it, `--- path` starts a file, and `#= A B`
+at the end of a line says the models the function around that line reaches with
+the calls on it, `#= -` that it reaches none.
+`@django` and `@sqlalchemy` stand for the models below.
+
+@django
+from django.db import models
+
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+
+class Customer(models.Model):
+    class Meta:
+        db_table = "customers"
+@end
+
+@sqlalchemy
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase): pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+class SearchLog(Base):
+    __tablename__ = "search_log"
+    query: Mapped[str] = mapped_column()
+@end
+
+### django manager methods
+--- models.py
+@django
+--- views.py
+from models import Order
+def a(r): return Order.objects.order_by("number") #= Order
+def b(r): return Order.objects.select_related("customer").filter(x=1) #= Order
+def c(r): return Order.objects.prefetch_related("lines") #= Order
+def d(r): return Order.objects.values("number") #= Order
+def e(r): return Order.objects.values_list("number", flat=True) #= Order
+def f(r): return Order.objects.annotate(n=1).values("n") #= Order
+def g(r): return Order.objects.aggregate() #= Order
+def h(r): return Order.objects.get_or_create(number="1") #= Order
+def i(r): return Order.objects.update_or_create(number="1") #= Order
+def j(r): return Order.objects.select_for_update().get(pk=1) #= Order
+async def k(r): return await Order.objects.aget(pk=1) #= Order
+async def l(r): return await Order.objects.acreate(number=1) #= Order
+def m(r): return Order.objects.using("replica").all() #= Order
+def n(r): return Order.objects.bulk_update([], ["x"]) #= Order
+def o(r): return Order._default_manager.latest("id") #= Order
+def p(r): return Order.objects.raw("select 1") #= Order
+def q(r): return [o.id for o in Order.objects.iterator()] #= Order
+def s(r): return Order.objects.active() #= Order
+def t(r): return Order.published.filter(x=1) #= -
+def u(r): return Order.objects #= -
+
+### a manager's own methods
+--- models.py
+@django
+--- views.py
+import models
+from models import Customer, Order
+def a(r): return Order.objects.published() #= Order
+def b(r): return Order.objects.published().filter(x=1) #= Order
+def c(r): return models.Order.objects.published() #= Order
+def d(r): return Order._default_manager.for_user(r.user) #= Order
+def e(r): return Customer.objects.create_user("a", "b", "c") #= Customer
+def f(r): return Customer.objects.create_superuser("a") #= Customer
+async def g(r): return await Customer.objects.acreate_user("a") #= Customer
+def h(r): return Customer.objects.get_by_natural_key("a") #= Customer
+def i(r): return Customer.objects.normalize_email("A") #= -
+def j(r): return Order.objects.contribute_to_class(1, 2) #= -
+def k(r): return Order.objects.all.published() #= -
+def l(r, Order): return Order.objects.published() #= -
+def m(r): return Order.things.published() #= -
+def n(r): return Order.published() #= -
+
+### another method on objects of a model that is not django's
+--- models.py
+@sqlalchemy
+--- views.py
+from models import Order
+def a(r): return Order.objects.published() #= -
+
+### names a package passes on with a star import
+--- app/__init__.py
+--- app/models/__init__.py
+from .order import *
+from .people import *
+--- app/models/order.py
+@django
+--- app/models/people.py
+from django.db import models
+__all__ = ["Person"]
+class Person(models.Model): pass
+class Hidden(models.Model): pass
+--- app/jobs.py
+import app.models
+from app import models
+from app.models import Order
+def a(): return models.Order.objects.all() #= Order
+def b(): return app.models.Order.objects.all() #= Order
+def c(): return Order.objects.all() #= Order
+def d(): return models.Person.objects.all() #= Person
+def e(): return models.Hidden.objects.all() #= -
+
+### a star import that does not say which model it is
+--- app/__init__.py
+--- app/models/__init__.py
+from .order import *
+from thirdparty.models import *
+--- app/models/order.py
+@django
+--- rebound/__init__.py
+--- rebound/models/__init__.py
+from .invoice import *
+Invoice = wrap(Invoice)
+--- rebound/models/invoice.py
+from django.db import models
+class Invoice(models.Model): pass
+--- looped/__init__.py
+--- looped/models/__init__.py
+from .bill import *
+for Bill in (): pass
+--- looped/models/bill.py
+from django.db import models
+class Bill(models.Model): pass
+--- jobs.py
+from app import models
+from rebound import models as rebound
+from looped import models as looped
+def a(): return models.Order.objects.all() #= -
+def b(): return rebound.Invoice.objects.all() #= -
+def c(): return looped.Bill.objects.all() #= -
+
+### django shortcuts
+--- models.py
+@django
+--- views.py
+import django.shortcuts
+from django import shortcuts
+from django.shortcuts import get_list_or_404, get_object_or_404, render
+from django.shortcuts import get_object_or_404 as g404, aget_object_or_404
+import models
+from models import Order
+def a(r, pk): return get_object_or_404(Order, pk=pk) #= Order
+def b(r): return get_list_or_404(Order, x=1) #= Order
+def c(r, pk): return shortcuts.get_object_or_404(Order, pk=pk) #= Order
+def d(r, pk): return django.shortcuts.get_object_or_404(Order, pk=pk) #= Order
+def e(r, pk): return g404(Order, pk=pk) #= Order
+def f(r, pk): return get_object_or_404(models.Order, pk=pk) #= Order
+def g(r, pk): return get_object_or_404(Order.objects, pk=pk) #= Order
+def h(r, pk): return get_object_or_404(Order.objects.select_related("x"), pk=pk) #= Order
+async def i(r, pk): return await aget_object_or_404(Order, pk=pk) #= Order
+def j(r, Order, pk): return get_object_or_404(Order, pk=pk) #= -
+def k(r, pk):
+    for Order in r.models:
+        get_object_or_404(Order, pk=pk) #= -
+def l(r): return render(Order, "x.html") #= -
+def m(r, pk): return get_object_or_404(Order.number, pk=pk) #= -
+
+### a shortcut of the project's own
+--- models.py
+@django
+--- helpers.py
+def get_object_or_404(model, **kw): return None
+--- views.py
+from helpers import get_object_or_404
+from models import Order
+def a(r, pk): return get_object_or_404(Order, pk=pk) #= -
+--- same.py
+from models import Order
+def get_object_or_404(model, **kw): return None
+def b(r, pk): return get_object_or_404(Order, pk=pk) #= -
+--- both.py
+from django.shortcuts import get_object_or_404
+from models import Order
+def get_object_or_404(model, **kw): return None
+def c(r, pk): return get_object_or_404(Order, pk=pk) #= -
+
+### drf's own shortcut
+--- models.py
+@django
+--- views.py
+from rest_framework import generics
+from rest_framework.generics import get_object_or_404
+from models import Order
+def a(r, pk): return get_object_or_404(Order, pk=pk) #= Order
+def b(r, pk): return generics.get_object_or_404(Order.objects.all(), pk=pk) #= Order
+
+### sqlalchemy constructs
+--- models.py
+@sqlalchemy
+--- main.py
+import sqlalchemy as sa
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import select as sa_select
+from sqlalchemy.orm import aliased
+import models
+from models import Customer, Order
+def a(session): return session.scalars(select(Order)).all() #= Order
+def b(session): return session.scalars(select(models.Order)).all() #= Order
+def c(session): return session.execute(select(Order.id, Customer.id)) #= Customer Order
+def d(session): return session.execute(select(Order).where(Order.id == 1).order_by(Order.id)) #= Order
+def e(session): return session.execute(sa.select(Order)) #= Order
+def f(session): return session.execute(sa_select(Order)) #= Order
+def g(session): return session.execute(update(Order).values(x=1)) #= Order
+def h(session): return session.execute(delete(Order)) #= Order
+def i(session): return session.execute(insert(Order).values(id=1)) #= Order
+def j(session): return session.scalar(select(func.count(Order.id))) #= Order
+def k(session): return session.scalar(select(func.count()).select_from(Order)) #= Order
+def l(session): return session.execute(select(Order).join(Customer)) #= Customer Order
+def m(session): return session.execute(select([Order.id, Customer.id])) #= Customer Order
+def n(session): return aliased(Order) #= Order
+def o(session): return session.scalar(sa.select(sa.func.max(Order.id))) #= Order
+def p(session): return session.execute(select(Order.id.label("n"))) #= Order
+def q(session, Order): return session.execute(select(Order)) #= -
+def r(session):
+    Order = session.other
+    return session.execute(select(Order)) #= -
+def s(session): return [select(Order) for Order in session.all] #= -
+def t(session): return select(session, order=Order) #= -
+def u(session): return lambda Order: select(Order) #= -
+def v(session): return [select(Order) for x in session.all] #= Order
+def w(session): return lambda: select(Order) #= Order
+
+### a select of something else
+--- models.py
+@sqlalchemy
+--- mine.py
+def select(model): return model
+--- main.py
+from mine import select
+from inquirer import update
+from models import Order
+def a(session): return select(Order) #= -
+def b(session): return update(Order) #= -
+def c(session): return select(Order).join(Order) #= -
+--- unbound.py
+from models import Order
+def d(session): return select(Order) #= -
+
+### sessions
+--- models.py
+@sqlalchemy
+--- main.py
+from sqlalchemy.orm import Session
+from db import SessionLocal, get_db, get_session
+import models
+from models import Customer, Order
+def a(session): return session.query(Order).all() #= Order
+def b(db): return db.query(Order).filter(Order.id == 1).first() #= Order
+def c(db): return db.session.query(Order).all() #= Order
+def d(session, pk): return session.get(Order, pk) #= Order
+def e(session, pk): return session.get(models.Order, pk) #= Order
+def f(s: Session): return s.query(Order).all() #= Order
+def g(engine):
+    with Session(engine) as s:
+        return s.query(Order).all() #= Order
+async def h(engine):
+    async with SessionLocal() as s:
+        return await s.get(Order, 1) #= Order
+def i():
+    s = SessionLocal()
+    return s.query(Order).all() #= Order
+def j(engine): return Session(engine).get(Order, 1) #= Order
+def k(): return get_session().query(Order).all() #= Order
+def l(session): return session.query(Order.id, Customer.id) #= Customer Order
+def m(session): return session.query(Order).join(Customer).all() #= Customer Order
+def n(info): return info.context["session"].query(Order) #= Order
+def o(session): return session.bulk_insert_mappings(Order, []) #= Order
+class Repo:
+    def __init__(self, session): self._session = session
+    def list(self): return self._session.query(Order).all() #= Order
+    def one(self, pk): return self.db.get(Order, pk) #= Order
+
+### things that are not sessions
+--- models.py
+@sqlalchemy
+--- cache.py
+class Cache:
+    def get(self, model, key): return None
+    def query(self, model): return None
+--- main.py
+from cache import Cache
+from models import Order
+def a(cache, key): return cache.get(Order, key) #= -
+def b(registry): return registry.query(Order) #= -
+def c(db: Cache, key): return db.get(Order, key) #= -
+def d(key):
+    session = Cache()
+    return session.get(Order, key) #= -
+def e(handlers): return handlers.get(Order, None) #= -
+def f(search): return search.client.query(Order) #= -
+def g(session): return session.get(Order) #= -
+def h(session, key): return session.get(key, Order) #= -
+def i(d, o): return d.join(Order) #= -
+def j(d, o): return ", ".join(Order) #= -
+
+### flask sqlalchemy
+--- models.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+class Order(db.Model):
+    __tablename__ = "orders"
+class Customer(db.Model):
+    __tablename__ = "customers"
+--- views.py
+import models
+from models import Customer, Order, db
+def a(): return Order.query.all() #= Order
+def b(): return Order.query.filter_by(x=1).first_or_404() #= Order
+def c(pk): return models.Order.query.get(pk) #= Order
+def d(): return db.session.execute(db.select(Order)).scalars() #= Order
+def e(): return db.session.query(Order).all() #= Order
+def f(): return db.session.scalar(db.select(db.func.count(Order.id))) #= Order
+def g(): return Order.query.join(Customer).all() #= Customer Order
+def h(pk): return db.get_or_404(Order, pk) #= Order
+
+### a column called query
+--- models.py
+@sqlalchemy
+--- main.py
+from models import SearchLog
+def a(session): return SearchLog.query.desc() #= -
+def b(session): return SearchLog.query.like("x") #= -
+
+### through a module or another name
+--- shop/__init__.py
+--- shop/models.py
+@django
+--- other/__init__.py
+--- other/models.py
+class Order: pass
+--- main.py
+import shop.models
+import other.models
+from shop import models
+from shop.models import Order as OrderModel
+from shop.models import Customer as Order
+import enums
+def a(): return models.Order(id=1) #= Order
+def b(): return shop.models.Order.objects.filter(x=1) #= Order
+def c(): return OrderModel.objects.all() #= Order
+def d(): return OrderModel(id=1) #= Order
+def e(): return Order.objects.all() #= Customer
+def f(): return other.models.Order(id=1) #= -
+def g(): return enums.Order(1) #= -
+def h(models): return models.Order(id=1) #= -
+def i(self): return self.Order.objects.all() #= -
+def j(OrderModel): return OrderModel(id=1) #= -
+
+### each orm's calls and the other's models
+--- models.py
+@django
+--- main.py
+from sqlalchemy import select
+from models import Order
+def a(session): return session.query(Order) #= -
+def b(session): return select(Order) #= -
+def c(): return Order.query.all() #= -
+
+### a database of the project's own
+--- models.py
+@sqlalchemy
+--- repo.py
+class Repo:
+    def get(self, *a): pass
+    def query(self, *a): pass
+    def delete(self, *a): pass
+    def insert(self, *a): pass
+    def select(self, *a): pass
+class Extended(SQLAlchemy):
+    def get(self, *a): pass
+db = Repo()
+real_db = Extended()
+--- app.py
+from models import Order, Customer
+from repo import Repo
+db = Repo()
+session = {}
+SESSION_TTLS = {}
+def a(): return db.delete(Order) #= -
+def b(db: Repo): return db.insert(Order) #= -
+def c(self): return self.db.select(Order) #= -
+def d(user_db): return user_db.func.count(Order.id) #= -
+def e(): return db.get(Order, 1) #= -
+def f(): return session.get(Order, None) #= -
+def g(): return SESSION_TTLS.get(Order, 30) #= -
+def h(self): return self._sessions.get(Order, None) #= -
+def i(self): return self.session_factories.get(Order, None) #= -
+def j(self): return self.session.get(Order, None) #= Order
+--- imported.py
+from models import Order
+from repo import db, real_db
+def k(): return db.query(Order) #= -
+def l(): return real_db.get(Order, 1) #= Order
+def m(): return real_db.select(Order) #= Order
+
+### what a session's name holds
+--- models.py
+@sqlalchemy
+--- app.py
+from sqlalchemy.orm import Session
+from models import Order, Customer
+def a():
+    db = {}
+    return db.get(Order, None) #= -
+def b(db: dict):
+    return db.get(Order, None) #= -
+def c(sessions: dict[str, int]):
+    return sessions.get(Order, 0) #= -
+def d():
+    handlers_db = {Order: 1}
+    return handlers_db.get(Order, 0) #= -
+def e(session_cache: LRUCache):
+    return session_cache.get(Order, 0) #= -
+def f():
+    s = SessionLocal()
+    s = dict()
+    return s.get(Order, None) #= -
+def g(session: Session):
+    session = {}
+    return session.get(Order, None) #= -
+def h():
+    s = None
+    s = Session(engine)
+    return s.get(Order, 1) #= Order
+def i(s=None):
+    with Session(engine) as s:
+        return s.query(Customer) #= Customer
+def j(flag):
+    if flag:
+        s = make()
+    else:
+        s = Session(engine)
+    return s.get(Order, 1) #= Order
+def k():
+    tx: Session = factory()
+    return tx.query(Order) #= Order
+def l():
+    db: dict = load()
+    return db.get(Order, 1) #= -
+def m(db: "Session | None" = None):
+    return db.get(Order, 1) #= Order
+def n(session2):
+    return session2.get(Order, 1) #= Order
+
+### another value under the model's name
+--- models.py
+@sqlalchemy
+--- a.py
+from sqlalchemy import select
+from models import Order
+Order, other = load_kinds()
+def a(): return select(Order) #= -
+--- b.py
+from models import Order
+for Order in kinds: pass
+def b(session): return session.query(Order) #= -
+--- c.py
+from models import Order
+with registry() as Order: pass
+def c(session): return session.query(Order) #= -
+--- d.py
+from models import Order
+names = [Order for Order in kinds]
+def d(session): return session.query(Order) #= Order
+
+### another function under the name of sqlalchemy's
+--- models.py
+@sqlalchemy
+--- a.py
+import sqlalchemy as sa
+from sqlalchemy import select, delete, func
+from models import Order
+def a(select): return select(Order) #= -
+def b(items):
+    def delete(model): return items.remove(model)
+    return delete(Order) #= -
+def c(registry):
+    select = registry.pick
+    return select(Order) #= -
+def d(sa): return sa.select(Order) #= -
+def e(func): return func.count(Order.id) #= -
+def f(): return delete(Order) #= Order
+--- b.py
+from sqlalchemy import select
+from registry import select
+from models import Order
+def g(): return select(Order) #= -
+--- c.py
+from sqlalchemy import select
+from sqlmodel import select
+from models import Order
+def h(): return select(Order) #= Order

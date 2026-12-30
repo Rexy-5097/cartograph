@@ -256,12 +256,17 @@ export function findings(
     const elsewhere = front.filter(
       (d) => d.status === "unsupported" && d.unsupportedReason === "ClientTargetsAbsoluteHost",
     ).length;
-    const unreadable = front.filter((d) => d.status === "unsupported").length - unplaced - elsewhere;
+    const unsent = front.filter(
+      (d) => d.status === "unsupported" && d.unsupportedReason === "SenderUnknown",
+    ).length;
+    const unreadable =
+      front.filter((d) => d.status === "unsupported").length - unplaced - elsewhere - unsent;
     const parts: string[] = [];
     if (noMatch > 0) parts.push(`${n(noMatch)} had no matching endpoint in the code`);
     if (unreadable > 0) parts.push(`${n(unreadable)} use an address that cannot be read from the code alone`);
     if (elsewhere > 0) parts.push(`${n(elsewhere)} call another host`);
     if (unplaced > 0) parts.push(`${n(unplaced)} fit an endpoint whose served address is unknown`);
+    if (unsent > 0) parts.push(`${n(unsent)} may only name an address, not send a request to it`);
     out.push({
       title: "The screens are not yet linked to the server.",
       body: `Cartograph found ${n(front.length)} web ${plural(front.length, "request", "requests")} in frontend code but could not prove where ${plural(front.length, "it goes", "they go")}${parts.length > 0 ? `: ${parts.join(", and ")}` : ""}. The map shows the two sides apart rather than guess a link.`,

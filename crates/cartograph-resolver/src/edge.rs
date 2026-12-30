@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 use cartograph_core::{CommitId, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation};
 use cartograph_graph::{ArchitectureGraph, EdgeSpec, GraphError};
 
-use crate::canonical::ObservationKind;
+use crate::canonical::{CanonicalRoute, ObservationKind};
 use crate::handlers::{HandlerDeclaration, HandlerIndex};
 use crate::matching::{Candidate, MatchReason, MatchResult, MethodCompatibility};
 
@@ -161,6 +161,24 @@ fn client_node(graph: &mut ArchitectureGraph, result: &MatchResult) -> Result<No
         .map_err(|_| GraphError::UnknownNode {
             id: NodeId::from_raw(u64::MAX),
         })
+}
+
+/// The node a request to `route` ends at: its kind, its name and the file that
+/// declares it. The one an edge to the route would be given.
+#[must_use]
+pub fn served_by(route: &CanonicalRoute, handlers: &HandlerIndex) -> (NodeKind, String, String) {
+    let provenance = &route.provenance;
+    let itself = || (NodeKind::Route, route.to_string(), provenance.file.clone());
+    let Some(handler) = &provenance.handler else {
+        return itself();
+    };
+    if let Some(declared) = handlers.declaration(&provenance.file, handler) {
+        return (declared.kind, declared.name.clone(), declared.file.clone());
+    }
+    if handlers.is_refused(&provenance.file, handler) {
+        return itself();
+    }
+    (NodeKind::Function, handler.clone(), provenance.file.clone())
 }
 
 fn backend_node(

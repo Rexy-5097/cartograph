@@ -273,3 +273,50 @@ fn a_var_hoisted_from_a_top_level_block_shadows_the_global_fetch() {
                   export const load = () => fetch('/api/items');";
     assert_eq!(observed(source), [global_get("fetch")]);
 }
+
+// ── #264: which method names the Fetch API upper-cases ──────────────
+
+/// `patch` is sent as written, and no server takes it for `PATCH`.
+#[test]
+fn fetch_upper_cases_every_method_but_patch() {
+    for (written, read) in [
+        ("patch", None),
+        ("Patch", None),
+        ("PATCH", Some(HttpMethodHint::Patch)),
+        ("delete", Some(HttpMethodHint::Delete)),
+        ("get", Some(HttpMethodHint::Get)),
+        ("post", Some(HttpMethodHint::Post)),
+        ("Put", Some(HttpMethodHint::Put)),
+    ] {
+        let source = format!(
+            "export const a = () => fetch('/me', {{ method: '{written}' }});\n\
+             export const b = () => window.fetch('/me', {{ method: '{written}' }});\n"
+        );
+        assert_eq!(
+            observed(&source),
+            [
+                ("fetch".to_owned(), read, false),
+                ("window.fetch".to_owned(), read, false),
+            ],
+            "{written}"
+        );
+        let library_source = format!(
+            "import fetch from 'node-fetch';\n\
+             export const a = () => fetch('/me', {{ method: '{written}' }});\n"
+        );
+        assert_eq!(observed(&library_source), [library(read)], "{written}");
+    }
+}
+
+/// Axios upper-cases whatever it is given.
+#[test]
+fn axios_upper_cases_patch() {
+    let source = "import axios from 'axios';\n\
+                  export const a = () => axios('/me', { method: 'patch' });\n\
+                  export const b = () => axios({ url: '/me', method: 'patch' });\n";
+    let methods: Vec<_> = observed(source).into_iter().map(|(_, m, _)| m).collect();
+    assert_eq!(
+        methods,
+        [Some(HttpMethodHint::Patch), Some(HttpMethodHint::Patch)]
+    );
+}

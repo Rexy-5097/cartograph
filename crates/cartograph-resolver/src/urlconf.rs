@@ -357,6 +357,27 @@ impl UrlConfIndex {
         })
     }
 
+    /// The path something this entry mounts is served under, from the root:
+    /// `/api/v1/` for `path("v1/", api.urls)` in a module included at `api/`.
+    ///
+    /// `None` when that is not known, or when it does not end in a slash:
+    /// Django then runs it into what follows, `api` and `users` into
+    /// `apiusers`.
+    pub(crate) fn mount_prefix(&self, file: &str, entry: &RouteObservation) -> Option<String> {
+        let UrlObservation::Literal { value: pattern } = &entry.path else {
+            return None;
+        };
+        let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
+        let around = self.prefix_for(file, entry.span).known()?.to_owned();
+        let prefix = format!("/{around}{pattern}");
+        let known = !looks_like_regex(pattern)
+            && prefix.ends_with('/')
+            && self
+                .serving_prefixes(file, entry.span)
+                .contains(&Some(around));
+        known.then_some(prefix)
+    }
+
     /// The place a position belongs to — the innermost mounted list around
     /// it, or else the whole file — and the mounts of that place.
     fn place(&self, file: &str, span: Span) -> (Place, Vec<&Mount>) {
