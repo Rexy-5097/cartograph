@@ -32,7 +32,9 @@
 //!   but whose best candidate is a route not known to be
 //!   served where it is placed ([`UnsupportedReason::RoutePrefixUnknown`]), or
 //!   stands behind a route that could not be read and may take the request
-//!   first ([`UnsupportedReason::UnreadRouteMayServe`]).
+//!   first ([`UnsupportedReason::UnreadRouteMayServe`]), or
+//!   that the front end answers itself, which [`front_end`](crate::front_end)
+//!   decides on the result ([`UnsupportedReason::ServedByFrontEnd`]).
 //!
 //! # Not in this module
 //!
@@ -360,6 +362,11 @@ pub enum UnsupportedReason {
     /// `re_path` in front of `path("orders/<str:number>/", …)`.
     /// [`MatchResult::unread_route`] says which.
     UnreadRouteMayServe,
+    /// The front end's own framework serves the path, with the file that
+    /// [`NormalizationNote::ServedByFrontEnd`] names (#325). Set by
+    /// [`front_end`](crate::front_end), after matching. The candidates are kept
+    /// as the evidence: that file may pass the request on to them.
+    ServedByFrontEnd,
 }
 
 /// Uncalibrated starting priors for M04.

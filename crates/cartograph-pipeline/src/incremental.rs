@@ -928,9 +928,8 @@ mod differential {
     /// fixture gave the rival class a differently named base (`Base3`), which
     /// the resolver does not recognise as a model at all, so there was no
     /// collision and the test was asserting behaviour the product does not
-    /// have. Declaring the same `Base` in both files is what actually
-    /// collides — and it collides on `Base` too, so every model resolves to
-    /// nothing.
+    /// have. Each file declares a `Base` of its own, which is no model (#343),
+    /// so `Order` is all that collides.
     fn colliding_models(repo: &Repo) {
         repo.write(
             "app/routes.py",
@@ -1024,9 +1023,7 @@ mod differential {
         assert_ne!(original, collided, "the collision must change the graph");
         repo.assert_incremental_matches_clean(&mut cache, "renamed into collision");
 
-        // Rename the rival's class out of the collision. Its base still
-        // collides, so this asserts equality with a clean rebuild rather than
-        // predicting which models survive.
+        // Rename the rival's class out of the collision.
         repo.write(
             "app/duplicate.py",
             "from sqlalchemy.orm import DeclarativeBase

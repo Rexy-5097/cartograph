@@ -1208,7 +1208,47 @@ fn documents_that_say_what_was_held_back_conform_to_1_7() {
     }
 }
 
-/// 1.7 is 1.6 with three optional keys, and nothing else.
+/// So does a `blast` whose target table is named by several models, and by them
+/// alone (#327).
+#[test]
+fn a_blast_of_a_table_several_models_name_conforms_to_1_7() {
+    let model = |class: &str| {
+        format!(
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class {class}(Base):\n    __tablename__ = 'users'\n"
+        )
+    };
+    let tree = throwaway::Dir::with(&[
+        ("shop/models.py", &model("ShopUser")),
+        ("crm/models.py", &model("CrmUser")),
+        ("a/models.py", &model("User")),
+        ("b/models.py", &model("User")),
+    ]);
+    let path = tree.0.to_str().expect("UTF-8 temp path");
+    let document = json_of(&["blast", "table:users", "--json", "--path", path]);
+    assert_eq!(document["schema_version"], "1.7");
+    assert_conforms_to("1.7", "blast of a table with four models", &document);
+    let named = document["result"]["named_by"].as_array().expect("named_by");
+    assert_eq!(named.len(), 4, "{document:#}");
+    assert_eq!(named[0]["refused"], true);
+    assert!(named[2].get("refused").is_none(), "{document:#}");
+    let one = json_of(&["blast", "ShopUser", "--json", "--path", path]);
+    assert_ne!(one["schema_version"], "1.7");
+    assert!(one["result"].get("named_by").is_none(), "{one:#}");
+
+    // One entry, when a subclass has the table of a refused model.
+    let shared = model("User") + "class Admin(User): pass\n";
+    let other = model("User").replace("'users'", "'accounts'");
+    let tree = throwaway::Dir::with(&[("a/models.py", &shared), ("b/models.py", &other)]);
+    let path = tree.0.to_str().expect("UTF-8 temp path");
+    let document = json_of(&["blast", "table:users", "--json", "--path", path]);
+    assert_eq!(document["schema_version"], "1.7");
+    assert_conforms_to("1.7", "blast of a refused model's table", &document);
+    let named = document["result"]["named_by"].as_array().expect("named_by");
+    assert_eq!(named.len(), 1, "{document:#}");
+}
+
+/// 1.7 is 1.6 with four optional keys, and nothing else.
 #[test]
 fn schema_1_7_is_1_6_plus_its_additions_and_nothing_else() {
     let mut newer = schema_version_file("1.7");
@@ -1226,6 +1266,7 @@ fn schema_1_7_is_1_6_plus_its_additions_and_nothing_else() {
     for (place, added) in [
         ("/properties/summary", "unread_routers"),
         ("/properties/result/oneOf/1", "refused"),
+        ("/properties/result/oneOf/1", "named_by"),
         (
             "/properties/result/oneOf/2/properties/removed/items",
             "unproved",

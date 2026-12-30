@@ -348,6 +348,11 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
     /// What a class's base is, when it is one this module reads: written
     /// `Model`, `models.Model`, `db.Model` or `DeclarativeBase`, or imported
     /// as `Model` and renamed (`from django.db.models import Model as M`).
+    ///
+    /// Written `database.Model` or `extensions.db.Model`, it is one only when it
+    /// is shown to be a database object's (#343). Anything else of that shape,
+    /// `keras.Model` among it, was never taken for a model, and still says
+    /// nothing.
     pub(crate) fn base(&mut self, file: &FileAnalysis, base: &str) -> Option<BaseVerdict> {
         let imported_as_model = || {
             file.imports
@@ -356,10 +361,25 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
                 .any(|n| n.imported == SHARED_BASE && n.local.as_deref() == Some(base))
         };
         if !is_model_spelling(base) && !imported_as_model() {
-            return None;
+            let is_a_member = base
+                .rsplit_once('.')
+                .is_some_and(|(_, member)| member == SHARED_BASE);
+            return (is_a_member && self.is_a_databases_model(file, base))
+                .then_some(BaseVerdict::Orm(BaseEvidence::SqlAlchemy));
         }
         let things = self.written(file, base);
         Some(judge(&things))
+    }
+
+    /// Whether every binding of a base that runs is the `Model` of a
+    /// Flask-SQLAlchemy database object, and there is one.
+    fn is_a_databases_model(&mut self, file: &FileAnalysis, base: &str) -> bool {
+        let things = self.written(file, base);
+        let mut things = things
+            .iter()
+            .filter(|t| **t != Thing::Placeholder)
+            .peekable();
+        things.peek().is_some() && things.all(|t| matches!(t, Thing::DatabaseModel(_)))
     }
 
     /// Whether the base of a class is the `Model` of a Flask-SQLAlchemy database

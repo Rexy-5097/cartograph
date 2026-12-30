@@ -65,7 +65,9 @@ concatenation chains · HTTP-shaped calls (`requests`/`httpx`/`session`/
 route declarations (verb decorators, `@app.route` and FastAPI's
 `@router.api_route` with `methods=[…]`, the path positional or by its own
 keyword — `rule=` for `route`, `path=` for a verb decorator or `api_route` —
-`path()`/`re_path()` URL-conf entries).
+`path()`/`re_path()` URL-conf entries). In a file that imports flask-restx, a
+`@ns.route` on a class is one route for each URL it states, with the methods the
+class defines functions for (#326).
 
 Where a route path, URL-conf pattern, router or mount prefix, or request URL
 is read, adjacent literals (`"/api/a/" "b"`) are the one string Python joins
@@ -176,8 +178,10 @@ upper-cases every name, so there `'patch'` is `PATCH`.
 tree-sitter yields a tree for any input. Error regions become structured
 diagnostics (capped at 25/file, then a `Truncated` marker); extraction
 continues on well-formed regions (`CompleteWithErrors`). Unreadable and
-non-UTF-8 files yield `Failed` with a diagnostic. **No file can abort a
-repository walk**, and diagnostic messages carry structural metadata only —
+non-UTF-8 files yield `Failed` with a diagnostic. So does a Python file that
+could overflow the grammar's scanner, which would end the process (#258): one
+with a quote in it that is indented to more than 510 different widths, or to
+more than 383 when it has many quotes. **No file can abort a repository walk**, and diagnostic messages carry structural metadata only —
 never source text (RULE 015).
 
 ## Known limitations (deliberate)
@@ -201,11 +205,16 @@ never source text (RULE 015).
 - A receiver named like a client (`session`, `client`, `http`, …) is evidence
   of a request only when its argument could be a URL. A string literal with no
   `/` (`request.session.get("uid")`) is a dictionary key or a path relative to
-  an unseen base URL, and is not observed.
+  an unseen base URL, and is not observed. Nor is the row that SQLAlchemy's
+  `session.get(Order, 1)` reads: a class name with an identity after it (#343).
+  `session.get(self.model, id)`, `session.delete(order)` and `client.get(Order, 1)`
+  are still observed, because their first argument may be a URL in a variable.
 - Any other receiver is observed when its literal argument starts with `/` or
   a scheme, which a dictionary key can also do (`stream.get("/Subtype")` in a
-  PDF dictionary). That case is known and not yet distinguished: the parser
-  has no type or binding evidence for the receiver.
+  PDF dictionary). The parser records it, because one file does not say what
+  the receiver is. The resolver leaves it out when it can follow the receiver to
+  something known to send no request, such as a `Map`
+  ([client-bases.md](../resolver/client-bases.md#what-is-not-a-request)).
 - Decorator arguments other than the route path are not extracted.
 - Tuple/attribute assignment targets are not recorded as symbols.
 - `async` is detected on the definition; `functools.wraps`-style indirection is

@@ -40,6 +40,158 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 See [route matching](docs/resolver/matching.md).
 
+### Fixed — a request whose URL a helper builds is read
+
+`` const itemsUrl = (id) => `/api/orders/${id}/items` `` and
+`fetch(itemsUrl(id))` was refused (#343). In TypeScript, a call of a project
+function with one `return` at its end is now what that function returns, with
+the arguments in place of its parameters, or a parameter's default when the call
+leaves the argument out. The function may be an arrow, a
+declaration or a member of an object, `urls.orders.items(id)`, and may be
+imported.
+
+A function that may give two addresses, is `async`, is replaced somewhere, or is
+a parameter, a `let` or a method of a class is refused as before.
+
+### Fixed — a request whose URL is a member of an object is read
+
+`fetch(URLS.orders)` was refused (#343). In TypeScript, a member of a
+module-level `const` object of addresses is now the text its literal gives it,
+also nested, spread from another object, `as const` or frozen, and also when the
+object is imported by an alias, through a barrel, `import * as urls` or a Vite
+alias. A member of a string enum is read the same way in every URL.
+
+A member that a TypeScript file may change is refused: one that is written to, or
+whose object is handed to other code or given another name. So are a computed key, a getter, a spread of
+something unknown after it, and a choice between two values.
+
+**A constant of another file is no longer read with this file's names.** With
+`` export const ORDERS = `${BASE}/orders` `` in `urls.ts`, a request that
+imports `ORDERS` used the `BASE` of its own file when it had one, and could be
+linked to the wrong route. A constant is now also found through a barrel or a
+Vite alias.
+
+### Fixed — a request whose URL is in a local constant is read
+
+`const url = "/api/orders"; fetch(url)` was refused, and so was every chain with
+a call in it (#343). Read now, in TypeScript:
+
+- a **local `const`** in scope at the request, also inside a longer URL and
+  through several constants;
+- a **`+` chain** that starts with text, `"/api/orders?" + query.toString()`:
+  what is not read in it is unknown, as in a template;
+- a **query that may be empty** at the end, `` `/api/orders${q ? `?q=${q}` : ""}` ``.
+
+A `let`, a parameter, a choice between two paths and an unknown prefix are
+refused as before.
+
+**`fetch(ORDERS)` without a method is a GET** when the constant is known text, as
+`fetch("/api/orders")` already was. It is no longer linked to a route that only
+takes POST, and no longer ambiguous between the GET and the POST of one path.
+
+### Fixed — a request that a Next.js route file answers is not linked to Python
+
+With an `app/api/orders/route.ts`, `fetch("/api/orders")` in a page is answered by
+the Next.js application, and was linked to a Python route with the same path (#325).
+It is now refused with the new reason `ServedByFrontEnd`. The text of `match` names
+the file; `match --json` gives the reason only.
+A catch-all file such as `app/api/[...path]/route.ts`, rewrites in `next.config.*`
+that may come before the file, a generated client's `request(OpenAPI, { url })`, and
+a request of another application in the repository keep their link
+([what counts](docs/resolver/matching.md#requests-that-the-front-end-answers)).
+
+When a route file passes the request on to Python at the same path, the page loses
+its direct link to the handler. `blast` on the handler lists the page's request among
+the refused ones.
+
+### Fixed — a row read from a database session is not listed as a request
+
+SQLAlchemy's `session.get(Order, 1)` was also listed as an HTTP request whose URL
+could not be read (#343). `get` on an object called `session` is no request when a
+class name and an identity are what it is given. The model it reads is found as
+before.
+
+### Fixed — a relative URL in a request's config is read
+
+With `const api = axios.create({ baseURL: "/api" })`, `api.get("orders")` was
+linked and `api.request({ url: "orders" })` was not listed at all (#343). The `url`
+of a config now needs no leading slash on a client whose name or binding says that
+it is one. It is joined to the client's base, or refused where there is none, as
+the URL of `api.get("orders")` is.
+
+### Fixed — a value read from a Map is not a request
+
+`cache.get("/api/orders")` on a `Map` was linked to the route with confidence
+0.98, and so were the functions that call it (#324). A call of `get`, `post`,
+`delete` and the like is now left out when its receiver is known to send no
+request: a `Map`, `Set`, `URLSearchParams`, `Headers` or `FormData`, by its value
+or its TypeScript type, a cache or store of a known package such as `lru-cache`,
+`redis` or `django.core.cache`, or a router of Express, Fastify, Hono and others.
+A class of a package that is not known may be the client of a service, and stays a
+request. So does a class of the project that keeps values in a `Map`
+([the rule and the list](docs/resolver/client-bases.md#what-is-not-a-request)).
+
+### Fixed — models and the tables they share
+
+- SQLAlchemy's **`class Base(DeclarativeBase)`** is no longer counted as a model
+  (#343). Two services with a `Base` each no longer report the name as claimed by
+  two classes, and a real model called `Base` keeps its table and its links beside
+  one.
+- A SQLAlchemy model that names no table and **inherits from another model** has
+  that one's table, so a query on `Manager` reaches `employees` (#343). Under
+  Flask-SQLAlchemy it has it unless a primary key of its own gives it a table of
+  its own. Where that cannot be read, `trace` says what is in the way.
+- A Flask-SQLAlchemy model is recognised whatever its database object is called:
+  `class Order(database.Model)` and `class Order(extensions.db.Model)`, when the
+  object is traced to `SQLAlchemy(...)` (#343). A project written that way had no
+  model at all. As with `db.Model`, such a model and any other model of the same
+  class name, SQLAlchemy's or Django's, are now both refused as ambiguous, so a
+  link to the other one that was found before is no longer drawn.
+- `blast` of a table that **more than one model names** says so and lists them,
+  in text, in JSON (`named_by`, schema 1.7), in the MCP tool and in the desktop
+  application: two services with a `users` table each have one `users` in the
+  graph, and what depends on either was listed with no word about it (#327). When
+  all the models that name a table were refused for sharing a class name, `blast`
+  and `trace` say that instead of only that nothing has the name, and `blast` says
+  it above the list when a subclass keeps the table in the graph.
+
+### Fixed — a flask-restx route is matched at the path the application serves
+
+The prefix of an `Api` and the path of a `Namespace` were not read. With
+`api = Api(app, prefix="/api")` and `api.add_namespace(users, path="/users")`, a
+request to `/me` was linked to `@users.route("/me")` with confidence, and one to
+`/api/users/me` matched nothing (#326). For flask-restx and flask-restplus:
+
+- The blueprint's prefix, the `Api`'s, the namespace's path and the route's are
+  now put together, also across modules, factories, `init_app` and classes
+  derived from `Api`.
+- Where one of them is not known, the route is refused as one whose mount is
+  unknown. That is so for a namespace that is added in a loop, or nowhere that
+  can be seen.
+- `@ns.route("/me", "/self")` declares both paths, and `@ns.route("")` the
+  namespace's own.
+- A resource serves the methods it defines functions for: a `POST` is no longer
+  linked to a class that only has `def get`. Where the class may have other
+  methods, from a base of the project say, any method still is.
+
+`add_resource` is still not read, and neither is flask-restful. See
+[the rules](docs/resolver/routers.md#flask-restx).
+
+### Fixed — a deeply indented Python file no longer ends the process
+
+With a string inside 511 nested blocks the Python grammar's scanner overflowed
+its state and the process ended with no output (#258). Such a file is now a
+failed file with a diagnostic, `IndentedTooDeeply`, and the rest is analysed.
+
+### Fixed — the architecture gate finds a dependency however it is declared
+
+QG-006 read manifests line by line and knew only `name = ...`. A prohibited crate
+passed when it was declared as `[dependencies.sqlx]`, `db = { package = "diesel" }`
+or `redis.workspace = true`, and so did `petgraph` in a table outside
+`cartograph-graph` (#275). The manifests are now parsed, with names given in the
+workspace's manifest followed. The gate needs Python 3.11 or newer. Nothing in the
+repository was in breach.
+
 ### Fixed — deeply nested Python calls no longer take memory with the square of their depth
 
 In a file that uses routers, every call kept its own copy of each name in its

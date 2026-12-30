@@ -51,6 +51,7 @@ pub mod pipeline;
 pub mod redaction;
 pub mod refused;
 mod serving;
+pub mod table_names;
 pub mod test_path;
 pub mod unproved;
 pub mod unread;

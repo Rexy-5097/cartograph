@@ -11,6 +11,10 @@
 //!   packages in it, and the dependencies its code declares;
 //! - `pnpm-workspace.yaml`: the same workspaces, as pnpm lists them.
 //!
+//! A fourth, `next.config.*`, says nothing of imports. With `package.json` it
+//! tells which files are a Next.js application's and which requests its
+//! rewrites take (#325), so it is found and read with these.
+//!
 //! This is not a module resolver. It exists so that a base URL is not lost
 //! because an import was mistaken for a package: a specifier it follows leads
 //! to exactly one analysed file; one the project gives a reason to think its
@@ -24,6 +28,7 @@ use cartograph_parser::model::{FileAnalysis, SourceLanguage};
 use serde_json::Value;
 
 use crate::imports::ModuleIndex;
+use crate::next_config::{NextConfig, is_next_config};
 
 /// How many `extends` a configuration is followed through.
 const MAX_EXTENDS: usize = 64;
@@ -54,6 +59,8 @@ pub struct ProjectConfig {
     packages: BTreeMap<String, Manifest>,
     /// `pnpm-workspace.yaml` package globs, by the directory holding the file.
     pnpm: BTreeMap<String, Vec<String>>,
+    /// `next.config.*` files, by the directory holding them.
+    next: BTreeMap<String, NextConfig>,
 }
 
 /// `paths`: each pattern with the targets tried for it, in order.
@@ -106,7 +113,10 @@ impl ProjectConfig {
     /// Whether a file of this name is one [`build`](Self::build) reads.
     #[must_use]
     pub fn reads(name: &str) -> bool {
-        name == "package.json" || name == "pnpm-workspace.yaml" || is_project_file(name)
+        name == "package.json"
+            || name == "pnpm-workspace.yaml"
+            || is_project_file(name)
+            || is_next_config(name)
     }
 
     /// Reads the configuration out of `files`: repository-relative paths, each
@@ -130,6 +140,9 @@ impl ProjectConfig {
                     .map(|json| Manifest::read(&json))
                     .unwrap_or_default();
                 config.packages.insert(dir, manifest);
+            } else if is_next_config(name) {
+                let next = NextConfig::read(contents.as_deref());
+                config.next.insert(dir, next);
             } else if is_project_file(name) {
                 let project = contents
                     .as_deref()
@@ -214,6 +227,27 @@ impl ProjectConfig {
             let range = self.packages.get(dir)?.dependencies.get(name)?;
             Some((dir, range.as_str()))
         })
+    }
+
+    /// The directory of the Next.js application `file` is in.
+    ///
+    /// The nearest `package.json` or `next.config.*` decides: a Vite
+    /// application inside a repository whose root is a Next.js one is not part
+    /// of it, and an Nx application has a `next.config.js` and no
+    /// `package.json`.
+    pub(crate) fn next_app<'s>(&self, file: &'s str) -> Option<&'s str> {
+        let dir = ancestors(file)
+            .find(|dir| self.packages.contains_key(*dir) || self.next.contains_key(*dir))?;
+        let depends = self
+            .packages
+            .get(dir)
+            .is_some_and(|manifest| manifest.dependencies.contains_key("next"));
+        (depends || self.next.contains_key(dir)).then_some(dir)
+    }
+
+    /// The `next.config.*` in the directory of an application.
+    pub(crate) fn next_config(&self, app: &str) -> Option<&NextConfig> {
+        self.next.get(app)
     }
 
     /// Whether `package`, a directory, is in a workspace `file` is in too.
@@ -1077,7 +1111,7 @@ fn ancestors(file: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `path` relative to `dir`, when it is below it.
-fn relative_to<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
+pub(crate) fn relative_to<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
     if dir.is_empty() {
         return Some(path);
     }

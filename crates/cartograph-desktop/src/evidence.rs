@@ -30,6 +30,8 @@
 //! clears its selection when the graph changes — but a correctness guarantee
 //! that depends on the client remembering to do something is not a guarantee.
 
+use std::collections::BTreeMap;
+
 use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::layout::overview::OverviewLayout;
@@ -161,6 +163,9 @@ pub struct AnalysisSession {
     /// How many overview aggregations this session has run. Observability
     /// only: it lets a test prove that a refusal ran no aggregation.
     pub(crate) aggregations: std::sync::atomic::AtomicUsize,
+    /// What is said of a table that more than one model names (#327). Written
+    /// while the full analysis was alive: the graph alone cannot tell.
+    table_notes: BTreeMap<NodeId, String>,
 }
 
 impl AnalysisSession {
@@ -174,7 +179,22 @@ impl AnalysisSession {
             overview_layout: std::sync::OnceLock::new(),
             start_set: std::sync::OnceLock::new(),
             aggregations: std::sync::atomic::AtomicUsize::new(0),
+            table_notes: BTreeMap::new(),
         }
+    }
+
+    /// Retains what is said of the tables that several models name. It must
+    /// come from the same analysis as the graph.
+    #[must_use]
+    pub fn with_table_notes(mut self, notes: BTreeMap<NodeId, String>) -> Self {
+        self.table_notes = notes;
+        self
+    }
+
+    /// What is said of `node`, when it is such a table.
+    #[must_use]
+    pub fn table_note(&self, node: NodeId) -> Option<&str> {
+        self.table_notes.get(&node).map(String::as_str)
     }
 
     /// Retains the overview index beside the graph (**experimental**,

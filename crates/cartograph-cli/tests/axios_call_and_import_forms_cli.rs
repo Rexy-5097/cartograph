@@ -2584,3 +2584,86 @@ fn a_generated_sdk_is_decided_by_the_client_it_was_generated_with() {
         );
     }
 }
+
+/// `api.get('orders')` and `api.request({ url: 'orders' })` are sent to the same
+/// place, and only the first was listed (#343).
+#[test]
+fn a_url_in_a_config_is_read_without_a_leading_slash() {
+    let local = "import axios from 'axios';\nconst id = make();\nconst PART = '/orders';\nconst api = axios.create({ baseURL: '/v2' });\n";
+    let imported = "import { api } from './api';\nimport { svc } from 'elsewhere';\n";
+    for (header, call, expected) in [
+        (local, "api.get({ url: 'orders' });", "GET /v2/orders exact"),
+        (
+            local,
+            "api.request({ url: 'orders', method: 'get' });",
+            "GET /v2/orders exact",
+        ),
+        (
+            local,
+            "api({ url: 'orders', method: 'get' });",
+            "GET /v2/orders exact",
+        ),
+        // No method is stated, as with a slash.
+        (
+            local,
+            "api.request({ url: 'orders' });",
+            "UNKNOWN /v2/orders strong",
+        ),
+        (
+            local,
+            "api.request({ url: '/orders' });",
+            "UNKNOWN /v2/orders strong",
+        ),
+        (
+            local,
+            "api.get({ url: `orders/${id}` });",
+            "GET /v2/orders/{*} no-match",
+        ),
+        (
+            local,
+            "api.get({ url: `${PART}` });",
+            "GET /v2/orders exact",
+        ),
+        (
+            imported,
+            "api.get({ url: 'orders' });",
+            "GET /v2/orders exact",
+        ),
+        // A body, and a method that sends nothing.
+        (
+            local,
+            "api.get('/orders', { url: 'users' });",
+            "GET /v2/orders exact",
+        ),
+        (local, "api.getUri({ url: 'orders' });", ""),
+        (local, "api.request({ url: '' });", ""),
+        // Not known to be clients: as for `svc.get('orders')`.
+        (imported, "svc.request({ url: 'orders' });", ""),
+        (imported, "analytics.track({ url: 'orders' });", ""),
+    ] {
+        let tree = Tree::new(&[("api.ts", INSTANCE)]);
+        tree.write("client.ts", &format!("{header}{call}\n"));
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let found: Vec<_> = tree
+            .requests("client.ts")
+            .iter()
+            .map(|m| format!("{} {}", text(&m["client_route"]), text(&m["status"])))
+            .collect();
+        assert_eq!(found.join("; "), expected, "{call}");
+    }
+}
+
+/// With no base it is relative to the page, and refused as `axios.get('orders')`
+/// is.
+#[test]
+fn a_relative_url_in_a_config_with_no_base_is_refused() {
+    let axios = "import axios from 'axios';\n";
+    let refusal = |call: &str| {
+        let tree = Tree::new(&[]);
+        tree.write("client.ts", &format!("{axios}{call}\n"));
+        tree.decision("client.ts")
+    };
+    let positional = refusal("axios.get('orders');");
+    assert_eq!(refusal("axios.request({ url: 'orders' });"), positional);
+    assert_ne!(positional, "bare");
+}

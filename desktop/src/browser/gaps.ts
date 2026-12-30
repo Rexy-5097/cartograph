@@ -58,6 +58,10 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
     title: "Another route may serve this",
     text: "A route whose address Cartograph could not read, such as one written as a regular expression, may take this request before the route it fits. The route it fits is kept as evidence, and no link is drawn.",
   },
+  ServedByFrontEnd: {
+    title: "Answered by the front end",
+    text: "A file of the front end's own framework serves this address, so the request does not go to this route directly. That file may pass it on, which Cartograph does not follow. The route is kept as evidence, and no link is drawn.",
+  },
 };
 
 /** `MethodCompatibility`: how a request's method relates to a route's. */

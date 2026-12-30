@@ -1,0 +1,472 @@
+The table of a model that inherits from another one (#343), written as
+`cases.txt` is: `shares employees` is the table of its parent.
+
+### plain sqlalchemy: the parent's table
+from sqlalchemy import Column, Integer
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase):
+    pass
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+    id = Column(Integer, primary_key=True)
+class Manager(Employee): #= shares employees
+    __mapper_args__ = {"polymorphic_identity": "manager"}
+class Director(Manager): #= shares employees
+    pass
+class Engineer(Employee): #= declared engineers
+    __tablename__ = "engineers"
+class Senior(Engineer): #= shares engineers
+    pass
+class Staff(Employee): #= ? no __tablename__ declared
+    __abstract__ = True
+class Clerk(Staff): #= shares employees
+    pass
+class Auditable:
+    def audit(self): pass
+class Auditor(Auditable, Employee): #= shares employees
+    pass
+
+### the other ways to make a base
+from sqlalchemy.orm import declarative_base
+Base = declarative_base()
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+class Manager(Employee): #= shares employees
+    pass
+--- renamed.py
+from sqlalchemy.orm import declarative_base
+Model = declarative_base()
+class Person(Model): #= declared people
+    __tablename__ = "people"
+class Friend(Person): #= shares people
+    pass
+--- decorated.py
+from sqlalchemy.orm import as_declarative
+@as_declarative()
+class Base: pass
+class Animal(Base): #= declared animals
+    __tablename__ = "animals"
+class Dog(Animal): #= shares animals
+    pass
+--- dataclasses.py
+from sqlalchemy.orm import DeclarativeBase, MappedAsDataclass
+class Base(MappedAsDataclass, DeclarativeBase): pass
+class Car(Base): #= declared cars
+    __tablename__ = "cars"
+class Van(Car, kw_only=True): #= shares cars
+    pass
+--- asynchronous.py
+from sqlalchemy.ext.asyncio import AsyncAttrs
+from sqlalchemy.orm import DeclarativeBase
+class Root(AsyncAttrs, DeclarativeBase): pass
+class Ship(Root): #= declared ships
+    __tablename__ = "ships"
+class Ferry(Ship, AsyncAttrs): #= shares ships
+    pass
+
+### in other files
+--- app/__init__.py
+--- app/db.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+--- app/people.py
+from app.db import Base
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+--- app/managers.py
+from app.people import Employee
+class Manager(Employee): #= shares employees
+    pass
+--- app/directors.py
+from app import managers
+class Director(managers.Manager): #= shares employees
+    pass
+--- app/starred.py
+from app.people import *
+class Clerk(Employee): #= shares employees
+    pass
+
+### a parent whose name another class has
+--- a/__init__.py
+--- a/people.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Employee(Base):
+    __tablename__ = "employees_a"
+class Manager(Employee): #= shares employees_a
+    pass
+--- b/__init__.py
+--- b/people.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Employee(Base):
+    __tablename__ = "employees_b"
+--- b/more.py
+from b.people import Employee
+class Clerk(Employee): #= shares employees_b
+    pass
+
+### a base from outside
+from outside import Extra
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+class Manager(Extra, Employee): #= shares employees assumes Extra (outside the project) set no __tablename__
+    pass
+class Mixin(Extra): pass
+class Clerk(Mixin, Employee): #= shares employees assumes Extra (outside the project) set no __tablename__
+    pass
+
+### something else may name it
+from typing import Generic, TypeVar
+from sqlalchemy.orm import DeclarativeBase, declared_attr
+T = TypeVar("T")
+class Base(DeclarativeBase): pass
+class Named:
+    @declared_attr
+    def __tablename__(cls): return cls.__name__.lower()
+class Fixed:
+    __tablename__ = "fixed"
+class Hooked:
+    def __init_subclass__(cls, **kwargs): cls.__tablename__ = "hooked"
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+class Contractor(Base): #= declared contractors
+    __tablename__ = "contractors"
+class A(Named, Employee): #= ? its base `Named` says what a table is called
+    pass
+class B(Employee, Fixed): #= ? its base `Fixed` says what a table is called
+    pass
+class C(Hooked, Employee): #= ? its base `Hooked` has an `__init_subclass__`
+    pass
+class D(Employee, Contractor): #= ? it inherits from two models, `Employee` and `Contractor`
+    pass
+class E(Employee, metaclass=Meta): #= ? a base or metaclass of `E` is not a name
+    pass
+class F(Employee, Generic[T]): #= ? a base or metaclass of `F` is not a name
+    pass
+class G(Missing, Employee): #= ? base `Missing` does not resolve to one class
+    pass
+class H(Employee): #= ? not a string literal
+    __tablename__ = None
+class I(Employee): #= ? no __tablename__ declared
+    @declared_attr
+    def __tablename__(cls): return None
+class J(Employee): #= ? not a string literal
+    __abstract__ = True
+    __tablename__ = PREFIX
+class K(J): #= ? its base `J` says what a table is called
+    pass
+class L(Employee): #= ? no __tablename__ declared
+    __abstract__ = FLAG
+class M(L): #= ? whether `L` is abstract is not known
+    pass
+class N(Named, Base): #= ? no __tablename__ declared
+    pass
+class O(N): #= ? its parent `N` has no known table: no __tablename__ declared
+    pass
+class Computed(Base): #= ? not a string literal
+    __tablename__ = PREFIX + "x"
+class P(Computed): #= ? its parent `Computed` has no known table: __tablename__ is not a string literal
+    pass
+class Given(Base): #= ? no __tablename__ declared
+    __table__ = given
+class Q(Given): #= ? its parent `Given` has no known table
+    pass
+
+### a base that names the tables of its subclasses
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase):
+    def __init_subclass__(cls, **kwargs):
+        cls.__tablename__ = cls.__name__.lower()
+        super().__init_subclass__(**kwargs)
+class Employee(Base): #= declared employees
+    __tablename__ = "employees"
+class Manager(Employee): #= ? its base `Base` has an `__init_subclass__`
+    pass
+--- metaclass.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase, metaclass=Naming): pass
+class Animal(Base): #= declared animals
+    __tablename__ = "animals"
+class Dog(Animal): #= ? a base or metaclass of `Base` is not a name
+    pass
+
+### no parent with a table
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Thing(Base): #= declared things
+    __abstract__ = True
+    __tablename__ = "things"
+class A(Thing): #= ? no __tablename__ declared
+    pass
+class Tracked(Base): #= ? no __tablename__ declared
+    __abstract__ = True
+class B(Tracked): #= ? no __tablename__ declared
+    pass
+
+### a parent declared twice
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+if FLAG:
+    class Employee(Base):
+        __tablename__ = "employees"
+else:
+    class Employee(Base):
+        __tablename__ = "workers"
+class Manager(Employee): #= ? no __tablename__ declared
+    pass
+
+### flask-sqlalchemy: no primary key of its own
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import UserMixin
+db = SQLAlchemy()
+class Employee(db.Model): #= employee
+    id = db.Column(db.Integer, primary_key=True)
+    type = db.Column(db.String(20))
+    __mapper_args__ = {"polymorphic_on": type, "polymorphic_identity": "employee"}
+class Manager(Employee): #= shares employee
+    level = db.Column(db.Integer, nullable=False)
+    team_id = db.Column(db.ForeignKey("team.id"), primary_key=False)
+    team = db.relationship("Team", backref=db.backref("managers", lazy=True))
+    notes = db.deferred(db.Column(db.Text))
+    LEVELS = ("low", "high")
+    query_class = ManagerQuery
+    __mapper_args__ = {"polymorphic_identity": "manager"}
+    __table_args__ = (db.Index("ix_level", "level"), {"extend_existing": True})
+    @property
+    def title(self): return "manager"
+    @db.validates("level")
+    def check(self, key, value): return value
+    @staticmethod
+    def make(): return Manager(id=1, primary_key=True)
+    class Options:
+        id = db.Column(db.Integer, primary_key=True)
+class Director(Manager): #= shares employee
+    pass
+class Named(db.Model): #= declared staff
+    __tablename__ = "staff"
+class Clerk(Named): #= shares staff
+    """Works at a desk."""
+class Stamped:
+    created = db.Column(db.DateTime)
+class Cook(Stamped, Employee): #= shares employee
+    pass
+class Login(UserMixin, Employee): #= shares employee assumes UserMixin (outside the project) set no __tablename__ and no primary key
+    pass
+class Abstract(Employee): #= ? `__abstract__ = True`, so it has no table
+    __abstract__ = True
+    grade = db.Column(db.Integer)
+class Waiter(Abstract): #= shares employee
+    pass
+
+### flask-sqlalchemy: a primary key of its own
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import Mapped, mapped_column, declared_attr
+from outside import Extra
+db = SQLAlchemy()
+class Employee(db.Model): #= employee
+    id = db.Column(db.Integer, primary_key=True)
+class Manager(Employee): #= manager not that of `Employee`
+    id = db.Column(db.Integer, db.ForeignKey("employee.id"), primary_key=True)
+class TopManager(Manager): #= shares manager
+    pass
+class SalesPerson(Employee): #= sales_person not that of `Employee`
+    id: Mapped[int] = mapped_column(db.ForeignKey("employee.id"), primary_key=True)
+class Declared(Employee): #= declared own
+    __tablename__ = "own"
+    id = db.Column(db.Integer, primary_key=True)
+class Named(db.Model): #= declared staff
+    __tablename__ = "staff"
+class Clerk(Named): #= clerk not that of `Named`
+    __table_args__ = (db.PrimaryKeyConstraint("a", "b"), {"schema": "x"})
+class KeyMixin:
+    id = db.Column(db.Integer, primary_key=True)
+class Cook(KeyMixin, Employee): #= cook not that of `Employee`
+    pass
+class Keyed(Employee): #= ? `__abstract__ = True`, so it has no table
+    __abstract__ = True
+    key = db.Column(db.Integer, primary_key=True)
+class Waiter(Keyed): #= waiter not that of `Employee`
+    pass
+class AttrMixin:
+    @declared_attr
+    def id(cls):
+        """The parent's."""
+        return db.Column(db.ForeignKey("employee.id"), primary_key=True)
+class Driver(AttrMixin, Employee): #= driver not that of `Employee`
+    pass
+class Guest(Extra, Employee): #= guest not that of `Employee`; assumes Extra (outside the project) set no __tablename__
+    id = db.Column(db.Integer, primary_key=True)
+
+### flask-sqlalchemy: the key a parent has from above is the parent's
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import declared_attr
+db = SQLAlchemy()
+class KeyMixin:
+    id = db.Column(db.Integer, primary_key=True)
+    @declared_attr
+    def owner_id(cls): return db.Column(db.ForeignKey("owner.id"))
+class BaseModel(KeyMixin, db.Model): #= ? `__abstract__ = True`, so it has no table
+    __abstract__ = True
+class Employee(BaseModel): #= employee
+    pass
+class Manager(Employee): #= shares employee
+    pass
+
+### flask-sqlalchemy: whether it has a key is not known
+from typing import Annotated
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import Mapped, mapped_column, declared_attr
+from corp import intpk as theirs
+db = SQLAlchemy()
+intpk = Annotated[int, mapped_column(primary_key=True)]
+def key(): return db.Column(db.Integer, primary_key=True)
+class Employee(db.Model): #= employee
+    id = db.Column(db.Integer, primary_key=True)
+class A(Employee): #= ? `intpk` in `A` is not read
+    id: Mapped[intpk]
+class B(Employee): #= ? `theirs` in `B` is not read
+    id: Mapped[theirs] = mapped_column()
+class C(Employee): #= ? `id` in `C` is not read
+    id = key()
+class D(Employee): #= ? `id` in `D` is not read
+    id = db.Column(db.Integer, **OPTIONS)
+class E(Employee): #= ? `id` in `E` is not read
+    id = db.Column(db.Integer, primary_key=FLAG)
+class F(Employee): #= ? `id` in `F` is not read
+    if FLAG:
+        id = db.Column(db.Integer, primary_key=True)
+class G(Employee): #= ? `__table_args__` in `G` is not read
+    __table_args__ = ARGS
+class H(Employee): #= ? `id` in `H` is not read
+    @declared_attr
+    def id(cls):
+        if FLAG:
+            return None
+        return db.Column(db.Integer, primary_key=True)
+class KeyMixin:
+    id = db.Column(db.Integer, primary_key=True)
+class I(Employee, KeyMixin): #= ? whether `id` of `KeyMixin` is replaced is not read
+    pass
+class J(KeyMixin, Employee): #= ? whether `id` of `KeyMixin` is replaced is not read
+    id = db.Column(db.Integer)
+class K(Employee): #= ? `id` in `K` is not read
+    id = KeyMixin.id
+class L(Employee): #= ? `id, other` in `L` is not read
+    id, other = key(), 1
+class M(Employee): #= ? `id` in `M` is not read
+    id = db.deferred(db.Column(db.Integer, primary_key=True))
+
+### flask-sqlalchemy: annotations that are types
+from __future__ import annotations
+import datetime
+import enum
+from decimal import Decimal
+from typing import Literal, Optional, TYPE_CHECKING
+from uuid import UUID
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import orm
+from sqlalchemy.orm import Mapped, mapped_column
+if TYPE_CHECKING:
+    from teams import Team
+db = SQLAlchemy()
+class Level(enum.Enum):
+    LOW = 1
+class Employee(db.Model): #= employee
+    id: Mapped[int] = mapped_column(primary_key=True)
+class Manager(Employee): #= shares employee
+    name: Mapped[str]
+    level: Mapped[Optional[Level]]
+    paid: Mapped[Decimal | None] = mapped_column(db.Numeric(10, 2))
+    hired: orm.Mapped[datetime.datetime]
+    key: Mapped[UUID]
+    state: Mapped[Literal["draft", "sent"]]
+    count: int
+    team: Mapped["Team"] = db.relationship(back_populates="managers")
+    clerks: Mapped[list["Clerk"]] = db.relationship()
+    boss: Mapped["Manager"]
+class Clerk(Employee): #= ? `Unknown` in `Clerk` is not read
+    boss: Mapped["Unknown"]
+--- teams.py
+class Team: pass
+
+### flask-sqlalchemy: a class above gives one to every subclass
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import declared_attr, has_inherited_table
+db = SQLAlchemy()
+class HasId:
+    @declared_attr.cascading
+    def id(cls):
+        if has_inherited_table(cls):
+            return db.Column(db.ForeignKey("employee.id"), primary_key=True)
+        return db.Column(db.Integer, primary_key=True)
+class Employee(HasId, db.Model): #= employee
+    pass
+class Manager(Employee): #= ? `HasId` may give one to each of its subclasses
+    pass
+class Args(db.Model): #= args
+    @declared_attr
+    def __table_args__(cls): return (db.PrimaryKeyConstraint("a"),)
+class More(Args): #= ? `Args` may give one to each of its subclasses
+    pass
+class Plain(db.Model): #= plain
+    __table_args__ = (db.PrimaryKeyConstraint("a"),)
+class Child(Plain): #= shares plain
+    pass
+
+### flask-sqlalchemy: something else may name it
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import declared_attr
+db = SQLAlchemy()
+class Named:
+    @declared_attr
+    def __tablename__(cls): return cls.__name__.lower()
+class Employee(Named, db.Model): #= ? its base `Named` says what a table is called
+    id = db.Column(db.Integer, primary_key=True)
+class Manager(Employee): #= ? its parent `Employee` has no known table
+    pass
+class Clerk(Employee): #= ? its base `Named` says what a table is called
+    id = db.Column(db.Integer, primary_key=True)
+class Cook(Named, db.Model): #= declared cooks
+    __tablename__ = "cooks"
+class Chef(Cook): #= shares cooks
+    pass
+class Baker(Cook): #= baker not that of `Cook`
+    id = db.Column(db.Integer, primary_key=True)
+class Other(db.Model): #= other
+    pass
+class Both(Employee, Other): #= ? it inherits from two models, `Employee` and `Other`
+    pass
+
+### flask-sqlalchemy: not known to be its rule
+from flask_appbuilder import Model
+from somewhere import db
+class Employee(db.Model): #= declared employees
+    __tablename__ = "employees"
+class Manager(Employee): #= ? no __tablename__ declared
+    pass
+class Animal(Model): #= declared animals
+    __tablename__ = "animals"
+class Dog(Animal): #= ? no __tablename__ declared
+    pass
+--- off.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy(disable_autonaming=True)
+class Car(db.Model): #= declared cars
+    __tablename__ = "cars"
+class Van(Car): #= ? inherits from the model `Car`, and whether it shares that one's table is not known: the database object is made with `disable_autonaming=True`
+    pass
+
+### flask-sqlalchemy: on a base class of the project's
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from flask_sqlalchemy import SQLAlchemy
+class Base(DeclarativeBase): pass
+db = SQLAlchemy(model_class=Base)
+class Employee(db.Model): #= employee
+    id: Mapped[int] = mapped_column(primary_key=True)
+class Manager(Employee): #= shares employee
+    pass
+class Clerk(Employee): #= clerk not that of `Employee`
+    id: Mapped[int] = mapped_column(db.ForeignKey("employee.id"), primary_key=True)

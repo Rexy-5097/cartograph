@@ -1620,3 +1620,71 @@ fn an_unread_binding_of_a_table_option_has_no_value() {
         ]
     );
 }
+
+/// `SQLAlchemy`'s `session.get(Order, 1)` was listed as a request that could not
+/// be read (#343). A class and an identity after it are no URL and its options.
+#[test]
+fn a_row_read_by_its_identity_is_not_a_request() {
+    for (call, requests) in [
+        ("session.get(Order, 1)", 0),
+        ("await self.session.get(models.Order, order_id)", 0),
+        ("db.session.get(Order, ident=1)", 0),
+        ("session.get(\n    Order,  # the model\n    1,\n)", 0),
+        // A URL held under some name, alone or with options.
+        ("session.get(url)", 1),
+        ("session.get(url, params)", 1),
+        ("session.get(ORDERS_URL, params)", 1),
+        ("session.get(ApiUrl)", 1),
+        ("session.get(ApiUrl,  # the service\n)", 1),
+        ("session.get(BaseUrl, params=p)", 1),
+        ("session.get(BaseUrl, **options)", 1),
+        ("session.get(Endpoints.ORDERS, timeout=5)", 1),
+        ("session.get(self.model, id)", 1),
+        ("session.delete(Order, 1)", 1),
+        // `requests.get(url, params)` takes two by position.
+        ("requests.get(Url, params)", 1),
+    ] {
+        let analysis = analyze_source(&format!("async def f(session):\n    x = {call}\n"));
+        assert_eq!(analysis.http_calls.len(), requests, "{call}");
+    }
+}
+
+/// #258: the process ended here, also where a guard that tracks brackets and
+/// strings would see no indentation at all.
+#[test]
+fn deeply_indented_python_fails_as_a_file_and_not_as_a_process() {
+    let nested = |unit: &str, between: &str| -> String {
+        let lines = (0..520).map(|n| format!("{}if x:\n{between}", unit.repeat(n)));
+        lines.collect::<String>() + &unit.repeat(520) + "x = 'a'\n"
+    };
+    let plain = nested(" ", "");
+    for source in [
+        plain.clone(),
+        nested("\t", ""),
+        plain.replace('\n', "\r\n"),
+        nested(" ", "# note\n"),
+        nested(" ", "\n"),
+        // What the parser recovers from.
+        format!("x = (\n{plain}"),
+        format!("def f(:\n  d = {{'a': [1, 2\n{plain}"),
+        format!("x = 'abc\n{plain}"),
+        format!("x = \"\"\"abc\n{plain}"),
+        format!("x = f'{{a!r:{{w}}'\n{plain}"),
+    ] {
+        let mut analyzer = Analyzer::new().expect("grammars load");
+        let analysis = analyzer.analyze_source("deep.py", &source).expect("read");
+        assert_eq!(analysis.status, ParseStatus::Failed);
+        let kinds: Vec<_> = analysis.diagnostics.iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, [DiagnosticKind::IndentedTooDeeply]);
+    }
+    // A list or a docstring of many widths is ordinary, and is read.
+    let widths: String = (0..300).map(|n| " ".repeat(n) + "1,\n").collect();
+    for source in [
+        format!("x = [\n{widths}]\ny = 'a'\n"),
+        format!("def f():\n    \"\"\"\n{widths}    \"\"\"\n"),
+    ] {
+        let mut analyzer = Analyzer::new().expect("grammars load");
+        let analysis = analyzer.analyze_source("wide.py", &source).expect("read");
+        assert_eq!(analysis.status, ParseStatus::Complete);
+    }
+}
