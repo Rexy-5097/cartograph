@@ -79,22 +79,22 @@ the routes it cannot see: on the 2026-10-30 corpus, Paperless-ngx's
 matched `/api/token/`, and every other such match rested on a loop variable, a
 test parameter or an enum-typed field.
 
-**A call no route's `int` converter could accept is never joined to one.**
+**A call no route's `int` or `uuid` converter could accept is never joined to
+one.**
 Django and Starlette match `int` against `[0-9]+`, and Flask against `\d+`, so
 none of them routes `/api/part/sale-price/` to `<int:pk>/`. A route is refused
 for a call when an `int` parameter faces a literal segment with **no ASCII
-digit in it**. When every candidate is refused, the call is `NoMatch`, with no
-candidate. When the best candidate is refused and the call would otherwise be
-`Exact` or `Strong`, it is `Ambiguous`, candidates kept. Without this,
+digit in it**, and when a `uuid` parameter faces such a segment of fewer than
+32 characters. When every candidate is refused, the call is `NoMatch`, with no
+candidate. Without this,
 composing InvenTree's part API under `api/part/` (issue #122) drew five false
 edges from its tests' `sale-price` calls, which its own `moved_path` helper
 serves, to `PartDetail`.
 
-- **It never promotes a rival.** A refused route is not removed: the result
-  is what it would be without the rule, or no edge at all. Removing
-  `<int:pk>/` from a tie with `<str:name>/` would leave `<str:name>/` alone,
-  but the framework may serve the path with a route declared earlier that the
-  index does not hold, such as a `re_path` or a `<path:>`.
+- **The other route takes the call** (#343). Beside `<int:pk>/`, a request to
+  `/users/me/` is one for `<slug:name>/`. A `re_path` that may take it first is
+  [asked](#a-route-that-was-not-read). A route that ends in a wildcard is not
+  promoted: when nothing else is left the call is `Ambiguous`, candidates kept.
 - **Only a literal with no digit is judged.** `5.json` is served by the
   `<int:pk><format>` variant DRF's `format_suffix_patterns` adds, which the
   index does not hold, and `2024-05` may face `<int:year>-<int:month>`, a
@@ -104,7 +104,7 @@ serves, to `PartDetail`.
   openapi-typescript-codegen, hey-api, zodios) send the path template, `{id}`
   or `:id`, and fill it in at run time. A segment holding `{` or `<`, or
   starting with `:`, is never judged.
-- **Only a bare `int` is interpreted.** `uuid`, `slug`, `path`, `str`, and an
+- **Only a bare `int` or `uuid` is interpreted.** `slug`, `path`, `str`, and an
   `int` with arguments (`<int(signed=True):x>`) are preserved, not
   interpreted. Flask's `\d+` also accepts digits outside ASCII, which a client
   URL in source code does not use.
@@ -176,8 +176,8 @@ tie reads "N equally plausible routes", and N counts the tied routes alone;
 when weaker candidates are listed beside them it adds "of M candidates".
 Otherwise it says there is no discriminating evidence (an unknown client value
 would have to equal a literal route segment, or the best route shares no static
-segment with the call), or that the best route's `int` converter does not
-accept the literal while a rival route remains. The `--json` output is
+segment with the call), or that the best route's converter does not
+accept the literal while a route with a wildcard remains. The `--json` output is
 unchanged: each candidate's `reasons` already carries this.
 
 Clients are refused outright when:

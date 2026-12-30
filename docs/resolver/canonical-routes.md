@@ -56,10 +56,10 @@ facts; flattening them would destroy evidence M04 needs.
 
 Converter order differs by framework — Flask and Django write
 `<converter:name>`, Starlette writes `{name:converter}` — and both are read
-correctly. Converters are preserved. Matching interprets exactly one: a call
-is never joined to an `int` parameter that faces a literal with no digit in it
-(a placeholder such as `{id}` is not such a literal), because Django,
-Starlette and Flask all match `int` against digits only
+correctly. Converters are preserved. Matching interprets two: a call
+is never joined to an `int` or `uuid` parameter that faces a literal with no
+digit in it (a placeholder such as `{id}` is not such a literal), because
+Django, Starlette and Flask all match `int` against digits only
 ([matching.md](matching.md)). Every other converter is recorded, not used to
 validate anything.
 

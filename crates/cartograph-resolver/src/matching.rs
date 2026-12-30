@@ -288,7 +288,7 @@ impl MatchResult {
         if tied > 1 {
             return Some(AmbiguityReason::Tied(tied));
         }
-        int_converter_refuses(&self.client, &best.route)
+        converter_refuses(&self.client, &best.route)
             .then_some(AmbiguityReason::IntConverterRefusesLiteral)
     }
 }
@@ -309,8 +309,8 @@ pub enum AmbiguityReason {
     UnknownValueAgainstLiteral,
     /// This many candidates, at least two, tie at the best rank.
     Tied(usize),
-    /// The best candidate needs an `int` converter to accept a literal with no
-    /// digit in it, and a rival remains.
+    /// The best candidate needs an `int` or `uuid` converter to accept a literal
+    /// with no digit in it, and only a route that ends in a wildcard remains.
     IntConverterRefusesLiteral,
 }
 
@@ -490,6 +490,9 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         .filter_map(|route| assess(client, route))
         .collect();
     set_aside_routes_of_tests(client, &mut candidates);
+    if leave_out_refused(client, &mut candidates) && candidates.is_empty() {
+        return MatchResult::new(client, MatchStatus::NoMatch, candidates);
+    }
 
     // Most specific path first, then strongest evidence; ties broken on the
     // route's own path so ordering cannot depend on index insertion order.
@@ -516,27 +519,13 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
     });
     let candidates: Vec<Candidate> = ranked.into_iter().map(|(_, c)| c).collect();
 
-    // Every candidate needs an `int` converter to accept a literal with no
-    // digit in it: the framework serves this path with none of them (see
-    // `int_converter_refuses`).
-    if !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|candidate| int_converter_refuses(client, &candidate.route))
-    {
-        return MatchResult::new(client, MatchStatus::NoMatch, Vec::new());
-    }
-
     let status = classify(client, &candidates);
-    // The route ranked first needs an `int` converter to accept such a
-    // literal, and a rival remains. The framework would try the rival, but
-    // ranking it is not evidence enough to join the call to it, so the call
-    // stays undecided between them. Like the refusal below, this can only
-    // remove an edge, never promote a candidate into one.
+    // The route ranked first has a converter that refuses the literal, and all
+    // that remains is a wildcard, which `leave_out_refused` does not promote.
     if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
         && candidates
             .first()
-            .is_some_and(|best| int_converter_refuses(client, &best.route))
+            .is_some_and(|best| converter_refuses(client, &best.route))
     {
         return MatchResult::new(client, MatchStatus::Ambiguous, candidates);
     }
@@ -591,6 +580,25 @@ fn set_aside_routes_of_tests(client: &CanonicalRoute, candidates: &mut Vec<Candi
     {
         candidates.retain(|candidate| !in_tests(candidate));
     }
+}
+
+/// Leaves out the routes whose converter does not accept the request (#343),
+/// and says whether there were any.
+///
+/// `/users/me/` is no `<int:pk>/`, so beside `<slug:name>/` it is the slug's. A
+/// route that ends in a wildcard is not promoted in this way: it takes all that
+/// no other route does, routes that are not seen among them.
+fn leave_out_refused(client: &CanonicalRoute, candidates: &mut Vec<Candidate>) -> bool {
+    let refused = |candidate: &Candidate| converter_refuses(client, &candidate.route);
+    if !candidates.iter().any(refused) {
+        return false;
+    }
+    let wildcard = |candidate: &Candidate| candidate.path == PathCompatibility::WildcardSuffix;
+    let mut left = candidates.iter().filter(|c| !refused(c)).peekable();
+    if left.peek().is_none() || !left.all(wildcard) {
+        candidates.retain(|candidate| !refused(candidate));
+    }
+    true
 }
 
 /// Why this client observation cannot be compared at all.
@@ -680,8 +688,8 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
     })
 }
 
-/// Whether `route` needs an `int` converter to accept a client literal that
-/// holds no digit at all.
+/// Whether `route` needs an `int` or `uuid` converter to accept a client literal
+/// that holds no digit at all.
 ///
 /// Django and Starlette match `int` against `[0-9]+` and Flask against `\d+`,
 /// so none of them routes `/api/part/sale-price/` to `<int:pk>/`. Only a
@@ -689,9 +697,11 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
 /// variant the index does not hold) and `2024-05` (a segment of two
 /// converters, read as one) keep the result they had. So does a segment
 /// shaped like a path-template placeholder (`{id}`, `:id`, `<id>`): generated
-/// API clients send the template and fill it in at run time. Every other
+/// API clients send the template and fill it in at run time. A `uuid` has 32
+/// digits or more, of which some are letters, so a shorter literal is refused
+/// too, and by the same caution only one with no digit in it. Every other
 /// converter is preserved, not interpreted.
-fn int_converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> bool {
+fn converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> bool {
     client
         .path
         .segments
@@ -704,14 +714,18 @@ fn int_converter_refuses(client: &CanonicalRoute, route: &CanonicalRoute) -> boo
                     constraint: Some(converter),
                     ..
                 },
-            ) => converter == "int" && never_an_int(value),
+            ) => match converter.as_str() {
+                "int" => has_no_digit(value),
+                "uuid" => has_no_digit(value) && value.len() < 32,
+                _ => false,
+            },
             _ => false,
         })
 }
 
-/// A literal segment no `int` converter accepts: not empty, no ASCII digit,
-/// and nothing that may be a placeholder (`{`, `<`, or a leading `:`).
-fn never_an_int(segment: &str) -> bool {
+/// A literal segment that is not empty, with no ASCII digit in it and nothing
+/// that may be a placeholder (`{`, `<`, or a leading `:`).
+fn has_no_digit(segment: &str) -> bool {
     !segment.is_empty()
         && !segment.bytes().any(|b| b.is_ascii_digit())
         && !segment.contains(['{', '<'])

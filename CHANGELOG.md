@@ -25,6 +25,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is `UnreadRouteMayServe`, and `match --json` has the new `unread_route` with
   it. The order of the routes counts for Django and FastAPI, so a route that
   stands behind takes nothing (#323).
+- `/users/me/` is no `<int:pk>/` and no `<uuid:pk>/`, so it goes to the
+  `<slug:name>/` **beside it** instead of being ambiguous, and to nothing when
+  there is no other (part of #343).
 
 See [route matching](docs/resolver/matching.md).
 

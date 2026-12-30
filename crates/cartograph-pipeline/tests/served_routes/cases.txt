@@ -643,3 +643,52 @@ def stats(): ...
 => GET /api/orders/stats = UnreadRouteMayServe
 => GET /api/orders/7 = strong order
 => GET /api/orders = exact orders
+
+### a word is no number, in every framework
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('dj/<int:pk>/', views.by_id),
+    path('dj/<slug:name>/', views.by_name),
+    path('ids/<uuid:pk>/', views.by_uuid),
+]
+--- shop/views.py
+def by_id(request, pk): ...
+def by_name(request, name): ...
+def by_uuid(request, pk): ...
+--- flasks.py
+from flask import Flask
+app = Flask(__name__)
+@app.get('/fl/<int:pk>')
+def fl_id(pk): ...
+@app.get('/fl/<name>')
+def fl_name(name): ...
+--- fast.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/fa/{pk:int}')
+def fa_id(pk): ...
+@app.get('/fa/{name}')
+def fa_name(name): ...
+=> GET /dj/me/ = strong views.by_name
+=> GET /fl/me = strong fl_name
+=> GET /fa/me = strong fa_name
+=> GET /ids/me/ = no-match
+=> GET /ids/${id}/ = strong views.by_uuid
+
+### and an unread pattern in front is still asked
+--- shop/urls.py
+from django.urls import path, re_path
+from . import views
+urlpatterns = [
+    re_path(r'^users/(?:me|you)/$', views.me),
+    path('users/<int:pk>/', views.by_id),
+    path('users/<slug:name>/', views.by_name),
+]
+--- shop/views.py
+def me(request): ...
+def by_id(request, pk): ...
+def by_name(request, name): ...
+=> GET /users/me/ = UnreadRouteMayServe
+=> GET /users/them/ = strong views.by_name
