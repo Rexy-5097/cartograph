@@ -189,11 +189,20 @@ impl<'a> Walker<'a> {
             self.constant_value(binding, declarator, declaration)
         });
         let Some(value) = value else {
-            let function = reading.functions.last();
-            return Some(match function.and_then(|f| self.parameter(*f, binding)) {
-                Some(position) => UrlValue::Argument(position),
-                None => UrlValue::Unread(name),
-            });
+            let function = reading.functions.last().copied();
+            let parameter =
+                function.and_then(|function| Some((function, self.parameter(function, binding)?)));
+            return match parameter {
+                Some((_, (position, None))) => Some(UrlValue::Argument(position)),
+                Some((function, (position, Some(default)))) => {
+                    let default = self.default_value(function, default, depth, reading)?;
+                    Some(UrlValue::ArgumentOr {
+                        position,
+                        default: Box::new(default),
+                    })
+                }
+                None => Some(UrlValue::Unread(name)),
+            };
         };
         // It is read as part of the functions it is in.
         let inner = reading
@@ -571,6 +580,7 @@ fn starts_a_query(value: &UrlValue) -> bool {
         | UrlValue::Object(_)
         | UrlValue::Function(_)
         | UrlValue::Argument(_)
+        | UrlValue::ArgumentOr { .. }
         | UrlValue::Call { .. }
         | UrlValue::Unread(_) => false,
     }
@@ -585,7 +595,9 @@ fn may_hold_a_path(value: &UrlValue) -> bool {
             UrlEntry::Property { value, .. } | UrlEntry::Spread(value) => may_hold_a_path(value),
             UrlEntry::Open => false,
         }),
-        UrlValue::Function(result) => may_hold_a_path(result),
+        UrlValue::Function(value) | UrlValue::ArgumentOr { default: value, .. } => {
+            may_hold_a_path(value)
+        }
         UrlValue::Name(_) | UrlValue::Member { .. } | UrlValue::Call { .. } => true,
         UrlValue::QueryOrNothing(_) | UrlValue::Argument(_) | UrlValue::Unread(_) => false,
     }

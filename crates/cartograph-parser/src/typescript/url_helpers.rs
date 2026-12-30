@@ -46,14 +46,19 @@ impl<'a> Walker<'a> {
     }
 
     /// The parameter of the function being read that `binding` is, by its
-    /// position, when it can only be the argument the call gives there.
-    pub(super) fn parameter(&self, function: Node<'_>, binding: Node<'_>) -> Option<u32> {
+    /// position, when it can only be the argument the call gives there or the
+    /// default it is declared with, which is given too.
+    pub(super) fn parameter<'t>(
+        &self,
+        function: Node<'t>,
+        binding: Node<'_>,
+    ) -> Option<(u32, Option<Node<'t>>)> {
         let name = self.text(binding);
         let mut cursor = function.walk();
-        let at = if function.child_by_field_name("parameter") == Some(binding) {
-            0
+        let (at, default) = if function.child_by_field_name("parameter") == Some(binding) {
+            (0, None)
         } else {
-            let parameters: Vec<Node<'_>> = function
+            let parameters: Vec<Node<'t>> = function
                 .child_by_field_name("parameters")?
                 .named_children(&mut cursor)
                 .filter(|parameter| parameter.kind() != "comment")
@@ -63,17 +68,42 @@ impl<'a> Walker<'a> {
             if this.is_some_and(|pattern| pattern.kind() == "this") {
                 return None;
             }
-            // Neither `(id = "me")`, `({ id })` nor `(...ids)`.
-            parameters.iter().position(|parameter| {
-                pattern_of(*parameter) == Some(binding)
-                    && parameter.child_by_field_name("value").is_none()
-            })?
+            // Neither `({ id })` nor `(...ids)`.
+            let at = parameters
+                .iter()
+                .position(|parameter| pattern_of(*parameter) == Some(binding))?;
+            (at, parameters[at].child_by_field_name("value"))
         };
         let is_written = nodes_of(function, |_| true)?
             .into_iter()
             .filter_map(assigned_target)
             .any(|target| binding_of(target, &name, self.source).is_some());
-        (!is_written).then(|| u32::try_from(at).ok())?
+        (!is_written).then(|| Some((u32::try_from(at).ok()?, default)))?
+    }
+
+    /// What a parameter is when the call leaves its argument out.
+    ///
+    /// A default may name the parameters before it, but no name of the body.
+    /// One that uses a name the function has is not read.
+    pub(super) fn default_value<'t>(
+        &self,
+        function: Node<'t>,
+        default: Node<'t>,
+        depth: usize,
+        reading: &mut Reading<'t>,
+    ) -> Option<UrlValue>
+    where
+        'a: 't,
+    {
+        let is_of_the_function = |node: &Node<'_>| {
+            node.kind() == "identifier" && self.binding_in(&[function], &self.text(*node)).is_some()
+        };
+        match nodes_of(default, |_| true) {
+            Some(nodes) if !nodes.iter().any(is_of_the_function) => {
+                self.url_value(default, depth + 1, reading)
+            }
+            _ => Some(UrlValue::Unread(self.text(default))),
+        }
     }
 
     /// A call of a helper: `itemsUrl(id)`, `URLS.items(id)`.
@@ -120,6 +150,7 @@ impl<'a> Walker<'a> {
         Some(UrlValue::Call {
             of: Box::new(of),
             args,
+            is_spread,
             written,
         })
     }

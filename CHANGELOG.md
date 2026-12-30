@@ -12,7 +12,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 `` const itemsUrl = (id) => `/api/orders/${id}/items` `` and
 `fetch(itemsUrl(id))` was refused (#343). In TypeScript, a call of a project
 function with one `return` at its end is now what that function returns, with
-the arguments in place of its parameters. The function may be an arrow, a
+the arguments in place of its parameters, or a parameter's default when the call
+leaves the argument out. The function may be an arrow, a
 declaration or a member of an object, `urls.orders.items(id)`, and may be
 imported.
 
@@ -27,8 +28,8 @@ also nested, spread from another object, `as const` or frozen, and also when the
 object is imported by an alias, through a barrel, `import * as urls` or a Vite
 alias. A member of a string enum is read the same way in every URL.
 
-A member that any file may change is refused: one that is written to, or whose
-object is handed to other code. So are a computed key, a getter, a spread of
+A member that a TypeScript file may change is refused: one that is written to, or
+whose object is handed to other code or given another name. So are a computed key, a getter, a spread of
 something unknown after it, and a choice between two values.
 
 **A constant of another file is no longer read with this file's names.** With

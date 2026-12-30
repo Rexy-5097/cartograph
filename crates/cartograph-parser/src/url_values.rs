@@ -145,12 +145,23 @@ pub enum UrlValue {
     /// The argument in this place, in what a [`Function`](Self::Function)
     /// gives.
     Argument(u32),
+    /// The argument in this place, or this value when the call leaves it out:
+    /// `(id = "") => …`.
+    ArgumentOr {
+        /// The place of the argument.
+        position: u32,
+        /// What the parameter is when nothing is given.
+        default: Box<UrlValue>,
+    },
     /// What a function gives for these arguments.
     Call {
         /// The function.
         of: Box<UrlValue>,
         /// The arguments, in order.
         args: Vec<UrlValue>,
+        /// Whether one of them is a spread, so that there may be more or fewer
+        /// than `args` says.
+        is_spread: bool,
         /// The whole call, as the source writes it.
         written: String,
     },

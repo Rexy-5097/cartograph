@@ -164,8 +164,11 @@ The result is used only when it **starts with text**. Otherwise the URL is
 handled as the call writes it, and refused for the same reason as before. A URL
 the call does not write as a template is refused too when something that is not
 read follows a letter or digit, `"/api/orders" + suffix(id)`: it may be a
-query, more of the path, or the rest of the word. At most 256 values, 16
-deep, are read for one URL; past that nothing is.
+query, more of the path, or the rest of the word. The same holds after a
+constant, `ORDERS + suffix(id)`, in this file or another. One chain is still
+read as before #343: a plain name after a constant, `ORDERS + q`, is one unknown
+segment. At most 256 values, 16 deep, are read for one URL; past that nothing
+is.
 
 A URL that starts with text is a string, so the global `fetch` sends a GET when
 it is given no method, however the URL is written
@@ -199,13 +202,21 @@ handed to other code: as an argument, under a local name, in another object, by
 `return` or as a JSX property. Reading a member, exporting the object and
 `Object.keys` leave it as it is. A spread, a destructuring, `Object.values` and
 `Object.entries` leave its own texts as they are, and hand on the objects in it.
+This is the same in every file, for a member of an import, `const v1 = URLS.v1`,
+and for an object reached through a namespace, `use(urls.URLS)`. Handing on the
+namespace itself, or a computed member of it, hands on every object it exports.
 `as const` rules out what is handed on, and `Object.freeze` does for the
 object's own members. A change that only a test file makes counts for the
 requests of tests alone.
 
-Not seen: a nested object that **another** file hands on, `patch(ENDPOINTS.orders)`;
-a change made in a JavaScript file; and one to an object that a file exports
-both by name and by default, when it is imported by default and handed on.
+Not seen: a change made in a JavaScript file; and one to an object that a file
+exports both by name and by default, when it is imported by default and handed
+on.
+
+At most 4,096 values are read of one constant, where each text, name, object and
+piece of a template counts. **An object with more is not read at all**, and every
+request that uses it is refused: 200 resources with four addresses each, built on
+a `BASE`, are read, and 300 are not.
 
 Not read: an object below module level, a static field of a class,
 `this.base`, an object that is a file's default export, a destructured member
@@ -234,8 +245,13 @@ fetch(urls.orders.items(id));   // /api/orders/{*}/items
   (`useCallback(() => …)`) are not followed.
 - **Its names are read in its own file, and the arguments where the call is.** A
   parameter is the argument only when it is a plain name that the function never
-  writes to. A default, a destructured or a rest parameter, an argument left out
-  and one after a spread are one unknown piece.
+  writes to. A destructured or a rest parameter, an argument left out and one
+  after a spread are one unknown piece.
+- **A default is used when the argument is left out** or is `undefined`: with
+  `` (id = "") => `/api/orders/${id}` ``, a call without an id is `/api/orders/`,
+  the list. A default that is not text, or that names another parameter, is one
+  unknown piece. So is an expression with a fallback in the address itself,
+  `` `/api/orders/${id ?? ""}` ``, even when the call leaves `id` out.
 - Calls are read 8 deep, which also ends a helper that calls itself.
 
 What it gives still has to start with text: with a `path` that is not known,

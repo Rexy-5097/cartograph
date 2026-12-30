@@ -177,6 +177,24 @@ export const d = (id: string) => fetch("/generic/things?of=user" + encodeURIComp
 export const e = (id: string) => fetch("/generic/" + encodeURIComponent(id)); //= generic
 export const f = (q: string) => fetch("/generic/things" + (q ? "?q=" + q : "")); //= generic
 
+### something not read that goes on with a constant of another file
+--- urls.ts
+export const THINGS = "/generic/things";
+export const URLS = { things: "/generic/things" };
+export const BUILT = "/generic/things" + suffix();
+--- a.ts
+import { THINGS, URLS, BUILT } from "./urls";
+export const a = (id: string) => fetch(THINGS + toPath(id)); //= ClientPathNotCanonical
+export function b(id: string) { const url = THINGS + toPath(id); return fetch(url); } //= ClientPathNotCanonical
+export const c = (id: string) => fetch(URLS.things + toPath(id)); //= ClientPathNotCanonical
+export const d = (p: any) => fetch(THINGS + p["q"]); //= ClientPathNotCanonical
+export const e = (id: string) => fetch(THINGS + "s" + toPath(id)); //= ClientPathNotCanonical
+export const f = (q: any) => fetch(THINGS + "?" + q.toString()); //= generic
+export const g = (id: string) => fetch(THINGS + "/" + toPath(id)); //= no-match
+export const h = (q: string) => fetch(THINGS + (q ? "?q=" + q : "")); //= generic
+export const i = (q: string) => fetch(THINGS + q); //= generic
+export const j = () => fetch(BUILT); //= generic
+
 ### a request without a method
 --- urls.ts
 export const ORDERS = "/api/orders";
@@ -475,6 +493,112 @@ export const c = () => fetch(SAFE.orders); //= orders
 export const d = () => fetch(GIVEN.orders); //= ClientPathNotCanonical
 export const e = () => fetch(SPACE.orders); //= ClientPathNotCanonical
 
+### an object another file changes through a namespace
+--- urls.ts
+export const GIVEN: any = { orders: "/api/orders" };
+export const ALIASED: any = { orders: "/api/orders" };
+export const TAKEN: any = { orders: "/api/orders" };
+export const READ: any = { orders: "/api/orders", items: (id: string) => `/api/orders/${id}/items` };
+--- main.ts
+import * as urls from "./urls";
+declare function use(value: any): void;
+use(urls.GIVEN);
+const target = urls.ALIASED;
+target.orders = "/x";
+export function take() { const { TAKEN } = urls; TAKEN.orders = "/x"; }
+use(urls.READ.orders);
+const orders = urls.READ.orders;
+const read = urls.READ;
+use(read.orders + orders);
+fetch(urls.READ.items("1")); //= items
+--- a.ts
+import { GIVEN, ALIASED, TAKEN, READ } from "./urls";
+export const a = () => fetch(GIVEN.orders); //= ClientPathNotCanonical
+export const b = () => fetch(ALIASED.orders); //= ClientPathNotCanonical
+export const c = () => fetch(TAKEN.orders); //= ClientPathNotCanonical
+export const d = () => fetch(READ.orders); //= orders
+
+### a namespace that is handed on
+--- given/urls.ts
+export const URLS: any = { orders: "/api/orders" };
+export const FIXED = { orders: "/api/orders" } as const;
+export const ordersUrl = () => "/api/orders";
+const OWN: any = { orders: "/api/orders" };
+export const a = () => fetch(OWN.orders); //= orders
+--- given/index.ts
+export * from "./urls";
+export { NAMED as MORE } from "./more";
+export * from "./index";
+--- given/more.ts
+export const NAMED: any = { orders: "/api/orders" };
+export const OTHER: any = { orders: "/api/orders" };
+--- each/urls.ts
+export const URLS: any = { orders: "/api/orders", v1: { orders: "/api/orders" } };
+--- main.ts
+import * as given from "./given";
+import * as each from "./each/urls";
+declare function use(value: any): void;
+declare const key: string;
+use(given);
+use((each as any)[key]);
+--- a.ts
+import { URLS, FIXED, ordersUrl } from "./given/urls";
+import { NAMED, OTHER } from "./given/more";
+import { URLS as EACH } from "./each/urls";
+export const a = () => fetch(URLS.orders); //= ClientPathNotCanonical
+export const b = () => fetch(FIXED.orders); //= orders
+export const c = () => fetch(ordersUrl()); //= orders
+export const d = () => fetch(NAMED.orders); //= ClientPathNotCanonical
+export const e = () => fetch(OTHER.orders); //= orders
+export const f = () => fetch(EACH.orders); //= ClientPathNotCanonical
+
+### an object another file changes through a part of it
+--- urls.ts
+export const NAMED: any = { v1: { orders: "/api/orders" }, v2: { orders: "/api/orders" }, orders: "/api/orders" };
+export const TAKEN: any = { v1: { orders: "/api/orders" }, orders: "/api/orders" };
+export const EACH: any = { v1: { orders: "/api/orders" }, orders: "/api/orders" };
+export const GIVEN: any = { v1: { orders: "/api/orders" } };
+export const INSIDE: any = { v1: { orders: "/api/orders" } };
+export const KEYED: any = { v1: { orders: "/api/orders" }, orders: "/api/orders" };
+export const READ: any = { v1: { orders: "/api/orders" } };
+export const FIXED = { v1: { orders: "/api/orders" } } as const;
+--- main.ts
+import { NAMED, TAKEN, EACH, GIVEN, INSIDE, KEYED, READ, FIXED } from "./urls";
+declare function use(value: any): void;
+declare const key: string;
+const v1 = NAMED.v1;
+v1.orders = "/x";
+{ const { v1 } = TAKEN; v1.orders = "/x"; }
+for (const group of Object.values(EACH) as any[]) { group.orders = "/x"; }
+use(GIVEN.v1);
+export function inside() { const group = INSIDE.v1; group.orders = "/x"; }
+const keyed = KEYED[key];
+keyed.orders = "/x";
+use(READ.v1.orders);
+export const read = READ.v1;
+use(read.orders);
+use(FIXED.v1);
+--- a.ts
+import { NAMED, TAKEN, EACH, GIVEN, INSIDE, KEYED, READ, FIXED } from "./urls";
+declare const key: string;
+export const a = () => fetch(NAMED.v1.orders); //= ClientPathNotCanonical
+export const b = () => fetch(NAMED.v2.orders); //= orders
+export const c = () => fetch(NAMED.orders); //= orders
+export const d = () => fetch(TAKEN.v1.orders); //= ClientPathNotCanonical
+export const e = () => fetch(TAKEN.orders); //= orders
+export const f = () => fetch(EACH.v1.orders); //= ClientPathNotCanonical
+export const g = () => fetch(EACH.orders); //= orders
+export const h = () => fetch(GIVEN.v1.orders); //= ClientPathNotCanonical
+export const i = () => fetch(INSIDE.v1.orders); //= ClientPathNotCanonical
+export const j = () => fetch(KEYED.v1.orders); //= ClientPathNotCanonical
+export const k = () => fetch(KEYED.orders); //= orders
+export const l = () => fetch(READ.v1.orders); //= orders
+export const m = () => fetch(FIXED.v1.orders); //= orders
+const MINE: any = { v1: { orders: "/api/orders" } };
+const group = MINE[key];
+group.orders = "/x";
+export const n = () => fetch(MINE.v1.orders); //= ClientPathNotCanonical
+
 ### an object changed through an alias that is not followed
 --- web/lib/urls.ts
 export const URLS: any = { orders: "/api/orders", customers: "/api/customers" };
@@ -633,7 +757,7 @@ const all = (...ids: string[]) => `/api/orders/${ids}/items`;
 const written = (id: string) => { id = "x/" + id; return `/api/orders/${id}/items`; };
 const pieces = (id: string) => { ({ id } = { id: "x" }); return `/api/orders/${id}/items`; };
 function typed(this: any, id: string) { return `/api/orders/${id}/items`; }
-export const a = () => fetch(usual("a/b")); //= items
+export const a = () => fetch(usual("a/b")); //= no-match
 export const b = () => fetch(taken("a/b")); //= items
 export const c = () => fetch(all("a/b")); //= items
 export const d = () => fetch(written("a/b")); //= items
@@ -648,6 +772,49 @@ export const j = (path: string) => fetch(api(path)); //= ClientPathNotCanonical
 const whole = (path: string) => path;
 export const k = (path: string) => fetch(whole(path)); //= ClientPathNotCanonical
 export const l = () => fetch(whole("/api/customers")); //= customers
+
+### a parameter with a default
+--- urls.ts
+const NONE = "";
+export const orderUrl = (id = "") => `/api/orders/${id}`;
+export const named = (id: string = NONE) => `/api/orders/${id}`;
+--- a.ts
+import { orderUrl, named } from "./urls";
+declare const ids: string[];
+const NONE = "7";
+const plain = (id: string) => `/api/orders/${id}`;
+const listed = (q = "") => `/api/orders${q}`;
+const mine = (part = "1/items") => `/api/orders/${part}`;
+const based = (path: string, base = "/api") => `${base}${path}`;
+const passed = (id?: string) => orderUrl(id);
+const twice = (id: string, same = id) => `/api/orders/${id}/${same}`;
+const body = (id = inner) => { const inner = "1/items"; return `/api/orders/${id}`; };
+const never = (id = other()) => `/api/orders/${id}`;
+const written = (id = "") => { id = "x"; return `/api/orders/${id}`; };
+export const a = () => fetch(orderUrl()); //= orders
+export const b = () => fetch(orderUrl("")); //= orders
+export const c = () => fetch(orderUrl(undefined)); //= orders
+export const d = (id: string) => fetch(orderUrl(id)); //= order
+export const e = () => fetch(orderUrl("5")); //= order
+export const f = () => fetch(orderUrl(...ids)); //= order
+export const g = () => fetch(named()); //= orders
+export const h = () => fetch(plain("")); //= orders
+export const i = () => fetch(listed()); //= orders
+export const j = () => fetch(listed("?page=1")); //= orders
+export const k = (q: string) => fetch(listed(q)); //= ClientPathNotCanonical
+export const l = () => fetch(mine()); //= items
+export const m = (id: string) => fetch(mine(`${id}/items`)); //= items
+export const n = () => fetch(based("/customers")); //= customers
+export const o = () => fetch(based("/orders", "/admin")); //= admin
+export const p = (base: string) => fetch(based("/orders", base)); //= ClientPathNotCanonical
+export const q = () => fetch(passed()); //= orders
+export const r = (id: string) => fetch(passed(id)); //= order
+export const s = () => fetch(twice("1")); //= ambiguous
+export const t = () => fetch(body()); //= order
+export const u = () => fetch(never()); //= order
+export const v = () => fetch(written()); //= order
+export const w = () => fetch(plain()); //= order
+export function x() { const url = (id = "") => `/api/orders/${id}`; return fetch(url()); } //= orders
 
 ### a helper another file replaces
 --- urls.ts

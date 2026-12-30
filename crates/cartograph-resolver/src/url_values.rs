@@ -14,7 +14,7 @@
 //! `urls.ts` is that file's `BASE`, whatever the file importing it calls its
 //! own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
     ExportStatus, FileAnalysis, HttpCallObservation, SymbolKind, TemplatePart, UrlFact,
@@ -49,12 +49,14 @@ pub struct UrlValueIndex<'a> {
     /// `None` for a name a file declares twice.
     named: HashMap<Constant<'a>, Option<&'a NamedUrlValue>>,
     changes: HashMap<Constant<'a>, Vec<Change<'a>>>,
+    /// What was done to all that a module exports, each looked at once.
+    of_all: HashSet<(&'a str, Change<'a>)>,
     /// The files whose objects are written to by a way that does not say which.
     rewritten: Vec<(&'a str, bool)>,
 }
 
 /// Something that may change an object; see [`UrlChange`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Change<'a> {
     /// The members below the constant.
     path: &'a [String],
@@ -85,6 +87,55 @@ enum Member<'a> {
     Is(Place<'a>),
     Absent,
     Unknown,
+}
+
+/// What the call of a helper gives it.
+#[derive(Clone, Copy)]
+struct Given<'g> {
+    /// `None` for one that is `undefined`.
+    arguments: &'g [Option<Vec<Piece>>],
+    /// Whether there may be more, `...rest`.
+    is_spread: bool,
+}
+
+/// One argument of a call.
+enum Argument<'g> {
+    Is(&'g [Piece]),
+    /// Left out, or `undefined`: the parameter's default is used.
+    LeftOut,
+    /// It may be left out.
+    Unknown,
+}
+
+impl<'g> Given<'g> {
+    /// Outside a helper.
+    const NOTHING: Given<'static> = Given {
+        arguments: &[],
+        is_spread: false,
+    };
+
+    fn at(self, position: u32) -> Argument<'g> {
+        let argument = usize::try_from(position)
+            .ok()
+            .and_then(|at| self.arguments.get(at));
+        match argument {
+            Some(Some(pieces)) => Argument::Is(pieces),
+            None if self.is_spread => Argument::Unknown,
+            Some(None) | None => Argument::LeftOut,
+        }
+    }
+
+    /// Whether a value given on to another helper is `undefined`.
+    fn is_undefined(self, value: &UrlValue) -> bool {
+        match value {
+            UrlValue::Unread(written) => written == "undefined",
+            UrlValue::Argument(position) => matches!(self.at(*position), Argument::LeftOut),
+            UrlValue::ArgumentOr { position, default } => {
+                matches!(self.at(*position), Argument::LeftOut) && self.is_undefined(default)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// One URL being read.
@@ -135,6 +186,7 @@ impl<'a> UrlValueIndex<'a> {
             modules,
             named,
             changes: HashMap::new(),
+            of_all: HashSet::new(),
             rewritten: Vec::new(),
         };
         if index
@@ -218,18 +270,62 @@ impl<'a> UrlValueIndex<'a> {
 
     fn change_place(&mut self, place: Place<'a>, mut change: Change<'a>) {
         let place = if matches!(place.content, Content::Module) {
-            let member = change.path.split_first();
-            let Some((member, rest)) = member.filter(|(member, _)| *member != "*") else {
-                self.rewritten.push((&place.file.path, change.in_tests));
-                return;
-            };
-            change.path = rest;
-            self.exported(place.file, member)
+            match change.path.split_first() {
+                Some((member, rest)) if member != "*" => {
+                    change.path = rest;
+                    self.exported(place.file, member)
+                }
+                any => {
+                    change.path = any.map_or(&[], |(_, rest)| rest);
+                    self.change_all(place.file, change);
+                    return;
+                }
+            }
         } else {
             Some(place)
         };
         if let Some((constant, _)) = place.and_then(|place| place.views.into_iter().next()) {
             self.changes.entry(constant).or_default().push(change);
+        }
+    }
+
+    /// A change to whatever a module exports: `init(urls)`, `patch(urls[key])`
+    /// of an `import * as urls`.
+    fn change_all(&mut self, module: &'a FileAnalysis, change: Change<'a>) {
+        // Many files may do the same. Which one did matters only where its own
+        // `const` holds the object. Barrels that export each other end here.
+        let file = match change.how {
+            UrlChangeKind::Held(_) => change.file,
+            UrlChangeKind::Written | UrlChangeKind::Handed => "",
+        };
+        if !self
+            .of_all
+            .insert((&module.path, Change { file, ..change }))
+        {
+            return;
+        }
+        for constant in &module.url_values.named {
+            // Nothing is in a text, and nobody writes to an imported name.
+            let is_text = matches!(constant.value, UrlValue::Text(_) | UrlValue::Joined(_));
+            if !is_text && is_exported(module, &constant.name) {
+                let constant = (module.path.as_str(), constant.name.as_str());
+                self.changes.entry(constant).or_default().push(change);
+            }
+        }
+        // A barrel exports what it re-exports too.
+        for import in &module.imports {
+            let Some(from) = self.modules.imported_module(module, &import.specifier) else {
+                continue;
+            };
+            if import.namespace_name.as_deref() == Some("*") {
+                self.change_all(from, change);
+            }
+            for named in &import.named {
+                let place = self.exported(from, &named.imported);
+                if let Some(place) = place.filter(|p| !matches!(p.content, Content::Module)) {
+                    self.change_place(place, change);
+                }
+            }
         }
     }
 
@@ -276,7 +372,7 @@ impl<'a> UrlValueIndex<'a> {
             called: false,
             left_home: false,
         };
-        self.collect(read, file, (0, &[]), &mut reading, &mut pieces)?;
+        self.collect(read, file, (0, Given::NOTHING), &mut reading, &mut pieces)?;
         let value = join(pieces);
         // A template is read this way whatever it holds. Anything else keeps
         // what is said of it as written: `"/api/orders" + suffix(id)` is
@@ -298,8 +394,16 @@ impl<'a> UrlValueIndex<'a> {
             }
             _ => Vec::new(),
         };
-        // A constant with such a part was read before, and a call was not.
-        let is_refused = is_glued && reading.called;
+        // Only a chain that was read as written, `ORDERS + suffix`, still is.
+        // What it says is not used: its names may be read in the wrong file.
+        let was_read = || match &call.url {
+            UrlObservation::Dynamic { source } => {
+                let scope = scope.at_line(call.span.start_line);
+                has_determined_text(&evaluate_expression(source, &scope))
+            }
+            _ => true,
+        };
+        let is_refused = is_glued && (reading.called || !was_read());
         let observation = if is_template || (!is_refused && has_determined_text(&value)) {
             to_observation(&value, call.span)
         } else {
@@ -320,7 +424,7 @@ impl<'a> UrlValueIndex<'a> {
         &self,
         value: &'a UrlValue,
         file: &'a FileAnalysis,
-        (depth, given): (usize, &[Vec<Piece>]),
+        (depth, given): (usize, Given<'_>),
         reading: &mut Reading<'_>,
         pieces: &mut Vec<Piece>,
     ) -> Option<()> {
@@ -343,18 +447,21 @@ impl<'a> UrlValueIndex<'a> {
                 pieces.push(Piece::QueryOrNothing(written.clone()));
                 return Some(());
             }
-            UrlValue::Argument(position) => {
-                let argument = usize::try_from(*position).ok().and_then(|at| given.get(at));
-                let Some(argument) = argument else {
-                    pieces.push(Piece::Value(unread("undefined")));
-                    return Some(());
-                };
-                reading.left = reading.left.checked_sub(argument.len())?;
-                pieces.extend(argument.iter().cloned());
+            UrlValue::Argument(position) | UrlValue::ArgumentOr { position, .. } => {
+                match (given.at(*position), value) {
+                    (Argument::Is(argument), _) => {
+                        reading.left = reading.left.checked_sub(argument.len())?;
+                        pieces.extend(argument.iter().cloned());
+                    }
+                    (Argument::LeftOut, UrlValue::ArgumentOr { default, .. }) => {
+                        return self.collect(default, file, (depth + 1, given), reading, pieces);
+                    }
+                    _ => pieces.push(Piece::Value(unread("undefined"))),
+                }
                 return Some(());
             }
-            UrlValue::Call { of, args, written } => {
-                return self.call((of, args, written), file, (depth, given), reading, pieces);
+            UrlValue::Call { .. } => {
+                return self.call(value, file, (depth, given), reading, pieces);
             }
             UrlValue::Unread(written) | UrlValue::Member { written, .. } => written,
             UrlValue::Name(name) => name,
@@ -377,7 +484,10 @@ impl<'a> UrlValueIndex<'a> {
                         | UrlValue::Joined(_)
                         | UrlValue::QueryOrNothing(_)
                         | UrlValue::Call { .. }),
-                    ) => return self.collect(read, place.file, (depth + 1, &[]), reading, pieces),
+                    ) => {
+                        let inner = (depth + 1, Given::NOTHING);
+                        return self.collect(read, place.file, inner, reading, pieces);
+                    }
                     _ => unread(written),
                 }
             }
@@ -396,12 +506,21 @@ impl<'a> UrlValueIndex<'a> {
     /// the file that declares it, with the arguments, read where the call is.
     fn call(
         &self,
-        (of, args, written): (&'a UrlValue, &'a [UrlValue], &str),
+        call: &'a UrlValue,
         file: &'a FileAnalysis,
-        (depth, given): (usize, &[Vec<Piece>]),
+        (depth, given): (usize, Given<'_>),
         reading: &mut Reading<'_>,
         pieces: &mut Vec<Piece>,
     ) -> Option<()> {
+        let UrlValue::Call {
+            of,
+            args,
+            is_spread,
+            written,
+        } = call
+        else {
+            return None;
+        };
         let helper = self.place(of, file, 0, reading).filter(|place| {
             // `function url() {…}` may be given another function.
             !place
@@ -423,14 +542,22 @@ impl<'a> UrlValueIndex<'a> {
         }
         let mut arguments = Vec::with_capacity(args.len());
         for argument in args {
+            if given.is_undefined(argument) {
+                arguments.push(None);
+                continue;
+            }
             let mut read = Vec::new();
             self.collect(argument, file, (depth + 1, given), reading, &mut read)?;
-            arguments.push(read);
+            arguments.push(Some(read));
         }
+        let given = Given {
+            arguments: &arguments,
+            is_spread: *is_spread,
+        };
         reading.left_home |= declaring.path != reading.home;
         reading.called = true;
         reading.calls += 1;
-        self.collect(result, declaring, (depth + 1, &arguments), reading, pieces)?;
+        self.collect(result, declaring, (depth + 1, given), reading, pieces)?;
         reading.calls -= 1;
         Some(())
     }

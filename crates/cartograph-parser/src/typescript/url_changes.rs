@@ -58,13 +58,16 @@ impl Walker<'_> {
             if own.is_none() && !imports.contains(name) {
                 continue;
             }
-            for change in self.changes_at(*at, name, outline) {
-                // What is handed on is text, unless it holds something. Of an
-                // import that is not known here, and only the whole of it
-                // counts.
-                let may_hold = own.map_or(change.path.len() == 1, |value| {
-                    holds_more(value, &change.path[1..])
-                });
+            for mut change in self.changes_at(*at, name, outline) {
+                // What is handed on is text, unless it holds something. What
+                // an import holds is not known here.
+                let may_hold = own.is_none_or(|value| holds_more(value, &change.path[1..]));
+                // `const group = URLS[key]` is not read, so nothing says what
+                // is done to `group`.
+                if matches!(&change.how, UrlChangeKind::Held(by) if !objects.contains_key(by.as_str()))
+                {
+                    change.how = UrlChangeKind::Handed;
+                }
                 if (change.how != UrlChangeKind::Written && !may_hold)
                     // `(urls) => urls.push(url)` uses a name of its own.
                     || (self.hidden_names.contains(*name)
@@ -386,6 +389,7 @@ fn holds_more(value: &UrlValue, path: &[String]) -> bool {
         | UrlValue::QueryOrNothing(_)
         | UrlValue::Function(_)
         | UrlValue::Argument(_)
+        | UrlValue::ArgumentOr { .. }
         | UrlValue::Call { .. }
         | UrlValue::Unread(_) => false,
     }
