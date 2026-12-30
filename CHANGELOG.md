@@ -7,6 +7,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a method that a class-based view does not serve is not linked to it
+
+A `POST` to a Django `ListView`, or a `DELETE` to a `View` with only `get` and
+`post`, was linked to the class, which answers it with an error (#343). The methods
+of Django's, Django REST Framework's and Flask's class-based views are now read from
+the class and its bases, with `http_method_names` and Flask's `methods`, and such a
+request has no match. In Flask it goes on to the next route that fits. When a base
+is not read, or when anything may give the class another method (a `dispatch` of its
+own, a decorator, `setattr`), its links stay as they were. View sets and views under
+a wrapper are unchanged.
+
 ### Fixed — a function is shown at the line that declares it
 
 A function was shown at the place where it was first seen: at a decorator, or at a

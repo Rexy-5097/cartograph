@@ -76,12 +76,16 @@ is weaker for it.
   `@require_http_methods([…])` or Django REST Framework's `@api_view([…])` serves
   the methods these let through. For any other the call is `NoMatch`: Django has
   chosen the view by then and answers with an error.
+- A class-based view of Django, Django REST Framework or Flask serves the methods
+  that it and its bases define, when all of them are known: see
+  [which methods a class serves](urlconf.md#which-methods-a-class-serves). A
+  `POST` to a Django `ListView` is `NoMatch`. In Flask it goes on to the next
+  route that fits.
 
 `HEAD` goes where `GET` does, and `OPTIONS` is never ruled out. Methods that are
-stated and not read (`methods=NAMES`, `**options`), those of a class
-(`X.as_view()`, Flask-RESTX's `@api.route` on a class) and those of a class
-derived from the frameworks' rule nothing out. So a `POST` to a Django
-`ListView` is still linked.
+stated and not read (`methods=NAMES`, `**options`) rule nothing out. Nor does
+a class under a route decorator, unless it is a [Flask-RESTX](routers.md)
+resource, or a route on an object whose class is derived from the frameworks'.
 
 A string passed to the global fetch (bare, or as `window.fetch`,
 `globalThis.fetch` or `self.fetch`) with no method option rules out
