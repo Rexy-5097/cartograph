@@ -27,8 +27,9 @@ to report a vulnerability, which versions get support and the scope are unchange
 
 - `diff` answered only with counts, so an assistant could say that a relationship
   was removed but not which. It now lists up to 25 of the removed, added and changed
-  ones, each with both ends, the evidence and where it was seen (#343). The counts
-  are as before.
+  ones, each with both ends, the evidence and where it was seen (#343). It lists
+  fewer when the entries are long, and a note says how many there are. The counts
+  are of everything.
 - An argument a tool does not have was passed over in silence: `blast` with
   `exclude_tests` answered with the tests in it. It is now refused, with the
   arguments the tool takes, and every tool's schema says so.

@@ -15,6 +15,11 @@ use crate::NodeRef;
 /// a context budget, and a merge can change thousands.
 const LISTED: usize = 25;
 
+/// How many characters the lists may take together. Twenty-five changed
+/// relationships with long names are 40,000, and a client can refuse a long
+/// answer whole, counts included.
+const ROOM: usize = 30_000;
+
 /// What one tree's analysis saw of a relationship.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Observed {
@@ -85,7 +90,7 @@ pub(crate) fn listed(result: &GraphDiff, why: &[Option<Unproved>]) -> Listed {
         ("removed", result.removed.len()),
         ("changed", result.changed.len()),
     ];
-    Listed {
+    let mut listed = Listed {
         added: result
             .added
             .iter()
@@ -98,17 +103,57 @@ pub(crate) fn listed(result: &GraphDiff, why: &[Option<Unproved>]) -> Listed {
             .map(|(entry, why)| relationship(entry, why.clone()))
             .collect(),
         changed: result.changed.iter().take(LISTED).map(changed).collect(),
-        notes: notes
-            .into_iter()
-            .filter(|(_, count)| *count > LISTED)
-            .map(|(which, count)| {
-                format!(
-                    "{LISTED} of {count} {which} relationships are listed; `cartograph diff` \
-                     lists them all."
-                )
-            })
-            .collect(),
+        notes: Vec::new(),
+    };
+    let kept = that_fit(&[
+        sizes(&listed.added),
+        sizes(&listed.removed),
+        sizes(&listed.changed),
+    ]);
+    listed.added.truncate(kept[0]);
+    listed.removed.truncate(kept[1]);
+    listed.changed.truncate(kept[2]);
+    listed.notes = notes
+        .into_iter()
+        .zip(kept)
+        .filter(|((_, count), kept)| count > kept)
+        .map(|((which, count), kept)| {
+            format!(
+                "{kept} of {count} {which} relationships are listed; `cartograph diff` lists \
+                 them all."
+            )
+        })
+        .collect();
+    listed
+}
+
+/// How long each entry is as it is sent. One that cannot be written has no
+/// length here; the answer as a whole then reports why.
+fn sizes<T: serde::Serialize>(entries: &[T]) -> Vec<usize> {
+    entries
+        .iter()
+        .map(|entry| serde_json::to_string_pretty(entry).map_or(0, |text| text.len()))
+        .collect()
+}
+
+/// How many entries of each list fit in [`ROOM`]. One is taken from each in
+/// turn, so a long list does not push out a short one.
+fn that_fit(sizes: &[Vec<usize>; 3]) -> [usize; 3] {
+    let mut kept = [0; 3];
+    let mut used = 0;
+    for turn in 0..LISTED {
+        for (list, sizes) in sizes.iter().enumerate() {
+            let Some(size) = sizes.get(turn) else {
+                continue;
+            };
+            used += size;
+            if used > ROOM {
+                return kept;
+            }
+            kept[list] += 1;
+        }
     }
+    kept
 }
 
 fn relationship(entry: &EdgeAppearance, unproved: Option<Unproved>) -> Relationship {
@@ -149,5 +194,25 @@ fn observed(facts: &EdgeFacts) -> Observed {
         evidence: facts.evidence.clone(),
         file: facts.file.clone(),
         line: facts.line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_are_taken_in_turn_until_there_is_no_room() {
+        let of = |count, size| vec![size; count];
+        let cases = [
+            ([of(25, 400), of(25, 400), of(0, 0)], [25, 25, 0]),
+            ([of(25, 1_200), of(0, 0), of(0, 0)], [25, 0, 0]),
+            ([of(25, 1_000), of(25, 1_000), of(25, 1_000)], [10, 10, 10]),
+            ([of(25, 1_300), of(2, 1_300), of(0, 0)], [21, 2, 0]),
+            ([of(1, ROOM + 1), of(0, 0), of(0, 0)], [0, 0, 0]),
+        ];
+        for (sizes, expected) in cases {
+            assert_eq!(that_fit(&sizes), expected, "{sizes:?}");
+        }
     }
 }

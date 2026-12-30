@@ -436,8 +436,8 @@ impl Session {
     /// relationships are counted as added or removed whatever the code did.
     /// [`DiffAnswer::warning`] says so.
     ///
-    /// The counts are of everything. Each list holds at most 25, and a note
-    /// says when there are more.
+    /// The counts are of everything. Each list holds at most 25, fewer when the
+    /// entries are long, and a note says when there are more.
     ///
     /// # Errors
     ///
@@ -671,15 +671,15 @@ pub struct DiffAnswer {
     pub changed: usize,
     /// Relationships in both, unchanged. Counted, not listed.
     pub unchanged: usize,
-    /// What is only in the before tree, the first 25: those the after tree may
+    /// What is only in the before tree, up to 25: those the after tree may
     /// still have, each with its reason, come last. Absent when there is none,
     /// as the two lists below are (#343).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_relationships: Vec<Relationship>,
-    /// What is only in the after tree, the first 25.
+    /// What is only in the after tree, up to 25.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added_relationships: Vec<Relationship>,
-    /// What is in both with different evidence, the first 25.
+    /// What is in both with different evidence, up to 25.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed_relationships: Vec<ChangedRelationship>,
 }

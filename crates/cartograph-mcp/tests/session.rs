@@ -1512,6 +1512,56 @@ fn a_long_list_is_cut_and_says_so() {
     assert!(answer.get("notes").is_none(), "{answer:#}");
 }
 
+/// Long names: the lists together stay short enough for a client to take, each
+/// has its share, and the counts are still of everything.
+#[test]
+fn long_entries_shorten_the_lists() {
+    let fixture = Fixture::new("diff-size");
+    let long = "organisation-member-invitations-".repeat(4);
+    let paths: Vec<String> = (0..90).map(|n| format!("/api/{long}{n}")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let sent = |own: std::ops::Range<usize>, options: &str| {
+        let mut client = String::new();
+        for n in own.chain(60..90) {
+            let options = if n < 60 { "" } else { options };
+            let _ = writeln!(
+                client,
+                "export const load{n} = () => fetch('{}'{options});",
+                paths[n]
+            );
+        }
+        client
+    };
+    let before = a_tree(&fixture, "before", &paths, &sent(0..30, ""));
+    let after = a_tree(
+        &fixture,
+        "after",
+        &paths,
+        &sent(30..60, ", { method: 'GET' }"),
+    );
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let answer = as_json(&session.diff(&before, &after).expect("answers"));
+    let mut lengths = Vec::new();
+    for which in ["added", "removed", "changed"] {
+        assert_eq!(answer[which], 30);
+        let listed = answer[format!("{which}_relationships")].as_array();
+        let length = listed.expect("a list").len();
+        assert!(
+            notes(&answer).contains(&format!(
+                "{length} of 30 {which} relationships are listed; `cartograph diff` lists them all."
+            ).as_str()),
+            "{:?}",
+            notes(&answer)
+        );
+        lengths.push(length);
+    }
+    let (least, most) = (lengths.iter().min(), lengths.iter().max());
+    assert!(least >= Some(&5) && most < Some(&25), "{lengths:?}");
+    let size = serde_json::to_string_pretty(&answer).expect("text").len();
+    assert!(size < 40_000, "{size} characters");
+}
+
 /// What the after tree may still have comes after what it does not, with why,
 /// and the note about it stays the first.
 #[test]
