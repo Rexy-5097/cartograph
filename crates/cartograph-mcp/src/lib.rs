@@ -60,10 +60,12 @@ use cartograph_pipeline::map;
 use cartograph_pipeline::pipeline::{Analysis, Options};
 use cartograph_pipeline::refused::Refused;
 
+pub mod changes;
 mod notes;
 pub mod parsing;
 pub mod server;
 
+use changes::{ChangedRelationship, Relationship};
 use parsing::{DiffParsing, Parsing};
 
 /// What the launcher granted this process.
@@ -434,6 +436,9 @@ impl Session {
     /// relationships are counted as added or removed whatever the code did.
     /// [`DiffAnswer::warning`] says so.
     ///
+    /// The counts are of everything. Each list holds at most 25, and a note
+    /// says when there are more.
+    ///
     /// # Errors
     ///
     /// Refused when either tree was not granted; otherwise an analysis failure.
@@ -447,16 +452,23 @@ impl Session {
 
         let result = diff::diff(&left.graph, &right.graph);
         let why = |gone| right.why_unproved(&left, gone);
-        let unproved: Vec<_> = result.removed.iter().filter_map(why).collect();
+        let why: Vec<_> = result.removed.iter().map(why).collect();
+        let unproved: Vec<_> = why.iter().flatten().cloned().collect();
+        let listed = changes::listed(&result, &why);
+        let mut notes = notes::unproved(&unproved);
+        notes.extend(listed.notes);
         Ok(DiffAnswer {
             warning: parsing::diff_warning(&left, &right),
             parsing: parsing::diff_parsing(&left, &right),
             added: result.added.len(),
             removed: result.removed.len(),
             unproved: unproved.len(),
-            notes: notes::unproved(&unproved),
+            notes,
             changed: result.changed.len(),
             unchanged: result.unchanged,
+            removed_relationships: listed.removed,
+            added_relationships: listed.added,
+            changed_relationships: listed.changed,
         })
     }
 }
@@ -634,7 +646,7 @@ pub struct BlastAnswer {
     pub dependents: Vec<Dependent>,
 }
 
-/// A structural diff, in counts.
+/// A structural diff: the counts, and the relationships they count.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiffAnswer {
     /// Says that part of either tree was not read, so the counts are not a
@@ -657,8 +669,19 @@ pub struct DiffAnswer {
     pub notes: Vec<String>,
     /// Relationships in both, with different evidence.
     pub changed: usize,
-    /// Relationships in both, unchanged.
+    /// Relationships in both, unchanged. Counted, not listed.
     pub unchanged: usize,
+    /// What is only in the before tree, the first 25: those the after tree may
+    /// still have, each with its reason, come last. Absent when there is none,
+    /// as the two lists below are (#343).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_relationships: Vec<Relationship>,
+    /// What is only in the after tree, the first 25.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added_relationships: Vec<Relationship>,
+    /// What is in both with different evidence, the first 25.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_relationships: Vec<ChangedRelationship>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.

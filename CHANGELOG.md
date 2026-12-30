@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — the MCP server's `diff` names what changed, and unknown arguments are refused
+
+- `diff` answered only with counts, so an assistant could say that a relationship
+  was removed but not which. It now lists up to 25 of the removed, added and changed
+  ones, each with both ends, the evidence and where it was seen (#343). The counts
+  are as before.
+- An argument a tool does not have was passed over in silence: `blast` with
+  `exclude_tests` answered with the tests in it. It is now refused, with the
+  arguments the tool takes, and every tool's schema says so.
+
 ### Changed — skipped directories named `migrations` are named
 
 A directory called `migrations` is never read, and nothing said so, although a

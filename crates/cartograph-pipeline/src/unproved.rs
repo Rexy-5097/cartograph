@@ -15,7 +15,8 @@
 
 use std::collections::HashSet;
 
-use cartograph_core::{NodeIdentity, NodeKind, identity::identity_parts};
+use cartograph_core::NodeKind;
+use cartograph_core::identity::{IdentityParts, identity_parts};
 use cartograph_graph::diff::EdgeAppearance;
 use cartograph_parser::model::{
     Callee, FileAnalysis, ParseStatus, SourceLanguage, Span, Symbol, SymbolKind,
@@ -108,38 +109,14 @@ fn innermost(file: &FileAnalysis, at: Span) -> Option<&Symbol> {
         .min_by_key(|s| s.span.end_line - s.span.start_line)
 }
 
-/// One end of a relationship, read back from its identity.
-struct End {
-    kind: String,
-    name: String,
-    file: Option<String>,
-}
-
-impl End {
-    fn of(identity: &NodeIdentity) -> Option<Self> {
-        let plain = |field: &str| field.replace("%7C", "|").replace("%25", "%");
-        let mut fields = identity.as_str().split('|');
-        let (kind, name) = (fields.next()?, fields.next()?);
-        let file = match (fields.next()?, fields.next()) {
-            ("1", Some(file)) => Some(plain(file)),
-            _ => None,
-        };
-        Some(Self {
-            kind: kind.to_owned(),
-            name: plain(name),
-            file,
-        })
-    }
-}
-
 impl Analysis {
     /// Why this analysis may lack `edge`, which the earlier one `before` had,
     /// although the code still says it. `None` when nothing here shows that it
     /// does.
     #[must_use]
     pub fn why_unproved(&self, before: &Self, edge: &EdgeAppearance) -> Option<Unproved> {
-        let source = End::of(&edge.identity.source)?;
-        let target = End::of(&edge.identity.target)?;
+        let source = edge.identity.source.parts();
+        let target = edge.identity.target.parts();
         self.not_read_whole(before, edge, &source, &target)
             .or_else(|| match edge.identity.kind {
                 "http-call" => self.refused_since(before, edge),
@@ -154,15 +131,15 @@ impl Analysis {
         &self,
         before: &Self,
         edge: &EdgeAppearance,
-        source: &End,
-        target: &End,
+        source: &IdentityParts,
+        target: &IdentityParts,
     ) -> Option<Unproved> {
         let broken = |file: &str| self.is_newly_broken(before, file);
         let places = [&source.file, &target.file];
         let named = places.into_iter().flatten().map(String::as_str);
         let mut files = std::iter::once(edge.facts.file.as_str()).chain(named);
         let at = files.find(|file| broken(file))?;
-        let there = |end: &End| end.file.as_deref().is_some_and(&broken) || self.has(end);
+        let there = |end: &IdentityParts| end.file.as_deref().is_some_and(&broken) || self.has(end);
         // What asks is read whole, so it has to ask still.
         let asks = broken(&edge.facts.file) || self.still_asks(edge, source, target);
         (there(source) && there(target) && asks).then(|| Unproved {
@@ -189,7 +166,7 @@ impl Analysis {
     }
 
     /// Whether the source still has what an identity names.
-    fn has(&self, end: &End) -> bool {
+    fn has(&self, end: &IdentityParts) -> bool {
         let Some(file) = end.file.as_deref() else {
             return true; // a table is declared by the class that maps it
         };
@@ -205,7 +182,12 @@ impl Analysis {
 
     /// Whether the code at the source of a relationship still says it, in a
     /// file that was read whole.
-    fn still_asks(&self, edge: &EdgeAppearance, source: &End, target: &End) -> bool {
+    fn still_asks(
+        &self,
+        edge: &EdgeAppearance,
+        source: &IdentityParts,
+        target: &IdentityParts,
+    ) -> bool {
         match edge.identity.kind {
             "http-call" => edge
                 .facts
@@ -227,7 +209,7 @@ impl Analysis {
     /// A request from the same function to the same endpoint that is refused,
     /// and that the earlier tree did not have.
     fn refused_since(&self, before: &Self, edge: &EdgeAppearance) -> Option<Unproved> {
-        let source = End::of(&edge.identity.source)?;
+        let source = edge.identity.source.parts();
         let refused = |analysis: &Self| {
             analysis.refused_among(
                 |result| is_sent_by(result, &source),
@@ -254,7 +236,12 @@ impl Analysis {
     }
 
     /// The class is refused as a model now, and the function still names it.
-    fn model_refused(&self, edge: &EdgeAppearance, source: &End, target: &End) -> Option<Unproved> {
+    fn model_refused(
+        &self,
+        edge: &EdgeAppearance,
+        source: &IdentityParts,
+        target: &IdentityParts,
+    ) -> Option<Unproved> {
         let class = if edge.identity.kind == "queries" {
             source
         } else {
@@ -289,7 +276,7 @@ impl Analysis {
 
 /// Whether a request is written in the function, or at the top of the file,
 /// that a relationship starts from.
-fn is_sent_by(result: &cartograph_resolver::MatchResult, source: &End) -> bool {
+fn is_sent_by(result: &cartograph_resolver::MatchResult, source: &IdentityParts) -> bool {
     let sent = &result.client.provenance;
     if Some(sent.file.as_str()) != source.file.as_deref() {
         return false;

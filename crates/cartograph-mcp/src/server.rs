@@ -48,12 +48,14 @@ impl CartographServer {
     }
 }
 
-/// Builds a JSON Schema object for a tool's parameters.
+/// Builds a JSON Schema object for a tool's parameters. It is also what
+/// [`dispatch`] checks a request's arguments against.
 fn schema(properties: &serde_json::Value, required: &[&str]) -> Arc<JsonObject> {
     let value = serde_json::json!({
         "type": "object",
         "properties": properties,
         "required": required,
+        "additionalProperties": false,
     });
     Arc::new(
         value
@@ -89,6 +91,51 @@ fn tree_description(session: &Session, alone: &str) -> String {
 
 fn string_arg(description: &str) -> serde_json::Value {
     serde_json::json!({ "type": "string", "description": description })
+}
+
+/// Refuses an argument the tool does not have.
+///
+/// Read past, it would change nothing and say nothing: `exclude_tests` on
+/// `blast` got an answer that still counted the tests (#343).
+fn known_arguments(
+    session: &Session,
+    name: &str,
+    request: &CallToolRequestParams,
+) -> Result<(), QueryError> {
+    const NAMED: usize = 5;
+    let offered = tools(session);
+    let Some(tool) = offered.iter().find(|tool| tool.name == name) else {
+        return Ok(()); // `dispatch` refuses the tool itself
+    };
+    let taken = tool.input_schema.get("properties");
+    let taken = taken.and_then(serde_json::Value::as_object);
+    let is_taken = |argument: &str| taken.is_some_and(|taken| taken.contains_key(argument));
+    let mut unknown: Vec<String> = request
+        .arguments
+        .iter()
+        .flat_map(JsonObject::keys)
+        .filter(|argument| !is_taken(argument))
+        .cloned()
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    let more = match unknown.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    unknown.truncate(NAMED);
+    let mut taken: Vec<String> = taken
+        .into_iter()
+        .flat_map(|taken| taken.keys().cloned())
+        .collect();
+    taken.sort_unstable();
+    Err(QueryError::Invalid(format!(
+        "`{name}` takes no argument {}{more}; it takes {}. Nothing was analysed.",
+        quoted(&unknown, "or"),
+        quoted(&taken, "and"),
+    )))
 }
 
 /// Reads a required string argument.
@@ -189,7 +236,8 @@ pub fn instructions(session: &Session) -> String {
          error was read only in part, so relationships in it may be missing even \
          without a `warning`. `notes` say what an answer cannot show although \
          everything was read: files in a language that is not supported, a tree \
-         with no backend routes, or an empty list that proves nothing.",
+         with no backend routes, an empty list that proves nothing, or a list that was cut \
+         short.",
         session.tree_advice()
     )
 }
@@ -319,8 +367,10 @@ pub fn tools(session: &Session) -> Vec<Tool> {
             "What did a change do to the architecture? Compares two trees of the SAME \
                      authorized repository. Both must have been granted at launch, which takes \
                      two; a pair naming an ungranted tree is refused before either is \
-                     analysed. A `warning` says that part of a tree could not be read, so the counts may \
-                     not reflect the code; `parsing.before` and `parsing.after` name what.",
+                     analysed. Counts every relationship that was added, removed or changed, \
+                     and lists up to 25 of each with both ends and the evidence. A `warning` \
+                     says that part of a tree could not be read, so the answer may not reflect \
+                     the code; `parsing.before` and `parsing.after` name what.",
             schema(
                 &serde_json::json!({
                     "before": string_arg(&compared),
@@ -343,6 +393,7 @@ pub fn dispatch(
     name: &str,
     request: &CallToolRequestParams,
 ) -> Result<CallToolResult, QueryError> {
+    known_arguments(session, name, request)?;
     match name {
         "map" => {
             let tree = tree_arg(session, request)?;

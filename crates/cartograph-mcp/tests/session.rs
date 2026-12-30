@@ -9,6 +9,7 @@
 //! Trees are throwaway fixtures written under the temporary directory, so these
 //! run anywhere and touch no corpus.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cartograph_mcp::server::{dispatch, instructions, tools};
@@ -378,6 +379,33 @@ fn a_refusal_leaks_neither_path_nor_identity() {
             !message.contains(leak),
             "a refusal leaked {leak:?}: {message}"
         );
+    }
+}
+
+/// A `diff` names relationships, and none of its lists may say where the trees
+/// are either.
+#[test]
+fn a_diff_with_entries_contains_no_path_and_no_identity() {
+    let fixture = Fixture::new("diff-no-abs");
+    let (before, after) = a_base_url_that_moves(&fixture);
+    std::fs::write(after.join("b.ts"), "fetch('/api/orders');\n").expect("write");
+    let session = session(vec![before.clone(), after.clone()]);
+    for (before, after) in [(&before, &after), (&after, &before)] {
+        let answer = as_json(&session.diff(before, after).expect("diff"));
+        for list in ["removed_relationships", "added_relationships"] {
+            assert_eq!(answer[list].as_array().map(Vec::len), Some(1), "{answer:#}");
+        }
+        let text = answer.to_string().replace("\\\\", "/");
+        let root = fixture.root.to_string_lossy().replace('\\', "/");
+        for leak in [
+            root.as_str(),
+            "C:/",
+            "/home/",
+            "/Users/",
+            "granted-repository",
+        ] {
+            assert!(!text.contains(leak), "{leak:?} in {text}");
+        }
     }
 }
 
@@ -884,12 +912,16 @@ fn every_answer_over_an_unparsed_file_says_so() {
     let session = session(vec![after.clone()]);
     let tree = after.to_str().expect("UTF-8");
 
-    for (tool, symbol) in [("map", ""), ("trace", "Order"), ("blast", "Order")] {
-        let value = answer(
-            &session,
-            tool,
-            &serde_json::json!({ "tree": tree, "symbol": symbol }),
-        );
+    for (tool, symbol) in [
+        ("map", None),
+        ("trace", Some("Order")),
+        ("blast", Some("Order")),
+    ] {
+        let mut args = serde_json::json!({ "tree": tree });
+        if let Some(symbol) = symbol {
+            args["symbol"] = symbol.into();
+        }
+        let value = answer(&session, tool, &args);
         assert!(
             value["warning"].as_str().is_some_and(|w| w.contains("1 ")),
             "{tool}: {value:#}"
@@ -1347,6 +1379,265 @@ fn answers_say_which_refused_requests_may_add_to_them() {
     assert!(note.contains("the request was refused: a.ts:3"), "{note}");
     let same = as_json(&session.diff(&before, &before).expect("answers"));
     assert!(same.get("unproved").is_none() && same.get("notes").is_none());
+}
+
+// ── what a diff found (#343) ────────────────────────────────────────────
+
+/// A back end with one handler for each of `paths`, and a client that sends the
+/// requests in `client`.
+fn a_tree(fixture: &Fixture, name: &str, paths: &[&str], client: &str) -> PathBuf {
+    let root = fixture.root.join(name);
+    std::fs::create_dir_all(&root).expect("create");
+    let mut server = "from fastapi import FastAPI\napp = FastAPI()\n".to_owned();
+    for (number, path) in paths.iter().enumerate() {
+        let _ = write!(
+            server,
+            "\n@app.get('{path}')\ndef h{number}():\n    return []\n"
+        );
+    }
+    std::fs::write(root.join("main.py"), server).expect("write");
+    std::fs::write(root.join("web.ts"), client).expect("write");
+    root
+}
+
+#[test]
+fn a_diff_says_what_was_removed_and_added() {
+    let fixture = Fixture::new("diff-names");
+    let paths = ["/api/orders", "/api/items"];
+    let one = "export function load() {\n  fetch('/api/orders');\n}\n";
+    let two = "export function load() {\n  fetch('/api/orders');\n  fetch('/api/items');\n}\n";
+    let before = a_tree(&fixture, "before", &paths, two);
+    let after = a_tree(&fixture, "after", &paths, one);
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let removed = as_json(&session.diff(&before, &after).expect("answers"));
+    assert_eq!(
+        [
+            &removed["added"],
+            &removed["removed"],
+            &removed["changed"],
+            &removed["unchanged"]
+        ],
+        [0, 1, 0, 1],
+        "{removed:#}"
+    );
+    let entries = removed["removed_relationships"].as_array().expect("a list");
+    let [entry] = entries.as_slice() else {
+        panic!("{removed:#}");
+    };
+    let end = |name: &str, file: &str| serde_json::json!({ "name": name, "kind": "function", "file": file });
+    assert_eq!(entry["from"], end("load", "web.ts"));
+    assert_eq!(entry["to"], end("h1", "main.py"));
+    assert_eq!(
+        (&entry["kind"], &entry["file"], &entry["line"]),
+        (&"http-call".into(), &"web.ts".into(), &3.into())
+    );
+    assert_eq!(entry["provenance"], "RouteMatcher");
+    assert!(entry["confidence"].is_number(), "{entry:#}");
+    let evidence = entry["evidence"].as_str().expect("evidence");
+    assert!(evidence.contains("/api/items"), "{evidence}");
+    assert!(entry.get("unproved").is_none(), "{entry:#}");
+    for absent in ["added_relationships", "changed_relationships", "notes"] {
+        assert!(removed.get(absent).is_none(), "{absent}: {removed:#}");
+    }
+
+    let added = as_json(&session.diff(&after, &before).expect("answers"));
+    assert_eq!(added["added"], 1);
+    assert_eq!(added["added_relationships"][0], *entry);
+    assert!(added.get("removed_relationships").is_none(), "{added:#}");
+
+    let same = as_json(&session.diff(&before, &before).expect("answers"));
+    for absent in ["added", "removed", "changed"] {
+        assert_eq!(same[absent], 0);
+        assert!(same.get(format!("{absent}_relationships")).is_none());
+    }
+}
+
+#[test]
+fn a_diff_says_how_a_relationship_changed() {
+    let fixture = Fixture::new("diff-changed");
+    let ask = |path: &str| format!("export const load = () => fetch('{path}');\n");
+    let before = a_tree(&fixture, "before", &["/api/orders"], &ask("/api/orders"));
+    let after = a_tree(&fixture, "after", &["/api/items"], &ask("/api/items"));
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let answer = as_json(&session.diff(&before, &after).expect("answers"));
+    assert_eq!(answer["changed"], 1, "{answer:#}");
+    let entry = &answer["changed_relationships"][0];
+    assert_eq!(entry["fields"], serde_json::json!(["http-contract"]));
+    assert_eq!(entry["from"]["name"], "load");
+    assert_eq!(entry["to"]["name"], "h0");
+    for (side, path) in [("before", "/api/orders"), ("after", "/api/items")] {
+        let evidence = entry[side]["evidence"].as_str().expect("evidence");
+        assert!(evidence.contains(path), "{side}: {evidence}");
+        assert_eq!(entry[side]["file"], "web.ts");
+    }
+}
+
+/// Thirty removed: all counted, twenty-five listed, and the note says so.
+#[test]
+fn a_long_list_is_cut_and_says_so() {
+    let fixture = Fixture::new("diff-long");
+    let paths: Vec<String> = (0..30).map(|n| format!("/api/r{n}")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let sent = |count: usize| {
+        let calls: Vec<String> = paths[..count]
+            .iter()
+            .map(|path| format!("  fetch('{path}');"))
+            .collect();
+        format!("export function load() {{\n{}\n}}\n", calls.join("\n"))
+    };
+    let trees = [0, 5, 30].map(|n| a_tree(&fixture, &format!("t{n}"), &paths, &sent(n)));
+    let session = session(trees.to_vec());
+
+    for (before, after, which) in [(2, 0, "removed"), (0, 2, "added")] {
+        let answer = as_json(
+            &session
+                .diff(&trees[before], &trees[after])
+                .expect("answers"),
+        );
+        assert_eq!(answer[which], 30);
+        let listed = answer[format!("{which}_relationships")].as_array();
+        assert_eq!(listed.map(Vec::len), Some(25));
+        assert_eq!(
+            notes(&answer),
+            [format!(
+                "25 of 30 {which} relationships are listed; `cartograph diff` lists them all."
+            )]
+        );
+    }
+    let answer = as_json(&session.diff(&trees[2], &trees[1]).expect("answers"));
+    let listed = answer["removed_relationships"].as_array();
+    assert_eq!(listed.map(Vec::len), Some(25), "exactly the limit");
+    assert!(answer.get("notes").is_none(), "{answer:#}");
+}
+
+/// What the after tree may still have comes after what it does not, with why,
+/// and the note about it stays the first.
+#[test]
+fn what_is_only_no_longer_proved_comes_last_in_the_list() {
+    let fixture = Fixture::new("diff-unproved");
+    let client = |base: &str, rest: &str| {
+        format!(
+            "import axios from 'axios';\nconst api = axios.create({{ baseURL: {base} }});\n\
+             export const a = () => api.get('/orders');\n{rest}"
+        )
+    };
+    let paths = ["/api/orders", "/api/items"];
+    let gone = "export const z = () => fetch('/api/items');\n";
+    let before = a_tree(&fixture, "before", &paths, &client("'/api'", gone));
+    let after = a_tree(&fixture, "after", &paths, &client("process.env.API", ""));
+    let session = session(vec![before.clone(), after.clone()]);
+
+    let answer = as_json(&session.diff(&before, &after).expect("answers"));
+    assert_eq!(
+        (&answer["removed"], &answer["unproved"]),
+        (&2.into(), &1.into())
+    );
+    let listed = answer["removed_relationships"].as_array().expect("a list");
+    assert_eq!(listed[0]["from"]["name"], "z", "{answer:#}");
+    assert!(listed[0].get("unproved").is_none());
+    assert_eq!(listed[1]["from"]["name"], "a");
+    assert_eq!(listed[1]["unproved"]["reason"], "refused-request");
+    assert!(
+        notes(&answer)[0].starts_with("No longer proved"),
+        "{answer:#}"
+    );
+}
+
+/// The separator of an identity is escaped inside it, and shown as written.
+#[test]
+fn a_name_with_a_separator_in_it_is_shown_as_it_is() {
+    let fixture = Fixture::new("diff-separator");
+    let trees = ["before", "after"].map(|name| {
+        let root = fixture.repo(name);
+        let table = if name == "before" { "a|b%7C" } else { "other" };
+        std::fs::write(
+            root.join("api/models.py"),
+            format!(
+                "from django.db import models\n\nclass Order(models.Model):\n    \
+                 class Meta:\n        db_table = '{table}'\n"
+            ),
+        )
+        .expect("write");
+        root
+    });
+    let session = session(trees.to_vec());
+    let answer = as_json(&session.diff(&trees[0], &trees[1]).expect("answers"));
+    let removed = &answer["removed_relationships"][0];
+    assert_eq!(removed["to"]["name"], "a|b%7C", "{answer:#}");
+    assert!(removed["to"].get("file").is_none(), "{removed:#}");
+}
+
+// ── an argument the tool does not have (#343) ───────────────────────────
+
+#[test]
+fn an_argument_a_tool_does_not_have_is_refused() {
+    let fixture = Fixture::new("unknown-argument");
+    let trees = vec![fixture.repo("before"), fixture.repo("after")];
+    let session = session(trees.clone());
+
+    for (tool, args, expected) in [
+        (
+            "map",
+            serde_json::json!({ "tree": "before", "symbol": "" }),
+            "`map` takes no argument `symbol`; it takes `tree`.",
+        ),
+        (
+            "trace",
+            serde_json::json!({ "tree": "before", "symbol": "Order", "depth": 1 }),
+            "`trace` takes no argument `depth`; it takes `max_depth`, `symbol` and `tree`.",
+        ),
+        (
+            "blast",
+            serde_json::json!({ "tree": "before", "symbol": "Order", "exclude_tests": true }),
+            "`blast` takes no argument `exclude_tests`; it takes `symbol` and `tree`.",
+        ),
+        (
+            "diff",
+            serde_json::json!({ "before": "before", "after": "after", "tree": null }),
+            "`diff` takes no argument `tree`; it takes `after` and `before`.",
+        ),
+        // Before a missing argument, and before a tree that was not granted.
+        (
+            "blast",
+            serde_json::json!({ "tree": "elsewhere", "name": "Order", "Symbol": "Order" }),
+            "`blast` takes no argument `Symbol` or `name`; it takes `symbol` and `tree`.",
+        ),
+        (
+            "map",
+            serde_json::json!({ "a": 1, "b": 1, "c": 1, "d": 1, "e": 1, "f": 1, "g": 1 }),
+            "`map` takes no argument `a`, `b`, `c`, `d` or `e` (and 2 more); it takes `tree`.",
+        ),
+    ] {
+        let error = dispatch(&session, tool, &call(tool, &args)).expect_err("refused");
+        assert!(matches!(error, QueryError::Invalid(_)), "{error:?}");
+        assert_eq!(refusal(&error), format!("{expected} Nothing was analysed."));
+    }
+    for tree in &trees {
+        assert_eq!(session.last_analysis(tree), None, "nothing was analysed");
+    }
+}
+
+/// A client can read from the schema what is refused.
+#[test]
+fn every_schema_names_all_the_arguments_its_tool_takes() {
+    for tool in tools(&session(vec![PathBuf::from("one")])) {
+        assert_eq!(
+            tool.input_schema["additionalProperties"], false,
+            "{}",
+            tool.name
+        );
+    }
+}
+
+/// No arguments at all, which is not an empty object, is still a question.
+#[test]
+fn a_call_without_arguments_is_answered() {
+    let fixture = Fixture::new("no-arguments");
+    let session = session(vec![fixture.repo("granted")]);
+    let bare = CallToolRequestParams::new("map");
+    assert!(dispatch(&session, "map", &bare).is_ok());
 }
 
 fn as_json(answer: &impl serde::Serialize) -> serde_json::Value {

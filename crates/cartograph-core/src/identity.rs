@@ -110,11 +110,35 @@ impl NodeIdentity {
         &self.0
     }
 
+    /// The three fields, read back from the encoding.
+    #[must_use]
+    pub fn parts(&self) -> IdentityParts {
+        // The reverse of `push_field`: `%` last, so that an escaped `%7C` is
+        // not taken for a separator.
+        let plain = |field: &str| field.replace("%7C", "|").replace("%25", "%");
+        let mut fields = self.0.split('|');
+        let mut next = || fields.next().unwrap_or_default();
+        let (kind, name) = (plain(next()), plain(next()));
+        let file = (next() == "1").then(|| plain(next()));
+        IdentityParts { kind, name, file }
+    }
+
     /// Consumes the identity, yielding its canonical encoding.
     #[must_use]
     pub fn into_string(self) -> String {
         self.0
     }
+}
+
+/// What a [`NodeIdentity`] was made from; see [`NodeIdentity::parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityParts {
+    /// The kind, as its [`kind_token`].
+    pub kind: String,
+    /// The artefact's name.
+    pub name: String,
+    /// The repository-relative file, when the artefact has one.
+    pub file: Option<String>,
 }
 
 impl fmt::Display for NodeIdentity {
@@ -237,6 +261,18 @@ pub fn identity_parts(kind: NodeKind, name: &str, file: Option<&str>) -> NodeIde
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_identity_gives_back_what_it_was_made_from() {
+        for name in ["orders", "a|b", "100%", "%7C", "%257C|%25", ""] {
+            for file in [None, Some("api/main.py"), Some("a|b%7C.py"), Some("")] {
+                let parts = identity_parts(NodeKind::EnvVar, name, file).parts();
+                assert_eq!(parts.kind, "env-var");
+                assert_eq!(parts.name, name);
+                assert_eq!(parts.file.as_deref(), file);
+            }
+        }
+    }
 
     #[test]
     fn every_node_kind_is_listed_once_and_read_back_from_its_token() {
