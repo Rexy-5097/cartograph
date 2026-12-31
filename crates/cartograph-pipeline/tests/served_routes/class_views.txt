@@ -1,0 +1,613 @@
+The methods a class-based view does not serve (#343). The form is that of
+cases.txt.
+
+### Django's views serve the methods that they and their bases define
+--- shop/urls.py
+from django.urls import path
+from django.views.generic import TemplateView
+from . import views
+urlpatterns = [
+    path('orders/', views.OrderList.as_view()),
+    path('orders/new/', views.OrderCreate.as_view()),
+    path('orders/<int:pk>/', views.OrderDetail.as_view()),
+    path('orders/<int:pk>/edit/', views.OrderEdit.as_view()),
+    path('orders/<int:pk>/delete/', views.OrderDelete.as_view()),
+    path('contact/', views.Contact.as_view()),
+    path('old/', views.Old.as_view()),
+    path('plain/', views.Plain.as_view()),
+    path('ours/', views.Ours.as_view()),
+    path('both/', views.Both.as_view()),
+    path('signin/', views.SignIn.as_view()),
+    path('about/', TemplateView.as_view(template_name='about.html')),
+    path('empty/', views.Empty.as_view()),
+]
+--- shop/base.py
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.views import View
+class BaseView(LoginRequiredMixin, View):
+    title = ''
+    def get(self, request): ...
+class ExportMixin:
+    def patch(self, request): ...
+--- shop/views.py
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.views import LoginView
+from django.contrib.messages.views import SuccessMessageMixin
+from django.views import View, generic
+from django.views.generic import CreateView, ListView
+from django.views.generic.edit import DeleteView
+from .base import BaseView, ExportMixin
+from .models import Order
+class OrderList(LoginRequiredMixin, ListView):
+    model = Order
+    def get_queryset(self):
+        return super(OrderList, self).get_queryset()
+class OrderCreate(SuccessMessageMixin, CreateView):
+    model = Order
+class OrderDetail(generic.DetailView):
+    model = Order
+    def post(self, request, pk):
+        for field, value in request.POST.items():
+            setattr(self.object, field, value)
+class OrderEdit(generic.UpdateView):
+    model = Order
+class OrderDelete(DeleteView):
+    model = Order
+class Contact(generic.FormView): ...
+class Old(generic.RedirectView): ...
+class Plain(View):
+    async def get(self, request): ...
+    def post(self, request): ...
+class Ours(BaseView):
+    def post(self, request): ...
+class Both(ExportMixin, BaseView): ...
+class SignIn(LoginView): ...
+class Empty(View): ...
+=> GET /orders/ = strong views.OrderList.as_view
+=> POST /orders/ = no-match
+=> HEAD /orders/ = strong views.OrderList.as_view
+=> OPTIONS /orders/ = strong views.OrderList.as_view
+=> ? /orders/ = strong views.OrderList.as_view
+=> - /orders/ = strong views.OrderList.as_view
+=> POST /orders/new/ = strong views.OrderCreate.as_view
+=> PUT /orders/new/ = strong views.OrderCreate.as_view
+=> DELETE /orders/new/ = no-match
+=> POST /orders/7/ = strong views.OrderDetail.as_view
+=> DELETE /orders/7/ = no-match
+=> POST /orders/7/edit/ = strong views.OrderEdit.as_view
+=> PATCH /orders/7/edit/ = no-match
+=> POST /orders/7/delete/ = strong views.OrderDelete.as_view
+=> DELETE /orders/7/delete/ = strong views.OrderDelete.as_view
+=> PUT /orders/7/delete/ = no-match
+=> POST /contact/ = strong views.Contact.as_view
+=> DELETE /contact/ = no-match
+=> PATCH /old/ = strong views.Old.as_view
+=> GET /plain/ = strong views.Plain.as_view
+=> POST /plain/ = strong views.Plain.as_view
+=> PUT /plain/ = no-match
+=> GET /ours/ = strong views.Ours.as_view
+=> POST /ours/ = strong views.Ours.as_view
+=> DELETE /ours/ = no-match
+=> PATCH /both/ = strong views.Both.as_view
+=> POST /both/ = no-match
+=> POST /signin/ = strong views.SignIn.as_view
+=> DELETE /signin/ = no-match
+=> GET /about/ = strong TemplateView.as_view
+=> POST /about/ = no-match
+=> POST /empty/ = strong views.Empty.as_view
+
+### a parameter that is called like a view of Django's is not that view
+--- shop/urls.py
+from django.urls import path
+from django.views.generic import TemplateView
+def urls(TemplateView):
+    return [path('given/', TemplateView.as_view())]
+urlpatterns = []
+--- other/urls.py
+from django.urls import path
+from django.views import generic
+urlpatterns = [path('about/', generic.TemplateView.as_view())]
+=> POST /given/ = strong TemplateView.as_view
+=> POST /about/ = no-match
+
+### a view that serves POST alone
+--- shop/urls.py
+from django.urls import path
+from .views import Pay
+urlpatterns = [path('pay/', Pay.as_view())]
+--- shop/views.py
+from django.views import View
+class Pay(View):
+    def post(self, request): ...
+=> POST /pay/ = strong Pay.as_view
+=> GET /pay/ = no-match
+=> - /pay/ = no-match
+=> HEAD /pay/ = no-match
+=> ? /pay/ = strong Pay.as_view
+
+### Django REST Framework's views, and not its view sets
+--- shop/urls.py
+from django.urls import path
+from rest_framework import generics, routers
+from . import views
+router = routers.DefaultRouter()
+router.register('sets', views.OrderSet)
+urlpatterns = [
+    path('api/', views.Api.as_view()),
+    path('list/', views.ListOnly.as_view()),
+    path('create/', views.CreateOnly.as_view()),
+    path('all/', views.ListCreate.as_view()),
+    path('one/<int:pk>/', views.One.as_view()),
+    path('change/<int:pk>/', views.Change.as_view()),
+    path('mixed/', views.Mixed.as_view()),
+    path('token/', views.Token.as_view()),
+    path('set/', views.OrderSet.as_view({'get': 'list', 'post': 'create'})),
+    path('direct/', generics.ListAPIView.as_view(queryset=[])),
+]
+--- shop/views.py
+from rest_framework import generics, mixins, viewsets
+from rest_framework.authtoken.views import ObtainAuthToken
+from rest_framework.response import Response
+from rest_framework.views import APIView
+class Api(APIView):
+    permission_classes = []
+    def get(self, request):
+        return Response()
+    def delete(self, request): ...
+class ListOnly(generics.ListAPIView): ...
+class CreateOnly(generics.CreateAPIView): ...
+class ListCreate(generics.ListCreateAPIView): ...
+class One(generics.RetrieveUpdateDestroyAPIView): ...
+class Change(generics.RetrieveUpdateAPIView):
+    http_method_names = ['get', 'patch', 'head', 'options']
+class Mixed(mixins.ListModelMixin, mixins.CreateModelMixin, generics.GenericAPIView):
+    def get(self, request): return self.list(request)
+    def post(self, request): return self.create(request)
+class Token(ObtainAuthToken): ...
+class OrderSet(viewsets.ModelViewSet): ...
+=> DELETE /api/ = strong views.Api.as_view
+=> POST /api/ = no-match
+=> GET /list/ = strong views.ListOnly.as_view
+=> POST /list/ = no-match
+=> POST /create/ = strong views.CreateOnly.as_view
+=> GET /create/ = no-match
+=> POST /all/ = strong views.ListCreate.as_view
+=> PUT /all/ = no-match
+=> PATCH /one/7/ = strong views.One.as_view
+=> DELETE /one/7/ = strong views.One.as_view
+=> POST /one/7/ = no-match
+=> PATCH /change/7/ = strong views.Change.as_view
+=> PUT /change/7/ = no-match
+=> DELETE /change/7/ = no-match
+=> POST /mixed/ = strong views.Mixed.as_view
+=> PATCH /mixed/ = no-match
+=> POST /token/ = strong views.Token.as_view
+=> GET /token/ = no-match
+=> POST /set/ = strong views.OrderSet.as_view
+=> DELETE /set/ = strong views.OrderSet.as_view
+=> POST /direct/ = no-match
+
+### http_method_names keeps methods out, and lets in none that is not defined
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('read/', views.Read.as_view()),
+    path('below/', views.Below.as_view()),
+    path('again/', views.Again.as_view()),
+    path('unread/', views.Unread.as_view()),
+    path('upper/', views.Upper.as_view()),
+    path('given/', views.Given.as_view(http_method_names=['get', 'post'])),
+    path('grown/', views.Grown.as_view()),
+]
+--- shop/views.py
+from django.views.generic import CreateView, ListView
+NAMES = ['get', 'post']
+class Read(CreateView):
+    http_method_names = ('get', 'post', 'trace')
+class Below(Read): ...
+class Again(Read):
+    http_method_names = ['put']
+class Unread(ListView):
+    http_method_names = NAMES
+class Upper(CreateView):
+    http_method_names = ['GET']
+class Given(CreateView):
+    http_method_names = ['get']
+class Grown(CreateView):
+    http_method_names = ['get']
+    http_method_names += ['post']
+=> POST /read/ = strong views.Read.as_view
+=> PUT /read/ = no-match
+=> POST /below/ = strong views.Below.as_view
+=> PUT /below/ = no-match
+=> PUT /again/ = strong views.Again.as_view
+=> POST /again/ = no-match
+=> GET /unread/ = strong views.Unread.as_view
+=> POST /unread/ = no-match
+=> POST /upper/ = strong views.Upper.as_view
+=> POST /given/ = strong views.Given.as_view
+=> POST /grown/ = strong views.Grown.as_view
+
+### whatever may add a method leaves the view as it was
+--- shop/urls.py
+from django.urls import path
+from . import broken, starred, views
+urlpatterns = [
+    path('unread/', views.UnreadBase.as_view()),
+    path('missing/', views.MissingBase.as_view()),
+    path('dispatch/', views.Dispatch.as_view()),
+    path('below/', views.BelowDispatch.as_view()),
+    path('assigned/', views.Assigned.as_view()),
+    path('refused/', views.Refused.as_view()),
+    path('decorated/', views.Decorated.as_view()),
+    path('made/', views.Made.as_view()),
+    path('called/', views.Called.as_view()),
+    path('late/', views.Late.as_view()),
+    path('named/', views.Named.as_view()),
+    path('locals/', views.Locals.as_view()),
+    path('own/', views.Own.as_view()),
+    path('own-any/', views.OwnAny.as_view()),
+    path('hooked/', views.Hooked.as_view()),
+    path('either/', views.Either.as_view()),
+    path('patched/', views.Patched.as_view()),
+    path('setattr/', views.Setattr.as_view()),
+    path('looped/', views.Looped.as_view()),
+    path('given/', views.Given.as_view()),
+    path('starred/', starred.Starred.as_view()),
+    path('starred-first/', starred.Direct.as_view()),
+    path('broken/', broken.Broken.as_view()),
+    path('control/', views.Control.as_view()),
+]
+--- shop/more.py
+from django.views import generic
+class ListView(generic.ListView):
+    def post(self, request): ...
+--- shop/meta.py
+class Makes(type): ...
+def answer(view, request): ...
+def add_export(cls): ...
+def mixin(): ...
+--- shop/views.py
+from django.views import View
+from django.views.generic import ListView
+from extra_views import SearchableListMixin
+from . import meta
+from .meta import Makes, answer, mixin
+from .nowhere import LostView
+try:
+    from extra_views import Base
+except ImportError:
+    from django.views.generic import ListView as Base
+class UnreadBase(SearchableListMixin, ListView): ...
+class MissingBase(LostView): ...
+class Dispatch(View):
+    def get(self, request): ...
+    def dispatch(self, request, *args, **kwargs):
+        if request.method == 'POST':
+            return self.save(request)
+        return super().dispatch(request, *args, **kwargs)
+class BelowDispatch(Dispatch): ...
+class Assigned(ListView):
+    post = put = answer
+class Refused(ListView):
+    def http_method_not_allowed(self, request): ...
+@meta.add_export
+class Decorated(ListView): ...
+class Made(ListView, metaclass=Makes): ...
+class Called(mixin(), ListView): ...
+class Late(ListView):
+    def __init__(self, **kwargs):
+        self.post = self.get
+class Named(ListView):
+    if True:
+        from .meta import answer as post
+class Locals(ListView):
+    for name in ('post', 'put'):
+        locals()[name] = answer
+class Own(ListView):
+    def __init__(self, **kwargs):
+        for name, value in kwargs.items():
+            setattr(self, name, value)
+class OwnAny(ListView):
+    def __getattr__(self, name): ...
+class Hooked(ListView):
+    def __init_subclass__(cls): ...
+class Either(Base): ...
+class Patched(ListView): ...
+Patched.post = answer
+class Setattr(ListView): ...
+class Looped(ListView): ...
+class Given(ListView): ...
+class Control(ListView): ...
+for view in (Looped, UnreadBase):
+    view.post = answer
+--- shop/starred.py
+from django.views.generic import ListView, TemplateView
+from .more import *
+class Starred(ListView): ...
+class Direct(TemplateView): ...
+--- shop/broken.py
+from django.views.generic import ListView
+class Broken(ListView):
+    def post(self, request: ...
+--- shop/apps.py
+from .meta import add_export
+from . import views
+setattr(views.Setattr, 'post', print)
+add_export(views.Given)
+=> POST /unread/ = strong views.UnreadBase.as_view
+=> POST /missing/ = strong views.MissingBase.as_view
+=> POST /dispatch/ = strong views.Dispatch.as_view
+=> POST /below/ = strong views.BelowDispatch.as_view
+=> POST /assigned/ = strong views.Assigned.as_view
+=> POST /refused/ = strong views.Refused.as_view
+=> POST /decorated/ = strong views.Decorated.as_view
+=> POST /made/ = strong views.Made.as_view
+=> POST /called/ = strong views.Called.as_view
+=> POST /late/ = strong views.Late.as_view
+=> POST /named/ = strong views.Named.as_view
+=> POST /locals/ = strong views.Locals.as_view
+=> POST /own/ = strong views.Own.as_view
+=> POST /own-any/ = strong views.OwnAny.as_view
+=> POST /hooked/ = strong views.Hooked.as_view
+=> POST /either/ = strong views.Either.as_view
+=> POST /patched/ = strong views.Patched.as_view
+=> POST /setattr/ = strong views.Setattr.as_view
+=> POST /looped/ = strong views.Looped.as_view
+=> POST /given/ = strong views.Given.as_view
+=> POST /starred/ = strong starred.Starred.as_view
+=> POST /starred-first/ = no-match
+=> POST /broken/ = strong broken.Broken.as_view
+=> POST /control/ = no-match
+
+### a class that may be either of two leaves the view as it was
+--- shop/urls.py
+from django.urls import path
+from . import starred, views
+urlpatterns = [
+    path('itself/', views.Itself.as_view()),
+    path('ours/', views.Ours.as_view()),
+    path('starred/', starred.Starred.as_view()),
+    path('beside/', starred.Beside.as_view()),
+    path('taken/', views.Taken.as_view()),
+    path('later/', views.Later.as_view()),
+    path('mixed/', views.Mixed.as_view()),
+    path('based/', views.Based.as_view()),
+    path('one/', views.One.as_view()),
+    path('control/', views.Control.as_view()),
+]
+--- shop/views.py
+from django.views import View
+from .compat import Base, Mix, Single
+try:
+    from extra_views import Itself
+except ImportError:
+    class Itself(View):
+        def get(self, request): ...
+try:
+    from .paid import Ours
+except ImportError:
+    class Ours(View):
+        def get(self, request): ...
+try:
+    import extra_views
+    Taken = extra_views.Taken
+except ImportError:
+    class Taken(View):
+        def get(self, request): ...
+class Later(View):
+    def get(self, request): ...
+try:
+    from extra_views import Later
+except ImportError:
+    pass
+class Mixed(Mix, View):
+    def get(self, request): ...
+class Based(Base): ...
+class One(Single): ...
+class Control(View):
+    def get(self, request): ...
+--- shop/compat.py
+from django.views import View
+try:
+    from extra_views import Base, Mix
+except ImportError:
+    class Mix: ...
+    class Base(View):
+        def get(self, request): ...
+class Single(View):
+    def get(self, request): ...
+--- shop/paid.py
+from django.views import View
+class Ours(View):
+    def post(self, request): ...
+--- shop/starred.py
+from django.views.generic import TemplateView
+try:
+    from .everything import *
+except ImportError:
+    class Starred(TemplateView): ...
+class Beside(TemplateView): ...
+--- shop/everything.py
+from django.views import View
+class Starred(View):
+    def post(self, request): ...
+=> POST /itself/ = strong views.Itself.as_view
+=> POST /ours/ = strong views.Ours.as_view
+=> POST /starred/ = strong starred.Starred.as_view
+=> POST /beside/ = no-match
+=> POST /taken/ = strong views.Taken.as_view
+=> POST /later/ = strong views.Later.as_view
+=> POST /mixed/ = strong views.Mixed.as_view
+=> POST /based/ = strong views.Based.as_view
+=> GET /one/ = strong views.One.as_view
+=> POST /one/ = no-match
+=> POST /control/ = no-match
+
+### and what cannot add one does not
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('assigned/', views.Assigned.as_view()),
+    path('exempt/', views.Exempt.as_view()),
+    path('several/', views.Several.as_view()),
+    path('on-get/', views.OnGet.as_view()),
+    path('ours/', views.OursFirst.as_view()),
+    path('described/', views.Described.as_view()),
+    path('sets/', views.Sets.as_view()),
+    path('tested/', views.Tested.as_view()),
+    path('typed/', views.Typed.as_view()),
+]
+--- shop/access.py
+def staff_only(view): ...
+def answer(view, request): ...
+--- shop/tests.py
+from unittest import mock
+from . import views
+views.Tested.post = mock.Mock()
+mock.patch.object(views.Tested, 'put')
+--- shop/views.py
+from abc import ABC, abstractmethod
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import cache_page
+from django.views.decorators.csrf import csrf_exempt
+from django.views.generic import ListView
+from drf_spectacular.utils import extend_schema
+from rest_framework.views import APIView
+from .access import answer, staff_only
+class Assigned(ListView):
+    post = put = answer
+@method_decorator(csrf_exempt, name='dispatch')
+class Exempt(ListView): ...
+@method_decorator([csrf_exempt, cache_page(60)], name='dispatch')
+class Several(ListView): ...
+@method_decorator(staff_only, name='get')
+class OnGet(ListView): ...
+@method_decorator(staff_only, name='dispatch')
+class OursFirst(ListView): ...
+@extend_schema(tags=['orders'])
+class Described(APIView):
+    def get(self, request): ...
+class Sets(ListView):
+    def __init__(self, **kwargs):
+        self.title, self.kind = 'a', 'b'
+        setattr(self, 'extra', 1)
+        self.session.post = None
+class Tested(ListView): ...
+class Typed(ListView, ABC):
+    @abstractmethod
+    def title(self): ...
+=> PUT /assigned/ = strong views.Assigned.as_view
+=> DELETE /assigned/ = no-match
+=> POST /exempt/ = no-match
+=> POST /several/ = no-match
+=> POST /on-get/ = no-match
+=> POST /ours/ = strong views.OursFirst.as_view
+=> POST /described/ = no-match
+=> POST /sets/ = no-match
+=> POST /tested/ = no-match
+=> POST /typed/ = no-match
+
+### Django does not go on to another view, and Flask does
+--- shop/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [
+    path('d/orders/latest/', views.Latest.as_view()),
+    path('d/orders/<str:number>/', views.Order.as_view()),
+]
+--- shop/views.py
+from django.views import View
+class Latest(View):
+    def get(self, request): ...
+class Order(View):
+    def get(self, request, number): ...
+    def delete(self, request, number): ...
+--- app.py
+from flask import Flask
+from flask.views import MethodView
+app = Flask(__name__)
+class Latest(MethodView):
+    def get(self): ...
+class Order(MethodView):
+    def get(self, number): ...
+    def delete(self, number): ...
+app.add_url_rule('/f/orders/latest', view_func=Latest.as_view('latest'))
+app.add_url_rule('/f/orders/<number>', view_func=Order.as_view('order'))
+=> GET /d/orders/latest/ = strong views.Latest.as_view
+=> DELETE /d/orders/latest/ = no-match
+=> DELETE /d/orders/7/ = strong views.Order.as_view
+=> GET /f/orders/latest = strong Latest.as_view
+=> DELETE /f/orders/latest = strong Order.as_view
+=> PUT /f/orders/latest = no-match
+
+### Flask's views
+--- app.py
+from flask import Flask, views
+from flask.views import MethodView, View
+from ours import Service, Unread
+app = Flask(__name__)
+own = Service(__name__)
+NAMES = ['GET', 'POST']
+class Base(MethodView):
+    decorators = []
+    def get(self): ...
+class Below(Base):
+    def post(self):
+        methods = NAMES
+class Stated(MethodView):
+    methods = ['POST']
+    def post(self): ...
+class BelowStated(Stated):
+    def get(self): ...
+class Plain(View):
+    def dispatch_request(self): ...
+class Posts(views.View):
+    methods = {'GET', 'post'}
+    def dispatch_request(self): ...
+class Names(View):
+    methods = NAMES
+class Later(View): ...
+Later.methods = NAMES
+class Lost(Unread):
+    def get(self): ...
+app.add_url_rule('/base', view_func=Base.as_view('base'))
+app.add_url_rule('/below', view_func=Below.as_view('below'))
+app.add_url_rule('/stated', view_func=Stated.as_view('stated'))
+app.add_url_rule('/below-stated', view_func=BelowStated.as_view('below-stated'))
+app.add_url_rule('/plain', view_func=Plain.as_view('plain'))
+app.add_url_rule('/posts', view_func=Posts.as_view('posts'))
+app.add_url_rule('/names', view_func=Names.as_view('names'))
+app.add_url_rule('/later', view_func=Later.as_view('later'))
+app.add_url_rule('/lost', view_func=Lost.as_view('lost'))
+app.add_url_rule('/given', view_func=Base.as_view('given'), methods=NAMES)
+own.add_url_rule('/own', view_func=Base.as_view('own'))
+view = Base.as_view('view')
+app.add_url_rule('/view', view_func=view)
+--- ours.py
+from flask import Flask
+from elsewhere import Unread
+class Service(Flask):
+    def add_url_rule(self, rule, **options): ...
+=> GET /base = strong Base.as_view
+=> POST /base = no-match
+=> OPTIONS /base = strong Base.as_view
+=> POST /below = strong Below.as_view
+=> PUT /below = no-match
+=> POST /stated = strong Stated.as_view
+=> GET /stated = no-match
+=> GET /below-stated = strong BelowStated.as_view
+=> POST /below-stated = strong BelowStated.as_view
+=> PUT /below-stated = no-match
+=> GET /plain = strong Plain.as_view
+=> POST /plain = no-match
+=> POST /posts = strong Posts.as_view
+=> PUT /posts = no-match
+=> PUT /names = strong Names.as_view
+=> POST /later = strong Later.as_view
+=> PUT /lost = strong Lost.as_view
+=> POST /given = strong Base.as_view
+=> POST /own = strong Base.as_view
+=> POST /view = strong view

@@ -265,6 +265,57 @@ local, a nested `def` or the variable of a comprehension or lambda of that name
 is not seen, and the edge goes to the module-level view. After a star import it
 is seen, and refused.
 
+### Which methods a class serves
+
+Django and Flask answer a request with the method of the class that is named like
+it. So a class-based view that has no `post`, its own or inherited, does not serve
+a `POST`, and such a request is not linked to it (#343). The bases are followed
+through the project, and what the frameworks' own bring is known:
+
+| Base | Methods |
+|---|---|
+| `View`, `APIView`, `GenericAPIView`, the mixins of `django.views.generic` other than `DeletionMixin`, those of `rest_framework.mixins` and of `django.contrib.auth.mixins`, `SuccessMessageMixin`, `ABC` | none |
+| `TemplateView`, `ListView`, `DetailView` and the views of dates | `GET` |
+| `FormView`, `CreateView`, `UpdateView`, `LoginView` and the forms for a password | `GET`, `POST`, `PUT` |
+| `DeleteView` | `GET`, `POST`, `DELETE` |
+| `RedirectView` | all |
+| `ListAPIView`, `RetrieveAPIView`, `CreateAPIView`, `UpdateAPIView`, `DestroyAPIView` and those that combine them | those of their names; an update is `PUT` and `PATCH` |
+| `ObtainAuthToken` | `POST` |
+| Flask's and Quart's `MethodView` | those it has functions for, and the `methods` it states |
+| Flask's and Quart's `View` | its `methods`, or `GET` |
+
+`http_method_names` keeps methods out when it is a list of plain strings; any
+other value rules nothing more out. The same table is used for a view of a
+framework that the URL conf names itself, `TemplateView.as_view(…)`.
+
+The methods are taken as **not known**, and the view keeps every request, when:
+
+- a base is not in the table and not read, such as one of another library, a call
+  or `ListView[Order]`; view sets are such a base;
+- the class itself or a base may be either of two, in the file that declares it or
+  in the one that names it: `try: from lib import Upload` with a `class Upload` of
+  the project under `except ImportError`. An import of the same name counts
+  wherever it stands in the file, and so does a star import that may bring it;
+- a class has a metaclass, a `dispatch`, `setup`, `as_view`,
+  `http_method_not_allowed`, `__getattr__`, `__getattribute__`, `__new__` or
+  `__init_subclass__` of its own, uses `locals()`, `exec` and the like, or sets
+  something on itself that may be a method (`self.post = …`,
+  `setattr(self, name, value)`);
+- a class is decorated, except by `method_decorator(…, name="get")`, by a
+  decorator of Django's own on `dispatch`, or by drf-spectacular's
+  `extend_schema`;
+- the application gives the class to something else, or changes it: `add(Orders)`,
+  `for view in (Orders, Items)`, `Orders.post = answer`. This goes by the last
+  name, so any class of that name counts. What only a test does this to is left
+  as it is;
+- its name starts in lower case, or its file has a syntax error;
+- no method at all is found.
+
+A view held in a variable (`order_list = OrderList.as_view()`) or wrapped
+(`login_required(OrderList.as_view())`) names no class, and keeps every request
+too. In Flask the object of `add_url_rule` has to be of a class imported from
+Flask or Quart, and the call must not give methods itself.
+
 Two limits are deliberate:
 
 - **A wrapper call names no handler.** In `login_required(views.orders)` the
