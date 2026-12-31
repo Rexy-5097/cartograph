@@ -29,6 +29,46 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   analysed before this version shows the new links as added, and a file with
   `type X = …` has one symbol more for each.
 
+### Added — SQLModel models and their tables are read
+
+- A FastAPI and SQLModel project reached no table, and the output did not say why
+  (#321). A class under `SQLModel` with `table=True` in its statement is now a
+  model. Its table is its `__tablename__`, or that of its nearest base, or the
+  class name in lower case: `heroteam` for `HeroTeam`. The base may be written in
+  any way that leads to `sqlmodel`, also through classes and modules of the project.
+- The schemas beside a model (`UserBase`, `UserCreate`, `UserPublic`), a class with
+  `table=False` and a class that inherits from a table model are no models, and do
+  not make the model's name ambiguous.
+- `session.exec(select(Order))`, `session.get(Order, id)`, `delete(Order)` and the
+  other SQLAlchemy queries reach such a model. So do `User.model_validate(...)`,
+  which makes a row as `User(...)` does, and `select(col(Order.id))`.
+- A table is refused, with the reason, when the class or a base names it in a way
+  that is not a string literal, or when the class is under another table model. Where
+  `table` itself is not a literal, the class is listed as a possible model.
+- The summary has a line `possible models` when there are any, and the text of `match`
+  lists each with its place and its reason. It gave only their number, and said of all
+  that their base is outside the project. The JSON lists them as before.
+- The schema of a table, `Relationship(...)`, and what a `__tablename__` method
+  returns are not read.
+- Two SQLModels of one name are both refused, as two models of one name are. But
+  where one model of SQLAlchemy or Django shares its name with SQLModels, that one
+  keeps its table and its links, and each SQLModel is listed as a possible model with
+  the reason.
+
+### Fixed — a star import that brings another class of a model's name
+
+After `from app.schemas import *`, where `app/schemas.py` has a `User` of its own,
+`User(id=1)` was linked to the model `User` in another module. It is not linked now.
+A name that no star import is known to bind to another class is read as before (#321).
+
+### Fixed — a session under the project's own name for it is known
+
+`DatabaseDep = Annotated[Session, Depends(get_db)]` is how a FastAPI project names its
+session. `tx.get(Order, 1)` with `tx: DatabaseDep` was not read, because neither name
+says `session` (#321). The type in the `Annotated`, here or in the module it is
+imported from, now decides. So `db: RepoDep` is no session when that type is a class of
+the project with a `get` of its own; it was taken for one because of the name `db`.
+
 ### Fixed — two methods with one name in one file are two functions
 
 - `AuditRepo.create` and a route handler `create` in the same file were one

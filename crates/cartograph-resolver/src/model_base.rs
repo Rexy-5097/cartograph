@@ -72,9 +72,10 @@ const OTHER_LIBRARIES: [&str; 18] = [
 
 /// Packages whose model bases are all in [`exported_model_base`], so that any
 /// other name they export is not one.
-const ORM_LIBRARIES: [&str; 4] = [
+const ORM_LIBRARIES: [&str; 5] = [
     "django.db",
     "sqlalchemy",
+    "sqlmodel",
     "flask_sqlalchemy",
     "flask_appbuilder",
 ];
@@ -136,6 +137,10 @@ enum Thing {
     Database(TableNames),
     /// That `Model`: `SQLAlchemy`'s declarative base, one that may name tables.
     DatabaseModel(TableNames),
+    /// The `SQLModel` of `sqlmodel`, or a project class deriving from it.
+    /// Deriving from it makes no model by itself, so to every other question it
+    /// is something else; see [`crate::sqlmodel`] (#321).
+    SqlModel { itself: bool },
     /// A module of the project, by path.
     Module(String),
     /// A dotted path inside the project that is no file: a package without an
@@ -160,6 +165,7 @@ impl Thing {
             Self::Bare
             | Self::Plain
             | Self::Module(_)
+            | Self::SqlModel { .. }
             | Self::Database(_)
             | Self::DatabaseClass(_) => true,
             Self::Outside(path) => {
@@ -210,6 +216,7 @@ fn exported_model_base(module: &str, name: &str) -> Option<Thing> {
         "SQLAlchemy" if module_is_in(module, "flask_sqlalchemy") => {
             Some(Thing::DatabaseClass(TableNames::AfterTheClass(Vec::new())))
         }
+        "SQLModel" if module_is_in(module, "sqlmodel") => Some(Thing::SqlModel { itself: true }),
         // Its `Model` named tables through Flask-SQLAlchemy's metaclass, and
         // since version 5 is a plain declarative base.
         "SQLA" if module_is_in(module, "flask_appbuilder") => Some(Thing::DatabaseClass(
@@ -242,6 +249,15 @@ fn judge(things: &[Thing]) -> BaseVerdict {
         None if other == count && !things.is_empty() => BaseVerdict::Other,
         _ => BaseVerdict::Unproven,
     }
+}
+
+/// Whether each of `things` is a `SQLModel`, and there is one.
+fn are_sqlmodel(things: &[Thing]) -> bool {
+    let mut bound = things
+        .iter()
+        .filter(|t| **t != Thing::Placeholder)
+        .peekable();
+    bound.peek().is_some() && bound.all(|t| matches!(t, Thing::SqlModel { .. }))
 }
 
 /// The things a name can be when only one of `branches` runs, as in a
@@ -396,6 +412,30 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
             .then(|| names.clone())
     }
 
+    /// Whether every binding of a base that runs is `sqlmodel`'s `SQLModel` or a
+    /// class deriving from it, and there is one.
+    fn is_sqlmodel(&mut self, file: &FileAnalysis, base: &str) -> bool {
+        are_sqlmodel(&self.written(file, base))
+    }
+
+    /// Whether a base is `sqlmodel`'s `SQLModel`, not a class of the project that
+    /// derives from it.
+    pub(crate) fn is_sqlmodel_itself(&mut self, file: &FileAnalysis, base: &str) -> bool {
+        let things = self.written(file, base);
+        are_sqlmodel(&things) && !things.contains(&Thing::SqlModel { itself: false })
+    }
+
+    /// The base that makes a class a `SQLModel`, when one does (#321).
+    pub(crate) fn sqlmodel_base(&mut self, file: &FileAnalysis, class: &Symbol) -> Option<String> {
+        let mut bases = class.bases.iter();
+        bases.find(|base| self.is_sqlmodel(file, base)).cloned()
+    }
+
+    /// What a base proves, however it is written.
+    pub(crate) fn verdict(&mut self, file: &FileAnalysis, base: &str) -> BaseVerdict {
+        judge(&self.written(file, base))
+    }
+
     /// The things a name or dotted name written in `file` can be. A
     /// conventional spelling that [`judge_written`] accepts is what it says.
     fn written(&mut self, file: &FileAnalysis, written: &str) -> Vec<Thing> {
@@ -542,6 +582,9 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
             let things = self.written(file, base);
             if let [Thing::DatabaseClass(names)] = things.as_slice() {
                 return Thing::DatabaseClass(of_a_subclass(file, class, names));
+            }
+            if are_sqlmodel(&things) {
+                return Thing::SqlModel { itself: false };
             }
             match judge(&things) {
                 BaseVerdict::Orm(evidence) => return Thing::Orm(evidence),
@@ -781,7 +824,9 @@ impl<'i, 'f> ModelTrace<'i, 'f> {
         let mut perhaps: Vec<Thing> = Vec::new();
         for import in stars {
             let module = import.specifier.as_str();
-            let bound = if name == SHARED_BASE && MODEL_STAR_MODULES.contains(&module) {
+            let bound = if (name == SHARED_BASE && MODEL_STAR_MODULES.contains(&module))
+                || (name == "SQLModel" && module == "sqlmodel")
+            {
                 exported_model_base(module, name).into_iter().collect()
             } else if is_in_any(module, &OTHER_LIBRARIES) && self.is_library(module) {
                 perhaps.push(Thing::Outside(join_specifier(module, name)));

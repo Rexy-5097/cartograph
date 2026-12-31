@@ -147,6 +147,7 @@ pub mod urlconf;
 mod receivers;
 pub mod senders;
 mod shared_table;
+mod sqlmodel;
 mod view_methods;
 mod wrappers;
 

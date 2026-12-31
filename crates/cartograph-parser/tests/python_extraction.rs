@@ -16,7 +16,7 @@ use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
     ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
-    StringFact, Symbol, SymbolKind, TemplatePart, UrlObservation,
+    StringFact, Symbol, SymbolKind, TableKeyword, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -1279,6 +1279,63 @@ fn bases_that_are_not_names_and_dunder_all_are_recorded_for_the_resolver() {
     let json = serde_json::to_value(&analysis).unwrap();
     assert!(json.get("dunder_all").is_none(), "{json}");
     assert!(json["symbols"][1].get("other_bases").is_none(), "{json}");
+}
+
+#[test]
+fn what_a_class_statement_says_of_a_table_is_kept() {
+    let analysis = analyze_source(
+        "class A(M, table=True): ...\nclass B(M, table=False): ...\nclass C(M, table=(True)): ...\nclass D(M, table=FLAG): ...\nclass E(M, table=conf.TABLES): ...\nclass F(M, table=not x): ...\nclass G(M, **opts): ...\nclass H(M, table=None): ...\nclass I(M, registry=r): ...\nclass J(M, table=True, **opts): ...\nclass K(M): ...\nclass L(M, metaclass=T, frozen=True): ...\nclass N: ...\n",
+    );
+    let unread = |name: Option<&str>| TableKeyword::Unread(name.map(str::to_owned));
+    let expected = [
+        ("A", TableKeyword::Is(true), false),
+        ("B", TableKeyword::Is(false), false),
+        ("C", TableKeyword::Is(true), false),
+        ("D", unread(Some("FLAG")), false),
+        ("E", unread(Some("conf.TABLES")), false),
+        ("F", unread(None), false),
+        ("G", unread(Some("**opts")), false),
+        ("H", TableKeyword::Is(false), false),
+        ("I", TableKeyword::Absent, true),
+        ("J", TableKeyword::Is(true), false),
+    ];
+    let found = &analysis.module_facts.class_tables;
+    // A class that says nothing of a table is not among them.
+    assert_eq!(found.len(), expected.len());
+    for (said, (class, table, has_registry)) in found.iter().zip(expected) {
+        assert_eq!(said.class, find(&analysis, class).span, "{class}");
+        assert_eq!(
+            (&said.table, said.has_registry),
+            (&table, has_registry),
+            "{class}"
+        );
+    }
+    // The `parse --json` document does not change.
+    let json = serde_json::to_string(&analysis).unwrap();
+    assert!(!json.contains("class_tables"), "{json}");
+}
+
+#[test]
+fn an_annotated_alias_is_kept_by_its_type() {
+    let analysis = analyze_source(
+        "import typing as t\nA = Annotated[Session, Depends(get_db)]\nB: TypeAlias = t.Annotated[AsyncSession | None, Depends(get_redis)]\nC = Annotated[db.Session, \"a cache\"]\nQ = Annotated[\"Session\", 1]\nD = Optional[Session]\nE = Annotated\ndef f():\n    G = Annotated[Session, 1]\nclass H:\n    I = Annotated[Session, 1]\n",
+    );
+    let kept: Vec<(&str, Vec<&str>)> = analysis
+        .query_facts
+        .annotated
+        .iter()
+        .map(|(name, words)| (name.as_str(), words.iter().map(String::as_str).collect()))
+        .collect();
+    // What stands beside the type is left out, and only a module's are kept.
+    assert_eq!(
+        kept,
+        vec![
+            ("A", vec!["Session"]),
+            ("B", vec!["AsyncSession", "None"]),
+            ("C", vec!["db", "Session"]),
+            ("Q", vec!["Session"]),
+        ]
+    );
 }
 
 #[test]
