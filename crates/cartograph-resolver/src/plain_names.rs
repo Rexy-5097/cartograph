@@ -23,11 +23,11 @@ impl Declared {
     }
 }
 
-/// The functions and variables of a file that no named function or class
-/// holds, by name.
+/// The functions and variables of a file, by name.
 ///
 /// Members of an object and of a class are not among them: `load()` never
-/// reaches `api.load`.
+/// reaches `api.load`. One that a named function or class holds is here only
+/// to hide those further out: a call that means it is not followed.
 #[derive(Debug)]
 pub(crate) struct PlainNames<'f> {
     file: &'f FileAnalysis,
@@ -38,9 +38,7 @@ impl<'f> PlainNames<'f> {
     pub(crate) fn of(file: &'f FileAnalysis) -> Self {
         let mut by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
         for symbol in &file.symbols {
-            if symbol.enclosing.is_none()
-                && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Variable)
-            {
+            if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Variable) {
                 by_name.entry(&symbol.name).or_default().push(symbol);
             }
         }
@@ -65,7 +63,7 @@ impl<'f> PlainNames<'f> {
     pub(crate) fn bound_at(&self, name: &str, binding: Span) -> Option<Declared> {
         let named = self.by_name.get(name)?.iter();
         let bound = named
-            .filter(|symbol| contains(symbol.span, binding))
+            .filter(|symbol| symbol.enclosing.is_none() && contains(symbol.span, binding))
             .max_by_key(|symbol| (symbol.span.start_line, symbol.span.start_column))?;
         self.innermost(name, |container| container == bound.container)
     }
@@ -83,7 +81,8 @@ impl<'f> PlainNames<'f> {
             // A variable that is no `const` of the module is not known to hold
             // a function, and is no node.
             (Some(only), None)
-                if only.kind == SymbolKind::Function || only.value_span.is_some() =>
+                if only.enclosing.is_none()
+                    && (only.kind == SymbolKind::Function || only.value_span.is_some()) =>
             {
                 Some(Declared::of(self.file, only))
             }

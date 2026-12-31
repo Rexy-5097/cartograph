@@ -156,6 +156,28 @@ fn a_change_beside_a_function_does_not_rename_it() {
     assert_eq!(changes(&before, &turned), [0; 3]);
 }
 
+/// The same in TypeScript: neither the object's requests nor the URL that a
+/// function of the module makes depend on a class beside them.
+#[test]
+fn a_class_beside_a_client_changes_none_of_its_requests() {
+    let client = "\
+export const path = (id: string) => `/api/orders`;
+export const api = { send: () => fetch('/api/orders', { method: 'POST' }) };
+export const again = () => api.send();
+export const other = () => fetch(path('1'), { method: 'POST' });
+";
+    let class = "export class Unrelated { send() { return 1; } path() { return 2; } again() {} }\n";
+    let trees = ["", class].map(|class| {
+        let repo = shop(&format!("client-{}", class.len()), SHOP);
+        repo.write("web/client.ts", &format!("{client}{class}"));
+        repo
+    });
+    let found = edges(&trees[0].graph());
+    assert!(found.contains(&"again -> api.send".to_owned()), "{found:?}");
+    assert!(found.contains(&"other -> create".to_owned()), "{found:?}");
+    assert_eq!(changes(&trees[0], &trees[1]), [0; 3]);
+}
+
 /// What a function is called depends on the whole of its file, and on no other.
 #[test]
 fn an_incremental_run_names_what_a_clean_one_does() {

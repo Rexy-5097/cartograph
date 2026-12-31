@@ -866,7 +866,7 @@ fn pairs(source: &str) -> Vec<String> {
 #[test]
 fn a_plain_call_reaches_the_function_that_is_visible_there() {
     let request = "return fetch('/api/x');";
-    let cases: [(&str, String, &[&str]); 9] = [
+    let cases: [(&str, String, &[&str]); 11] = [
         (
             "a method calls the function of the module that has its name",
             format!(
@@ -922,6 +922,20 @@ fn a_plain_call_reaches_the_function_that_is_visible_there() {
                 "export function load(a: string): void;\nexport function load(a: number): void;\nexport function load(a: any) {{ {request} }}\nexport function go() {{ return load(1); }}"
             ),
             &["go -> load"],
+        ),
+        (
+            "one nested in the caller is not that of a callback elsewhere",
+            format!(
+                "function a() {{ function load() {{ return 1; }} load(); }}\n$(() => {{\n  function load() {{ {request} }}\n  function run() {{ load(); }}\n}});"
+            ),
+            &["run -> load"],
+        ),
+        (
+            "nor is one nested in a method that of the module",
+            format!(
+                "export function load() {{ {request} }}\nclass A {{ go() {{ function load() {{ return 1; }} return load(); }} }}\nclass B {{ go() {{ return load(); }} }}"
+            ),
+            &["B.go -> load"],
         ),
         (
             "a variable is no function",

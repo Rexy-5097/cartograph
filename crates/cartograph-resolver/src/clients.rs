@@ -42,8 +42,8 @@ use cartograph_parser::clients::{
     ClientRequest, ClientScope, ScopeKind,
 };
 use cartograph_parser::model::{
-    FileAnalysis, HttpCallObservation, HttpMethodHint, RequestContext, Span, TemplatePart,
-    UrlObservation,
+    FileAnalysis, HttpCallObservation, HttpMethodHint, RequestContext, Span, SymbolKind,
+    TemplatePart, UrlObservation,
 };
 
 use crate::dynamic::{ExportedConstants, resolve_url, scope_for_file_in};
@@ -562,7 +562,10 @@ impl<'a> ClientBases<'a> {
             }
         }
         sends_nothing(&format!("globalThis.{name}"))
-            && !file.symbols.iter().any(|symbol| symbol.name == root)
+            && !file.symbols.iter().any(|symbol| {
+                // `localStorage.setItem()` never means a method.
+                symbol.name == root && symbol.kind != SymbolKind::Method
+            })
     }
 
     fn base_of(&self, value: &Value<'a>) -> Base {

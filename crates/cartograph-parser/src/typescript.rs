@@ -621,14 +621,14 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 
 /// How many declarations anywhere in the file bear each name.
 ///
-/// Counted: functions, classes, methods (of a class or an object), class
-/// fields, interfaces, type aliases, enums, every identifier a variable
-/// declaration or an import binds, an anonymous default export (`default`),
-/// and each object-literal property [`property_function`] would name.
-/// Locals count too. A property function is named only when its key is
-/// counted once, so counting more than the graph would merge only ever keeps
-/// a request on its file; counting less could credit it to a function that
-/// does not make it (#166 review).
+/// Counted: functions, classes, methods of an object, interfaces, type
+/// aliases, enums, every identifier a variable declaration or an import binds,
+/// an anonymous default export (`default`), and each object-literal property
+/// [`property_function`] would name. Locals count too. A property function is
+/// named only when its key is counted once, so counting more only ever keeps a
+/// request on its file (#166 review). Members of a class are not counted: a
+/// class that is added to a file must not move the requests of an object in it
+/// (#301).
 ///
 /// The second is the names the module's top level binds, and the third those
 /// of them that something below its top level binds too. The second are the names a call can be resolved through, so these
@@ -665,6 +665,10 @@ fn declared_and_hidden_names(
         top_levels.push(top_level);
         let mut found: Vec<String> = Vec::new();
         match kind {
+            // The full name of a class's member says the class (#301), so no
+            // property shares it.
+            "method_definition" | "public_field_definition" | "field_definition"
+                if outline.kinds[parent] == "class_body" => {}
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
@@ -672,8 +676,6 @@ fn declared_and_hidden_names(
             | "abstract_class_declaration"
             | "class"
             | "method_definition"
-            | "public_field_definition"
-            | "field_definition"
             | "interface_declaration"
             | "type_alias_declaration"
             | "enum_declaration" => {
@@ -1571,7 +1573,8 @@ impl<'src> Walker<'src> {
                 // local `submit` of R-07: a property is a member, reached
                 // through its object from anywhere the object goes.
                 //
-                // And only when nothing else in the file bears the key's name.
+                // And only when nothing else in the file bears the key's name,
+                // except a member of a class.
                 // The rule is older than full names (#301), which tell
                 // `api.save` from a module function `save`. It stays because
                 // the keys around a property are not part of its name:
