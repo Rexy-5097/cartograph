@@ -2548,11 +2548,30 @@ impl<'a> Names<'a> {
         attribute: &str,
         hops: usize,
     ) -> Bound<'a> {
+        match self.module_with(file, qualifier, attribute, hops) {
+            Ok(module) => match self.bind_module(module, attribute) {
+                Bound::Unbound => Bound::Unknown,
+                bound => bound,
+            },
+            Err(bound) => bound,
+        }
+    }
+
+    /// The module that `qualifier` is, whose `attribute` is asked for: see
+    /// [`Self::bind_attribute`]. When it is not one module of the project, what
+    /// is known of the attribute without it.
+    fn module_with(
+        &self,
+        file: &'a FileAnalysis,
+        qualifier: &str,
+        attribute: &str,
+        hops: usize,
+    ) -> Result<&'a FileAnalysis, Bound<'a>> {
         let binding = qualifier.split('.').next().unwrap_or(qualifier);
         // An attribute of an object, not of a module.
         let is_object = |s: &Symbol| s.name == binding && !is_literal(file, s);
         if file.symbols.iter().any(is_object) || hops > MAX_VALUE_HOPS {
-            return Bound::Unknown;
+            return Err(Bound::Unknown);
         }
         let mut rebound = None;
         let mut modules_named = Vec::new();
@@ -2592,30 +2611,23 @@ impl<'a> Names<'a> {
         let [(module, package)] = modules_named.as_slice() else {
             // Bound by nothing, or by two imports: which one is meant is not
             // known.
-            return Bound::Unknown;
+            return Err(Bound::Unknown);
         };
         if let Some((package, name)) = rebound {
             // Its own import is followed when nothing else there binds it.
             let only_imported = package.module_facts.bindings.iter().all(|b| b.name != name);
             return if only_imported && package.path != file.path {
-                self.bind_attribute(package, name, attribute, hops + 1)
+                self.module_with(package, name, attribute, hops + 1)
             } else {
-                Bound::Unknown
+                Err(Bound::Unknown)
             };
         }
         match self.modules.python_module(module, &file.path) {
             PythonModule::File(path) => {
-                return match self
-                    .modules
-                    .file(&path)
-                    .map(|m| self.bind_module(m, attribute))
-                {
-                    Some(Bound::Unbound) | None => Bound::Unknown,
-                    Some(bound) => bound,
-                };
+                return self.modules.file(&path).ok_or(Bound::Unknown);
             }
             PythonModule::Ambiguous(_) => {
-                return self.bind_ambiguous(file, &format!("{qualifier}.{attribute}"));
+                return Err(self.bind_ambiguous(file, &format!("{qualifier}.{attribute}")));
             }
             PythonModule::Outside => {}
         }
@@ -2624,9 +2636,9 @@ impl<'a> Names<'a> {
         // follow.
         let package = package.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
         if self.modules.python_module(package, &file.path) == PythonModule::Outside {
-            Bound::External
+            Err(Bound::External)
         } else {
-            Bound::Unknown
+            Err(Bound::Unknown)
         }
     }
 

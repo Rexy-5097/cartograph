@@ -606,3 +606,190 @@ c = Made()
 class Late:
     API: str = field(default_factory=lambda: '/late')
 d = Late()
+
+### rows of a database that are updated from a form
+from config import settings
+? settings.API => "/api" if settings.API = "/api" (config.py:3)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- models.py
+from sqlmodel import SQLModel
+from sqlalchemy.orm import DeclarativeBase, declarative_base
+class Base(DeclarativeBase): ...
+Old = declarative_base()
+class Hero(SQLModel, table=True): ...
+class User(Base): ...
+class Item(Old): ...
+class Pet(User): ...
+class Plain: ...
+--- crud.py
+from models import Hero, User, Item, Pet, Plain
+def by_id(session, i):
+    return session.get(Hero, i)
+def update(session, i, data):
+    row = session.get(Hero, i)
+    for key, value in data.items(): setattr(row, key, value)
+def validate(data):
+    row = Hero.model_validate(data)
+    for key, value in data.items(): setattr(row, key, value)
+def helper(session, i, data):
+    row = by_id(session, i)
+    for key, value in data.items(): setattr(row, key, value)
+def in_place(session, i, data):
+    for key, value in data.items(): setattr(by_id(session, i), key, value)
+async def waited(session, i, data):
+    row = await session.get(Hero, i)
+    for key, value in data.items(): setattr(row, key, value)
+def made(data):
+    a = Hero()
+    b = User()
+    c = Item()
+    d = Pet()
+    e = Plain()
+    for key, value in data.items():
+        setattr(a, key, value)
+        setattr(b, key, value)
+        setattr(c, key, value)
+        setattr(d, key, value)
+        setattr(e, key, value)
+class Crud:
+    def update(self, i, data):
+        row = self.db.get(Hero, i)
+        for key, value in data.items(): setattr(row, key, value)
+
+### the settings, updated in a loop
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:3
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import settings
+def update(data):
+    for k, v in data.items(): setattr(settings, k, v)
+
+### new settings, updated in a loop
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:4
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import Settings
+def update(data):
+    row = Settings()
+    for k, v in data.items(): setattr(row, k, v)
+
+### what a function gives, which is the settings, updated in a loop
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:4
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import load
+def update(data):
+    row = load()
+    for k, v in data.items(): setattr(row, k, v)
+
+### settings from a star import, updated in a loop
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:3
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import *
+def update(data):
+    for k, v in data.items(): setattr(settings, k, v)
+
+### a class made of the settings and of one that is not read, updated in a loop
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:6
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import Settings
+from library import Mixin
+class Dev(Settings, Mixin): ...
+def update(data):
+    row = Dev()
+    for k, v in data.items(): setattr(row, k, v)
+
+### a row whose attribute is named
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:4
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from library import get
+def update(session):
+    row = session.get(1)
+    row.API = '/v2'
+
+### a method of the settings that sets one
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in crud.py:2
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+def load(): return settings
+--- crud.py
+from config import settings
+settings.__setattr__('API', '/v2')
+
+### an environment variable that the application sets
+import os
+from config import settings, plain
+? settings.API => maybe "/api", that is not known: API is set in start.py:2
+? settings.WEB => maybe "/web", that is not known: app_web is set in start.py:3
+? settings.OTHER => "/other" if settings.OTHER = "/other" (config.py:6)
+? plain.API => "/plain" if plain.API = "/plain" (config.py:8), attribute
+? os.getenv('API', '/x') => maybe "/x", that is not known: API is set in start.py:2
+? os.getenv('OTHER', '/x') => "/x" if OTHER = "/x" (main.py:8), variable
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    model_config = {'env_prefix': 'APP_'}
+    API: str = '/api'
+    WEB: str = '/web'
+    OTHER: str = '/other'
+class Plain:
+    API = '/plain'
+settings = Settings()
+plain = Plain()
+--- start.py
+import os
+os.environ['API'] = '/v2'
+os.environ.setdefault('app_web', '/v2')
+os.environ['ANOTHER'] = '/v2'
+del os.environ['OTHER']
+--- tests/test_api.py
+import os
+os.environ['OTHER'] = '/v2'

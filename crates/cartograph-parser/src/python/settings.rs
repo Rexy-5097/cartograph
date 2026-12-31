@@ -330,6 +330,7 @@ impl<'a> Walker<'a, '_> {
                 }
                 // `self.__dict__["API"] = "/v2"`.
                 "subscript" => {
+                    self.note_environment_set(part(node, "value"), part(node, "subscript"), node);
                     let of = part(node, "value").filter(|of| of.kind() == "attribute");
                     if let Some((object, name)) =
                         of.and_then(|of| part(of, "object").zip(part(of, "attribute")))
@@ -344,12 +345,37 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// Notes `setattr(settings, "API", value)`, and the like of `object`.
+    /// Notes that `os.environ`, when `environment` is that, is given the variable
+    /// `name`.
+    fn note_environment_set(
+        &mut self,
+        environment: Option<Node<'_>>,
+        name: Option<Node<'_>>,
+        at: Node<'_>,
+    ) {
+        let written = environment.map(|node| self.slice(node)).unwrap_or_default();
+        if !matches!(written.rsplit('.').next(), Some("environ")) {
+            return;
+        }
+        if let Some(variable) = name.and_then(|name| self.plain_text(unwrap_python_value(name))) {
+            let at = span_of(at, self.source);
+            let facts = &mut self.analysis.setting_facts;
+            facts.environment_writes.push((variable, at));
+        }
+    }
+
+    /// Notes `setattr(settings, "API", value)`, and the like of `object`, and
+    /// `os.environ.setdefault("API", value)`.
     pub(super) fn note_setattr(&mut self, call: Node<'a>) {
         let Some(function) = part(call, "function") else {
             return;
         };
         let written = self.slice(function);
+        if written.ends_with("environ.setdefault") {
+            let variable = given(part(call, "arguments")).first().copied();
+            self.note_environment_set(part(function, "object"), variable, call);
+            return;
+        }
         if !matches!(written, "setattr" | "delattr") && !written.ends_with(".__setattr__") {
             return;
         }
@@ -360,6 +386,13 @@ impl<'a> Walker<'a, '_> {
                 let text = self.plain_text(*name);
                 self.note_write_to_itself(text);
                 return;
+            }
+            // `settings.__setattr__("API", value)`: what it is called on.
+            [name, _] if function.kind() == "attribute" => {
+                let Some(object) = part(function, "object") else {
+                    return;
+                };
+                (object, *name)
             }
             [object, name, ..] => (*object, *name),
             _ => return,

@@ -172,7 +172,10 @@ that something may give another value:
 
 - a second assignment, `+=`, `global`, a loop or a `with` that binds it;
 - an assignment or an import under an `if` or a `try`;
-- a star import after it, or one that is the only place it can come from;
+- a star import after it that may bring the name, or one that is the only place it can
+  come from;
+- any of these in a module that imports the name and hands it on, as a package's
+  `__init__.py` does. There a star import may be what brings it;
 - `config.PREFIX = "/v2"` or `setattr(config, "PREFIX", ...)` in another file that
   is no test;
 - an import that matches more than one file of the project.
@@ -220,6 +223,9 @@ the setting another value:
   object, its class, or something that cannot be told apart from it. What a test does
   is not counted, and neither is a setting of the same name in a class that is known
   to be another;
+- the application sets the environment variable, `os.environ["API"] = "/v2"` or
+  `os.environ.setdefault("API", "/v2")`. For a field that is any variable of its name,
+  in capitals or not, with or without a prefix that ends in `_`;
 - a validator is on the field or on all fields, or a validator of the whole model or a
   constructor sets it or names it. One that sets other fields only does not matter;
 - its type may change the value: anything but `str`, an optional one, or a `Literal`;
@@ -231,9 +237,18 @@ above it that both state the field; an object or a class chosen by an `if`; a fu
 with two `return`s or with parameters it is called with; `Settings(**options)`;
 `os.environ["API"]`.
 
-Not seen: a value set through `settings.__dict__`, `vars(settings)`,
-`settings.model_copy(update=...)`, or a loop over
-`setattr(anything, name, value)`.
+In the text of `match` the line below such a candidate says what may change it.
+
+Not seen: a value set through `settings.__dict__`, `vars(settings)` or
+`settings.model_copy(update=...)`; an environment variable set by
+`os.environ.update(...)`, `os.putenv` or a name that is not written out, and one that
+a field reads by an alias.
+
+A `setattr(row, name, value)` whose name is not written out counts when `row` is known
+to be the settings or cannot be told by its name. It does not count when `row` is a
+parameter, or what a call gives that is not read, such as `session.get(Hero, id)`:
+nearly every application updates its rows in such a loop. So settings that come from a
+function that is not read, `load(environment)`, may be changed in a loop unseen.
 
 pydantic was at hand when this was written, `pydantic-settings`, FastAPI, Flask-RESTX
 and django-ninja were not. That the environment comes before a default, and a value

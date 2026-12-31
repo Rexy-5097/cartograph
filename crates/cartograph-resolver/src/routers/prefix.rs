@@ -30,7 +30,7 @@ use cartograph_parser::settings::{
     SettingField, StatedValue, TextExpression, TextPart, ValueRead,
 };
 
-use super::{Bound, MAX_VALUE_HOPS, Names, RouterBinding, contains, is_class, start};
+use super::{Bound, MAX_VALUE_HOPS, Names, PythonModule, RouterBinding, contains, is_class, start};
 use crate::dispatch::is_named_as_a_test;
 use crate::evaluator::Scope;
 use crate::imports::import_binds;
@@ -249,6 +249,8 @@ pub(super) struct Writes<'a> {
     named: HashMap<&'a str, Vec<(&'a FileAnalysis, &'a AttributeWrite)>>,
     /// Those whose name is not written: `setattr(settings, name, value)`.
     any: Vec<(&'a FileAnalysis, &'a AttributeWrite)>,
+    /// The environment variables that are set, `os.environ["API"] = "/v2"`.
+    environment: Vec<(&'a FileAnalysis, &'a (String, Span))>,
 }
 
 /// What was asked of a class's attributes already, by the class and the name.
@@ -312,6 +314,12 @@ fn is_a_plain_class(class: Class<'_>) -> Read<()> {
         return Err(format!("the class `{}` is not read", symbol.name));
     }
     Ok(())
+}
+
+/// Whether the environment may give the attributes of a class their values.
+fn is_a_setting(lineage: &[Class<'_>]) -> bool {
+    let mut bases = lineage.iter().flat_map(|(_, class)| &class.bases);
+    bases.any(|base| last(base) == "BaseSettings")
 }
 
 /// How a member of `class` stands for its value, when it is an enumeration's.
@@ -426,7 +434,7 @@ impl<'a> Names<'a> {
                 line: place.at.start_line,
                 kind: DefaultKind::EnvironmentVariable,
             }],
-            doubt: None,
+            doubt: self.set_in_environment(&|set| set == variable),
         })
     }
 
@@ -504,7 +512,7 @@ impl<'a> Names<'a> {
                     return Ok((self.local(name, binding, place)?, used));
                 }
                 Bound::Module(module, declared_as) => {
-                    self.is_bound_by_one_statement(file, name)?;
+                    self.is_handed_on(file, &dotted)?;
                     return Ok((self.value_of(module, &declared_as, place)?, used));
                 }
                 Bound::OneOf(_) => {
@@ -570,14 +578,22 @@ impl<'a> Names<'a> {
     /// Refuses a name that a later statement of the module, or another import,
     /// may bind again, and one that only a star import can bring in.
     fn is_bound_by_one_statement(&self, file: &FileAnalysis, name: &str) -> Read<()> {
-        let mut rebinds = file.name_bindings.iter();
-        if rebinds.any(|b| b.name == name && b.function.is_none() && b.class.is_none()) {
+        let mut rebinds = file.module_facts.bindings.iter();
+        if rebinds.any(|b| b.name == name) {
             return Err(format!("{name} is given more than one value"));
         }
         let is_of_module = |import: &&Import| self.function_of(file, import.span).is_none();
         let mut imports = file.imports.iter().filter(|i| import_binds(i, name));
-        let mut symbols = file.symbols.iter();
-        let is_declared = symbols.any(|s| s.name == name && s.enclosing.is_none());
+        let symbols = file.symbols.iter();
+        let mut declared = symbols.filter(|s| s.name == name && s.enclosing.is_none());
+        let bound_at = imports.clone().filter(is_of_module).map(|i| i.span);
+        let bound_at = bound_at.chain(declared.clone().map(|symbol| symbol.span));
+        if let Some(line) = bound_at.map(|at| at.start_line).max() {
+            if self.modules.may_be_star_bound_after(file, name, line) {
+                return Err(format!("{name} may be given another value"));
+            }
+        }
+        let is_declared = declared.next().is_some();
         if is_declared && imports.clone().any(|import| is_of_module(&import)) {
             return Err(format!("{name} is given more than one value"));
         }
@@ -591,6 +607,44 @@ impl<'a> Names<'a> {
         let may_not_run = |import: &Import| import.span.start_column != 1 && is_of_module(&import);
         if may_not_run(first) || imports.any(may_not_run) {
             return Err(format!("the import of {name} may not run"));
+        }
+        Ok(())
+    }
+
+    /// Refuses `dotted`, a name or an attribute of a module, when `file` or a
+    /// module that hands it on may bind it again:
+    /// `from .config import PREFIX`, then `from .local import *`.
+    fn is_handed_on(&self, file: &'a FileAnalysis, dotted: &str) -> Read<()> {
+        self.is_bound_by_one_statement(file, first(dotted))?;
+        let (mut file, mut name) = match dotted.rsplit_once('.') {
+            None => (file, dotted),
+            Some((module, attribute)) => match self.module_with(file, module, attribute, 0) {
+                Ok(module) => (module, attribute),
+                Err(_) => return Ok(()),
+            },
+        };
+        let mut handed_on;
+        for _ in 0..=MAX_VALUE_HOPS {
+            // One that only a star import brings is followed, or refused, by the
+            // module index.
+            let mut imports = file.imports.iter();
+            let Some(import) =
+                imports.find(|i| import_binds(i, name) && self.function_of(file, i.span).is_none())
+            else {
+                break;
+            };
+            self.is_bound_by_one_statement(file, name)?;
+            let mut named = import.named.iter();
+            let named = named.find(|n| n.local.as_ref().unwrap_or(&n.imported) == name);
+            let module = match self.modules.python_module(&import.specifier, &file.path) {
+                PythonModule::File(path) => self.modules.file(&path),
+                _ => None,
+            };
+            let (Some(named), Some(module)) = (named, module) else {
+                break;
+            };
+            handed_on = named.imported.clone();
+            (file, name) = (module, handed_on.as_str());
         }
         Ok(())
     }
@@ -708,7 +762,7 @@ impl<'a> Names<'a> {
             }
             _ => return Err(format!("what `{callee}` gives is not read")),
         };
-        self.is_bound_by_one_statement(place.file, first(callee))?;
+        self.is_handed_on(place.file, callee)?;
         let symbol = declared_once(file, &name)?;
         match symbol.kind {
             SymbolKind::Class => {
@@ -858,11 +912,7 @@ impl<'a> Names<'a> {
                 });
             };
             let at = on_line(field.line);
-            let is_a_setting = self
-                .lineage(class)?
-                .iter()
-                .any(|(_, class)| class.bases.iter().any(|b| last(b) == "BaseSettings"));
-            let kind = if is_a_setting {
+            let kind = if is_a_setting(&self.lineage(class)?) {
                 DefaultKind::Setting
             } else {
                 DefaultKind::Attribute
@@ -977,7 +1027,7 @@ impl<'a> Names<'a> {
             .filter(|_| !call.others)
             .ok_or_else(|| format!("the value of {written} is not read"))?;
         let text = self.text(value, place.within(file, on_line(call.line)))?;
-        let is_it = |thing: &What<'_>| matches!(thing, What::Namespace(_, other) if std::ptr::eq(*other, call));
+        let is_it = |thing: &What<'_>, _| matches!(thing, What::Namespace(_, other) if std::ptr::eq(*other, call));
         let doubt = place
             .heeds_writes
             .then(|| self.set_elsewhere(name, &is_it))
@@ -1027,17 +1077,57 @@ impl<'a> Names<'a> {
                 return Some(format!("the class `{}` may change {name}", symbol.name));
             }
         }
-        let is_it = |thing: &What<'a>| match thing {
+        let is_it = |thing: &What<'a>, is_named: bool| match thing {
             What::Class(other) | What::Instance(other, _) => {
                 let is = |one: &Symbol, other: &Symbol| std::ptr::eq(one, other);
                 lineage.iter().any(|(_, one)| is(one, other.1))
-                    || self
-                        .lineage(*other)
-                        .map_or(true, |all| all.iter().any(|(_, one)| is(one, class.1)))
+                    || match self.lineage(*other) {
+                        Ok(all) => all.iter().any(|(_, one)| is(one, class.1)),
+                        Err(_) => is_named || self.may_derive_from(*other, class.1),
+                    }
             }
             What::Namespace(..) => false,
         };
-        self.set_elsewhere(name, &is_it)
+        // `API`, or `APP_API` with a prefix, in capitals or not.
+        let is_its_variable = |variable: &str| {
+            let (variable, name) = (variable.to_lowercase(), name.to_lowercase());
+            let prefix = variable.strip_suffix(&name);
+            prefix.is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+        };
+        self.set_elsewhere(name, &is_it).or_else(|| {
+            is_a_setting(&lineage)
+                .then(|| self.set_in_environment(&is_its_variable))
+                .flatten()
+        })
+    }
+
+    /// Whether `class`, of which some base is not read, derives from `other` as
+    /// far as its bases are. One of a library, `SQLModel` or what
+    /// `declarative_base()` gives, does not.
+    fn may_derive_from(&self, class: Class<'a>, other: &Symbol) -> bool {
+        let mut waiting = vec![class];
+        let mut seen: Vec<*const Symbol> = Vec::new();
+        while let Some((file, symbol)) = waiting.pop() {
+            if std::ptr::eq(symbol, other) {
+                return true;
+            }
+            if seen.contains(&std::ptr::from_ref(symbol)) {
+                continue;
+            }
+            seen.push(symbol);
+            for base in &symbol.bases {
+                match self.bind(file, base, symbol.span) {
+                    Bound::External | Bound::Unbound => {}
+                    Bound::Module(module, name) => match declared_once(module, &name) {
+                        Ok(base) if base.kind == SymbolKind::Class => waiting.push((module, base)),
+                        Ok(base) if self.is_made_by_a_library(module, base.span) => {}
+                        _ => return true,
+                    },
+                    _ => return true,
+                }
+            }
+        }
+        false
     }
 
     // ── What is set elsewhere ────────────────────────────────────────
@@ -1053,6 +1143,8 @@ impl<'a> Names<'a> {
                         None => writes.any.push((file, write)),
                     }
                 }
+                let set = file.setting_facts.environment_writes.iter();
+                writes.environment.extend(set.map(|set| (file, set)));
             }
             writes
         })
@@ -1067,9 +1159,20 @@ impl<'a> Names<'a> {
         named.chain(&writes.any)
     }
 
+    /// Where an environment variable that `is_it` says yes to is set.
+    fn set_in_environment(&self, is_it: &dyn Fn(&str) -> bool) -> Option<String> {
+        let mut set = self.writes().environment.iter();
+        let (file, (variable, at)) = set.find(|(_, (variable, _))| is_it(variable))?;
+        Some(format!(
+            "{variable} is set in {}:{}",
+            file.path, at.start_line
+        ))
+    }
+
     /// Where the attribute `name` is set on something `is_it` says yes to, or on
-    /// something this analysis cannot tell.
-    fn set_elsewhere(&self, name: &str, is_it: &dyn Fn(&What<'a>) -> bool) -> Option<String> {
+    /// something this analysis cannot tell. `is_it` is told whether the write
+    /// names the attribute.
+    fn set_elsewhere(&self, name: &str, is_it: &dyn Fn(&What<'a>, bool) -> bool) -> Option<String> {
         let may_be_it = |(file, write): &&(&'a FileAnalysis, &'a AttributeWrite)| {
             let Some(object) = &write.object else {
                 return true;
@@ -1079,9 +1182,14 @@ impl<'a> Names<'a> {
                 heeds_writes: false,
                 ..Place::new(file, write.span)
             };
+            let is_named = write.attribute.is_some();
             match self.held(object, place) {
-                Ok(Held::Object(thing)) => is_it(&thing.what),
+                Ok(Held::Object(thing)) => is_it(&thing.what, is_named),
                 Ok(_) => false,
+                // `row = session.get(Hero, id)`, then `setattr(row, key, value)`
+                // for each value of a form: an update of a row, in nearly every
+                // application. A parameter there is not counted either.
+                Err(_) if !is_named && matches!(object.root, ReadRoot::Call(_)) => false,
                 Err(_) => !self.is_another_object(object, name, place),
             }
         };
@@ -1098,12 +1206,7 @@ impl<'a> Names<'a> {
     fn is_another_object(&self, object: &ValueRead, attribute: &str, place: Place<'a>) -> bool {
         let is_a_librarys =
             |file, callee: &str, at| matches!(self.bind(file, callee, at), Bound::External);
-        let made_by_a_library = |file: &'a FileAnalysis, at: Span| {
-            let mut assigned = file.setting_facts.assigned.iter();
-            let value = assigned.find(|(given, _)| start(*given) == start(at));
-            matches!(value, Some((at, StatedValue::Object(call)))
-                if is_a_librarys(file, &call.callee, *at))
-        };
+        let made_by_a_library = |file, at| self.is_made_by_a_library(file, at);
         let Place { file, at, .. } = place;
         let root = match &object.root {
             ReadRoot::Call(callee) => return is_a_librarys(file, callee, at),
@@ -1124,6 +1227,15 @@ impl<'a> Names<'a> {
             self.bind(file, &whole, at),
             Bound::Module(..) | Bound::Router(_)
         ) || is_a_librarys(file, &format!("{root}.{within}"), at)
+    }
+
+    /// Whether the name that is assigned at `at` is given what a call into a
+    /// library makes.
+    fn is_made_by_a_library(&self, file: &'a FileAnalysis, at: Span) -> bool {
+        let mut assigned = file.setting_facts.assigned.iter();
+        let value = assigned.find(|(given, _)| start(*given) == start(at));
+        matches!(value, Some((at, StatedValue::Object(call)))
+            if matches!(self.bind(file, &call.callee, *at), Bound::External))
     }
 
     /// Where another module gives `name` of `module` a value:

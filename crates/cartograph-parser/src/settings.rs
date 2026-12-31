@@ -158,6 +158,9 @@ pub struct SettingFacts {
     /// Every attribute that is set on something else than the object a method
     /// belongs to.
     pub writes: Vec<AttributeWrite>,
+    /// Every environment variable that is set under a name that is written out:
+    /// `os.environ["API"] = "/v2"`.
+    pub environment_writes: Vec<(String, Span)>,
 }
 
 /// `settings.API = "/v2"` or `setattr(settings, name, value)`.

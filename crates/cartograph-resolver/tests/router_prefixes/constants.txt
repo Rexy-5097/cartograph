@@ -384,3 +384,76 @@ E = '/e' + ''
 ? D => "/d"
 ? E => "/e"
 ? f'{A}/x' => "/a/{id}/x"
+
+### a star import below the one that binds it
+from config import PREFIX, FINE, settings
+from over import *
+import pkg
+from pkg import PREFIX as HANDED, FINE as SAME
+? PREFIX => refused, that is not known: PREFIX may be given another value
+? FINE => "/fine"
+? HANDED => refused, that is not known: PREFIX may be given another value
+? pkg.PREFIX => refused, that is not known: PREFIX may be given another value
+? pkg.FINE => "/fine"
+? SAME => "/fine"
+? settings.API => refused, that is not known: settings may be given another value
+--- config.py
+class Settings:
+    API = '/api'
+settings = Settings()
+PREFIX = '/api'
+FINE = '/fine'
+--- over.py
+PREFIX = '/v9'
+settings = None
+--- pkg/__init__.py
+from config import PREFIX, FINE
+from over import *
+
+### a star import above the one that binds it
+from over import *
+from config import PREFIX
+from pkg import PREFIX as HANDED
+? PREFIX => "/api"
+? HANDED => "/api"
+--- config.py
+PREFIX = '/api'
+--- over.py
+PREFIX = '/v9'
+--- pkg/__init__.py
+from over import *
+from config import PREFIX
+
+### a package that hands on what a star import brings
+from pkg import PREFIX
+? PREFIX => "/api"
+--- pkg/__init__.py
+from .config import *
+--- pkg/config.py
+PREFIX = '/api'
+
+### a module that binds again what it hands on
+from pkg import LOOP, WITH, FINE, OWN
+from far import LOOP as FAR
+import pkg
+? LOOP => refused, that is not known: LOOP is given more than one value
+? WITH => refused, that is not known: WITH is given more than one value
+? FAR => refused, that is not known: LOOP is given more than one value
+? pkg.LOOP => refused, that is not known: LOOP is given more than one value
+? FINE => "/fine"
+? OWN => refused, that is not known: BASE is given more than one value
+--- config.py
+LOOP = '/api'
+WITH = '/api'
+FINE = '/fine'
+BASE = '/base'
+--- pkg/__init__.py
+from config import LOOP, WITH, FINE, BASE
+for LOOP in ['/v9']: pass
+with open('x') as WITH: pass
+for BASE in ['/v9']: pass
+OWN = BASE + '/own'
+def f(FINE):
+    for FINE in [1]: pass
+--- far.py
+from pkg import LOOP

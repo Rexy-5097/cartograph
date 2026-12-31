@@ -40,9 +40,12 @@ The same holds for `os.getenv("API_PREFIX", "/api")`, for an attribute of a plai
 settings class, and for a value given where the settings object is made.
 
 A default counts only while nothing in the code may change it. When the setting is
-assigned in the application, when a validator or a constructor may set it, or when
-its type may convert it, the route is only shown as a candidate, as before. When there
-is no default, nothing is assumed.
+assigned in the application, when a validator or a constructor may set it, when its
+type may convert it, or when the application sets its environment variable, the route
+is only shown as a candidate, as before. When there is no default, nothing is assumed.
+A loop of `setattr` over what an unread call gives is not taken for a change of the
+settings: it is how applications update a row, and to count it would undo this
+decision for most of them.
 
 Neither the environment nor an env file is read, now or by this decision.
 

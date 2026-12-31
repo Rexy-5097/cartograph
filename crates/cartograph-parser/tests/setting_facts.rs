@@ -347,6 +347,7 @@ settings.A = 1
 config.settings.B = 1
 setattr(settings, 'C', 1)
 setattr(settings, name, 1)
+settings.__setattr__('J', 1)
 get_settings().D = 1
 
 def on_a_parameter(settings):
@@ -380,6 +381,7 @@ settings.I, x = 1, 2
         "config.settings B",
         "settings C",
         "settings ?",
+        "settings J",
         "get_settings() D",
         "? E",
         "Settings() F",
@@ -420,4 +422,23 @@ fn what_nests_deeply_is_read_without_a_deep_stack() {
             &source[4..]
         ));
     }
+}
+
+#[test]
+fn an_environment_variable_that_is_set_is_kept_by_its_name() {
+    let source = "\
+import os
+os.environ['A'] = '/a'
+os.environ.setdefault('B', '/b')
+def start(environ, name, data):
+    environ['C'] = '/c'
+    environ[name] = '/d'
+    data['E'] = '/e'
+del os.environ['F']
+print(os.environ['G'], os.environ.get('H'))
+";
+    let set: Vec<_> = (analysis(source).setting_facts.environment_writes.iter())
+        .map(|(variable, at)| format!("{variable} {}", at.start_line))
+        .collect();
+    assert_eq!(set, ["A 2", "B 3", "C 5"]);
 }
