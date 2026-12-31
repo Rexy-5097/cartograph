@@ -51,7 +51,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use cartograph_core::{EdgeId, EdgeKind, NodeId};
+use cartograph_core::{EdgeId, EdgeKind, NodeId, PrefixDefault};
 
 use crate::ArchitectureGraph;
 
@@ -148,6 +148,36 @@ impl BlastRadius {
     #[must_use]
     pub fn get(&self, node: NodeId) -> Option<&Reached> {
         self.reached.iter().find(|r| r.node == node)
+    }
+
+    /// The defaults that the reported route of each dependent rests on (#328),
+    /// for the dependents whose route rests on one. The nearest to the target
+    /// comes first.
+    #[must_use]
+    pub fn prefix_defaults<'g>(
+        &self,
+        graph: &'g ArchitectureGraph,
+    ) -> BTreeMap<NodeId, Vec<&'g PrefixDefault>> {
+        // A route goes through a dependent with fewer hops, so by depth each
+        // finds what the rest of its route rests on.
+        let mut nearest: Vec<&Reached> = self.reached.iter().collect();
+        nearest.sort_by_key(|entry| entry.depth);
+        let mut rests_on: BTreeMap<NodeId, Vec<&PrefixDefault>> = BTreeMap::new();
+        for entry in nearest {
+            let Some(edge) = graph.edge(entry.via) else {
+                continue;
+            };
+            let mut defaults = rests_on.get(&edge.target()).cloned().unwrap_or_default();
+            for default in edge.prefix_defaults() {
+                if !defaults.contains(&default) {
+                    defaults.push(default);
+                }
+            }
+            if !defaults.is_empty() {
+                rests_on.insert(entry.node, defaults);
+            }
+        }
+        rests_on
     }
 
     /// The greatest number of hops any dependent is from the target.

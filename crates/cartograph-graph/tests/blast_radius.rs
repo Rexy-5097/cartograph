@@ -16,7 +16,8 @@
 )]
 
 use cartograph_core::{
-    Confidence, EdgeKind, Evidence, NodeId, NodeKind, Provenance, SourceLocation,
+    Confidence, DefaultKind, EdgeKind, Evidence, NodeId, NodeKind, PrefixDefault, Provenance,
+    SourceLocation,
 };
 use cartograph_graph::blast::{blast_radius, is_dependency};
 use cartograph_graph::{ArchitectureGraph, EdgeSpec};
@@ -552,4 +553,60 @@ fn a_cross_stack_chain_is_reported_end_to_end() {
     assert_eq!(b.depth_of("table", "Component"), Some(4));
     // The model itself is reached over the strong Queries edge alone.
     assert_eq!(b.confidence_of("table", "Model"), Some(0.95));
+}
+
+/// A dependent rests on every default its reported route goes over (#328), and
+/// one that has a better route rests on none of them.
+#[test]
+fn what_a_route_rests_on_is_kept_over_every_hop() {
+    let default = |setting: &str| PrefixDefault {
+        setting: setting.to_owned(),
+        value: "/api".to_owned(),
+        file: "config.py".to_owned(),
+        line: 4,
+        kind: DefaultKind::Setting,
+    };
+    let mut b = Builder::new(&["page", "other", "client", "gateway", "handler", "table"]);
+    b.edge("page", "client", EdgeKind::Call, 0.99)
+        .edge("other", "client", EdgeKind::Call, 0.99)
+        .edge("other", "handler", EdgeKind::Call, 0.99)
+        .edge("handler", "table", EdgeKind::Queries, 0.95);
+    for (from, to, defaults) in [
+        ("gateway", "handler", vec![default("settings.API")]),
+        (
+            "client",
+            "gateway",
+            vec![default("settings.API"), default("settings.V1")],
+        ),
+    ] {
+        let spec = EdgeSpec {
+            source: b.id(from),
+            target: b.id(to),
+            kind: EdgeKind::HttpCall,
+            confidence: Confidence::new(0.49).expect("valid confidence"),
+            provenance: Provenance::RouteMatcher,
+            evidence: Evidence::new("GET /api").expect("non-empty"),
+            location: SourceLocation::new("web.ts", 1).expect("valid location"),
+            commit: None,
+        };
+        b.graph
+            .add_http_edge(spec, "GET /api".into(), "GET /api".into(), defaults)
+            .expect("endpoints exist");
+    }
+
+    let radius = blast_radius(&b.graph, b.id("table"));
+    let rests_on = radius.prefix_defaults(&b.graph);
+    let named = |name: &str| -> Vec<&str> {
+        let defaults = rests_on.get(&b.id(name)).into_iter().flatten();
+        defaults.map(|default| default.setting.as_str()).collect()
+    };
+    assert_eq!(named("handler"), Vec::<&str>::new());
+    assert_eq!(
+        named("other"),
+        Vec::<&str>::new(),
+        "a proved route is better"
+    );
+    assert_eq!(named("gateway"), ["settings.API"]);
+    assert_eq!(named("client"), ["settings.API", "settings.V1"]);
+    assert_eq!(named("page"), ["settings.API", "settings.V1"]);
 }

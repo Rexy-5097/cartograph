@@ -35,7 +35,9 @@
 //!   depends on this": a use in a form no extractor reads leaves neither a
 //!   relationship nor a refusal (#299).
 
-use cartograph_core::{Node, NodeId, NodeKind};
+use std::collections::BTreeMap;
+
+use cartograph_core::{Node, NodeId, NodeKind, PrefixDefault};
 use cartograph_graph::blast::{BlastRadius, blast_radius};
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
@@ -64,6 +66,11 @@ pub struct ReachedJson {
     /// that edge's kind, confidence, provenance, evidence and location, and
     /// duplicating them here would be two records of one fact that can drift.
     pub via: u64,
+    /// Whether the reported route goes over an edge that rests on a default,
+    /// which a deployment may change. That edge's `prefix_defaults` say which.
+    /// Present, as `true`, only then. Added in 1.8 (#328).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rests_on_default: bool,
 }
 
 /// What depends on the target.
@@ -150,6 +157,7 @@ fn payload(
     refused: Vec<Refused>,
     named_by: Vec<NamedBy>,
 ) -> BlastJson {
+    let defaults = radius.prefix_defaults(&analysis.graph);
     BlastJson {
         target: trace_cmd::node_json(&analysis.graph, target),
         reached: radius
@@ -161,6 +169,7 @@ fn payload(
                 // Copied, never recomputed or rounded.
                 confidence: entry.confidence,
                 via: entry.via.as_u64(),
+                rests_on_default: defaults.contains_key(&entry.node),
             })
             .collect(),
         calibrated: cartograph_core::confidence::CALIBRATED,
@@ -184,7 +193,7 @@ fn render_json(
     let schema_version = if result.refused.is_empty() && result.named_by.is_empty() {
         json::schema_version_with_gaps(analysis, otherwise)
     } else {
-        json::SCHEMA_VERSION_HELD_BACK
+        json::schema_version_with_defaults(analysis, json::SCHEMA_VERSION_HELD_BACK)
     };
     let envelope = Envelope {
         schema_version,
@@ -284,6 +293,7 @@ fn render_text(
         "depth", "conf", "kind", "artefact"
     );
 
+    let defaults = radius.prefix_defaults(graph);
     for entry in &radius.reached {
         let node = graph.node(entry.node);
         let (kind, name) = node.map_or_else(
@@ -303,10 +313,19 @@ fn render_text(
         );
         let _ = writeln!(
             out,
-            "  {:>5}  {:>5.3}  {:<10} {:<34} {}",
-            entry.depth, entry.confidence, kind, name, via
+            "  {:>5}  {:>5.3}  {:<10} {:<34} {via}{}",
+            entry.depth,
+            entry.confidence,
+            kind,
+            name,
+            if defaults.contains_key(&entry.node) {
+                "  (default)"
+            } else {
+                ""
+            }
         );
     }
+    out.push_str(&render_defaults(&defaults));
 
     // Both caveats are stated because both are ways a reader could over-read
     // this table.
@@ -319,6 +338,30 @@ fn render_text(
         out,
         "  one representative route is shown per artefact; others may exist"
     );
+    out
+}
+
+/// The defaults that the rows marked `(default)` rest on, each once (#328).
+fn render_defaults(defaults: &BTreeMap<NodeId, Vec<&PrefixDefault>>) -> String {
+    use std::fmt::Write as _;
+
+    let mut named: Vec<String> = defaults
+        .values()
+        .flatten()
+        .map(|default| default.short())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let mut out = String::new();
+    if !named.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n  (default): reached only while a deployment keeps the default of"
+        );
+        for default in named {
+            let _ = writeln!(out, "    {default}");
+        }
+    }
     out
 }
 

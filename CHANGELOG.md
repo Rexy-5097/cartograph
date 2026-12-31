@@ -22,6 +22,9 @@ request too, and not less well, the result is ambiguous and nothing is linked.
 - When the code may change the setting, by an assignment, a validator, a constructor
   or a type that converts it, the route is only shown, as before. A setting without a
   default links nothing.
+- `match`, `trace`, `blast`, `diff` and the summary all mark such a link, and `--json`
+  has the setting, its default and the line in `prefix_defaults`. Documents that carry
+  it declare schema `1.8`; all others are unchanged.
 - Neither the environment nor an env file is read. The decision is
   [ADR-0026](docs/adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md).
 

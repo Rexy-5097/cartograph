@@ -291,6 +291,26 @@ after the result:
 - `Tests excluded:` relationships `--exclude-tests` left out;
 - `Skipped:` a build-output directory was not analysed.
 
+### Relationships that rest on a default
+
+A route may be served behind a prefix that the code only gives a default, as in
+`app.include_router(api, prefix=settings.API_V1_STR)` (#328). A request that fits the
+route under that default is linked, at half the confidence, and every command says so:
+
+- `match` prints a line under the route, `rests on a default: settings.API_V1_STR =
+  "/api/v1" (app/core/config.py:18)`, and counts such edges below `HttpCall edges`;
+- the summary counts them as `default prefixes`;
+- `trace` names the setting in the evidence of the hop;
+- `blast` marks a dependent `(default)` when its route goes over such an edge, and
+  names each setting below the list;
+- `diff` marks them `(default prefix)`, on the side where the relationship rests on
+  one.
+
+`--json` has them as `prefix_defaults`, and declares schema `1.8`. The environment and
+env files are not read, so whether a deployment keeps the default is for you to know.
+[Which prefixes are read](../resolver/routers.md#a-prefix-that-is-a-default) lists the
+forms.
+
 ### `cartograph diff <before> <after>`
 
 Compares two checked-out trees and reports what changed architecturally:
@@ -676,7 +696,9 @@ In match JSON, client_test_path marks conventional test paths and
 totals.test_path_http_edges counts the HTTP edges from them. Other paths
 may also contain tests. The diagnostics array and totals.files_failed
 show parse problems. confidence_calibrated is false. A candidate with
-mount_prefix_unresolved cannot produce an edge, regardless of its score.
+mount_prefix_unresolved cannot produce an edge, regardless of its score. One
+whose prefix is a stated default is not one of those: it has prefix_defaults
+instead.
 
 The diff field http-contract signals that the canonical request or route
 changed while the same two symbols remained connected. Source line moves

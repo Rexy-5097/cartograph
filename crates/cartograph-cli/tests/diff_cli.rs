@@ -738,6 +738,11 @@ fn audit_fastapi_settings_defaults_are_linked_and_never_exact() {
         report["matches"][0]["candidates"][0]["route"],
         "GET /api/v1/items/"
     );
+    assert_eq!(report["schema_version"], "1.8", "{report}");
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["prefix_defaults"][0]["setting"],
+        "settings.ROOT"
+    );
 }
 
 // ── Parse failures on either side (#179) ────────────────────────────────

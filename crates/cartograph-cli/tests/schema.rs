@@ -317,6 +317,7 @@ fn unsupported_keywords_are_not_silently_ignored() {
     walk(&schema_version_file("1.5"), "schema-1.5", &mut unsupported);
     walk(&schema_version_file("1.6"), "schema-1.6", &mut unsupported);
     walk(&schema_version_file("1.7"), "schema-1.7", &mut unsupported);
+    walk(&schema_version_file("1.8"), "schema-1.8", &mut unsupported);
     assert!(
         unsupported.is_empty(),
         "the schema uses keywords the conformance validator does not check, so \
@@ -1278,6 +1279,167 @@ fn schema_1_7_is_1_6_plus_its_additions_and_nothing_else() {
             .expect("object")
             .remove(added)
             .unwrap_or_else(|| panic!("1.7 adds {place} {added}"));
+        let required = object["required"].as_array().expect("required");
+        assert!(!required.iter().any(|r| r == added), "{added} is optional");
+    }
+    assert_eq!(newer, older);
+}
+
+// ── 1.8: what rests on a default (#328) ─────────────────────────────────
+
+/// A server whose router is included with `prefix`, and a client of it.
+fn behind(prefix: &str) -> throwaway::Dir {
+    throwaway::Dir::with(&[
+        (
+            "config.py",
+            "from pydantic_settings import BaseSettings\n\nclass Settings(BaseSettings):\n    \
+             API_V1_STR: str = '/api/v1'\n\nsettings = Settings()\n",
+        ),
+        (
+            "main.py",
+            &format!(
+                "from fastapi import APIRouter, FastAPI\nfrom config import settings\n\
+                 from models import Order\napp = FastAPI()\nrouter = APIRouter()\n\n\
+                 @router.get('/orders')\ndef list_orders(session):\n    \
+                 return session.query(Order).all()\n\napp.include_router(router, prefix={prefix})\n"
+            ),
+        ),
+        (
+            "models.py",
+            "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n\
+             class Order(Base):\n    __tablename__ = 'orders'\n",
+        ),
+        (
+            "web.ts",
+            "export const load = () => fetch('/api/v1/orders');\n",
+        ),
+    ])
+}
+
+/// A document with an edge that rests on a default declares 1.8 and conforms to
+/// it; one without is what it was.
+#[test]
+fn documents_with_an_edge_that_rests_on_a_default_conform_to_1_8() {
+    let (stated, fixed) = (behind("settings.API_V1_STR"), behind("'/api/v1'"));
+    let stated = stated.0.to_str().expect("UTF-8 temp path");
+    let fixed = fixed.0.to_str().expect("UTF-8 temp path");
+    for args in [
+        vec!["<tree>", "--json"],
+        vec!["trace", "load", "--json", "--path", "<tree>"],
+        vec!["blast", "orders", "--json", "--path", "<tree>"],
+        vec!["symbols", "<tree>", "--json"],
+        vec!["diff", "<tree>", "<tree>", "--json"],
+        vec!["match", "<tree>", "--json"],
+    ] {
+        let on = |tree| {
+            args.iter()
+                .map(move |arg| if *arg == "<tree>" { tree } else { *arg })
+        };
+        let document = json_of(&on(stated).collect::<Vec<_>>());
+        assert_eq!(document["schema_version"], "1.8", "{args:?}");
+        let without = json_of(&on(fixed).collect::<Vec<_>>());
+        assert_ne!(without["schema_version"], "1.8", "{args:?}");
+        for key in [
+            "prefix_defaults",
+            "default_prefix_edges",
+            "rests_on_default",
+        ] {
+            assert!(!without.to_string().contains(key), "{args:?}: {key}");
+        }
+        let expected = serde_json::json!([{
+            "setting": "settings.API_V1_STR", "value": "/api/v1",
+            "file": "config.py", "line": 4, "kind": "setting"
+        }]);
+        if args[0] == "match" {
+            // Its payload is a shape of its own.
+            assert_eq!(document["totals"]["default_prefix_edges"], 1);
+            let candidate = &document["matches"][0]["candidates"][0];
+            assert_eq!(candidate["prefix_defaults"], expected);
+            continue;
+        }
+        assert_conforms_to("1.8", &format!("{args:?}"), &document);
+        assert_eq!(document["summary"]["default_prefix_edges"], 1, "{args:?}");
+        let edges = document["edges"].as_array().expect("edges");
+        let marked: Vec<&Value> = edges
+            .iter()
+            .filter_map(|edge| edge.get("prefix_defaults"))
+            .collect();
+        assert_eq!(marked, [&expected], "{args:?}");
+    }
+    // The before tree's default is only in the lists of the `diff`.
+    let document = json_of(&["diff", stated, fixed, "--json"]);
+    assert_eq!(document["schema_version"], "1.8");
+    assert_conforms_to("1.8", "diff from a default to a literal", &document);
+    let change = &document["result"]["changed"][0];
+    assert_eq!(change["fields"], serde_json::json!(["confidence"]));
+    assert_eq!(change["before"]["prefix_defaults"][0]["value"], "/api/v1");
+    assert!(change["after"].get("prefix_defaults").is_none());
+}
+
+/// Each dependent whose route goes over such an edge says so, and no other.
+#[test]
+fn a_blast_marks_the_dependents_that_rest_on_a_default() {
+    let tree = behind("settings.API_V1_STR");
+    let path = tree.0.to_str().expect("UTF-8 temp path");
+    let document = json_of(&["blast", "table:orders", "--json", "--path", path]);
+    let reached = document["result"]["reached"].as_array().expect("reached");
+    let marked = |marked: bool| -> Vec<&str> {
+        reached
+            .iter()
+            .filter(|entry| entry.get("rests_on_default").is_some() == marked)
+            .filter_map(|entry| entry["node"]["name"].as_str())
+            .collect()
+    };
+    assert_eq!(marked(false), ["Order", "list_orders"], "{document:#}");
+    assert_eq!(marked(true), ["load"], "{document:#}");
+}
+
+/// 1.8 is 1.7 with optional keys, and nothing else.
+#[test]
+fn schema_1_8_is_1_7_plus_its_additions_and_nothing_else() {
+    let mut newer = schema_version_file("1.8");
+    let mut older = schema_version_file("1.7");
+    for document in [&mut newer, &mut older] {
+        let object = document.as_object_mut().expect("object");
+        for key in ["$id", "title", "description"] {
+            object.remove(key);
+        }
+        document["properties"]["schema_version"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| key == "type");
+    }
+    let diff = "/properties/result/oneOf/2/properties";
+    for (place, added) in [
+        ("/properties/summary", "default_prefix_edges"),
+        ("/properties/edges/items", "prefix_defaults"),
+        (
+            "/properties/result/oneOf/1/properties/reached/items",
+            "rests_on_default",
+        ),
+        (
+            &format!("{diff}/added/items/properties/facts"),
+            "prefix_defaults",
+        ),
+        (
+            &format!("{diff}/removed/items/properties/facts"),
+            "prefix_defaults",
+        ),
+        (
+            &format!("{diff}/changed/items/properties/before"),
+            "prefix_defaults",
+        ),
+        (
+            &format!("{diff}/changed/items/properties/after"),
+            "prefix_defaults",
+        ),
+    ] {
+        let object = newer.pointer_mut(place).expect(place);
+        object["properties"]
+            .as_object_mut()
+            .expect("object")
+            .remove(added)
+            .unwrap_or_else(|| panic!("1.8 adds {place} {added}"));
         let required = object["required"].as_array().expect("required");
         assert!(!required.iter().any(|r| r == added), "{added} is optional");
     }

@@ -22,6 +22,10 @@ either tree:**
 [`cartograph-output-1.7.schema.json`](cartograph-output-1.7.schema.json)
 · **Version:** `1.7`. See [Versioning](#versioning).
 
+**A document with a relationship that rests on a default:**
+[`cartograph-output-1.8.schema.json`](cartograph-output-1.8.schema.json)
+· **Version:** `1.8`. See [Versioning](#versioning).
+
 `--json` is the integration boundary. Anything that consumes a Cartograph graph
 without parsing terminal prose — an editor plugin, a CI check, a future desktop
 client or MCP server — reads this shape. Those consumers cannot be updated in
@@ -189,6 +193,32 @@ still holds every relationship only the earlier tree asserts; an entry with
 only when there is something to say, and **only a document that carries one
 declares `1.7`**.
 
+`1.8` says which relationships hold only while a default of the code does
+(#328, [ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)).
+In `app.include_router(api, prefix=settings.API_V1_STR)` the settings class states
+`"/api/v1"`, and a deployment may use another value:
+
+```jsonc
+// on an edge, on a candidate of a `match`, and on the facts of a `diff` entry
+"prefix_defaults": [
+  { "setting": "settings.API_V1_STR", "value": "/api/v1",
+    "file": "app/core/config.py", "line": 18,
+    "kind": "setting" }        // or environment-variable, attribute, argument
+]
+// blast: on an entry of `reached` whose route goes over such an edge
+"rests_on_default": true
+// summary, and the `totals` of a `match`: how many such edges there are
+"default_prefix_edges": 5
+```
+
+A prefix put together from several defaults has an entry for each. `value` is what
+the code states, never what a deployment sets: neither the environment nor an env file
+is read. These edges are counted in `edges` and `http_call_edges` like any other. Each
+key is present only when there is such an edge, or in a `match` such a candidate, and
+**only a document that carries one declares `1.8`**. That includes `match`, whose
+document is unchanged in every other project. A `diff` declares it for a default of
+the before tree too, when an entry carries it.
+
 ## Shape
 
 ```jsonc
@@ -269,11 +299,13 @@ and the domain model will not construct one without all four attributes.
 | `provenance` | enum | Which analysis produced it. |
 | `evidence` | string | A structural description of the observation. |
 | `file`, `line` | string, integer | Where the claim was observed. |
+| `prefix_defaults` | array? | The defaults the route's path rests on; absent when the code proves the path. Since `1.8`. |
 
 ### `confidence` is not a probability
 
-It is an uncalibrated prior selected by evidence class — seven discrete values,
-not a learned score. Across the M08 corpus, 79% of edges sit at exactly `0.80`,
+It is an uncalibrated prior selected by evidence class — a few discrete values, not a
+learned score. An edge with `prefix_defaults` has half the value it would have
+without them. Across the M08 corpus, 79% of edges sit at exactly `0.80`,
 and grouping by confidence is the same partition as grouping by evidence class.
 Measured ECE is 0.18, **in the direction of under-confidence**, and the three
 lowest bands have zero verified observations.
@@ -287,7 +319,8 @@ this field for a decision.
 It is a structural description — `POST /api/orders matched POST /api/orders at
 app/api/orders.py:12 (create_order); exact HTTP method; every path segment
 static and equal` — built from file paths, line numbers, canonical routes and
-grammar facts. Source text is never placed into persisted evidence (RULE 015),
+grammar facts. For an edge with `prefix_defaults` it also names each setting and the
+value the code states for it, which is part of the route's path. Source text is never placed into persisted evidence (RULE 015),
 which is what makes a serialised graph safe to attach to a ticket.
 
 ### `provenance: "model-inference"` is not a language model
@@ -439,7 +472,12 @@ what the answer cannot show although every file was read:
 - client calls were found and no backend route was (#304);
 - in `blast`, that an empty `dependents` does not prove there is none (#299), or
   that refused requests may add to it (#317);
-- view sets on a Django REST Framework router, whose routes are not read (#320).
+- view sets on a Django REST Framework router, whose routes are not read (#320);
+- that some of what is listed rests on a default a deployment may change (#328).
+
+What rests on one is marked as in the `1.8` document: a hop of a `trace` and a
+relationship of a `diff` have `prefix_defaults`, and a dependent in a `blast` has
+`rests_on_default`.
 
 The requests are listed in `refused`: in `blast` those of the `1.7` document
 above, in `trace` those written in a file where the walk ended, at most three a
