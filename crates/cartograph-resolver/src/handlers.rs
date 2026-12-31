@@ -47,6 +47,7 @@
 //! attribute, assigned on it or inherited, is an access by the class itself
 //! (`crate::orm`, issue #126), and starts at this node.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
@@ -60,6 +61,7 @@ use crate::dependencies::ResolutionContext;
 use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
 use crate::orm::checker_only;
 use crate::urlconf::contains;
+use crate::view_methods::ClassViews;
 
 /// The declaration a URL-conf entry's handler reference names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,9 +96,13 @@ pub struct HandlerIndex {
     /// `self.orders` is another method in each class, and `index` another
     /// function in each factory.
     registered: HashMap<(String, Span), Option<HandlerDeclaration>>,
-    /// The methods a decorator lets through to a view function, by where the
-    /// function is declared: its file, and the line of its `def` (#343).
+    /// The methods a decorator lets through to a view function, or a view class
+    /// serves, by where it is declared: its file, and the line of its `def` or
+    /// `class` (#343).
     methods: HashMap<(String, u32), Vec<HttpMethodHint>>,
+    /// The methods of the frameworks' own views that a URL conf names itself, by
+    /// its file and the reference.
+    library_views: HashMap<(String, String), Vec<HttpMethodHint>>,
 }
 
 impl HandlerIndex {
@@ -136,11 +142,28 @@ impl HandlerIndex {
                 }
             }
         }
-        let methods = files
+        let mut methods: HashMap<_, _> = files
             .iter()
             .flat_map(|file| {
                 let views = file.module_facts.view_methods.iter();
                 views.map(|view| ((file.path.clone(), view.line), view.methods.clone()))
+            })
+            .collect();
+        let mut classes = ClassViews::new(files, modules);
+        let views = declarations.values().chain(registered.values().flatten());
+        for view in views.filter(|d| d.kind == NodeKind::Class) {
+            let place = (view.file.clone(), view.line);
+            if let Entry::Vacant(place) = methods.entry(place) {
+                if let Some(served) = classes.methods(view) {
+                    place.insert(served);
+                }
+            }
+        }
+        let library_views = refused
+            .iter()
+            .filter_map(|(file, reference)| {
+                let served = classes.of_a_library(modules.file(file)?, reference)?;
+                Some(((file.clone(), reference.clone()), served))
             })
             .collect();
         Self {
@@ -148,6 +171,7 @@ impl HandlerIndex {
             refused,
             registered,
             methods,
+            library_views,
         }
     }
 
@@ -178,13 +202,23 @@ impl HandlerIndex {
         handler.is_some_and(|handler| self.is_refused(&route.file, handler))
     }
 
-    /// The methods that decorators let through to the view function `reference`
-    /// names in `url_conf`, when any restricts them.
+    /// The methods served by `view`, when that is known.
+    #[must_use]
+    pub fn served_by(&self, view: &HandlerDeclaration) -> Option<&[HttpMethodHint]> {
+        let methods = self.methods.get(&(view.file.clone(), view.line));
+        methods.map(Vec::as_slice)
+    }
+
+    /// The methods served by the view `reference` names in `url_conf`, when that
+    /// is known: those that decorators let through to a function, or that a class
+    /// defines.
     #[must_use]
     pub fn methods_of(&self, url_conf: &str, reference: &str) -> Option<&[HttpMethodHint]> {
-        let view = self.declaration(url_conf, reference)?;
-        let methods = self.methods.get(&(view.file.clone(), view.line))?;
-        (view.kind == NodeKind::Function).then_some(methods)
+        if let Some(view) = self.declaration(url_conf, reference) {
+            return self.served_by(view);
+        }
+        let named = (url_conf.to_owned(), reference.to_owned());
+        self.library_views.get(&named).map(Vec::as_slice)
     }
 
     /// Whether `reference` in `url_conf` is a URL-conf handler reference that
@@ -940,7 +974,7 @@ fn star_may_bind(modules: &ModuleIndex<'_>, file: &FileAnalysis, name: &str) -> 
 }
 
 /// Whether `from <specifier> import *`, written in `from`, may bind `name`.
-fn module_may_bind(
+pub(crate) fn module_may_bind(
     modules: &ModuleIndex<'_>,
     from: &FileAnalysis,
     specifier: &str,

@@ -1,5 +1,6 @@
 //! Which route serves a request when several fit, or when one that may serve it
-//! was not read (#323, #343), as a table: see `served_routes/cases.txt`.
+//! was not read (#323, #343), as tables: see `served_routes/cases.txt`, and
+//! `class_views.txt` for the methods of class-based views.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -7,7 +8,10 @@ use std::path::PathBuf;
 use cartograph_pipeline::pipeline::{self, Options};
 use cartograph_resolver::{MatchResult, MatchStatus};
 
-const CASES: &str = include_str!("served_routes/cases.txt");
+const CASES: [&str; 2] = [
+    include_str!("served_routes/cases.txt"),
+    include_str!("served_routes/class_views.txt"),
+];
 
 /// Where the requests are written when a case does not say.
 const CLIENT: &str = "web/client.ts";
@@ -57,8 +61,11 @@ fn every_request_comes_to_what_the_table_says() {
     let root = std::env::temp_dir().join(format!("cartograph-served-{}", std::process::id()));
     let mut wrong = String::new();
     let mut count = 0;
-    let (_, cases) = CASES.split_once("\n### ").expect("there are cases");
-    for (number, case) in cases.split("\n### ").enumerate() {
+    let cases = CASES.iter().flat_map(|table| {
+        let (_, cases) = table.split_once("\n### ").expect("there are cases");
+        cases.split("\n### ")
+    });
+    for (number, case) in cases.enumerate() {
         let (name, body) = case.split_once('\n').expect("a case has files");
         let directory = root.join(number.to_string());
         let mut files: Vec<(&str, String)> = Vec::new();

@@ -36,6 +36,7 @@ mod class_keys;
 mod indentation;
 mod query_calls;
 mod restx;
+mod view_classes;
 
 use std::cmp::Reverse;
 
@@ -992,11 +993,16 @@ impl<'a> Walker<'a, '_> {
             "assignment" => {
                 self.extract_assignment(node);
                 self.note_methods_set(node);
+                self.note_classes_handed_on(node);
                 self.record_assignment_bindings(node);
             }
             "augmented_assignment" => {
                 self.extract_augmented_assignment(node);
                 self.record_target_field(node, "left");
+                self.note_classes_handed_on(node);
+            }
+            "attribute" | "expression_list" | "list" | "tuple" | "set" | "pair" => {
+                self.note_classes_handed_on(node);
             }
             "for_statement" => self.record_target_field(node, "left"),
             "as_pattern" | "except_clause" => {
@@ -1016,6 +1022,7 @@ impl<'a> Walker<'a, '_> {
             "case_clause" => self.record_case_captures(node),
             "call" => {
                 self.extract_call(node);
+                self.note_classes_handed_on(node);
                 self.note_expression_names(node);
             }
             "string" => {
@@ -1240,6 +1247,7 @@ impl<'a> Walker<'a, '_> {
             symbol.other_bases = other_bases;
         }
         self.keep_class_keys(node);
+        self.keep_class_methods(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -3072,9 +3080,7 @@ impl<'a> Walker<'a, '_> {
             facts.inner_registrations.push(span);
         }
         self.record_expression_bindings(path_node);
-        // What `X.as_view()` returns states the methods of its class.
-        let is_class = handler.as_ref().is_some_and(|h| h.ends_with(".as_view"));
-        if !is_class && self.states_no_methods(arguments, handler_place + 1) {
+        if self.states_no_methods(arguments, handler_place + 1) {
             self.note_route_without_methods(call);
         }
         self.analysis.routes.push(RouteObservation {

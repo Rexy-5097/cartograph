@@ -146,6 +146,7 @@ pub mod urlconf;
 mod receivers;
 pub mod senders;
 mod shared_table;
+mod view_methods;
 mod wrappers;
 
 pub use access_cache::{

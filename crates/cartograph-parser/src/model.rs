@@ -350,6 +350,13 @@ pub struct ModuleFacts {
     /// The functions that a decorator of Django's or of Django REST Framework's
     /// restricts to some methods: `@require_POST`, `@api_view(["GET"])`.
     pub view_methods: Vec<ViewMethods>,
+    /// The methods of each class at module level (#343).
+    pub class_methods: Vec<ClassMethods>,
+    /// The classes that something else is given, or that are changed from
+    /// outside, by the last name: `Orders` for `add_export(views.Orders)`,
+    /// `for view in (Orders, Items)` and `Orders.post = answer`. Whatever has a
+    /// class may give it a method. A name that starts in lower case is left out.
+    pub classes_handed_on: std::collections::BTreeSet<String>,
     /// The functions whose attribute `methods` is set, by the last name:
     /// `index.methods = ["GET", "POST"]`. `add_url_rule` serves these.
     pub methods_set_on: Vec<String>,
@@ -364,6 +371,35 @@ pub struct ViewMethods {
     pub line: u32,
     /// The methods.
     pub methods: Vec<HttpMethodHint>,
+}
+
+/// What a class says of the HTTP methods a view made of it serves, its bases
+/// left aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassMethods {
+    /// The line the class is on, as in its [`Symbol`].
+    pub line: u32,
+    /// The methods it has a function for, or may have: any name in the class
+    /// body itself counts, so there is none beside these.
+    pub methods: Vec<HttpMethodHint>,
+    /// Its `http_method_names`, by which Django lets methods through.
+    pub http_method_names: MethodNames,
+    /// Its `methods`, by which Flask does.
+    pub stated: MethodNames,
+    /// Whether nothing in it, or on it, may give it another method: a
+    /// `dispatch` of its own, a decorator, `setattr(self, name, …)`.
+    pub is_settled: bool,
+}
+
+/// A list of methods in a class body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MethodNames {
+    /// There is none.
+    Absent,
+    /// There is one, and it is not read.
+    Unread,
+    /// It holds these.
+    Are(Vec<HttpMethodHint>),
 }
 
 /// One part of a module-scope list: `[…]` and `api_urls` in

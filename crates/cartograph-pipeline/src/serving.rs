@@ -75,29 +75,33 @@ impl<'a> Serving<'a> {
 
     /// The methods of a route that does not state them (#343).
     fn allowed(&self, file: &FileAnalysis, route: &RouteObservation) -> Option<Allowed> {
-        let handler = route.handler.as_deref();
         if route.style == RouteDeclarationStyle::UrlConfEntry {
-            let methods = self.handlers.methods_of(&file.path, handler?)?;
+            let handler = route.handler.as_deref()?;
+            let methods = self.handlers.methods_of(&file.path, handler)?;
             return Some(Allowed {
                 methods: methods.to_vec(),
                 passes_on: false,
             });
         }
-        // `view = Orders.as_view("orders")`, then `view_func=view`: the methods
-        // are those of the class.
-        let is_function = route.style != RouteDeclarationStyle::Registration
-            || self
-                .handlers
-                .registered(&file.path, route.span)
-                .is_some_and(|view| {
-                    let has_methods = self.with_methods.contains(own_name(&view.name));
-                    view.kind == NodeKind::Function && !has_methods
-                });
         let unstated = &file.module_facts.routes_without_methods;
-        (is_function
-            && unstated.contains(&route.span)
-            && self.routers.defaults_to_get(&file.path, route))
-        .then(Allowed::by_default)
+        if !unstated.contains(&route.span) || !self.routers.defaults_to_get(&file.path, route) {
+            return None;
+        }
+        if route.style != RouteDeclarationStyle::Registration {
+            return Some(Allowed::by_default());
+        }
+        // `view = Orders.as_view("orders")`, then `view_func=view`: the methods
+        // are those of the class, and which that is was not followed.
+        let view = self.handlers.registered(&file.path, route.span)?;
+        if view.kind == NodeKind::Class {
+            let methods = self.handlers.served_by(view)?;
+            return Some(Allowed {
+                methods: methods.to_vec(),
+                passes_on: true,
+            });
+        }
+        let is_plain = !self.with_methods.contains(own_name(&view.name));
+        (view.kind == NodeKind::Function && is_plain).then(Allowed::by_default)
     }
 
     /// What is known of the path of a route that is not read (#323). `None` also
