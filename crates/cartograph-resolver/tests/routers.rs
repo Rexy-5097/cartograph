@@ -775,6 +775,7 @@ fn a_restx_prefix_names_what_it_was_composed_from() {
     let expected = PrefixResolution::Known {
         prefix: "/api/v1/people/".to_owned(),
         chain: vec!["bp".to_owned(), "api".to_owned(), "ns".to_owned()],
+        rests_on: Vec::new(),
     };
     assert_eq!(resolution(&[("app.py", source)], "app.py", "ns"), expected);
 }

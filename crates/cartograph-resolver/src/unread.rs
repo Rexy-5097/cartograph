@@ -98,6 +98,8 @@ fn may_take(
     if !paths.iter().any(|path| path.starts_with(&other.lead))
         || theirs.dispatch.in_tests && !ours.dispatch.in_tests
         || methods_of(client, theirs).is_none()
+        // Its own prefix is only a default, and may put it elsewhere (#328).
+        || !theirs.dispatch.prefix_defaults.is_empty() && !best.rests_on_a_default()
         || same_handler(ours, theirs)
     {
         return false;

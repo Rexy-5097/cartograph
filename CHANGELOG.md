@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — routes behind a setting with a default are linked, and marked
+
+In `app.include_router(api, prefix=settings.API_V1_STR)` the settings class states
+`"/api/v1"`, and the environment may change it. A request to such a route was shown
+with the route it may reach and no link (#328). It is now linked as long as the default
+holds, and says so: the evidence names the setting, its default and the line that
+states it. Such a link is never `exact`, has half the confidence it would have
+otherwise, and is below every link whose prefix is proved. When a proved route fits the
+request too, and not less well, the result is ambiguous and nothing is linked.
+
+- Read are fields of settings classes, dataclasses and plain classes, also through
+  `get_settings()` and in nested settings, and `os.getenv("API", "/api")`.
+- When the code may change the setting, by an assignment, a validator, a constructor
+  or a type that converts it, the route is only shown, as before. A setting without a
+  default links nothing.
+- Neither the environment nor an env file is read. The decision is
+  [ADR-0026](docs/adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md).
+
 ### Fixed — a router prefix that is a constant is read
 
 `app.include_router(orders, prefix=PREFIX)` was refused, although `PREFIX = "/api"`

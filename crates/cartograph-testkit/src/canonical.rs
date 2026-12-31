@@ -10,7 +10,8 @@
 //!
 //! So equality is defined over what the graph *claims*, not how it is stored:
 //! a node is its kind, name and location; an edge is its endpoints' identities
-//! plus kind, confidence, provenance, evidence and location. Both sides are
+//! plus kind, confidence, provenance, evidence, location and the defaults it
+//! rests on. Both sides are
 //! sorted multisets, because a duplicated edge is a real difference.
 //!
 //! Deliberately excluded: `NodeId`, `EdgeId`, insertion order, and
@@ -84,6 +85,9 @@ pub fn canonical(graph: &ArchitectureGraph) -> CanonicalGraph {
                 edge.location().line(),
                 edge.evidence().as_str(),
             );
+            for default in edge.prefix_defaults() {
+                let _ = write!(s, " rests on {:?} {}", default.kind, default.short());
+            }
             s
         })
         .collect();

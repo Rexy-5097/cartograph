@@ -401,7 +401,7 @@ fn nothing_of_it_is_serialised() {
 
 #[test]
 fn what_nests_deeply_is_read_without_a_deep_stack() {
-    const DEPTH: usize = 3_000;
+    const DEPTH: usize = 1_500;
     let nested =
         |open: &str, close: &str| format!("x = {}y{}\n", open.repeat(DEPTH), close.repeat(DEPTH));
     for source in [

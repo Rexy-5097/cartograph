@@ -484,6 +484,7 @@ impl UrlConfIndex {
             [] => PrefixResolution::Known {
                 prefix: String::new(),
                 chain: Vec::new(),
+                rests_on: Vec::new(),
             },
             [mount] => self.through(mount, walk),
             // Mounted more than once: placed where every mount agrees, which
@@ -537,11 +538,14 @@ impl UrlConfIndex {
                     ),
                 }
             }
-            PrefixResolution::Known { prefix, mut chain } => {
+            PrefixResolution::Known {
+                prefix, mut chain, ..
+            } => {
                 chain.push(format!("{}:{}", mount.owner, mount.at.start_line));
                 PrefixResolution::Known {
                     prefix: prefix + own,
                     chain,
+                    rests_on: Vec::new(),
                 }
             }
             other => other,

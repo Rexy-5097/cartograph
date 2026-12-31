@@ -2,11 +2,13 @@
 //! case of `router_prefixes/*.txt` is a project; its last lines give a prefix as
 //! it is written and what it must be read as.
 
+use cartograph_core::DefaultKind;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{ModuleIndex, PrefixResolution, RouterIndex};
 
 const CONSTANTS: &str = include_str!("router_prefixes/constants.txt");
+const DEFAULTS: &str = include_str!("router_prefixes/defaults.txt");
 
 /// What stands before the text of `main.py`.
 const HEAD: &str = "from fastapi import APIRouter, FastAPI\napp = FastAPI()\nr = APIRouter()\n\
@@ -30,7 +32,23 @@ fn outcome(files: &[(String, String)]) -> String {
     let route = &main.routes[0];
     let found: Vec<_> = routers.prefixes_for_route("main.py", route).collect();
     let reason = match found.as_slice() {
-        [PrefixResolution::Known { prefix, .. }] => return format!("{prefix:?}"),
+        [
+            PrefixResolution::Known {
+                prefix, rests_on, ..
+            },
+        ] => {
+            let defaults = rests_on.iter().map(|default| {
+                let kind = match default.kind {
+                    DefaultKind::Setting => "",
+                    DefaultKind::EnvironmentVariable => ", variable",
+                    DefaultKind::Attribute => ", attribute",
+                    DefaultKind::Argument => ", argument",
+                    _ => ", another",
+                };
+                format!(" if {}{kind}", default.short())
+            });
+            return format!("{prefix:?}{}", defaults.collect::<String>());
+        }
         [PrefixResolution::Unresolved { reason }] => reason,
         other => panic!("{other:?}"),
     };
@@ -92,6 +110,11 @@ fn check(cases: &str, at_least: usize) {
 #[test]
 fn a_constant_is_a_prefix_when_the_code_proves_it() {
     check(CONSTANTS, 60);
+}
+
+#[test]
+fn a_default_is_a_prefix_that_says_what_it_rests_on() {
+    check(DEFAULTS, 90);
 }
 
 /// Every place that takes a prefix, with a constant in it. The first route of

@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cartograph_core::prefix_default::{DefaultKind, PrefixDefault};
-use cartograph_parser::model::{FileAnalysis, Span, StringFact, Symbol, SymbolKind};
+use cartograph_parser::model::{FileAnalysis, Import, Span, StringFact, Symbol, SymbolKind};
 use cartograph_parser::settings::{
     AttributeWrite, EnvironmentRead, FieldDefault, ObjectCall, ReadRoot, SettingClass,
     SettingField, StatedValue, TextExpression, TextPart, ValueRead,
@@ -38,6 +38,30 @@ use crate::imports::import_binds;
 /// How many names are looked up for one prefix. A name may stand in a text many
 /// times, and what it holds may name others as often.
 const MAX_STEPS: usize = 500;
+
+/// A prefix that is known, or that none is given.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Given<'s> {
+    pub(super) text: Option<&'s str>,
+    /// The defaults that text rests on.
+    pub(super) rests_on: &'s [PrefixDefault],
+}
+
+impl<'s> Given<'s> {
+    /// The text, empty when none is given.
+    pub(super) fn text(self) -> &'s str {
+        self.text.unwrap_or_default()
+    }
+}
+
+/// Adds the defaults of `more` that are not in `all` yet.
+pub(super) fn add_defaults(all: &mut Vec<PrefixDefault>, more: &[PrefixDefault]) {
+    for default in more {
+        if !all.contains(default) {
+            all.push(default.clone());
+        }
+    }
+}
 
 /// The prefix a router or a mount is given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,10 +80,13 @@ pub(super) struct Stated {
 impl Stated {
     /// The prefix and the defaults it rests on, or why it is not known.
     /// `trusting` takes a doubtful default for what it is.
-    pub(super) fn read(&self, trusting: bool) -> Result<Option<&str>, &str> {
+    pub(super) fn read(&self, trusting: bool) -> Result<Given<'_>, &str> {
         match self.unread.as_deref() {
             Some(why) if !trusting || self.text.is_none() => Err(why),
-            _ => Ok(self.text.as_deref()),
+            _ => Ok(Given {
+                text: self.text.as_deref(),
+                rests_on: &self.rests_on,
+            }),
         }
     }
 
@@ -130,11 +157,7 @@ impl Reading {
 
     fn push(&mut self, more: Self) {
         self.text.push_str(&more.text);
-        for default in more.rests_on {
-            if !self.rests_on.contains(&default) {
-                self.rests_on.push(default);
-            }
-        }
+        add_defaults(&mut self.rests_on, &more.rests_on);
         self.doubt = self.doubt.take().or(more.doubt);
     }
 }
@@ -350,14 +373,7 @@ impl<'a> Names<'a> {
         let stated = match read {
             Ok(text) => Stated {
                 text: Some(text.text),
-                unread: text
-                    .doubt
-                    .map(|why| format!("that is not known: {why}"))
-                    // Shown for a candidate, and nothing is joined to it.
-                    .or_else(|| {
-                        let default = text.rests_on.first()?;
-                        Some(format!("that is only the default of {}", default.setting))
-                    }),
+                unread: text.doubt.map(|why| format!("that is not known: {why}")),
                 rests_on: text.rests_on,
                 written: true,
             },
@@ -558,21 +574,21 @@ impl<'a> Names<'a> {
         if rebinds.any(|b| b.name == name && b.function.is_none() && b.class.is_none()) {
             return Err(format!("{name} is given more than one value"));
         }
+        let is_of_module = |import: &&Import| self.function_of(file, import.span).is_none();
         let mut imports = file.imports.iter().filter(|i| import_binds(i, name));
+        let mut symbols = file.symbols.iter();
+        let is_declared = symbols.any(|s| s.name == name && s.enclosing.is_none());
+        if is_declared && imports.clone().any(|import| is_of_module(&import)) {
+            return Err(format!("{name} is given more than one value"));
+        }
         let Some(first) = imports.next() else {
-            let is_declared = file
-                .symbols
-                .iter()
-                .any(|s| s.name == name && s.enclosing.is_none());
             return if is_declared {
                 Ok(())
             } else {
                 Err(format!("{name} comes from a star import"))
             };
         };
-        let may_not_run = |import: &cartograph_parser::model::Import| {
-            import.span.start_column != 1 && self.function_of(file, import.span).is_none()
-        };
+        let may_not_run = |import: &Import| import.span.start_column != 1 && is_of_module(&import);
         if may_not_run(first) || imports.any(may_not_run) {
             return Err(format!("the import of {name} may not run"));
         }
@@ -598,6 +614,7 @@ impl<'a> Names<'a> {
                 return Err(why);
             }
         }
+        self.is_bound_by_one_statement(file, name)?;
         let values = self.values_of(file);
         if !values.once.contains(name) {
             return Err(format!("{name} may be given another value"));
@@ -1101,10 +1118,12 @@ impl<'a> Names<'a> {
             _ => false,
         };
         let whole = format!("{}.{attribute}", object.written());
+        // `flask.g.API`, of which `flask.g` says whose it is.
+        let within = object.attributes.first().map_or(attribute, String::as_str);
         is || matches!(
             self.bind(file, &whole, at),
             Bound::Module(..) | Bound::Router(_)
-        )
+        ) || is_a_librarys(file, &format!("{root}.{within}"), at)
     }
 
     /// Where another module gives `name` of `module` a value:

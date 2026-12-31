@@ -160,8 +160,8 @@ unanswered question, and an edge is an answer:
 
 A client whose path cannot be canonicalised, whose prefix length is unknown, or
 which addresses an absolute host is refused before matching. A call that would
-be `Exact` or `Strong`, but whose best candidate is a Django URL-conf entry not
-known to be served where it is placed, is refused after ranking
+be `Exact` or `Strong`, but whose best candidate is a Django URL-conf entry or a
+router's route not known to be served where it is placed, is refused after ranking
 (`RoutePrefixUnknown`), so the route behind it is not promoted into an edge.
 
 ### Confidence: a prior chosen by evidence class
@@ -176,6 +176,11 @@ kind of evidence that produced the match, defined in
 | Parameters bound to concrete client values | 0.90 | 0.72 |
 | A client position undetermined | 0.80 | 0.64 |
 | Matched only through a trailing wildcard | 0.65 | 0.52 |
+
+Each is halved when the route's prefix is the default of a setting that a
+deployment may change, and the edge says which
+([ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)).
+That came after the calibration below, which holds no such edge.
 
 Import resolution produces `Call` edges at 0.90, and ORM resolution produces
 `OrmAccess` and `Queries` edges at 0.80. The ordering — more determined evidence

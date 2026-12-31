@@ -188,8 +188,8 @@ impl PythonExtractor {
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
-        let nonlocals = std::mem::take(&mut walker.nonlocals);
         walker.keep_setting_facts();
+        let nonlocals = std::mem::take(&mut walker.nonlocals);
         walker.keep_query_calls();
         walker.keep_router_facts();
         crate::clients::read_facts(

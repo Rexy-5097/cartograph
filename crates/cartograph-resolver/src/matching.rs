@@ -193,6 +193,9 @@ pub enum MatchReason {
     /// No static segment is shared, so nothing distinguishes this route from
     /// any other of the same shape.
     NoDiscriminatingStaticSegment,
+    /// The prefix the route is served under is the default of a setting, which a
+    /// deployment may change (#328).
+    PrefixIsADefault,
 }
 
 /// One backend route considered for a client observation.
@@ -215,6 +218,21 @@ pub struct Candidate {
     /// with it is not evidence about *this* client call. Such candidates are
     /// kept for inspection but never accepted; see [`MatchStatus::Ambiguous`].
     pub discriminating: bool,
+}
+
+impl Candidate {
+    /// Whether the route is served there only as long as a setting keeps its
+    /// default.
+    #[must_use]
+    pub fn rests_on_a_default(&self) -> bool {
+        !self.route.dispatch.prefix_defaults.is_empty()
+    }
+
+    /// The prior for how it fits the request, which is what candidates are
+    /// compared by. A default says nothing about that.
+    fn evidence(&self) -> f32 {
+        confidence_for(self.path, self.method).get()
+    }
 }
 
 /// The outcome of matching one client observation.
@@ -291,6 +309,9 @@ impl MatchResult {
         {
             return Some(AmbiguityReason::UnknownValueAgainstLiteral);
         }
+        if proved_rival_of_a_default(&self.candidates) {
+            return Some(AmbiguityReason::ProvedRivalOfADefault);
+        }
         let tied = tied_with_best(&self.client, &self.candidates);
         if tied > 1 {
             return Some(AmbiguityReason::Tied(tied));
@@ -314,6 +335,9 @@ pub enum AmbiguityReason {
     /// The best candidate needs an unknown client value to equal one of its
     /// literal segments.
     UnknownValueAgainstLiteral,
+    /// The prefix of the best candidate is only the default of a setting, and
+    /// a route whose prefix is fixed fits the request too (#328).
+    ProvedRivalOfADefault,
     /// This many candidates, at least two, tie at the best rank.
     Tied(usize),
     /// The best candidate needs an `int` or `uuid` converter to accept a literal
@@ -399,6 +423,15 @@ pub mod priors {
     /// the request never reaches the handler. Expressed as a multiplier so the
     /// ordering above is preserved.
     pub const UNDECLARED_METHOD_FACTOR: f32 = 0.8;
+
+    /// Penalty applied when the route's prefix is the default of a setting
+    /// (#328, ADR-0026).
+    ///
+    /// Whether a deployment keeps the default is not known, and one half is a
+    /// choice, not a measurement. It puts every such link below every link whose
+    /// prefix is proved, and keeps the order among them. Several defaults count
+    /// once: they are kept or changed together more often than not.
+    pub const DEFAULT_PREFIX_FACTOR: f32 = 0.5;
 }
 
 /// A backend route set, indexed for candidate generation.
@@ -522,9 +555,8 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
         specificity(b.path)
             .cmp(&specificity(a.path))
             .then_with(|| {
-                b.confidence
-                    .get()
-                    .partial_cmp(&a.confidence.get())
+                b.evidence()
+                    .partial_cmp(&a.evidence())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| a_shadowed.cmp(b_shadowed))
@@ -539,6 +571,14 @@ pub fn match_client(client: &CanonicalRoute, index: &RouteIndex) -> MatchResult 
     } else {
         classify(client, &candidates)
     };
+    // A setting may move the best route away, and what is then left to take the
+    // request is a route that is certain to be there. Neither is known to serve
+    // it (#328).
+    if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
+        && proved_rival_of_a_default(&candidates)
+    {
+        return MatchResult::new(client, MatchStatus::Ambiguous, candidates);
+    }
     // The route ranked first has a converter that refuses the literal, and all
     // that remains is a wildcard, which `leave_out_refused` does not promote.
     if matches!(status, MatchStatus::Exact | MatchStatus::Strong)
@@ -747,13 +787,19 @@ fn assess(client: &CanonicalRoute, route: &CanonicalRoute) -> Option<Candidate> 
     if client.path.trailing_slash != route.path.trailing_slash {
         reasons.push(MatchReason::TrailingSlashDiffers);
     }
+    let mut confidence = confidence_for(path, method);
+    if !route.dispatch.prefix_defaults.is_empty() {
+        reasons.push(MatchReason::PrefixIsADefault);
+        let lowered = Confidence::new(confidence.get() * priors::DEFAULT_PREFIX_FACTOR);
+        confidence = lowered.unwrap_or(confidence);
+    }
 
     Some(Candidate {
         route: route.clone(),
         method,
         path,
         reasons,
-        confidence: confidence_for(path, method),
+        confidence,
         discriminating,
     })
 }
@@ -954,11 +1000,30 @@ fn classify(client: &CanonicalRoute, candidates: &[Candidate]) -> MatchStatus {
     if tied_with_best(client, candidates) > 1 {
         return MatchStatus::Ambiguous;
     }
-    if best.path == PathCompatibility::ExactStatic && best.method == MethodCompatibility::Exact {
+    if best.path == PathCompatibility::ExactStatic
+        && best.method == MethodCompatibility::Exact
+        && !best.rests_on_a_default()
+    {
         MatchStatus::Exact
     } else {
         MatchStatus::Strong
     }
+}
+
+/// Whether the best candidate is served there by a default only, and another is
+/// proved to be (#328). One that shares no written segment takes everything and
+/// shows nothing, and one whose prefix is not known proves nothing either.
+fn proved_rival_of_a_default(candidates: &[Candidate]) -> bool {
+    let Some((best, others)) = candidates.split_first() else {
+        return false;
+    };
+    let unknown = NormalizationNote::MountPrefixUnknown;
+    best.rests_on_a_default()
+        && others.iter().any(|other| {
+            other.discriminating
+                && !other.rests_on_a_default()
+                && !other.route.notes.contains(&unknown)
+        })
 }
 
 /// How many candidates tie with the best one: equal specificity and equal
@@ -972,7 +1037,7 @@ fn tied_with_best(client: &CanonicalRoute, candidates: &[Candidate]) -> usize {
         .iter()
         .filter(|c| {
             specificity(c.path) == specificity(best.path)
-                && (c.confidence.get() - best.confidence.get()).abs() < f32::EPSILON
+                && (c.evidence() - best.evidence()).abs() < f32::EPSILON
                 && !shadowed_by_slash_twin(client, c, candidates)
         })
         .count()

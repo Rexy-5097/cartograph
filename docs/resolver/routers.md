@@ -89,7 +89,7 @@ prefix, so which one it is changes no path.
 
 | Outcome | When |
 |---|---|
-| `Unresolved` | a `prefix=`, on the router or at the inclusion site, is neither a string literal nor [a constant that the code proves](#a-prefix-that-is-not-a-string-literal), or a `**options` argument may carry one |
+| `Unresolved` | a `prefix=`, on the router or at the inclusion site, is none of these: a string literal, [a constant that the code proves](#a-prefix-that-is-not-a-string-literal), [a default that the code states](#a-prefix-that-is-a-default). Or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
 | `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. So does a flask-restx namespace, by the names `ns`, `*_ns` and `*namespace`, at module scope too. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
@@ -181,9 +181,64 @@ In an f-string a member of a `(str, Enum)` class writes its name and not its val
 so `f"{Prefix.API}/orders"` is refused there. A call, `.rstrip("/")`, `%`,
 `.format(...)`, a subscript and a format like `{API!r}` are not read.
 
-**A setting.** The value of `settings.API_V1_STR` may come from the environment. The
-route is shown as a candidate under the default its class states, marked with
-`mount_prefix_unresolved`. Neither the environment nor an env file is ever read.
+## A prefix that is a default
+
+```text
+class Settings(BaseSettings):                 app/core/config.py
+    API_V1_STR: str = "/api/v1"
+settings = Settings()
+app.include_router(api, prefix=settings.API_V1_STR)
+                                              ─► /api/v1/..., if the default holds
+```
+
+The environment may give the setting another value. Cartograph reads neither the
+environment nor an env file, so it cannot know. It takes the default that the code
+states, and says so everywhere
+([ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)): the
+link has half the confidence it would have, is never `exact`, and its evidence ends
+with `the prefix "/api/v1" is the default of settings.API_V1_STR in
+app/core/config.py:18, which the environment may change`. A route whose prefix is
+proved is never passed over for it: see
+[matching](matching.md#classification-and-acceptance).
+
+| Read | Example |
+|---|---|
+| a field of an object made once in a module, in the function around the mount, or in place | `settings.API`, `config.settings.API`, `Settings().API` |
+| an object that a function of the project returns, with `lru_cache` or `cache` or without a decorator | `get_settings().API`, `settings = get_settings()` |
+| an attribute of a class itself, of a dataclass, and of a `types.SimpleNamespace` | `Config.API` |
+| an object in an object | `settings.api.V1` |
+| the value the object is given where it is made | `Settings(API="/v2")` |
+| an environment variable that the code gives a default, in the call, in a variable or in a field | `os.getenv("API", "/api")`, `os.environ.get("API") or "/api"` |
+
+The default is that of the nearest class that states one: a literal, a constant,
+`Field("/x")` or `Field(default="/x")`. It must be empty or start with one `/`.
+
+**Refused, and shown as a candidate under that path**, when the code itself may give
+the setting another value:
+
+- it is set somewhere in the application, `settings.API = "/v2"` or `setattr`, on that
+  object, its class, or something that cannot be told apart from it. What a test does
+  is not counted, and neither is a setting of the same name in a class that is known
+  to be another;
+- a validator is on the field or on all fields, or a validator of the whole model or a
+  constructor sets it or names it. One that sets other fields only does not matter;
+- its type may change the value: anything but `str`, an optional one, or a `Literal`;
+- it has an alias and is given a value where the object is made.
+
+**Refused** otherwise, among others: a field with no default; a property or a computed
+field; a class with a base, a decorator or a metaclass that is not read; two classes
+above it that both state the field; an object or a class chosen by an `if`; a function
+with two `return`s or with parameters it is called with; `Settings(**options)`;
+`os.environ["API"]`.
+
+Not seen: a value set through `settings.__dict__`, `vars(settings)`,
+`settings.model_copy(update=...)`, or a loop over
+`setattr(anything, name, value)`.
+
+pydantic was at hand when this was written, `pydantic-settings`, FastAPI, Flask-RESTX
+and django-ninja were not. That the environment comes before a default, and a value
+given to the constructor before the environment, is as documented by
+`pydantic-settings` and not checked against it.
 
 ## Flask blueprints
 

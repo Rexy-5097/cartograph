@@ -77,6 +77,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use cartograph_core::PrefixDefault;
 use cartograph_parser::model::{
     CallSite, Callee, FileAnalysis, NamedImport, RouteDeclarationStyle, RouteObservation,
     RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
@@ -88,7 +89,7 @@ use crate::handlers::{is_literal, package_rebinding};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::urlconf::UrlConfIndex;
 
-use self::prefix::{Doubts, ModuleValues, Stated, Writes};
+use self::prefix::{Doubts, Given as GivenPrefix, ModuleValues, Stated, Writes, add_defaults};
 use self::restx::{Restx, RestxMounts, compose_restx, declarations, is_restx_class};
 
 /// A naming convention only. Keep every edge and never infer that an
@@ -141,6 +142,8 @@ pub enum PrefixResolution {
         prefix: String,
         /// The routers it was composed from, outermost first, for evidence.
         chain: Vec<String>,
+        /// The defaults it holds with (#328). Empty when the code proves it.
+        rests_on: Vec<PrefixDefault>,
     },
     /// A prefix exists somewhere in the chain and could not be read.
     Unresolved {
@@ -164,14 +167,34 @@ impl PrefixResolution {
         }
     }
 
+    /// The defaults the prefix rests on. None when the code proves it, and when
+    /// it is not known.
+    #[must_use]
+    pub fn rests_on(&self) -> &[PrefixDefault] {
+        match self {
+            Self::Known { rests_on, .. } => rests_on,
+            _ => &[],
+        }
+    }
+
+    /// Whether the code proves that there is no prefix.
+    fn is_none(&self) -> bool {
+        self.known() == Some("") && self.rests_on().is_empty()
+    }
+
+    /// Whether the two are known to be the same prefix.
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.known().is_some() && self.known() == other.known()
+    }
+
     /// A phrase for an edge's evidence. Never contains source text.
     #[must_use]
     pub fn explain(&self) -> String {
         match self {
-            Self::Known { prefix, chain } if chain.is_empty() => {
+            Self::Known { prefix, chain, .. } if chain.is_empty() => {
                 format!("router prefix {prefix:?}")
             }
-            Self::Known { prefix, chain } => {
+            Self::Known { prefix, chain, .. } => {
                 format!("composed prefix {prefix:?} from {}", chain.join(" → "))
             }
             Self::Unresolved { reason } => format!("prefix not composed: {reason}"),
@@ -236,7 +259,7 @@ struct Declared {
 
 impl Declared {
     /// The router's own prefix, or why it is not known. See [`Stated::read`].
-    fn own_prefix(&self, trusting: bool) -> Result<Option<&str>, String> {
+    fn own_prefix(&self, trusting: bool) -> Result<GivenPrefix<'_>, String> {
         if let Some(reason) = self.unreadable {
             return Err(reason.to_owned());
         }
@@ -3077,7 +3100,7 @@ fn receivers(
                     let moved = given
                         .routers
                         .iter()
-                        .any(|id| prefixes.get(id).and_then(|p| p.known()) != Some(""));
+                        .any(|id| !prefixes.get(id).is_some_and(PrefixResolution::is_none));
                     let refused = match kind {
                         Kind::Router => true,
                         Kind::Other => false,
@@ -3221,12 +3244,20 @@ fn served_on(
     if given.unread || given.routers.is_empty() {
         return None;
     }
-    let mut seen = HashSet::new();
-    let mut served = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let mut served: Vec<RouterId> = Vec::new();
     for id in &given.routers {
-        if seen.insert(prefixes.get(id)?.known()?) {
-            served.push(id.clone());
+        let resolution = prefixes.get(id)?;
+        let known = resolution.known()?;
+        if let Some(&same) = at.get(known) {
+            // Served there by a router of which the code proves it.
+            if resolution.rests_on().is_empty() {
+                served[same] = id.clone();
+            }
+            continue;
         }
+        at.insert(known, served.len());
+        served.push(id.clone());
     }
     Some(served)
 }
@@ -3244,7 +3275,7 @@ fn may_be_moved(
             kind: Kind::Router, ..
         } => true,
         Located::At(id) | Located::Opaque { id, .. } => {
-            prefixes.get(id).is_some_and(|p| p.known() != Some(""))
+            prefixes.get(id).is_some_and(|p| !p.is_none())
         }
         Located::Unknown => router_name,
         Located::OneOf(_) | Located::External | Located::Unbound => false,
@@ -3258,9 +3289,8 @@ fn possibly_moved(id: &RouterId, graph: &Mounts, seen: &HashSet<RouterId>, depth
         mounts.iter().any(|(parent, prefixed)| {
             // Under a parent served at the root, an inclusion that adds
             // nothing leaves the path as it is.
-            let at_root = |parent: &RouterId| {
-                compose(parent, graph, &mut seen.clone(), depth + 1).known() == Some("")
-            };
+            let at_root =
+                |parent: &RouterId| compose(parent, graph, &mut seen.clone(), depth + 1).is_none();
             *prefixed || !parent.as_ref().is_some_and(at_root)
         })
     })
@@ -3269,6 +3299,13 @@ fn possibly_moved(id: &RouterId, graph: &Mounts, seen: &HashSet<RouterId>, depth
 fn too_deep() -> PrefixResolution {
     PrefixResolution::Unresolved {
         reason: "inclusion chain cycles or is deeper than this analysis follows".to_owned(),
+    }
+}
+
+/// The prefix of `id` is not known, and `why`.
+fn refused(id: &RouterId, why: &str) -> PrefixResolution {
+    PrefixResolution::Unresolved {
+        reason: format!("`{}` {why}", id.name),
     }
 }
 
@@ -3307,12 +3344,8 @@ fn compose(
         };
     };
     let own = match declared.own_prefix(graph.trusting) {
-        Ok(own) => own.unwrap_or_default().to_owned(),
-        Err(reason) => {
-            return PrefixResolution::Unresolved {
-                reason: format!("`{}` {reason}", id.name),
-            };
-        }
+        Ok(own) => own,
+        Err(reason) => return refused(id, &reason),
     };
     let mounts = graph.parents.get(id).map(Vec::as_slice).unwrap_or_default();
     let unknown_parents = graph.unknown_parents.get(id).copied().unwrap_or(0);
@@ -3342,8 +3375,9 @@ fn compose(
         },
         // A root router: its own prefix is the whole prefix.
         0 => PrefixResolution::Known {
-            prefix: own,
+            prefix: own.text().to_owned(),
             chain: vec![id.name.clone()],
+            rests_on: own.rests_on.to_vec(),
         },
         1 if unknown_parents == 1 => PrefixResolution::Unresolved {
             reason: format!(
@@ -3355,24 +3389,24 @@ fn compose(
             let mount = &mounts[0];
             let stated = match mount.prefix.read(graph.trusting) {
                 Ok(stated) => stated,
-                Err(why) => {
-                    return PrefixResolution::Unresolved {
-                        reason: format!("`{}` is included with a prefix {why}", id.name),
-                    };
-                }
+                Err(why) => return refused(id, &format!("is included with a prefix {why}")),
             };
             match compose(&mount.parent, graph, seen, depth + 1) {
                 PrefixResolution::Known {
                     prefix: outer,
                     mut chain,
+                    mut rests_on,
                 } => {
                     chain.push(id.name.clone());
                     let mut composed = outer;
-                    composed.push_str(stated.unwrap_or_default());
-                    composed.push_str(&own);
+                    composed.push_str(stated.text());
+                    composed.push_str(own.text());
+                    add_defaults(&mut rests_on, stated.rests_on);
+                    add_defaults(&mut rests_on, own.rests_on);
                     PrefixResolution::Known {
                         prefix: composed,
                         chain,
+                        rests_on,
                     }
                 }
                 other => other,
@@ -3400,21 +3434,23 @@ fn compose_blueprint(
     if depth > MAX_INCLUSION_DEPTH {
         return too_deep();
     }
-    let refuse = |why: &str| PrefixResolution::Unresolved {
-        reason: format!("`{}` {why}", id.name),
-    };
+    let refuse = |why: &str| refused(id, why);
     if let Some(reason) = declared.unreadable.filter(|_| !declared.only_prefix_unread) {
         return refuse(reason);
     }
-    let served = |outer: &str, mut chain: Vec<String>, stated: Option<&str>| {
-        let inner = match (stated, declared.own_prefix(graph.trusting)) {
-            (Some(stated), _) => Some(stated),
+    let served = |outer: &str,
+                  mut chain: Vec<String>,
+                  mut rests_on: Vec<PrefixDefault>,
+                  stated: GivenPrefix<'_>| {
+        let inner = match (stated.text, declared.own_prefix(graph.trusting)) {
+            (Some(_), _) => stated,
             (None, Err(reason)) => return refuse(&reason),
             (None, Ok(own)) => own,
         };
         chain.push(id.name.clone());
+        add_defaults(&mut rests_on, inner.rests_on);
         PrefixResolution::Known {
-            prefix: match inner {
+            prefix: match inner.text {
                 None => outer.to_owned(),
                 Some(inner) if outer.is_empty() => inner.to_owned(),
                 Some(inner) => format!(
@@ -3424,6 +3460,7 @@ fn compose_blueprint(
                 ),
             },
             chain,
+            rests_on,
         }
     };
 
@@ -3441,31 +3478,29 @@ fn compose_blueprint(
                  blueprint it cannot identify",
             )
         } else {
-            served("", Vec::new(), None)
+            served("", Vec::new(), Vec::new(), GivenPrefix::default())
         };
     }
-    let mut places = mounts.iter().map(|mount| {
+    let places = mounts.iter().map(|mount| {
         let stated = match mount.prefix.read(graph.trusting) {
             Ok(stated) => stated,
             Err(why) => return refuse(&format!("is registered with a prefix {why}")),
         };
         match compose(&mount.parent, graph, &mut HashSet::new(), depth + 1) {
-            PrefixResolution::Known { prefix, chain } => served(&prefix, chain, stated),
+            PrefixResolution::Known {
+                prefix,
+                chain,
+                rests_on,
+            } => served(&prefix, chain, rests_on, stated),
             other => other,
         }
     });
-    let Some(first) = places.next().filter(|_| unknown_parents == 0) else {
-        return match mounts.len() + unknown_parents {
-            1 => refuse("is registered on a parent this analysis cannot identify"),
-            parents => PrefixResolution::Ambiguous { parents },
-        };
-    };
-    if places.all(|place| place.known().is_some() && place.known() == first.known()) {
-        first
-    } else {
-        PrefixResolution::Ambiguous {
-            parents: mounts.len(),
+    match mounts.len() + unknown_parents {
+        1 if unknown_parents == 1 => {
+            refuse("is registered on a parent this analysis cannot identify")
         }
+        parents if unknown_parents > 0 => PrefixResolution::Ambiguous { parents },
+        parents => agreed(places).unwrap_or(PrefixResolution::Ambiguous { parents }),
     }
 }
 
@@ -3484,9 +3519,7 @@ fn compose_ninja(
     if depth > MAX_INCLUSION_DEPTH {
         return too_deep();
     }
-    let refuse = |why: &str| PrefixResolution::Unresolved {
-        reason: format!("`{}` {why}", id.name),
-    };
+    let refuse = |why: &str| refused(id, why);
     if let Err(reason) = declared.own_prefix(graph.trusting) {
         return refuse(&reason);
     }
@@ -3507,15 +3540,18 @@ fn compose_ninja(
             return refuse("is added to an API this analysis cannot identify");
         };
         let prefix = match prefix.read(graph.trusting) {
-            Ok(prefix) => prefix.unwrap_or_default(),
+            Ok(prefix) => prefix,
             Err(why) => return refuse(&format!("is added with a prefix {why}")),
         };
         match compose(parent, graph, &mut HashSet::new(), depth + 1) {
             PrefixResolution::Known {
                 prefix: outer,
                 mut chain,
+                mut rests_on,
             } => {
                 chain.push(id.name.clone());
+                add_defaults(&mut rests_on, prefix.rests_on);
+                let prefix = prefix.text();
                 PrefixResolution::Known {
                     prefix: if prefix.is_empty() {
                         outer
@@ -3527,6 +3563,7 @@ fn compose_ninja(
                         )
                     },
                     chain,
+                    rests_on,
                 }
             }
             other => other,
@@ -3536,16 +3573,20 @@ fn compose_ninja(
 }
 
 /// What several mounts of one thing come to: the prefix they agree on, or that
-/// they do not. `None` for no mount.
+/// they do not. `None` for no mount. Where one of them proves the prefix, it
+/// holds whatever becomes of a default that says the same.
 fn agreed(mut places: impl Iterator<Item = PrefixResolution>) -> Option<PrefixResolution> {
-    let first = places.next()?;
+    let mut kept = places.next()?;
     let (mut parents, mut same) = (1, true);
     for place in places {
         parents += 1;
-        same &= place.known().is_some() && place.known() == first.known();
+        same &= place.agrees_with(&kept);
+        if same && place.rests_on().is_empty() {
+            kept = place;
+        }
     }
     Some(if same {
-        first
+        kept
     } else {
         PrefixResolution::Ambiguous { parents }
     })
@@ -3599,6 +3640,7 @@ fn ninja_apis(
                 Some(prefix) => PrefixResolution::Known {
                     prefix,
                     chain: vec![id.name.clone()],
+                    rests_on: Vec::new(),
                 },
                 None => PrefixResolution::Unresolved {
                     reason: format!("`{}` is mounted at a path that is not known", id.name),

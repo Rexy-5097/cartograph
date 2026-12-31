@@ -281,3 +281,106 @@ class Routes:
     def mount(self):
         HERE
 ? PREFIX => "/api"
+
+### other statements that bind a name again
+import os
+A = '/a'
+if (A := os.name): pass
+B = '/b'
+with open('x') as B: pass
+C = '/c'
+try: pass
+except ValueError as C: pass
+D = '/d'
+def D(): ...
+E = '/e'
+class E: ...
+F = '/f'
+import F
+G = '/g'
+match os.name:
+    case G: pass
+H = '/h'
+for _ in range(2):
+    H = '/i'
+J = '/j'
+[J := x for x in '/k']
+? A => refused, that is not known: A is given more than one value
+? B => refused, that is not known: B is given more than one value
+? C => refused, that is not known: C is given more than one value
+? D => refused, that is not known: D is given more than one value
+? E => refused, that is not known: E is given more than one value
+? F => refused, that is not known: F is given more than one value
+? G => refused, that is not known: G is given more than one value
+? H => refused, that is not known: H is given more than one value
+? J => refused, that is not known: J is given more than one value
+
+### a comprehension that hides it
+PREFIX = '/api'
+[HERE for PREFIX in ('/a', '/b')]
+? PREFIX => refused, that is not a string literal
+
+### a lambda that hides it
+PREFIX = '/api'
+mount = lambda PREFIX: HERE
+mount('/x')
+? PREFIX => refused, that is not a string literal
+
+### an inner function that changes a local
+def create_app():
+    base = '/api'
+    def change():
+        nonlocal base
+        base = '/x'
+    change()
+    HERE
+? base => refused, that is not known: what the function gives base is not read
+
+### a default value of a parameter
+PREFIX = '/api'
+def create_app(prefix=PREFIX):
+    HERE
+? prefix => refused, that is not known: what the function gives prefix is not read
+
+### a constant used in a function that another changes
+PREFIX = '/api'
+def change():
+    globals()['PREFIX'] = '/x'
+def create_app():
+    HERE
+? PREFIX => "/api"
+
+### a value chosen by a condition
+import os
+A = '/a' if os.name else '/b'
+B = '/a' or '/b'
+C = {'x': '/c'}['x']
+D = '/'.join(['', 'd'])
+F = '/f'.lower()
+G = '/g' * 2
+? A => refused, that is not known: the value of A is not read
+? B => refused, that is not known: the value of B is not read
+? C => refused, that is not known: the value of C is not read
+? D => refused, that is not known: the value of D is not read
+? F => refused, that is not known: the value of F is not read
+? G => refused, that is not known: the value of G is not read
+
+### a class of the same name as the module
+from srv import config
+class config:
+    PREFIX = '/x'
+? config.PREFIX => refused, that is not known: config is given more than one value
+--- srv/__init__.py
+--- srv/config.py
+PREFIX = '/api'
+
+### text with braces
+A = f'/a/{{id}}'
+B = r'/b'
+D = """/d"""
+E = '/e' + ''
+? A => "/a/{id}"
+? B => "/b"
+? D => "/d"
+? E => "/e"
+? f'{A}/x' => "/a/{id}/x"

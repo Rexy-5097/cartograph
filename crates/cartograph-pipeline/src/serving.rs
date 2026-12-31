@@ -167,6 +167,11 @@ impl<'a> Serving<'a> {
                     place: place.clone(),
                     unread: None,
                     allowed: self.allowed(analysis, route),
+                    prefix_defaults: mount.map_or_else(Vec::new, |m| m.rests_on().to_vec()),
+                    prefix_unread: match mount {
+                        Some(PrefixResolution::Unresolved { reason }) => Some(reason.clone()),
+                        _ => None,
+                    },
                 };
                 placed
             };

@@ -18,10 +18,11 @@ use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{Callee, FileAnalysis, RouterDeclaration, Span};
 
+use super::prefix::add_defaults;
 use super::{
     Declared, Located, MAX_INCLUSION_DEPTH, Mounts, Names, PrefixResolution, RouterId, Stated,
     agreed, application_at, argument, compose, is_application_class, is_from, is_test_path,
-    own_name, too_deep,
+    own_name, refused, too_deep,
 };
 
 /// The modules of flask-restx, by the first part of their name.
@@ -306,9 +307,7 @@ pub(super) fn compose_restx(
     if depth > MAX_INCLUSION_DEPTH {
         return too_deep();
     }
-    let refuse = |why: &str| PrefixResolution::Unresolved {
-        reason: format!("`{}` {why}", id.name),
-    };
+    let refuse = |why: &str| refused(id, why);
     // A path stated where a namespace is added takes the place of its own.
     let replaceable = kind == Restx::Namespace && declared.only_prefix_unread;
     if let Some(reason) = declared.unreadable.filter(|_| !replaceable) {
@@ -331,21 +330,29 @@ pub(super) fn compose_restx(
             });
         };
         let path = match mount.path.read(graph.trusting) {
-            Ok(path) => path.unwrap_or_default(),
+            Ok(path) => path,
             Err(why) => return refuse(&format!("is added with a path {why}")),
         };
         // An empty one counts as none.
         let inner = match &own {
-            _ if !path.is_empty() => path,
-            Ok(own) => own.unwrap_or_default(),
+            _ if !path.text().is_empty() => path,
+            Ok(own) => *own,
             Err(reason) => return refuse(reason),
         };
         match compose(parent, graph, &mut HashSet::new(), depth + 1) {
-            PrefixResolution::Known { prefix, mut chain } => {
+            PrefixResolution::Known {
+                prefix,
+                mut chain,
+                mut rests_on,
+            } => {
                 chain.push(id.name.clone());
+                // One that is empty decides too: that its own path counts.
+                add_defaults(&mut rests_on, path.rests_on);
+                add_defaults(&mut rests_on, inner.rests_on);
                 PrefixResolution::Known {
-                    prefix: concatenated(&prefix, inner),
+                    prefix: concatenated(&prefix, inner.text()),
                     chain,
+                    rests_on,
                 }
             }
             other => other,
@@ -353,8 +360,9 @@ pub(super) fn compose_restx(
     }))
     .unwrap_or_else(|| match kind {
         Restx::Api => PrefixResolution::Known {
-            prefix: own.ok().flatten().unwrap_or_default().to_owned(),
+            prefix: own.as_ref().map_or("", |own| own.text()).to_owned(),
             chain: vec![id.name.clone()],
+            rests_on: own.map(|own| own.rests_on.to_vec()).unwrap_or_default(),
         },
         Restx::Namespace => refuse("is added to no `Api` this analysis can see"),
     })

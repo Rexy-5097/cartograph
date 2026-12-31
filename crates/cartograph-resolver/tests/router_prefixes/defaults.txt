@@ -1,0 +1,608 @@
+Router prefixes that are the default of a setting or of an environment variable
+(#328, ADR-0026). The cases are written as in `constants.txt`. What a prefix comes to
+is here also one of:
+
+- `"/api" if settings.API = "/api" (config.py:3)`: known, as long as that default
+  holds. `, variable`, `, attribute` and `, argument` say of what kind it is when it is
+  not a field of a settings class.
+- `maybe "/api", that is not known: …`: refused, and a candidate at that path. The code
+  states the default, and something in the code may change it.
+
+### a settings object
+from config import settings
+import config
+from config import settings as conf
+? settings.API => "/api" if settings.API = "/api" (config.py:3)
+? conf.API => "/api" if conf.API = "/api" (config.py:3)
+? config.settings.API => "/api" if config.settings.API = "/api" (config.py:3)
+? f"{settings.API}/v1" => "/api/v1" if settings.API = "/api" (config.py:3)
+? settings.API + "/v1" => "/api/v1" if settings.API = "/api" (config.py:3)
+? settings.API + settings.BARE => "/api/bare" if settings.API = "/api" (config.py:3) if settings.BARE = "/bare" (config.py:4)
+? settings.BARE => "/bare" if settings.BARE = "/bare" (config.py:4)
+? settings.FIELD => "/field" if settings.FIELD = "/field" (config.py:5)
+? settings.FIRST => "/first" if settings.FIRST = "/first" (config.py:6)
+? settings.MAYBE => "/maybe" if settings.MAYBE = "/maybe" (config.py:7)
+? settings.OLD => "/old" if settings.OLD = "/old" (config.py:8)
+? settings.EMPTY => "" if settings.EMPTY = "" (config.py:9)
+? settings.CONSTANT => "/root/x" if settings.CONSTANT = "/root/x" (config.py:10)
+? settings.ONE => "/one" if settings.ONE = "/one" (config.py:11)
+? settings.NOTED => "/noted" if settings.NOTED = "/noted" (config.py:12)
+? settings.WORD => refused, that is not known: the default of settings.WORD is no path
+? settings.HOST => refused, that is not known: the default of settings.HOST is no path
+? settings.NONE => refused, that is not known: settings.NONE has no default
+? settings.ASKED => refused, that is not known: settings.ASKED has no default
+? settings.FACTORY => refused, that is not known: what `make` gives is not read
+? settings.OTHER => refused, that is not known: no class states settings.OTHER
+? settings => refused, that is not known: settings is no text
+? settings.API.value => refused, that is not known: settings.API.value is not read
+? settings.API.rstrip('/') => refused, that is not a string literal
+--- config.py
+from pydantic_settings import BaseSettings; from pydantic import Field
+class Settings(BaseSettings):
+    API: str = '/api'
+    BARE = '/bare'
+    FIELD: str = Field(default='/field', description='x')
+    FIRST: str = Field('/first')
+    MAYBE: Optional[str] = '/maybe'
+    OLD: str | None = '/old'
+    EMPTY: str = ''
+    CONSTANT: str = ROOT + '/x'
+    ONE: Literal['/one', '/two'] = '/one'
+    NOTED: Annotated[str, Field(description='x')] = '/noted'
+    WORD: str = 'api'
+    HOST: str = '//api'
+    NONE: str
+    ASKED: str = Field(...)
+    FACTORY: str = Field(default_factory=make)
+    model_config = SettingsConfigDict(env_file='.env')
+settings = Settings()
+ROOT = '/root'
+
+### a function that gives the settings
+from config import get_settings, cached
+settings = get_settings()
+def create_app():
+    here = get_settings()
+    HERE
+? settings.API => "/api" if settings.API = "/api" (config.py:4)
+? here.API => "/api" if here.API = "/api" (config.py:4)
+? cached().API => "/api" if cached().API = "/api" (config.py:4)
+--- config.py
+from functools import lru_cache
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+@lru_cache
+def get_settings():
+    return Settings()
+@lru_cache()
+def cached() -> Settings:
+    return Settings()
+
+### functions that are not read
+from config import two, given, wrapped, later, chosen
+? two().API => refused, that is not known: what `two` returns is not read
+? given().API => refused, that is not known: what `given` returns is not read
+? wrapped().API => refused, that is not known: what `wrapped` returns is not read
+? later().API => refused, that is not known: what `later` returns is not read
+? chosen.API => refused, that is not known: chosen may be given another value
+--- config.py
+class Settings:
+    API: str = '/api'
+class Other(Settings):
+    API = '/other'
+def two():
+    if DEBUG:
+        return Other()
+    return Settings()
+def given(kind=Settings):
+    return kind()
+@inject
+def wrapped():
+    return Settings()
+async def later():
+    return Settings()
+if DEBUG:
+    chosen = Settings()
+
+### the class itself, a dataclass and a plain object
+from config import Config, data, plain
+from types import SimpleNamespace
+space = SimpleNamespace(API='/space', N=1)
+? Config.API => "/api" if Config.API = "/api" (config.py:3), attribute
+? data.API => "/data" if data.API = "/data" (config.py:6), attribute
+? plain.API => "/api" if plain.API = "/api" (config.py:3), attribute
+? space.API => "/space" if space.API = "/space" (main.py:8), argument
+? space.N => refused, that is not known: the value of space.N is not read
+--- config.py
+from dataclasses import dataclass
+class Config:
+    API = '/api'
+@dataclass(frozen=True)
+class Data:
+    API: str = '/data'
+data = Data()
+plain = Config()
+
+### classes above it
+from config import settings, two, foreign, dev, again
+? settings.API => "/api" if settings.API = "/api" (config.py:3)
+? settings.OWN => "/own" if settings.OWN = "/own" (config.py:6)
+? dev.API => "/dev" if dev.API = "/dev" (config.py:8)
+? again.API => refused, that is not known: again.API has no default
+? two.API => refused, that is not known: two classes give API a value
+? foreign.API => refused, that is not known: the class `Foreign` derives from `Library`, which is not read
+? foreign.OTHER => refused, that is not known: the class `Foreign` derives from `Library`, which is not read
+--- config.py
+from pydantic_settings import BaseSettings
+class Base(BaseSettings):
+    API: str = '/api'
+    OTHER: str = '/x'
+class Settings(Base):
+    OWN: str = '/own'
+class Dev(Base):
+    API: str = '/dev'
+class Again(Base):
+    API: str
+class Two(Dev, Settings2): ...
+class Settings2(BaseSettings):
+    API: str = '/two'
+class Foreign(Library, BaseSettings):
+    API: str = '/api'
+settings = Settings()
+dev = Dev()
+again = Again()
+two = Two()
+foreign = Foreign()
+
+### settings in settings
+from config import settings
+? settings.api.V1 => "/v1" if settings.api.V1 = "/v1" (config.py:3)
+? settings.made.V1 => "/v1" if settings.made.V1 = "/v1" (config.py:3)
+? settings.given.V1 => "/v2" if settings.given.V1 = "/v2" (config.py:7), argument
+? settings.open.V1 => refused, that is not known: settings.open has no default
+? settings.api => refused, that is not known: settings.api is no text
+--- config.py
+from pydantic_settings import BaseSettings; from pydantic import Field
+class Api(BaseSettings):
+    V1: str = '/v1'
+class Settings(BaseSettings):
+    api: Api = Api()
+    made: Api = Field(default_factory=Api)
+    given: Api = Api(V1='/v2')
+    open: Api
+settings = Settings()
+
+### what the call gives
+from config import Settings
+OPTIONS = {}
+a = Settings(API='/a')
+b = Settings(OTHER='/b')
+c = Settings(_env_file=None)
+d = Settings(**OPTIONS)
+e = Settings('/e')
+f = Settings(unknown='/f')
+g = Settings(API=make())
+h = Settings(ALIASED='/h')
+? a.API => "/a" if a.API = "/a" (main.py:8), argument
+? b.API => "/api" if b.API = "/api" (config.py:3)
+? c.API => "/api" if c.API = "/api" (config.py:3)
+? d.API => refused, that is not known: what `Settings(…)` is given is not read
+? e.API => refused, that is not known: what `Settings(…)` is given is not read
+? f.API => refused, that is not known: what `Settings(…)` is given is not read
+? g.API => refused, that is not known: what `Settings(…)` is given is not read
+? h.ALIASED => maybe "/h", that is not known: h.ALIASED is given its value under another name
+? c.ALIASED => "/aliased" if c.ALIASED = "/aliased" (config.py:5)
+--- config.py
+from pydantic_settings import BaseSettings; from pydantic import Field
+class Settings(BaseSettings):
+    API: str = '/api'
+    OTHER: str = '/other'
+    ALIASED: str = Field('/aliased', alias='X')
+
+### what a class works out itself
+from config import settings
+? settings.API => refused, that is not known: the class `Settings` works API out, or gives it more than one value
+? settings.DONE => refused, that is not known: the class `Settings` works DONE out, or gives it more than one value
+? settings.TWICE => refused, that is not known: the class `Settings` works TWICE out, or gives it more than one value
+? settings.CHOSEN => refused, that is not known: the class `Settings` works CHOSEN out, or gives it more than one value
+? settings.FINE => "/fine" if settings.FINE = "/fine" (config.py:16)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    VERSION: str = '1'
+    @property
+    def API(self): return '/api/v' + self.VERSION
+    @computed_field
+    @property
+    def DONE(self) -> str: return '/done'
+    TWICE: str = '/a'
+    TWICE = '/b'
+    if DEBUG:
+        CHOSEN = '/a'
+    else:
+        CHOSEN = '/b'
+    # As good as any.
+    FINE: str = '/fine'
+settings = Settings()
+
+### classes that are not read
+from config import a, b, c, d
+? a.API => refused, that is not known: the class `Made` is not read
+? b.API => refused, that is not known: the class `Meta` is not read
+? c.API => refused, that is not known: the class `New` is not read
+? d.API => refused, that is not known: Chosen is given more than one value
+--- config.py
+@register
+class Made:
+    API = '/api'
+class Meta(metaclass=M):
+    API = '/api'
+class New:
+    API = '/api'
+    def __new__(cls): return other
+if DEBUG:
+    class Chosen:
+        API = '/a'
+else:
+    class Chosen:
+        API = '/b'
+a = Made()
+b = Meta()
+c = New()
+d = Chosen()
+
+### a validator on the setting
+from config import named, starred, whole, before, fine
+? named.API => maybe "/api", that is not known: the class `Named` may change API
+? named.OTHER => "/other" if named.OTHER = "/other" (config.py:4)
+? starred.API => maybe "/api", that is not known: the class `Starred` may change API
+? whole.API => maybe "/api", that is not known: the class `Whole` may change API
+? whole.OTHER => "/other" if whole.OTHER = "/other" (config.py:15)
+? before.API => maybe "/api", that is not known: the class `Before` may change API
+? fine.API => "/api" if fine.API = "/api" (config.py:27)
+--- config.py
+from pydantic_settings import BaseSettings
+class Named(BaseSettings):
+    API: str = '/api'
+    OTHER: str = '/other'
+    @field_validator('API')
+    def check(cls, v): return v
+class Starred(BaseSettings):
+    API: str = '/api'
+    @field_validator('*')
+    def check(cls, v): return v
+class Whole(BaseSettings):
+    # The validator sets one of the two.
+    API: str = '/api'
+
+    OTHER: str = '/other'
+    @model_validator(mode='after')
+    def check(self):
+        self.API = '/x'
+        return self
+class Before(BaseSettings):
+    API: str = '/api'
+    @model_validator(mode='before')
+    def check(cls, values): values['API'] = '/x'; return values
+class Fine(BaseSettings):
+    # The two of the usual template: they look at other settings.
+
+    API: str = '/api'
+    SECRET: str = 'x'
+    @model_validator(mode='after')
+    def a(self):
+        if not self.SECRET:
+            self.SECRET = 'y'
+        return self
+    @model_validator(mode='after')
+    def b(self):
+        self._check('SECRET', self.SECRET)
+        return self
+named = Named()
+starred = Starred()
+whole = Whole()
+before = Before()
+fine = Fine()
+
+### types and constructors that change it
+from config import settings, data
+? settings.API => maybe "/api", that is not known: the type of API may change it
+? settings.NAMED => maybe "/named", that is not known: the type of NAMED may change it
+? settings.FINE => "/fine" if settings.FINE = "/fine" (config.py:5)
+? data.API => maybe "/data", that is not known: the class `Data` may change API
+? data.OTHER => "/other" if data.OTHER = "/other" (config.py:8), attribute
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: Prefix = '/api'
+    NAMED: Annotated[str, AfterValidator(clean)] = '/named'
+    FINE: Final[str] = '/fine'
+class Data:
+    API: str = '/data'
+    OTHER: str = '/other'
+    def __init__(self):
+        self.API = '/x'
+settings = Settings()
+data = Data()
+
+### an assignment in the application
+from config import settings, other, data
+? settings.API => maybe "/api", that is not known: API is set in startup.py:2
+? settings.LATER => maybe "/later", that is not known: LATER is set in startup.py:3
+? settings.FORCED => maybe "/forced", that is not known: FORCED is set in startup.py:4
+? settings.ON_CLASS => maybe "/class", that is not known: ON_CLASS is set in startup.py:5
+? settings.FINE => "/fine" if settings.FINE = "/fine" (config.py:7)
+? other.API => "/other" if other.API = "/other" (config.py:9)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+    LATER: str = '/later'
+    FORCED: str = '/forced'
+    ON_CLASS: str = '/class'
+    FINE: str = '/fine'
+class Other(BaseSettings):
+    API: str = '/other'
+Settings.__doc__ = 'x'
+settings = Settings()
+other = Other()
+--- startup.py
+from config import settings, Settings
+settings.API = '/v2'
+setattr(settings, 'LATER', '/v2')
+object.__setattr__(settings, 'FORCED', '/v2')
+Settings.ON_CLASS = '/v2'
+
+### assignments that do not count
+from config import settings
+? settings.API => "/api" if settings.API = "/api" (config.py:3)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+--- client.py
+import requests
+import flask
+class Client:
+    def __init__(self):
+        self.API = '/client'
+session = requests.Session()
+session.API = '/x'
+flask.g.API = '/x'
+def helper(): ...
+helper.API = '/x'
+--- tests/test_api.py
+from config import settings
+settings.API = '/v2'
+def test_it(monkeypatch):
+    monkeypatch.setattr(settings, 'API', '/v3')
+--- conftest.py
+from config import settings
+settings.API = '/v2'
+
+### an assignment to something that cannot be told
+from config import settings
+? settings.API => maybe "/api", that is not known: API is set in startup.py:2
+? settings.OTHER => "/other" if settings.OTHER = "/other" (config.py:4)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+    OTHER: str = '/other'
+settings = Settings()
+--- startup.py
+def configure(anything, name):
+    anything.API = '/v2'
+    setattr(anything, name, '/v2')
+
+### the environment, with a default
+import os
+import os as system
+from os import getenv, environ
+from config import PREFIX
+import config
+A = os.getenv('A', '/a')
+B = os.environ.get('B', default='/b')
+C = os.getenv('C') or '/c'
+D = os.getenv('D')
+E = os.environ['E']
+? A => "/a" if A = "/a" (main.py:11), variable
+? B => "/b" if B = "/b" (main.py:12), variable
+? C => "/c" if C = "/c" (main.py:13), variable
+? D => refused, that is not known: the environment variable D has no default
+? E => refused, that is not known: the value of E is not read
+? os.getenv('X', '/x') => "/x" if X = "/x" (main.py:16), variable
+? system.getenv('X', '/x') => "/x" if X = "/x" (main.py:16), variable
+? getenv('X', '/x') => "/x" if X = "/x" (main.py:16), variable
+? environ.get('X', '/x') => "/x" if X = "/x" (main.py:16), variable
+? f"{os.getenv('X', '/x')}/v1" => "/x/v1" if X = "/x" (main.py:16), variable
+? os.getenv('X', 'api') => refused, that is not known: the default of X is no path
+? PREFIX => "/api" if API_PREFIX = "/api" (config.py:3), variable
+? config.PREFIX => "/api" if API_PREFIX = "/api" (config.py:3), variable
+? config.settings.PREFIX => "/api" if config.settings.PREFIX = "/api" (config.py:5)
+--- config.py
+import os
+
+PREFIX = os.getenv('API_PREFIX', '/api')
+class Settings:
+    PREFIX = os.getenv('API_PREFIX', '/api')
+settings = Settings()
+
+### a function that is only called like it
+import os
+def getenv(name, default): return '/x' + default
+def environ(): ...
+class os2: ...
+? getenv('X', '/x') => refused, that is not known: `getenv` is not read
+? other.getenv('X', '/x') => refused, that is not known: `other.getenv` is not read
+
+### a parameter called like the module
+import os
+def create_app(os):
+    HERE
+? os.getenv('X', '/x') => refused, that is not known: `os.getenv` is not read
+
+### a parameter that hides the settings
+from config import settings
+def create_app(settings):
+    HERE
+? settings.API => refused, that is not known: what the function gives settings is not read
+--- config.py
+class Settings:
+    API: str = '/api'
+settings = Settings()
+
+### a dictionary of classes
+from config import settings, current
+? settings.API => refused, that is not known: the value of settings is not read
+? current.API => refused, that is not known: current.API is not read
+--- config.py
+class Dev:
+    API: str = '/api'
+settings = {'dev': Dev}['dev']()
+current = 'dev'
+
+### two modules with one import path
+from core.config import settings
+? settings.API => refused, that is not known: the import of settings matches more than one file in this project
+--- one/core/config.py
+class Settings:
+    API: str = '/one'
+settings = Settings()
+--- two/core/config.py
+class Settings:
+    API: str = '/two'
+settings = Settings()
+
+### settings that go round
+from config import settings
+? settings.API => refused, that is not known: Other.B is defined through more names than are followed
+--- config.py
+class Settings:
+    API: str = Other.B
+class Other:
+    B: str = Settings.API
+settings = Settings()
+
+### a class in which each value is made of two others
+from config import settings
+? settings.K => refused, that is not known: F is defined through more names than are followed
+--- config.py
+class A:
+    API = '/x'
+    B = API + API
+    C = B + B
+    D = C + C
+    E = D + D
+    F = E + E
+    G = F + F
+    H = G + G
+    I = H + H
+    J = I + I
+    K = J + J
+settings = A()
+
+### objects that are not made by calling the class
+from config import a, b, c, d, e, f
+? a.API => refused, that is not known: what `Settings.load` gives is not read
+? b.API => refused, that is not known: what `Settings.model_validate` gives is not read
+? c.API => refused, that is not known: the value of c is not read
+? d.API => refused, that is not known: the value of d is not read
+? e.API => refused, that is not known: e is given more than one value
+? f.API => refused, that is not known: f is given more than one value
+--- config.py
+import os
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+    @classmethod
+    def load(cls): return cls(API='/x')
+class Other(Settings):
+    API: str = '/other'
+a = Settings.load()
+b = Settings.model_validate({'API': '/x'})
+c = Settings() if os.name else Other()
+d = {'dev': Settings, 'prod': Other}[os.name]()
+e = Settings
+if os.name:
+    e = Other
+f = None
+def init():
+    global f
+    f = Settings()
+
+### a variable that holds the setting
+from config import settings, API, whole
+? API => "/api" if settings.API = "/api" (config.py:3)
+? whole => "/api/v1" if settings.API = "/api" (config.py:3)
+? f'{API}{whole}' => "/api/api/v1" if settings.API = "/api" (config.py:3)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+settings = Settings()
+API = settings.API
+whole = f'{settings.API}/v1'
+
+### a field made of another, and an attribute of a class made of one above it
+from config import settings, Sub
+? settings.V1 => "/api/v1" if settings.V1 = "/api/v1" (config.py:4)
+? Sub.V2 => "/api/v2" if Sub.V2 = "/api/v2" (config.py:7)
+--- config.py
+from pydantic_settings import BaseSettings
+class Settings(BaseSettings):
+    API: str = '/api'
+    V1: str = API + '/v1'
+settings = Settings()
+class Sub(Settings):
+    V2: str = f'{Settings.API}/v2'
+
+### a member of an enumeration as a default
+from config import settings
+? settings.API => "/api" if settings.API = "/api" (config.py:5), attribute
+? settings.VALUE => "/api" if settings.VALUE = "/api" (config.py:6), attribute
+--- config.py
+from enum import Enum
+class Prefix(str, Enum):
+    API = '/api'
+class Settings:
+    API: str = Prefix.API
+    VALUE: str = Prefix.API.value
+settings = Settings()
+
+### a settings file that is only for tests
+from config import settings
+? settings.API => "/api" if settings.API = "/api" (config.py:2), attribute
+--- config.py
+class Settings:
+    API = '/api'
+settings = Settings()
+--- tests/config.py
+class Settings:
+    API = '/test'
+settings = Settings()
+
+### a dataclass that is given its values
+from config import a, b, c, d
+? a.API => refused, that is not known: what `Data(…)` is given is not read
+? b.API => "/b" if b.API = "/b" (config.py:7), argument
+? c.API => "/made" if c.API = "/made" (config.py:10), attribute
+? d.API => refused, that is not known: the default of d.API is not read
+--- config.py
+from dataclasses import dataclass, field
+@dataclass
+class Data:
+    N: int = 1
+    API: str = '/api'
+a = Data(1, '/a')
+b = Data(API='/b')
+@dataclass
+class Made:
+    API: str = field(default='/made')
+c = Made()
+@dataclass
+class Late:
+    API: str = field(default_factory=lambda: '/late')
+d = Late()

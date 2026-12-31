@@ -27,8 +27,8 @@ pub mod trace;
 use std::collections::HashMap;
 
 use cartograph_core::{
-    Confidence, Edge, EdgeId, EdgeKind, Evidence, Node, NodeId, NodeKind, Provenance,
-    SourceLocation, id::CommitId,
+    Confidence, Edge, EdgeId, EdgeKind, Evidence, Node, NodeId, NodeKind, PrefixDefault,
+    Provenance, SourceLocation, id::CommitId,
 };
 use petgraph::{
     Direction,
@@ -217,10 +217,11 @@ impl ArchitectureGraph {
     /// Returns [`GraphError::UnknownNode`] if either endpoint is not in this
     /// graph.
     pub fn add_edge(&mut self, spec: EdgeSpec) -> Result<EdgeId, GraphError> {
-        self.insert_edge(spec, None)
+        self.insert_edge(spec, None, Vec::new())
     }
 
-    /// Insert an HTTP match with its location-independent route evidence.
+    /// Insert an HTTP match with its location-independent route evidence and the
+    /// defaults its route's prefix rests on.
     ///
     /// # Errors
     /// Returns the same endpoint errors as [`Self::add_edge`].
@@ -229,14 +230,16 @@ impl ArchitectureGraph {
         spec: EdgeSpec,
         request: String,
         route: String,
+        prefix_defaults: Vec<PrefixDefault>,
     ) -> Result<EdgeId, GraphError> {
-        self.insert_edge(spec, Some((request, route)))
+        self.insert_edge(spec, Some((request, route)), prefix_defaults)
     }
 
     fn insert_edge(
         &mut self,
         spec: EdgeSpec,
         contract: Option<(String, String)>,
+        prefix_defaults: Vec<PrefixDefault>,
     ) -> Result<EdgeId, GraphError> {
         let source_index = self.index_of(spec.source)?;
         let target_index = self.index_of(spec.target)?;
@@ -253,7 +256,8 @@ impl ArchitectureGraph {
             spec.location,
             spec.commit,
             (self.clock)(),
-        );
+        )
+        .with_prefix_defaults(prefix_defaults);
         let edge = match contract {
             Some((request, route)) => edge.with_http_contract(request, route),
             None => edge,

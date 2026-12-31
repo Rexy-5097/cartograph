@@ -527,6 +527,7 @@ fn requests(each: &[(f32, &str)]) -> ArchitectureGraph {
                 },
                 format!("{method} /orders"),
                 format!("{method} /orders"),
+                Vec::new(),
             )
             .expect("edge");
     }

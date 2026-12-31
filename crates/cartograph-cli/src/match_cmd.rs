@@ -384,6 +384,9 @@ fn ambiguity_text(result: &MatchResult) -> String {
         Some(AmbiguityReason::NoDiscriminatingStaticSegment) => "no discriminating evidence: \
             the best route shares no static segment with the call"
             .to_owned(),
+        Some(AmbiguityReason::ProvedRivalOfADefault) => "the best route's prefix is only a \
+            default, and a route whose prefix is fixed fits too"
+            .to_owned(),
         Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's converter \
             does not accept this literal, and a rival route remains"
             .to_owned(),

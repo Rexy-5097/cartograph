@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use cartograph_core::PrefixDefault;
 use cartograph_parser::model::{
     FileAnalysis, HttpMethodHint, IncludedUrlConf, RouteObservation, Span, TemplatePart,
     UrlObservation,
@@ -31,6 +32,11 @@ pub struct Dispatch {
     pub names_no_view: bool,
     /// Whether it, or what mounts it, is in an `if`, and so may not be there.
     pub is_conditional: bool,
+    /// The defaults that the prefix it is served under rests on (#328). Empty
+    /// when the code proves the prefix.
+    pub prefix_defaults: Vec<PrefixDefault>,
+    /// Why the prefix is not known, when it is not.
+    pub prefix_unread: Option<String>,
 }
 
 /// The methods a route serves that does not state them (#343). They only rule
