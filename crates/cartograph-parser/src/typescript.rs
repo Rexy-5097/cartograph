@@ -185,6 +185,7 @@ impl TypeScriptExtractor {
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
             query_facts: crate::model::QueryFacts::default(),
+            setting_facts: crate::settings::SettingFacts::default(),
             module_aliases: Vec::new(), // TypeScript route declarations: not M02's scope
             diagnostics: Vec::new(),
         };

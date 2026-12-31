@@ -36,6 +36,7 @@ mod class_keys;
 mod indentation;
 mod query_calls;
 mod restx;
+mod settings;
 mod view_classes;
 
 use std::cmp::Reverse;
@@ -54,6 +55,7 @@ use crate::model::{
     StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
     UrlObservation, ViewMethods,
 };
+use crate::settings::{ReadRoot, StatedPath, TextExpression, TextPart};
 use crate::syntax::{Source, parent_of, request_span, span_of, text_of};
 
 /// Per-file cap on recorded diagnostics; matches the TypeScript extractor.
@@ -141,6 +143,7 @@ impl PythonExtractor {
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
             query_facts: crate::model::QueryFacts::default(),
+            setting_facts: crate::settings::SettingFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -168,6 +171,8 @@ impl PythonExtractor {
             binders: std::collections::HashMap::new(),
             assigned: Vec::new(),
             returns: Vec::new(),
+            module_returns: Vec::new(),
+            pending_writes: Vec::new(),
             held: Vec::new(),
             module_held: Vec::new(),
             expression_names: std::collections::HashMap::new(),
@@ -184,6 +189,7 @@ impl PythonExtractor {
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
         let nonlocals = std::mem::take(&mut walker.nonlocals);
+        walker.keep_setting_facts();
         walker.keep_query_calls();
         walker.keep_router_facts();
         crate::clients::read_facts(
@@ -566,6 +572,21 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
             Callee::Member { object, .. } => object.first().map(String::as_str),
         })
         .chain(url_names.iter().map(String::as_str))
+        // A parameter may hide the constant that a prefix seems to name (#328).
+        .chain(
+            analysis
+                .routers
+                .iter()
+                .filter_map(|r| r.prefix_expression.as_deref())
+                .flat_map(names_read),
+        )
+        .chain(
+            analysis
+                .router_inclusions
+                .iter()
+                .filter_map(|i| i.prefix_expression.as_deref())
+                .flat_map(names_read),
+        )
         .collect();
     let variables: std::collections::HashSet<&str> = analysis
         .symbols
@@ -579,6 +600,17 @@ fn keep_bindings_calls_go_through(analysis: &mut FileAnalysis) {
             || (b.function.is_none() && b.class.is_none() && variables.contains(b.name.as_str()))
     });
     analysis.name_bindings = bindings;
+}
+
+/// The names that the parts of a prefix start with.
+fn names_read(prefix: &TextExpression) -> impl Iterator<Item = &str> {
+    prefix.parts.iter().filter_map(|part| match part {
+        TextPart::Read(read) => match &read.root {
+            ReadRoot::Name(name) | ReadRoot::Call(name) => Some(first_name(name)),
+        },
+        TextPart::Environment(read) => Some(first_name(&read.function)),
+        TextPart::Text(_) | TextPart::Unread => None,
+    })
 }
 
 /// The identifier-like words in a request URL's expressions: every name the
@@ -680,6 +712,11 @@ struct Walker<'a, 'm> {
     expression_names: std::collections::HashMap<usize, Vec<String>>,
     /// Every `return` statement.
     returns: Vec<Node<'a>>,
+    /// The `return` statements of the module's functions that take nothing,
+    /// each after its function; see [`settings`].
+    module_returns: Vec<(Node<'a>, Node<'a>)>,
+    /// The attributes that are set on something; see [`settings`].
+    pending_writes: Vec<settings::PendingWrite<'a>>,
     /// The parameters whose annotation names a router class.
     router_parameters: Vec<crate::model::Span>,
     /// Every parameter that takes one argument.
@@ -995,25 +1032,34 @@ impl<'a> Walker<'a, '_> {
                 self.note_methods_set(node);
                 self.note_classes_handed_on(node);
                 self.record_assignment_bindings(node);
+                self.note_attributes_set(node.child_by_field_name("left"));
             }
             "augmented_assignment" => {
                 self.extract_augmented_assignment(node);
                 self.record_target_field(node, "left");
                 self.note_classes_handed_on(node);
+                self.note_attributes_set(node.child_by_field_name("left"));
             }
             "attribute" | "expression_list" | "list" | "tuple" | "set" | "pair" => {
                 self.note_classes_handed_on(node);
             }
-            "for_statement" => self.record_target_field(node, "left"),
+            "for_statement" => {
+                self.record_target_field(node, "left");
+                self.note_attributes_set(node.child_by_field_name("left"));
+            }
             "as_pattern" | "except_clause" => {
                 self.record_target_field(node, "alias");
                 self.hold_with_target(node);
+                self.note_attributes_set(node.child_by_field_name("alias"));
             }
             "named_expression" => self.record_target_field(node, "name"),
             "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
             "nonlocal_statement" => self.record_nonlocal(node),
-            "return_statement" => self.returns.push(node),
+            "return_statement" => {
+                self.returns.push(node);
+                self.note_settings_returned(node);
+            }
             "if_statement" => {
                 self.record_type_checking_block(node);
                 self.note_choice(node);
@@ -1022,6 +1068,7 @@ impl<'a> Walker<'a, '_> {
             "case_clause" => self.record_case_captures(node),
             "call" => {
                 self.extract_call(node);
+                self.note_setattr(node);
                 self.note_classes_handed_on(node);
                 self.note_expression_names(node);
             }
@@ -1248,6 +1295,7 @@ impl<'a> Walker<'a, '_> {
         }
         self.keep_class_keys(node);
         self.keep_class_methods(node);
+        self.keep_setting_class(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -1346,6 +1394,7 @@ impl<'a> Walker<'a, '_> {
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
                     self.keep_model_options(unwrap_python_value(right));
+                    self.keep_stated_value(left, right);
                     let value = self.router_value(right);
                     if value != RouterValue::default() {
                         self.analysis.router_facts.bindings.push(RouterBinding {
@@ -2507,6 +2556,7 @@ impl<'a> Walker<'a, '_> {
                 name: name.to_owned(),
                 prefix: None,
                 prefix_unresolved: false,
+                prefix_expression: None,
                 constructor,
                 // None is built around another router.
                 arguments: Vec::new(),
@@ -2516,14 +2566,15 @@ impl<'a> Walker<'a, '_> {
             };
             // Flask's own order: name, import name, static folder, static URL
             // path, template folder, URL prefix.
-            let (prefix, prefix_unresolved) = if declaration.is_blueprint() {
+            let prefix = if declaration.is_blueprint() {
                 self.path_argument(arguments, "url_prefix", Some(5))
             } else {
-                (None, false)
+                StatedPath::default()
             };
             self.analysis.routers.push(RouterDeclaration {
-                prefix,
-                prefix_unresolved,
+                prefix: prefix.literal,
+                prefix_unresolved: prefix.unresolved,
+                prefix_expression: prefix.expression,
                 ..declaration
             });
             return;
@@ -2535,15 +2586,16 @@ impl<'a> Walker<'a, '_> {
             return;
         }
         // An application takes no prefix, whatever `**settings` carries.
-        let (prefix, prefix_unresolved) = if application {
-            (None, false)
+        let prefix = if application {
+            StatedPath::default()
         } else {
             self.keyword_string(arguments, "prefix")
         };
         self.analysis.routers.push(RouterDeclaration {
             name: name.to_owned(),
-            prefix,
-            prefix_unresolved,
+            prefix: prefix.literal,
+            prefix_unresolved: prefix.unresolved,
+            prefix_expression: prefix.expression,
             constructor,
             arguments: arguments.map_or_else(Vec::new, |a| self.names_in(a).to_vec()),
             flask_restx: false,
@@ -2617,9 +2669,9 @@ impl<'a> Walker<'a, '_> {
         arguments: Option<Node<'_>>,
         keyword: &str,
         position: Option<usize>,
-    ) -> (Option<String>, bool) {
+    ) -> StatedPath {
         let Some(args) = arguments else {
-            return (None, false);
+            return StatedPath::default();
         };
         let mut cursor = args.walk();
         let given: Vec<_> = args
@@ -2635,7 +2687,7 @@ impl<'a> Walker<'a, '_> {
             (Some(argument), _) => argument.child_by_field_name("value"),
             // `Blueprint(*args)`: what is where is not known.
             (None, Some(_)) if given.iter().any(|n| n.kind() == "list_splat") => {
-                return (None, true);
+                return StatedPath::unseen();
             }
             (None, Some(position)) => given
                 .iter()
@@ -2645,16 +2697,29 @@ impl<'a> Walker<'a, '_> {
             (None, None) => None,
         };
         let Some(value) = value.map(unwrap_python_value) else {
-            return (None, given.iter().any(|n| n.kind() == "dictionary_splat"));
+            return StatedPath {
+                unresolved: given.iter().any(|n| n.kind() == "dictionary_splat"),
+                ..StatedPath::default()
+            };
         };
-        match value.kind() {
-            "none" => (None, false),
-            "string" | "concatenated_string" => match self.url_observation(value) {
-                UrlObservation::Literal { value } => (Some(value), false),
-                _ => (None, true),
-            },
-            _ => (None, true),
+        if value.kind() == "none" {
+            return StatedPath::default();
         }
+        self.stated_path(value)
+    }
+
+    /// The path that `value` is: a literal, or adjacent ones read as one (#195).
+    /// An f-string that puts something in is not: its text without that is
+    /// another path, and composing it matched requests to routes that are served
+    /// elsewhere. What it is written with is kept, for the resolver to read
+    /// (#328).
+    fn stated_path(&self, value: Node<'_>) -> StatedPath {
+        if matches!(value.kind(), "string" | "concatenated_string") {
+            if let UrlObservation::Literal { value } = self.url_observation(value) {
+                return StatedPath::literal(value);
+            }
+        }
+        StatedPath::written(self.text_expression(value))
     }
 
     /// `parent.include_router(child, prefix="/x")`, Flask's
@@ -2729,7 +2794,7 @@ impl<'a> Walker<'a, '_> {
             }
         }
         let child = child_value.written();
-        let (prefix, prefix_unresolved) = if registers_blueprint {
+        let prefix = if registers_blueprint {
             self.path_argument(arguments, "url_prefix", None)
         } else if adds_namespace {
             self.path_argument(arguments, "path", Some(1))
@@ -2757,8 +2822,9 @@ impl<'a> Walker<'a, '_> {
             parent: object.join("."),
             child,
             child_value,
-            prefix,
-            prefix_unresolved,
+            prefix: prefix.literal,
+            prefix_unresolved: prefix.unresolved,
+            prefix_expression: prefix.expression,
             registers_blueprint,
             adds_ninja_router: false,
             mounts_application: false,
@@ -2790,9 +2856,9 @@ impl<'a> Walker<'a, '_> {
                 if !value.is_empty() && !value.starts_with('/') {
                     return;
                 }
-                Some(value.trim_end_matches('/').to_owned())
+                StatedPath::literal(value.trim_end_matches('/').to_owned())
             }
-            _ => None,
+            _ => StatedPath::written(self.text_expression(path)),
         };
         let child_value = self.router_value(child);
         self.analysis.router_inclusions.push(RouterInclusion {
@@ -2800,8 +2866,9 @@ impl<'a> Walker<'a, '_> {
             parent: parent.join("."),
             child: child_value.written(),
             child_value,
-            prefix_unresolved: prefix.is_none(),
-            prefix,
+            prefix_unresolved: prefix.unresolved,
+            prefix: prefix.literal,
+            prefix_expression: prefix.expression,
             registers_blueprint: false,
             adds_ninja_router: false,
             mounts_application: true,
@@ -2854,7 +2921,8 @@ impl<'a> Walker<'a, '_> {
             }
             _ => None,
         };
-        let prefix = argument(0, "prefix").and_then(literal);
+        let prefix = argument(0, "prefix").map(unwrap_python_value);
+        let prefix = prefix.map_or_else(StatedPath::unseen, |value| self.stated_path(value));
         let child_value = match (literal(child), self.router_value(child)) {
             (Some(path), _) => RouterValue::ImportPath(path),
             // Each of a comprehension's, not what the name is outside.
@@ -2872,8 +2940,9 @@ impl<'a> Walker<'a, '_> {
             parent: parent.join("."),
             child: child_value.written(),
             child_value,
-            prefix_unresolved: prefix.is_none(),
-            prefix,
+            prefix_unresolved: prefix.unresolved,
+            prefix: prefix.literal,
+            prefix_expression: prefix.expression,
             registers_blueprint: false,
             adds_ninja_router: true,
             mounts_application: false,
@@ -2889,9 +2958,9 @@ impl<'a> Walker<'a, '_> {
     /// dynamic means "a prefix exists and this analysis cannot read it", and
     /// composing that as empty would produce a wrong path. A `**options`
     /// argument may carry the keyword, so it counts as present.
-    fn keyword_string(&self, arguments: Option<Node<'_>>, keyword: &str) -> (Option<String>, bool) {
+    fn keyword_string(&self, arguments: Option<Node<'_>>, keyword: &str) -> StatedPath {
         let Some(args) = arguments else {
-            return (None, false);
+            return StatedPath::default();
         };
         let mut cursor = args.walk();
         let mut splatted = false;
@@ -2906,21 +2975,13 @@ impl<'a> Walker<'a, '_> {
             if !named {
                 continue;
             }
-            let Some(value) = arg.child_by_field_name("value") else {
-                return (None, true);
-            };
-            // One literal, or adjacent literals read as one (#195). An
-            // f-string with a substitution is a prefix this analysis cannot
-            // read: its text without the substitution is a different path,
-            // and composing it matched requests to routes served elsewhere.
-            if matches!(value.kind(), "string" | "concatenated_string") {
-                if let UrlObservation::Literal { value } = self.url_observation(value) {
-                    return (Some(value), false);
-                }
-            }
-            return (None, true);
+            let value = arg.child_by_field_name("value");
+            return value.map_or_else(StatedPath::unseen, |value| self.stated_path(value));
         }
-        (None, splatted)
+        StatedPath {
+            unresolved: splatted,
+            ..StatedPath::default()
+        }
     }
 
     /// A plain identifier or unbroken attribute chain, or `None`.

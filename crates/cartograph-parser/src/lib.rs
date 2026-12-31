@@ -44,6 +44,7 @@ pub mod names;
 mod python;
 mod python_clients;
 mod receivers;
+pub mod settings;
 mod syntax;
 mod typescript;
 mod typescript_clients;
@@ -210,6 +211,7 @@ fn failed_analysis(
         module_facts: crate::model::ModuleFacts::default(),
         router_facts: crate::model::RouterFacts::default(),
         query_facts: crate::model::QueryFacts::default(),
+        setting_facts: crate::settings::SettingFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,
