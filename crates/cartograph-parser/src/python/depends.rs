@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::{
-    Walker, first_name, has_splat, is_plus_operator, node_has_async, unwrap_python_value, within,
+    Walker, first_name, has_splat, is_known_registrar, is_plus_operator, literal_text,
+    node_has_async, unwrap_python_value, within,
 };
 use crate::depends::{
     DependsCallable, DependsEndpoint, DependsFacts, DependsList, DependsName, DependsOverride,
@@ -594,12 +595,26 @@ impl<'a> Walker<'a, '_> {
         }
         match self.callee_shape(call.child_by_field_name("function")?)? {
             Callee::Member { object, property }
-                if ROUTE_DECORATORS.contains(&property.as_str()) =>
+                if ROUTE_DECORATORS.contains(&property.as_str())
+                    && (is_known_registrar(&object) || self.may_give_a_path(call)) =>
             {
                 Some((call, object.join(".")))
             }
             _ => None,
         }
+    }
+
+    /// Whether the first argument of `call` may be a path. `mock.patch("app.x")`
+    /// and `registry.get("name")` give a text that is none; what a name holds is
+    /// not known here.
+    fn may_give_a_path(&self, call: Node<'_>) -> bool {
+        let arguments = call.child_by_field_name("arguments");
+        let Some(path) = arguments.and_then(|a| self.argument_at(a, 0, "path")) else {
+            return false;
+        };
+        let is_text = matches!(path.kind(), "string" | "concatenated_string");
+        let text = literal_text(path, self.source);
+        !is_text || text.is_empty() || text.starts_with('/') || has_substitution(path)
     }
 
     /// Registrations, and the lists of routers and inclusions.
@@ -882,4 +897,10 @@ fn names_used(facts: &DependsFacts) -> HashSet<String> {
         }
     }
     roots
+}
+
+/// Whether a string, or one of those put together, has a value put into it.
+fn has_substitution(text: Node<'_>) -> bool {
+    let mut parts = children(text).into_iter();
+    parts.any(|part| part.kind() == "interpolation" || has_substitution(part))
 }

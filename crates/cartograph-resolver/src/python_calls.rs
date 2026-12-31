@@ -28,6 +28,9 @@
 //! Only calls that reach an ORM access within four hops become edges. This is
 //! not a general call graph, for the reason the client trace is not one.
 //!
+//! What `FastAPI` calls before an endpoint is no call that is written, and has
+//! edges of the same kind: see [`depends`].
+//!
 //! # What refuses
 //!
 //! Resolution is by binding, never by name, and refuses whatever it cannot

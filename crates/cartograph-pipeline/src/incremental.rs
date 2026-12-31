@@ -1973,6 +1973,86 @@ mod access_cache {
         );
         repo.assert_matches_clean(&mut state, "dependency became unparseable");
     }
+
+    /// What a `Depends(…)` means is decided by files that hold neither the
+    /// endpoint nor the function (#318), and none of it is kept between runs.
+    #[test]
+    fn the_dependencies_of_an_endpoint_follow_every_file_they_go_through() {
+        const DEPS: &str = "from typing import Annotated\n\
+                            from fastapi import Depends\n\
+                            from .models import Order\n\
+                            def one(db): return db.query(Order).first()\n\
+                            def two(db): return db.query(Order).first()\n";
+        const ONE: &str = "Needed = Annotated[Order, Depends(one)]\n";
+        const MAIN: &str = "from fastapi import Depends, FastAPI\n\
+                            from . import deps\n\
+                            from .routes import router\n\
+                            app = FastAPI()\n";
+        const INCLUDED: &str = "app.include_router(router)\n";
+        let repo = Repo::new("depends");
+        repo.write("app/__init__.py", "")
+            .write("app/models.py", MODELS)
+            .write("app/deps.py", &format!("{DEPS}{ONE}"))
+            .write("app/main.py", &format!("{MAIN}{INCLUDED}"))
+            .write(
+                "app/routes.py",
+                "from fastapi import APIRouter\n\
+                 from .deps import Needed\n\
+                 router = APIRouter()\n\
+                 @router.get('/x')\n\
+                 def view(order: Needed): ...\n",
+            );
+        let mut state = IncrementalState::new();
+        let mut check = |context: &str, expected: &[&str]| {
+            let found = repo.run(&mut state).graph;
+            let mut called: Vec<String> = found
+                .edges()
+                .filter(|e| e.kind() == cartograph_core::EdgeKind::Call)
+                .map(|e| found.node(e.target()).expect("a node").name().to_owned())
+                .collect();
+            called.sort_unstable();
+            assert_eq!(called, expected, "{context}");
+            repo.assert_matches_clean(&mut state, context);
+        };
+        check("as it is written", &["one"]);
+
+        let two = ONE.replace("one", "two");
+        repo.write("app/deps.py", &format!("{DEPS}{two}"));
+        check("the name means another function", &["two"]);
+        repo.write("app/deps.py", &format!("{DEPS}{ONE}"));
+
+        let list = "app.include_router(router, dependencies=[Depends(deps.two)])\n";
+        repo.write("app/main.py", &format!("{MAIN}{list}"));
+        check("the inclusion has a list", &["one", "two"]);
+        repo.write("app/main.py", &format!("{MAIN}{list}{INCLUDED}"));
+        check("and there is one without", &["one"]);
+        repo.write("app/main.py", &format!("{MAIN}{list}"));
+        check("which is gone", &["one", "two"]);
+
+        repo.write(
+            "app/setup.py",
+            "from .deps import two\nfrom .main import app\n",
+        );
+        check("another file", &["one", "two"]);
+        repo.write(
+            "app/setup.py",
+            "from .deps import two\nfrom .main import app\napp.dependency_overrides[two] = 1\n",
+        );
+        check("replaces it", &["one"]);
+        repo.delete("app/setup.py");
+        check("and is gone", &["one", "two"]);
+
+        let decorated = DEPS.replace("def one", "@cache\ndef one");
+        repo.write("app/deps.py", &format!("{decorated}{ONE}"));
+        check("the function is decorated", &["two"]);
+        let renamed = DEPS.replace("def one", "def first");
+        repo.write("app/deps.py", &format!("{renamed}{ONE}"));
+        check("it has another name", &["two"]);
+        repo.write("app/deps.py", &format!("{DEPS}{ONE}"));
+        check("it is back", &["one", "two"]);
+        repo.delete("app/deps.py");
+        check("its file is gone", &[]);
+    }
 }
 
 /// Real-repository mutation differential testing.

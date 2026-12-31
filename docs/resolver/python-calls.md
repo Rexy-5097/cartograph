@@ -120,11 +120,110 @@ And these are never resolved:
   a module path that matches several files, and a call at module scope or
   directly in a class body, which no function makes.
 
+## FastAPI dependencies
+
+```text
+read_order  ──Call──►  current_order  ──OrmAccess──►  Order  ──Queries──►  orders
+```
+
+FastAPI calls what `Depends(…)` names before it calls the endpoint, and no line
+of the project makes that call. Before issue #318 the chain stopped at the
+handler, and `cartograph blast get_current_user` said that nothing uses it.
+
+An endpoint now has a `Call` edge to each of its dependencies, and a dependency
+to its own. The evidence is the parameter or the `dependencies=` list that names
+it, and says what was followed:
+
+```text
+FastAPI calls get_current_user for `user` of read_items, through `CurrentUser` at
+app/deps.py:36, declared at app/deps.py:20, which uses a model through the ORM
+```
+
+As with written calls, only what reaches an ORM access in four steps is drawn. A
+dependency that only checks a header has no edge.
+
+### Where a dependency is stated
+
+| Written | Followed |
+|---|---|
+| `user=Depends(f)`, `Security(f)`, also as `fastapi.Depends` or under another name | yes |
+| `user: Annotated[User, Depends(f)]`; the last thing of FastAPI's in it counts | yes |
+| `user: CurrentUser`, a name for such an annotation, here or in another module, also with `type CurrentUser = …` | yes, up to eight names |
+| `user=NEEDS_USER`, a name for a `Depends(…)` | yes |
+| `filter: Filter = Depends()`, `Annotated[Filter, Depends()]` | the class that is the type |
+| `dependencies=[…]` of a route, `add_api_route`, a router, `include_router` or `FastAPI`; lists joined with `+` or `*`, or under a name | yes |
+
+The endpoint is a function under a route decorator, a websocket's too, or one
+given to `add_api_route` or `add_api_websocket_route`. **Any other function with a
+`Depends(…)` in its signature is left alone**: when it is called directly, it gets
+the `Depends` object and not the value. For the same reason `helper()` in an
+endpoint does not lead to what `helper` depends on. The four steps are counted
+apart for the two, so no edge of a written call comes or goes because of a
+dependency.
+
+A list on a router holds for all of its endpoints. What an inclusion or an
+application adds holds when every place that mounts the router is known, and then
+only what all of them add: a router that is included once with a list and once
+without has one path that skips it. An application mounted in another answers for
+itself. An inclusion in a test file does not count.
+
+### What it leads to
+
+| `Depends(…)` is given | The function that runs |
+|---|---|
+| a function of a module | that function |
+| a class | its `__init__`, its own or an inherited one of the project |
+| `checker`, where `checker = Checker(…)`, or `Checker(…)` itself | `Checker.__call__` |
+| `service.load`, `Service.load` for a static or class method | the method |
+| `require_role("admin")` | the function that `require_role` defines and always returns |
+
+### What refuses
+
+A name that may mean something else refuses, as for a written call: it is bound
+twice, by a star import, in a `try` in two ways, or under `if TYPE_CHECKING:`.
+Beyond that:
+
+- **A dependency that is decorated**, other than by a route, `@staticmethod` or
+  `@classmethod`.
+- **A class whose call is not plain**: one with a metaclass, a `__new__`, or a
+  base outside the project that comes before the method.
+- **A factory** that may return something else, or returns `wrap(inner)`.
+- **A dependency that the application replaces**: `app.dependency_overrides[f] = g`
+  outside the tests removes the edges to `f`. `g` gets none. Where the key cannot
+  be read, the edges stay and each says ``assumes `dependency_overrides` at
+  main.py:7 does not replace it``. What a test replaces changes nothing.
+- **An endpoint under other decorators** keeps its edges, and they say
+  ``assumes `@limit` keeps the function's parameters``.
+
+### What is not followed
+
+- `functools.partial(f, …)`, a `lambda`, an attribute of an instance, and any other
+  computed value given to `Depends`.
+- An annotation in quotes, `Optional[CurrentUser]` or `CurrentUser | None` where
+  the marker is inside: FastAPI reads the outermost `Annotated` only.
+- `Depends` in a library that builds on FastAPI, unless the project imports it from
+  FastAPI.
+- A list that a function returns or that is changed later with `append`.
+- Endpoints made by a library, by `add_route` or `Route(…)`, and a class whose
+  routes a library reads, as `fastapi-utils` does.
+- A decorator `@registry.get(NAME)` whose argument is a name is taken for a route
+  when the signature of its function states a dependency.
+- The graph does not say how a function was entered. Where one function is both a
+  dependency and called directly, a path that enters by the call goes on to its
+  dependencies, although they do not run then.
+
+FastAPI was not at hand to run when this was written. Its rules here (which marker
+counts, what an override replaces, which lists hold for a mounted application and
+for a websocket) are from its documented behaviour and are not tested against it.
+Lists on a router hold for websockets only in later releases of FastAPI, and are
+always followed here.
+
 ## Known limits
 
 - A helper that reaches a model only through a method — `Selector().load()`, or
   a manager method — is not followed, and nor is a function declared inside
-  another function.
+  another function. What FastAPI calls is
+  [an exception](#fastapi-dependencies).
 - `match` statement capture patterns are not read as bindings.
 - Python call edges are not counted in `client_call_edges`, which counts calls
   into an HTTP client wrapper; they are in the graph's edge count. A `diff`

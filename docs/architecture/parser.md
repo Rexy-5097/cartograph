@@ -37,6 +37,7 @@ source text ──► Analyzer ──► FileAnalysis (facts + diagnostics)
 | `StringFact` | literal (escapes as written, except that an f-string's doubled-brace escapes are one brace, as Python reads them) · template (text/expression parts, expression source + span preserved for M05) · concatenation (flattened `+` chain) |
 | `HttpCallObservation` | callee, method hint (never defaulted), URL as literal/template/dynamic, enclosing scope (function, method, top-level `const` bound to a function, object-literal property bound to a function outside any named scope whose identifier key no other declaration in the file bears, or the class for a class body; none at module scope or in an anonymous function), span |
 | `RouteObservation` | declaration style, declared methods (empty = unstated), path verbatim, handler, span |
+| `DependsFacts` | in Python, what a file says about `Depends(…)` (#318): the endpoints, the parameters and names that state a dependency, the `dependencies=` lists, what `dependency_overrides` replaces, and the functions that return one they define; no name is resolved |
 | `Diagnostic` | severity, kind, structural-metadata message, span |
 
 Spans are 1-based lines/columns (end column exclusive), matching the
@@ -88,6 +89,8 @@ read as its text without the substitution.
   `__all__` is different: that is a real export list, and the names in it are
   marked `Exported`. A leading underscore stays a naming convention, visible in
   the symbol's own name, and is not reinterpreted as visibility.
+- **`type X = …` declares a variable.** The name is one that other modules import,
+  like `X = …` (#318).
 - **Instantiation is a call.** `ClassName()` is recorded with `is_new = false`;
   Python has no `new`, and knowing whether a name is a class requires
   resolution.

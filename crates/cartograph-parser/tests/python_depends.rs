@@ -501,3 +501,24 @@ fn a_metaclass_decides_what_calling_the_class_does() {
     let lines: Vec<_> = classes.map(|class| class.start_line).collect();
     assert_eq!(lines, [1, 4]);
 }
+
+/// `patch` and `get` are methods of more than a router.
+#[test]
+fn a_decorator_that_gives_no_path_makes_no_endpoint() {
+    for (decorator, found) in [
+        ("mock.patch('app.x')", false),
+        ("registry.get('name')", false),
+        ("registry.get('na' 'me')", false),
+        ("cache.delete()", false),
+        ("server.get('/x')", true),
+        ("server.get('')", true),
+        ("server.get(path='/x')", true),
+        ("server.get(PATH)", true),
+        ("server.get(f'{PATH}/x')", true),
+        ("router.get('x')", true),
+    ] {
+        let source = format!("{IMPORTS}@{decorator}\ndef view(a=Depends(b)): ...\n");
+        let endpoints = analyze(&source).depends.endpoints;
+        assert_eq!(!endpoints.is_empty(), found, "{decorator}");
+    }
+}

@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a FastAPI endpoint is linked to its dependencies
+
+- FastAPI calls the functions in `Depends(…)` before the endpoint. The chain
+  stopped at the handler, and `cartograph blast get_current_user` said that nothing
+  uses it (#318). An endpoint is now linked to each dependency that reaches a
+  model, and a dependency to its own, so `trace` goes on to the table and `blast` on
+  a login function lists the endpoints behind it.
+- A dependency is found as a default, in `Annotated[…]`, behind a name such as
+  `CurrentUser`, and in the `dependencies=` of a route, a router, an inclusion or
+  the application. It may be a function, a class, an instance, a method, or what
+  `require_role("admin")` returns. The evidence names the parameter or the list.
+- No link is drawn where the code does not say which function runs: a decorated
+  dependency, a name bound twice, a router whose mounts do not all have the list, or
+  a dependency that the application replaces with `dependency_overrides`.
+  [Python helper calls](docs/resolver/python-calls.md#fastapi-dependencies) lists
+  what is not followed.
+- Which requests match which routes does not change. A `diff` against a tree
+  analysed before this version shows the new links as added, and a file with
+  `type X = …` has one symbol more for each.
+
 ### Fixed — two methods with one name in one file are two functions
 
 - `AuditRepo.create` and a route handler `create` in the same file were one
