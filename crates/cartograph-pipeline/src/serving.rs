@@ -57,6 +57,10 @@ impl<'a> Serving<'a> {
         }
     }
 
+    pub(crate) fn routers(&self) -> &RouterIndex {
+        &self.routers
+    }
+
     fn place_of(&self, file: &FileAnalysis, route: &RouteObservation) -> Option<Place> {
         if route.style == RouteDeclarationStyle::UrlConfEntry {
             self.urlconfs.place_of(&file.path, route.span)

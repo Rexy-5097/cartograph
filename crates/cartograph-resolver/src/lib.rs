@@ -184,7 +184,7 @@ pub use orm::{
     discover_accesses, discover_accesses_tracked, discover_models,
 };
 pub use packages::{Followed, ProjectConfig};
-pub use python_calls::add_python_call_edges;
+pub use python_calls::{Dependencies, add_python_call_edges};
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
 pub use senders::Senders;
 pub use symbolic::SymbolicValue;

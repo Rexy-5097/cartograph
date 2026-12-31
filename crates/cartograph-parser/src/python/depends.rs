@@ -9,28 +9,13 @@ use super::{
 };
 use crate::depends::{
     DependsCallable, DependsEndpoint, DependsFacts, DependsList, DependsName, DependsOverride,
-    DependsParameter, DependsValue, EndpointHandler,
+    DependsParameter, DependsValue, EndpointHandler, ROUTE_DECORATORS,
 };
 use crate::model::{Callee, FileAnalysis, Import, Span, SymbolKind};
 use crate::syntax::{parent_of, span_of};
 
 /// The attribute of an application that replaces dependencies.
 const OVERRIDES: &str = "dependency_overrides";
-
-/// The methods whose decorator puts a function on a path. Starlette's own
-/// `route` and `websocket_route` hand the function a request and nothing else.
-const ROUTE_DECORATORS: [&str; 10] = [
-    "get",
-    "post",
-    "put",
-    "patch",
-    "delete",
-    "head",
-    "options",
-    "trace",
-    "api_route",
-    "websocket",
-];
 
 /// Libraries whose classes annotate most parameters there are, and that hold no
 /// dependency of the project.
@@ -67,6 +52,8 @@ pub(super) struct Kept<'a> {
     pub(super) values: Vec<[Node<'a>; 3]>,
     /// Every `….dependency_overrides`.
     overrides: Vec<Node<'a>>,
+    /// See [`DependsFacts::metaclasses`].
+    metaclasses: Vec<Span>,
 }
 
 /// What the names of the file mean here.
@@ -215,6 +202,16 @@ fn unwrapped(mut node: Node<'_>) -> Node<'_> {
 }
 
 impl<'a> Walker<'a, '_> {
+    /// Keeps `class` when a metaclass decides what calling it does.
+    pub(super) fn note_metaclass(&mut self, class: Node<'_>) {
+        let bases = class.child_by_field_name("superclasses");
+        let metaclass = bases.and_then(|bases| self.argument_at(bases, usize::MAX, "metaclass"));
+        if metaclass.is_some_and(|m| !matches!(self.slice(m), "ABCMeta" | "abc.ABCMeta")) {
+            let class = span_of(class, self.source);
+            self.depends.metaclasses.push(class);
+        }
+    }
+
     /// Keeps `node`, an attribute, when it is what replaces dependencies.
     pub(super) fn note_overrides(&mut self, node: Node<'a>) {
         if self
@@ -273,6 +270,7 @@ impl<'a> Walker<'a, '_> {
         }
         self.depends_in_calls(&names, &mut facts);
         facts.handed_out = self.handed_out(&kept.functions);
+        facts.metaclasses = kept.metaclasses;
         for node in &kept.overrides {
             self.read_override(*node, &mut facts.overrides);
         }
@@ -688,9 +686,6 @@ impl<'a> Walker<'a, '_> {
         let mut bound: HashMap<&str, Vec<Span>> = HashMap::new();
         for binding in &self.analysis.name_bindings {
             bound.entry(&binding.name).or_default().push(binding.span);
-        }
-        for (name, at) in &self.nonlocals {
-            bound.entry(name).or_default().push(*at);
         }
         candidates
             .into_iter()

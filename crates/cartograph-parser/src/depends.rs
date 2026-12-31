@@ -19,6 +19,21 @@
 
 use crate::model::{NameBinding, Span};
 
+/// The methods whose decorator puts a function on a path. Starlette's own
+/// `route` and `websocket_route` hand the function a request and nothing else.
+pub const ROUTE_DECORATORS: [&str; 10] = [
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
+    "trace",
+    "api_route",
+    "websocket",
+];
+
 /// The facts of one file; see the [module documentation](self).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DependsFacts {
@@ -33,6 +48,9 @@ pub struct DependsFacts {
     /// The functions whose every `return` gives the one function defined in
     /// them, and that function: `require_role` and its `checker`.
     pub handed_out: Vec<(Span, Span)>,
+    /// The classes with a metaclass that is not `ABCMeta`, which decides what
+    /// calling one does.
+    pub metaclasses: Vec<Span>,
     /// What replaces a dependency: `app.dependency_overrides[f] = g`.
     pub overrides: Vec<DependsOverride>,
     /// Every binding in a function or a class of a name used here.

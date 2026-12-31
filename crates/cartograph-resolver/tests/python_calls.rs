@@ -10,7 +10,9 @@ use cartograph_core::EdgeKind;
 use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
-use cartograph_resolver::{ModuleIndex, OrmAnalysis, add_orm_edges, add_python_call_edges};
+use cartograph_resolver::{
+    Dependencies, ModuleIndex, OrmAnalysis, add_orm_edges, add_python_call_edges,
+};
 
 fn analyze(files: &[(&str, &str)]) -> Vec<FileAnalysis> {
     let mut a = Analyzer::new().expect("grammars load");
@@ -49,8 +51,15 @@ fn calls_with(files: &[(&str, &str)], helpers: bool) -> Vec<String> {
     let orm = OrmAnalysis::build(&parsed);
     let mut graph = ArchitectureGraph::new();
     add_orm_edges(&mut graph, &orm, None).expect("endpoints exist");
-    let added =
-        add_python_call_edges(&mut graph, &parsed, &modules, &orm, None).expect("endpoints exist");
+    let added = add_python_call_edges(
+        &mut graph,
+        &parsed,
+        &modules,
+        &orm,
+        &Dependencies::default(),
+        None,
+    )
+    .expect("endpoints exist");
     let describe = |id| {
         let node = graph.node(id).expect("node");
         format!(

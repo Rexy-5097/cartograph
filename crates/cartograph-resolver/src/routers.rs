@@ -67,6 +67,7 @@
 //! (issue #326). It is made on an application or a blueprint, whose prefix goes
 //! before that: see [`restx`].
 
+mod levels;
 mod restx;
 
 use std::cell::{OnceCell, RefCell};
@@ -84,6 +85,8 @@ use crate::handlers::{is_literal, package_rebinding};
 use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::urlconf::UrlConfIndex;
 
+use self::levels::Levels;
+pub(crate) use self::levels::{Level, LevelOf};
 use self::restx::{Restx, RestxMounts, compose_restx, declarations, is_restx_class};
 
 /// A naming convention only. Keep every edge and never infer that an
@@ -333,6 +336,8 @@ pub struct RouterIndex {
     plain: HashSet<RouterId>,
     /// Where each route stands among those of its application, by file.
     places: HashMap<String, HashMap<Span, Place>>,
+    /// The `dependencies=` that hold for each endpoint (#318).
+    levels: Levels,
 }
 
 impl RouterIndex {
@@ -451,6 +456,7 @@ impl RouterIndex {
         let routes = receivers(&names, &mut prefixes);
         Self {
             places: places(&names, &mounts, &routes),
+            levels: Levels::build(&names, &mounts),
             plain: plain_routers(&names),
             routes,
             prefixes,

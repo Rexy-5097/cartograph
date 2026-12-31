@@ -1261,6 +1261,7 @@ impl<'a> Walker<'a, '_> {
         }
         self.keep_class_keys(node);
         self.keep_class_methods(node);
+        self.note_metaclass(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));

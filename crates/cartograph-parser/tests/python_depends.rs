@@ -490,3 +490,14 @@ fn nothing_else_of_the_file_changes() {
         analyze("from fastapi import Depends\n@app.get('/x')\ndef f(x=Depends(g())): ...\n");
     assert!(in_signatures.calls.is_empty());
 }
+
+#[test]
+fn a_metaclass_decides_what_calling_the_class_does() {
+    let analysis = analyze(
+        "class A(metaclass=Singleton): ...\nclass B(Base, metaclass=ABCMeta): ...\n\
+         class C(Generic[T]): ...\nclass D(Base, metaclass=m.Meta): ...\n",
+    );
+    let classes = analysis.depends.metaclasses.iter();
+    let lines: Vec<_> = classes.map(|class| class.start_line).collect();
+    assert_eq!(lines, [1, 4]);
+}
