@@ -307,7 +307,8 @@ A route is declared by a decorator, by `FastAPI`'s `add_api_route` or by
 Flask's `add_url_rule` (#323), and each is served where its router is. The
 handler given to a call is a reference and is followed as in a
 [URL conf](urlconf.md#where-the-handler-is-declared); `self.read_me` is the method of the
-class around the call. Starlette's `add_route` and `Route(...)` lists, and
+class around the call, and `index` the function of that name that the function
+around the call defines above it (#301). Starlette's `add_route` and `Route(...)` lists, and
 aiohttp's `add_get`, are not read, and neither is `api.add_resource(Me, "/me")`
 of flask-restx and flask-restful.
 

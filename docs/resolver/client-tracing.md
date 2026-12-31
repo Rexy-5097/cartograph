@@ -109,11 +109,14 @@ nothing, and the request stays on the `File` node:
 - a key that states no identifier: computed (`[key]`), numeric, or a string
   such as `'/api/items'`;
 - a key another declaration in the file also bears: a function, class,
-  method, class field, variable, import binding, or another object's property
-  function. A function node is named by kind, name and file (ADR-0011), so
-  naming the property would credit its request to that declaration, or merge
-  two objects' `fetchIcons` into one node that cannot say which made a
-  request.
+  variable, import binding, or another object's function. The keys around it are
+  not part of a function's name, so `api.users.list` and `api.orders.list` would
+  both be `api.list`. A member of a class does not count: its name says the
+  class.
+
+A function that something contains is named by it:
+`UsersService.createUser`, `store.fetchIcons`, `CheckoutButton.onSubmit`
+([ADR-0025](../adr/ADR-0025-a-declaration-is-named-by-what-contains-it.md)).
 
 A request at module scope, or in a function nothing names, also produces a
 `File` node.
@@ -196,12 +199,13 @@ api.list = list`, and nothing else in the file assigns to it.
   the imported `load`.
 - A call whose callee resolves to nothing, to a package, or ambiguously.
 - A call whose enclosing function is unknown — an edge needs both ends.
-- A call to a name declared more than once in its file, such as `createUser`
-  in two service classes of one generated client. The graph names a function
-  by kind, name and file (ADR-0011), so those declarations are one node, and
-  the edge could not say which one the call reaches. A function declared
-  inside another counts only for calls made inside that function, unless it
-  makes calls of its own, which the graph would credit to the shared name.
+- A plain call to a name declared twice in one place, such as two
+  `function load()` of a module: which of them runs is not known. A method of the
+  name in a class is not one of them, and `PrivateService.createUser()` reaches
+  that class's method whatever other class has one (#301). A function declared in
+  a module-level callback counts only for calls made in that callback.
+- A call to a function declared inside the named function that makes it. It hides
+  a function of the module with its name, and is not followed itself.
 - A call made in a class body, such as a field initialiser. The parser names
   the class as its scope, but a class makes no call, and a method elsewhere
   in the file that shares the class's name did not make this one.

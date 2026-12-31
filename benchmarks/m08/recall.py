@@ -247,6 +247,11 @@ def _handler_at(source, rel, line):
     return None, ""
 
 
+def own_name(name):
+    """What a declaration calls itself: `create` for `AuditRepo.create#2`."""
+    return name.rsplit(".", 1)[-1].split("#", 1)[0]
+
+
 def _graph_chains(graph):
     nodes = {n["id"]: n for n in graph["nodes"]}
     out = {}
@@ -259,7 +264,7 @@ def _graph_chains(graph):
         for a in [x for x in out.get(e["target"], []) if x["kind"] == "orm-access"]:
             for q in [x for x in out.get(a["target"], []) if x["kind"] == "queries"]:
                 chains.append({
-                    "handler": nodes[e["target"]]["name"],
+                    "handler": own_name(nodes[e["target"]]["name"]),
                     "model": nodes[a["target"]]["name"],
                     "table": nodes[q["target"]]["name"],
                 })

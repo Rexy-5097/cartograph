@@ -601,8 +601,8 @@ Raw SQL mapping is a possible future milestone.
 
 - A class-based view's `serializer_class` (its `Meta.model`) is not read, and
   neither is a `get_queryset()` method's body as the class's access. Calls in
-  methods are accesses by the method, whose node two classes in one file may
-  share (ADR-0011), so they are not joined to the class.
+  methods are accesses by the method, `OrderView.get_queryset`, and no edge joins
+  the class to it.
 - `queryset = Company.objects.all() if c else None` is read as `Company`, and so
   is `… else wrap(Contact.objects.all())`: only a second manager call standing
   on its own is noticed, not another branch.

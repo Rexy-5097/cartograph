@@ -35,10 +35,9 @@ path must match exactly one analysed file. The caller is the function or method
 the call is written in, which is the node an ORM access in that function
 starts from.
 
-Callers are merged by name too (ADR-0011): two methods named `get` in one
-file share a node, so an edge from one of them reads as from both, as an ORM
-access edge from either already does. The edge's location, the call site,
-says which one made the call.
+A caller has its full name, `OrderView.get`, so two methods named `get` in one
+file are two nodes
+([ADR-0025](../adr/ADR-0025-a-declaration-is-named-by-what-contains-it.md)).
 
 Edges carry provenance `static-import-resolution`, like the `TypeScript` call
 edges, and are cited at the call site.
@@ -70,11 +69,11 @@ not mean the helper:
   `a`, but `a.y.g()` is followed only if the call sees `import a.y` itself. An
   import in a class body is an attribute of the class and binds nothing for
   its methods.
-- **It is declared twice.** The graph names a function by kind, name and file
-  (ADR-0011). A callee whose name any other symbol in its file also bears — a
-  second `def`, a method, a module variable, a class — would share one node
-  with it, and the edge could not say which it reaches. A name a file both
-  declares and imports is refused for the same reason.
+- **It is declared twice.** Which of two a call reaches depends on what ran, so
+  a callee is refused when its module binds the name more than once: by a second
+  `def`, a variable, a class, an import, or a nested `def` under `global`. A
+  method or any other nested function of the name does not bind it in the module,
+  and does not refuse it (#301).
 - **It is decorated.** The name is bound to what the decorator returns, which
   is not read here, so `@lru_cache` and `@login_required` alike stop the chain.
 - **The package binds the name itself.** `from app import client` takes the

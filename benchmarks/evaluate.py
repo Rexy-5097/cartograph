@@ -248,6 +248,11 @@ def nodes_by_id(graph):
 
 # ── Route declarations ───────────────────────────────────────────────
 
+def own_name(name):
+    """What a declaration calls itself: `create` for `AuditRepo.create#2`."""
+    return name.rsplit(".", 1)[-1].split("#", 1)[0]
+
+
 def score_routes(gt, normalize_report):
     """In-scope route records against the observations the analyser made."""
     produced = {}
@@ -483,7 +488,7 @@ def score_http(graph, source):
             window = "".join(
                 source.lines(target["file"])[target["line"] - 1 : target["line"] + 40]
             )
-            if re.search(rf"def\s+{re.escape(target['name'])}\s*\(", window):
+            if re.search(rf"def\s+{re.escape(own_name(target['name']))}\s*\(", window):
                 confirmed.append(row)
             else:
                 endpoint_missing.append({**row, "source_line": handler_line.strip()[:120]})

@@ -232,9 +232,9 @@ of that name in the URL conf. Refused when:
 
 - an import that is ambiguous or leaves the project, and a name imported twice
   from different modules;
-- a name that means more than one thing in the declaring file: a function and
-  a method of the same name share one node, and a later `name = wrap(...)`
-  rebinds it;
+- a name that means more than one thing in the declaring module: two functions
+  of the name, or a later `name = wrap(...)` that rebinds it. A method or a
+  nested function of the name does not count (#301);
 - a module alias reassigned in the URL conf (`views = api_views`);
 - `views.list_orders` after `from shop import views` where `shop/__init__.py`
   binds `views` to something else: that is the package's attribute, not the
@@ -271,7 +271,6 @@ Two limits are deliberate:
   view is what the wrapper returns, which is not known here. The entry is
   recorded with no handler and its edge ends at a route node.
 - **A class-based view is reached, not entered.** No edge is drawn from the
-  class to `get` or `post`. Those methods are separate nodes, and every class in
-  the file that defines a `get` shares one
-  ([ADR-0011](../adr/ADR-0011-node-identity-within-a-graph.md)), so the edge
-  would also claim the other classes' model accesses.
+  class to `get` or `post`. Those methods are separate nodes, `OrderView.get`
+  and `OrderView.post`, and which of them a request reaches depends on its
+  method. Some are inherited from a class that is not read.
