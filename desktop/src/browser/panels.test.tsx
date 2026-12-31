@@ -18,14 +18,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import EvidencePanel from "../EvidencePanel";
-import type { BlastResult, EvidenceRecord } from "../session";
-import type { AnalysisReport, FileDiagnostic, RequestDecision } from "./api";
+import type { BlastResult, EvidenceRecord, PrefixDefault, Scene } from "../session";
+import type { AnalysisReport, FileDiagnostic, RequestDecision, Totals } from "./api";
 import DiagnosticsView from "./DiagnosticsView";
 import GapsView from "./GapsView";
 import ImpactPanel from "./ImpactPanel";
 import type { ImpactNodeInfo } from "./impact";
 import { LAYER_COLOR, layerOf } from "./model";
 import { filterSummary } from "./plain";
+import Report from "./Report";
 import ShowMore from "./ShowMore";
 import { previewPredicate, previewableFiles } from "./sourceLinks";
 
@@ -160,6 +161,7 @@ describe("GapsView", () => {
     const prefixDefaults = [{ setting: "settings.API", value: "/api", file: "app/config.py", line: 4, kind: "setting" }];
     const tied: RequestDecision = {
       clientFile: "web/items.ts", clientLine: 4, clientRoute: "GET /api/items", status: "ambiguous",
+      provedRivalOfDefault: true,
       candidates: [{ ...candidate, prefixDefaults }, candidate],
     };
     const out = renderToStaticMarkup(
@@ -193,6 +195,29 @@ describe("GapsView", () => {
 
   it("never presents a gap as proof of absence", () => {
     expect(html).toContain("A gap is not proof that nothing is connected.");
+  });
+});
+
+describe("Report", () => {
+  it("does not say that everything was proved when a link rests on a default (#328)", () => {
+    const linked = (prefixDefaults?: PrefixDefault[]): RequestDecision => ({
+      clientFile: "web/a.ts", clientLine: 1, clientRoute: "GET /api/users", status: "strong",
+      candidates: [{
+        route: "GET /api/users", file: "app/main.py", line: 9, confidence: 0.4, methodCompatibility: "Exact",
+        pathCompatibility: "ExactStatic", reasons: [], ...(prefixDefaults === undefined ? {} : { prefixDefaults }),
+      }],
+    });
+    const scene = { nodes: [], edges: [] } as unknown as Scene;
+    const shown = (decision: RequestDecision) =>
+      renderToStaticMarkup(
+        <Report repository="shop" scene={scene} layerOfNode={new Map()} isTest={() => false} technical={null}
+          report={report({ decisions: [decision], totals: { files: 2, nodes: 2, edges: 1, routes: 1, ambiguous: 0, no_match: 0, unsupported: 0 } as Totals, languages: {} })}
+          onOpenMap={noop} onOpenGaps={noop} onImpact={noop} onFollow={noop} />,
+      );
+    expect(shown(linked())).toContain("every connection it saw, it could prove");
+    const onDefault = shown(linked([{ setting: "settings.API", value: "/api", file: "c.py", line: 4, kind: "setting" }]));
+    expect(onDefault).not.toContain("every connection it saw, it could prove");
+    expect(onDefault).toContain("It refused nothing, but some connections hold only while a setting keeps the default");
   });
 });
 

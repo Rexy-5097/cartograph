@@ -200,12 +200,8 @@ export function reasonOf(decision: RequestDecision): {
       return { key: why.code, title: why.title, text: why.text, code: why.code };
     }
     case "ambiguous":
-      // The best candidate comes first. One whose path is proved is not passed
-      // over for one that rests on a default.
-      if (
-        decision.candidates[0]?.prefixDefaults !== undefined &&
-        decision.candidates.some((c) => c.prefixDefaults === undefined)
-      ) {
+      // The resolver says so: a route that takes every path is no such rival.
+      if (decision.provedRivalOfDefault === true) {
         return {
           key: "ambiguous:default",
           title: "The best route rests on a setting's default",

@@ -143,6 +143,12 @@ describe("trace helpers", () => {
     expect(paths[1]?.stop).toBe("max-depth");
     expect(tracePaths(trace, 1)).toHaveLength(1);
   });
+
+  it("keeps which step rests on a setting's default (#328)", () => {
+    const next = [{ edge: 2, to: 3, next: [] }];
+    const paths = tracePaths({ ...trace, steps: [{ edge: 1, to: 2, restsOnDefault: true, next }] });
+    expect(paths[0]?.hops).toEqual([{ edge: 1, to: 2, restsOnDefault: true }, { edge: 2, to: 3 }]);
+  });
 });
 
 describe("overviewFigures", () => {

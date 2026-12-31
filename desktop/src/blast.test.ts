@@ -268,6 +268,19 @@ describe("summary", () => {
     ).toBe("1 artefact depends on this, up to 1 hop away.");
   });
 
+  it("says how many depend on it through a setting's default (#328)", () => {
+    const reached = [
+      { node: 1, depth: 1, confidence: 0.8, via: 1 },
+      { node: 2, depth: 2, confidence: 0.4, via: 2, restsOnDefault: true },
+    ];
+    expect(describeBlast(result({ reached }))).toBe(
+      "2 artefacts depend on this, up to 2 hops away. 1 of them only while a setting keeps its default.",
+    );
+    expect(describeBlast(result({ reached: reached.slice(1) }))).toBe(
+      "1 artefact depends on this, up to 2 hops away. That holds only while a setting keeps its default.",
+    );
+  });
+
   it("passes on what the analysis says of the target", () => {
     const note = "`users` is named by 2 models: CrmUser, ShopUser.";
     expect(describeBlast(result({ note }))).toBe(

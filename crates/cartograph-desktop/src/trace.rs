@@ -7,6 +7,7 @@
 //! stays behind the evidence lookup, so the payload cannot drift from it.
 
 use cartograph_core::{EdgeId, NodeId};
+use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::trace::{DEFAULT_MAX_DEPTH, Stop, TraceStep, trace};
 use serde::Serialize;
 
@@ -24,6 +25,10 @@ pub struct TraceHop {
     /// Why the walk stopped here, when it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Stop>,
+    /// Whether the relationship rests on a default, which a deployment may
+    /// change. Present, as `true`, only then (#328).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rests_on_default: bool,
     /// Further hops.
     pub next: Vec<TraceHop>,
 }
@@ -82,16 +87,18 @@ pub fn walk(
         from: computed.from,
         max_depth: computed.max_depth,
         stop: computed.stop,
-        steps: computed.steps.iter().map(hop).collect(),
+        steps: computed.steps.iter().map(|s| hop(graph, s)).collect(),
         truncated: computed.truncated,
     })
 }
 
-fn hop(step: &TraceStep) -> TraceHop {
+fn hop(graph: &ArchitectureGraph, step: &TraceStep) -> TraceHop {
+    let edge = graph.edge(step.edge);
     TraceHop {
         edge: step.edge,
         to: step.to,
         stop: step.stop,
-        next: step.next.iter().map(hop).collect(),
+        rests_on_default: edge.is_some_and(|edge| !edge.prefix_defaults().is_empty()),
+        next: step.next.iter().map(|next| hop(graph, next)).collect(),
     }
 }

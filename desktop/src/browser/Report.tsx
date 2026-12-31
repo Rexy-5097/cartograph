@@ -187,7 +187,9 @@ export default function Report({
             <p className="bx-question">What couldn’t Cartograph prove?</p>
             <p className="bx-answer">
               {refused === 0
-                ? "Nothing: every connection it saw, it could prove."
+                ? onDefault
+                  ? "It refused nothing, but some connections hold only while a setting keeps the default its code states."
+                  : "Nothing: every connection it saw, it could prove."
                 : `${n(refused)} connections, each listed with the reason it stopped short.`}
             </p>
             <button type="button" className="bx-button" onClick={onOpenGaps}>

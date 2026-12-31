@@ -1286,6 +1286,11 @@ function TracePanel({
                     <button type="button" className="bx-step-verb" onClick={() => onEdge(hop.edge)} title="Show the proof">
                       {plainEdge(edgeKindOf(hop.edge)).verb}
                     </button>
+                    {hop.restsOnDefault === true && (
+                      <span className="bx-muted" title="Holds only while a setting keeps the default the code states; the proof names it">
+                        (default)
+                      </span>
+                    )}
                     <span className="bx-step-node">
                       <code>{label(hop.to)}</code>{" "}
                       <span className="bx-muted">{plainKind(kindOf(hop.to)).replace(/^An? /, "").toLowerCase()}</span>

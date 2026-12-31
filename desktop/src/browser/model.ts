@@ -188,9 +188,17 @@ export function traceKeys(trace: TraceResult | null): {
   return { nodes, edges };
 }
 
+/** One step of a path. */
+export interface PathHop {
+  edge: number;
+  to: number;
+  /** Present, as `true`, when the step rests on a setting's default. */
+  restsOnDefault?: true;
+}
+
 /** One path of a trace, from its start to where that branch stops. */
 export interface TracePath {
-  hops: { edge: number; to: number }[];
+  hops: PathHop[];
   stop: TraceHop["stop"];
 }
 
@@ -203,12 +211,16 @@ export function tracePaths(trace: TraceResult | null, limit = TRACE_PATH_LIMIT):
     return [];
   }
   const out: TracePath[] = [];
-  const walk = (hops: readonly TraceHop[], prefix: { edge: number; to: number }[]) => {
+  const walk = (hops: readonly TraceHop[], prefix: PathHop[]) => {
     for (const hop of hops) {
       if (out.length >= limit) {
         return;
       }
-      const path = [...prefix, { edge: hop.edge, to: hop.to }];
+      const step: PathHop = { edge: hop.edge, to: hop.to };
+      if (hop.restsOnDefault === true) {
+        step.restsOnDefault = true;
+      }
+      const path = [...prefix, step];
       if (hop.next.length === 0) {
         out.push({ hops: path, stop: hop.stop });
       } else {

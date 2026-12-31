@@ -54,6 +54,8 @@ export interface RequestDecision {
   clientRoute: string;
   status: "exact" | "strong" | "ambiguous" | "no-match" | "unsupported" | "other";
   unsupportedReason?: string;
+  /** Present, as `true`, when the best route is served there by a default only and a proved one fits too. */
+  provedRivalOfDefault?: boolean;
   candidates: RouteCandidate[];
 }
 
@@ -113,6 +115,8 @@ export interface TraceHop {
   edge: number;
   to: number;
   stop?: "chain-end" | "max-depth" | "cycle";
+  /** Present, as `true`, when the relationship rests on a setting's default. */
+  restsOnDefault?: boolean;
   next: TraceHop[];
 }
 

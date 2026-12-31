@@ -21,6 +21,7 @@
 use serde::Serialize;
 
 use cartograph_pipeline::pipeline::{Analysis, FileDiagnostic, Languages, Totals};
+use cartograph_resolver::matching::AmbiguityReason;
 use cartograph_resolver::{MatchResult, MatchStatus};
 
 use cartograph_core::{NodeId, PrefixDefault};
@@ -45,6 +46,11 @@ pub struct RequestDecision {
     /// compared, or the route it fits is not known to be served there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
+    /// Whether an ambiguous request is so because the best route is served
+    /// there by a default only and a proved one fits too. Present, as `true`,
+    /// only then (#328).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub proved_rival_of_default: bool,
     /// The routes considered.
     pub candidates: Vec<RouteCandidate>,
 }
@@ -144,6 +150,7 @@ fn decision(result: &MatchResult) -> RequestDecision {
         client_route: result.client.to_string(),
         status: status_slug(result.status),
         unsupported_reason: result.unsupported_reason.map(|r| format!("{r:?}")),
+        proved_rival_of_default: result.ambiguity() == Some(AmbiguityReason::ProvedRivalOfADefault),
         candidates: result
             .candidates
             .iter()

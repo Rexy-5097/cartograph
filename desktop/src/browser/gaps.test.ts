@@ -160,6 +160,14 @@ describe("grouping gaps by reason, then file", () => {
     expect(reasonOf(decision({ status: "no-match" })).key).toBe("no-match");
   });
 
+  it("gives a default as the reason only when the resolver does (#328)", () => {
+    const prefixDefaults = [{ setting: "settings.API", value: "/api", file: "app/config.py", line: 4, kind: "setting" }];
+    const onDefault = { ...candidate, prefixDefaults };
+    const candidates = [onDefault, onDefault, { ...candidate, route: "GET /{path*}" }];
+    expect(reasonOf(decision({ status: "ambiguous", candidates })).key).toBe("ambiguous:several");
+    expect(reasonOf(decision({ status: "ambiguous", candidates, provedRivalOfDefault: true })).key).toBe("ambiguous:default");
+  });
+
   it("conserves every request", () => {
     const input = Array.from({ length: 700 }, (_, i) =>
       decision({ clientFile: `f${i % 37}.ts`, clientLine: i, unsupportedReason: i % 3 === 0 ? "ClientPathNotCanonical" : "ClientPrefixUnresolved" }),
