@@ -37,6 +37,8 @@ mod indentation;
 mod query_calls;
 mod restx;
 
+use std::cmp::Reverse;
+
 use tree_sitter::{Node, Parser};
 
 use crate::clients::KindsRead;
@@ -45,7 +47,7 @@ use crate::error::ParserError;
 use crate::model::{
     AssignedValue, CallSite, Callee, ChainedCall, ConcatPart, ExportStatus, FileAnalysis,
     HttpCallObservation, HttpMethodHint, Import, IncludedUrlConf, ListPart, ModelOption,
-    NameBinding, NamedImport, ParseStatus, RouteDeclarationStyle, RouteObservation,
+    NameBinding, NamedImport, NestedView, ParseStatus, RouteDeclarationStyle, RouteObservation,
     RouterArguments, RouterBinding, RouterBindingSource, RouterDeclaration, RouterInclusion,
     RouterNames, RouterParameter, RouterReference, RouterReturn, RouterValue, SourceLanguage, Span,
     StringFact, Symbol, SymbolKind, TemplatePart, TypeCheckingBlock, UrlConfInclusion,
@@ -389,10 +391,6 @@ fn keep_lists_of_url_entries(analysis: &mut FileAnalysis) {
 /// function or class around a URL-conf entry binds: a parameter, a local or a
 /// nested `def`. [`Walker`] has added what an expression does.
 fn find_inner_handlers(analysis: &mut FileAnalysis) {
-    let within = |inner: Span, outer: Span| {
-        (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
-            && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
-    };
     let mut found: Vec<String> = Vec::new();
     for route in &analysis.routes {
         let Some(root) = route
@@ -429,7 +427,75 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
             found.push(root.to_owned());
         }
     }
+    let nested = analysis.routes.iter().filter_map(|route| {
+        let view = nested_view(analysis, route)?;
+        Some(NestedView {
+            route: route.span,
+            view,
+        })
+    });
+    let nested = nested.collect();
+    analysis.module_facts.nested_views = nested;
     analysis.module_facts.inner_handlers.extend(found);
+}
+
+/// Where the handler of a registration is defined, when that is in a function
+/// around it. The nearest function that binds the name decides, and only a
+/// `def` that is all it binds the name to, above the registration, is known to
+/// be meant.
+fn nested_view(analysis: &FileAnalysis, route: &RouteObservation) -> Option<Span> {
+    let name = route.handler.as_ref()?;
+    let of_an_expression = analysis.module_facts.inner_handlers.contains(name);
+    if route.style != RouteDeclarationStyle::Registration || of_an_expression {
+        return None;
+    }
+    let mut around: Vec<&Symbol> = holders_of(analysis, route.span).collect();
+    around.sort_by_key(|holder| Reverse((holder.span.start_line, holder.span.start_column)));
+    if around.first()?.kind == SymbolKind::Class {
+        return None; // a class body sees the names of the class first
+    }
+    for function in around.into_iter().filter(|s| s.kind != SymbolKind::Class) {
+        let inside = |span: Span| within(span, function.span);
+        let given = analysis.name_bindings.iter().any(|binding| {
+            binding.name == *name
+                && binding.function.as_ref() == Some(&function.name)
+                && inside(binding.span)
+        });
+        let imported = analysis.imports.iter().any(|import| {
+            let mut named = import.named.iter();
+            inside(import.span)
+                && (named.any(|n| n.local.as_ref().unwrap_or(&n.imported) == name)
+                    || import.namespace_name.as_ref() == Some(name))
+        });
+        let mut declared = analysis.symbols.iter().filter(|symbol| {
+            symbol.name == *name
+                && symbol.span != function.span
+                && inside(symbol.span)
+                && holders_of(analysis, symbol.span)
+                    .all(|holder| holder.span == symbol.span || within(function.span, holder.span))
+        });
+        let (first, second) = (declared.next(), declared.next());
+        if !given && !imported && first.is_none() {
+            continue;
+        }
+        let is_above = |def: &&Symbol| {
+            def.kind == SymbolKind::Function && def.span.start_line < route.span.start_line
+        };
+        let only = first.filter(|def| !given && !imported && second.is_none() && is_above(def));
+        return only.map(|def| def.span);
+    }
+    None
+}
+
+/// The functions, methods and classes that hold `span`.
+fn holders_of(analysis: &FileAnalysis, span: Span) -> impl Iterator<Item = &Symbol> {
+    let symbols = analysis.symbols.iter();
+    symbols.filter(move |s| s.kind != SymbolKind::Variable && within(span, s.span))
+}
+
+fn within(inner: Span, outer: Span) -> bool {
+    (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+        && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
 /// Drops the bindings no call in the file goes through: they cannot change

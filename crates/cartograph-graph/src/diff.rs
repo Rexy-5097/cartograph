@@ -50,16 +50,14 @@
 //! the revision, so including it would mark *every* edge changed between two
 //! revisions and say nothing).
 //!
-//! # Inherited limitation: graph construction merges some artefacts
+//! # Inherited limitation: numbered names
 //!
-//! `ArchitectureGraph::node_for` deduplicates nodes on `(kind, name, file)`,
-//! so two same-named methods in different classes of one file are already a
-//! single node before any of this runs, as are nested definitions sharing a
-//! name with an enclosing scope. This diff inherits that: it cannot distinguish
-//! artefacts the graph never distinguished. Changing it would mean giving nodes
-//! a scope or signature and altering `node_for`, which would move M10's
-//! differential oracle and M12's blast results. Recorded here rather than
-//! quietly worked around.
+//! A declaration is named by what contains it (ADR-0025), so an unrelated class
+//! with a method of the same name changes nothing here. Declarations whose full
+//! names are equal are numbered in source order, `handler` and `handler#2`.
+//! Writing a third before them, or swapping them, moves the numbers, and this
+//! diff may then report relationships of that name as added and removed.
+//! Recorded here rather than quietly worked around.
 //!
 //! # Parallel edges
 //!

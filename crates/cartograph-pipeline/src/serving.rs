@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
+use cartograph_graph::names::own_name;
 use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation, Span};
 use cartograph_resolver::{
     Allowed, CanonicalRoute, Dispatch, HandlerIndex, ModuleIndex, NormalizationNote, Place,
@@ -87,9 +88,9 @@ impl<'a> Serving<'a> {
         let is_function = route.style != RouteDeclarationStyle::Registration
             || self
                 .handlers
-                .declaration(&file.path, handler?)
+                .registered(&file.path, route.span)
                 .is_some_and(|view| {
-                    let has_methods = self.with_methods.contains(view.name.as_str());
+                    let has_methods = self.with_methods.contains(own_name(&view.name));
                     view.kind == NodeKind::Function && !has_methods
                 });
         let unstated = &file.module_facts.routes_without_methods;

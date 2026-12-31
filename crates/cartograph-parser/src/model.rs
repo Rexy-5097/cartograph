@@ -330,6 +330,10 @@ pub struct ModuleFacts {
     /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
     /// too.
     pub inner_handlers: Vec<String>,
+    /// The registrations in a function whose handler is a `def` of that
+    /// function, or of one around it: `add_url_rule("/x", view_func=index)`
+    /// in a `create_app()` that defines `index` (#301).
+    pub nested_views: Vec<NestedView>,
     /// What the module-scope lists that hold URL-conf entries are built from,
     /// in source order (#323).
     pub url_list_parts: Vec<ListPart>,
@@ -1107,6 +1111,15 @@ pub enum ExportStatus {
     /// `__all__` is different — that is a real export list, and symbols named
     /// in it are marked [`ExportStatus::Exported`].
     NotApplicable,
+}
+
+/// A handler that is defined in the function that registers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedView {
+    /// Where the [`RouteObservation`] is.
+    pub route: Span,
+    /// Where the function is.
+    pub view: Span,
 }
 
 /// A declared symbol.
@@ -2015,8 +2028,10 @@ pub struct RouteObservation {
     pub receiver: Option<String>,
     /// The handler symbol, when it is syntactically available.
     ///
-    /// The decorated function's name for FastAPI/Flask; the referenced callable
-    /// for Django. `None` when the source does not name one statically — never
+    /// The decorated function for FastAPI/Flask, by its
+    /// [`qualified`](Symbol::qualified) name: the plain one for a function of
+    /// the module, `create_app.index` for one in a factory (#301). The
+    /// referenced callable for Django, as written. `None` when the source does not name one statically — never
     /// guessed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,

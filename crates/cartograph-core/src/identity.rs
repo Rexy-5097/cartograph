@@ -46,14 +46,11 @@
 //! they are **one node**, merged when the graph was built. So this key is
 //! collision-free within a graph by construction, not by luck.
 //!
-//! The consequence is worth stating plainly rather than leaving implied:
-//! **two methods of the same name in different classes of one file are already
-//! a single node before identity is computed**, as are nested definitions
-//! sharing a name with an enclosing scope. Identity cannot separate what graph
-//! construction merged. Distinguishing them would mean giving nodes a scope or
-//! signature and changing `node_for`, which would move M10's differential
-//! oracle and M12's blast results — a graph-construction change, not an
-//! identity one, and out of scope here.
+//! Identity cannot separate what graph construction merged, so the name has to
+//! say which declaration it is. It does: a declaration is named by what
+//! contains it, `AuditRepo.create`, and the second of two with one full name is
+//! `create#2` (#301, ADR-0025). Until then two methods of one name in different
+//! classes of a file were a single node.
 //!
 //! # Rename is remove-plus-add, deliberately
 //!

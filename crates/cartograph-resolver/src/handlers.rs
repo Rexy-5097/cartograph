@@ -21,7 +21,8 @@
 //!
 //! Flask's `add_url_rule` and `FastAPI`'s `add_api_route` are given the handler
 //! by reference too, and theirs is resolved in the same way (#323). There it
-//! may be `self.list_orders`, a method of the class around the call.
+//! may be `self.list_orders`, a method of the class around the call, or a
+//! function defined in the function that registers it (#301).
 //!
 //! # What it refuses
 //!
@@ -40,10 +41,9 @@
 //! # What it does not connect
 //!
 //! A class-based view resolves to its **class**. The methods Django
-//! dispatches to (`get`, `post`, …) are separate nodes, and two classes in
-//! one file that both define `get` share one node (ADR-0011), so joining a
-//! class to "its" `get` would also join it to the other class's model
-//! accesses. That edge is therefore not drawn. The class's own `queryset`
+//! dispatches to are separate nodes, `OrderView.get` and `OrderView.post`, and
+//! no edge joins the class to them: which of them a request reaches depends on
+//! its method, and some are inherited. The class's own `queryset`
 //! attribute, assigned on it or inherited, is an access by the class itself
 //! (`crate::orm`, issue #126), and starts at this node.
 
@@ -55,6 +55,7 @@ use cartograph_parser::model::{
     RouterBindingSource, RouterValue, SourceLanguage, Span, Symbol, SymbolKind,
 };
 
+use crate::canonical::RouteProvenance;
 use crate::dependencies::ResolutionContext;
 use crate::imports::{DunderAll, ModuleIndex, PythonModule, Resolution, dunder_all, import_binds};
 use crate::orm::checker_only;
@@ -68,7 +69,7 @@ pub struct HandlerDeclaration {
     pub kind: NodeKind,
     /// Repository-relative file holding the declaration.
     pub file: String,
-    /// The name the declaration has in that file.
+    /// The full name the declaration has in that file (#301).
     pub name: String,
     /// Line the declaration starts on.
     pub line: u32,
@@ -88,6 +89,11 @@ pub struct HandlerIndex {
     /// name in the URL conf, and would join its model accesses (second
     /// review, S-01).
     refused: HashSet<(String, String)>,
+    /// The handlers `add_url_rule` and `add_api_route` are given, by the file
+    /// and the place of the call, `None` for one that did not resolve.
+    /// `self.orders` is another method in each class, and `index` another
+    /// function in each factory.
+    registered: HashMap<(String, Span), Option<HandlerDeclaration>>,
     /// The methods a decorator lets through to a view function, by where the
     /// function is declared: its file, and the line of its `def` (#343).
     methods: HashMap<(String, u32), Vec<HttpMethodHint>>,
@@ -99,40 +105,32 @@ impl HandlerIndex {
     pub fn build(files: &[FileAnalysis], modules: &ModuleIndex<'_>) -> Self {
         let mut declarations = HashMap::new();
         let mut refused = HashSet::new();
+        let mut registered = HashMap::new();
         for file in files {
             if file.language != SourceLanguage::Python {
                 continue;
             }
             for route in &file.routes {
-                let registered = route.style == RouteDeclarationStyle::Registration;
-                if !registered && route.style != RouteDeclarationStyle::UrlConfEntry {
-                    continue;
-                }
                 let Some(reference) = &route.handler else {
                     continue;
                 };
-                let key = (file.path.clone(), reference.clone());
-                // `self.orders` is another method in each class.
-                let own = registered && reference.starts_with("self.");
-                if refused.contains(&key) || (!own && declarations.contains_key(&key)) {
+                if route.style == RouteDeclarationStyle::Registration {
+                    let handler = registered_handler(modules, file, route, reference);
+                    registered.insert((file.path.clone(), route.span), handler);
                     continue;
                 }
-                let declaration = if registered {
-                    registered_handler(modules, file, route, reference)
-                } else {
-                    resolve(modules, file, reference)
-                };
-                match declaration {
-                    Some(declaration)
-                        if declarations.get(&key).is_none_or(|d| *d == declaration) =>
-                    {
+                let key = (file.path.clone(), reference.clone());
+                if route.style != RouteDeclarationStyle::UrlConfEntry
+                    || refused.contains(&key)
+                    || declarations.contains_key(&key)
+                {
+                    continue;
+                }
+                match resolve(modules, file, reference) {
+                    Some(declaration) => {
                         declarations.insert(key, declaration);
                     }
-                    // A route decorated in this file has the node its function
-                    // names, whatever a registration of the same name means.
-                    None if registered && decorates(file, reference) => {}
-                    _ => {
-                        declarations.remove(&key);
+                    None => {
                         refused.insert(key);
                     }
                 }
@@ -148,8 +146,36 @@ impl HandlerIndex {
         Self {
             declarations,
             refused,
+            registered,
             methods,
         }
+    }
+
+    /// The declaration of the handler a call in `file` registers, if it
+    /// resolved.
+    #[must_use]
+    pub fn registered(&self, file: &str, call: Span) -> Option<&HandlerDeclaration> {
+        let handler = self.registered.get(&(file.to_owned(), call))?;
+        handler.as_ref()
+    }
+
+    /// The declaration behind the handler `route` refers to, if it resolved.
+    #[must_use]
+    pub fn declaration_for(&self, route: &RouteProvenance) -> Option<&HandlerDeclaration> {
+        match self.registered.get(&(route.file.clone(), route.span)) {
+            Some(handler) => handler.as_ref(),
+            None => self.declaration(&route.file, route.handler.as_deref()?),
+        }
+    }
+
+    /// Whether `route` refers to a handler that did not resolve.
+    #[must_use]
+    pub fn is_refused_for(&self, route: &RouteProvenance) -> bool {
+        if let Some(handler) = self.registered.get(&(route.file.clone(), route.span)) {
+            return handler.is_none();
+        }
+        let handler = route.handler.as_ref();
+        handler.is_some_and(|handler| self.is_refused(&route.file, handler))
     }
 
     /// The methods that decorators let through to the view function `reference`
@@ -190,14 +216,34 @@ impl HandlerIndex {
     }
 }
 
-/// Whether a decorator in `file` declares a route served by `handler`.
-fn decorates(file: &FileAnalysis, handler: &str) -> bool {
-    file.routes.iter().any(|route| {
+/// The function `name` of the module that a decorator beside `route` declares a
+/// route on: it has the node that route ends at, whatever else may bind the
+/// name. Of several, the last above `route`, when each is always defined.
+fn decorated_function<'f>(
+    file: &'f FileAnalysis,
+    route: &RouteObservation,
+    name: &str,
+) -> Option<&'f Symbol> {
+    let mut functions = file
+        .symbols
+        .iter()
+        .filter(|s| s.name == name && s.enclosing.is_none() && s.kind == SymbolKind::Function);
+    let always_runs = |span: Span| span.start_column == 1;
+    let first = functions.next()?;
+    let function = functions.try_fold(first, |last, next| {
+        let in_order = [last.span, next.span, route.span].map(always_runs);
+        let above = next.span.start_line < route.span.start_line;
+        (in_order == [true; 3]).then_some(if above { next } else { last })
+    })?;
+    let mut decorated = file.routes.iter().filter(|route| {
         !matches!(
             route.style,
             RouteDeclarationStyle::UrlConfEntry | RouteDeclarationStyle::Registration
-        ) && route.handler.as_deref() == Some(handler)
-    })
+        )
+    });
+    decorated
+        .any(|route| route.handler.as_ref() == Some(&function.qualified))
+        .then_some(function)
 }
 
 /// The handler `app.add_url_rule("/x", view_func=reference)` is given.
@@ -210,42 +256,52 @@ fn registered_handler(
     route: &RouteObservation,
     reference: &str,
 ) -> Option<HandlerDeclaration> {
+    let declared = |symbol: &Symbol, how: String| HandlerDeclaration {
+        kind: NodeKind::Function,
+        file: from.path.clone(),
+        name: symbol.qualified.clone(),
+        line: symbol.span.start_line,
+        route: how,
+    };
     if let Some(method) = reference.strip_prefix("self.") {
-        return own_method(from, route, method);
+        let (class, method) = own_method(from, route, method)?;
+        return Some(declared(method, format!("a method of `{}`", class.name)));
+    }
+    let mut nested = from.module_facts.nested_views.iter();
+    if let Some(nested) = nested.find(|nested| nested.route == route.span) {
+        let mut symbols = from.symbols.iter();
+        let view = symbols.find(|s| s.kind != SymbolKind::Variable && s.span == nested.view)?;
+        return Some(declared(view, "defined around the registration".to_owned()));
     }
     let root = reference.split('.').next()?;
     let mut inner = from.module_facts.inner_handlers.iter();
     if inner.any(|name| name == root) {
         return None;
     }
-    resolve(modules, from, reference)
+    resolve(modules, from, reference).or_else(|| {
+        let function = decorated_function(from, route, reference)?;
+        Some(declared(function, "declared in this file".to_owned()))
+    })
 }
 
-/// The method `self.name` is in the class around `route`: nodes are named by
-/// file and name, so it must be the only thing called that in the file.
-fn own_method(
-    from: &FileAnalysis,
+/// The class around `route` and its method `name`, which `self.name` is when
+/// it is all the class calls that.
+fn own_method<'f>(
+    from: &'f FileAnalysis,
     route: &RouteObservation,
     name: &str,
-) -> Option<HandlerDeclaration> {
+) -> Option<(&'f Symbol, &'f Symbol)> {
     let class = from
         .symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Class && contains(s.span, route.span))
         .max_by_key(|s| (s.span.start_line, s.span.start_column))?;
-    let mut named = from.symbols.iter().filter(|s| s.name == name);
+    let of_the_class = |s: &&Symbol| s.name == name && s.container == Some(class.span);
+    let mut named = from.symbols.iter().filter(of_the_class);
     let (Some(method), None) = (named.next(), named.next()) else {
         return None;
     };
-    (method.kind == SymbolKind::Method && method.enclosing.as_ref() == Some(&class.name)).then(
-        || HandlerDeclaration {
-            kind: NodeKind::Function,
-            file: from.path.clone(),
-            name: name.to_owned(),
-            line: method.span.start_line,
-            route: format!("a method of `{}`", class.name),
-        },
-    )
+    (method.kind == SymbolKind::Method).then_some((class, method))
 }
 
 /// Resolves one handler reference written in `from`.

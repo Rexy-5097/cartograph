@@ -1572,11 +1572,10 @@ impl<'src> Walker<'src> {
                 // through its object from anywhere the object goes.
                 //
                 // And only when nothing else in the file bears the key's name.
-                // A function node is identified by kind, name and file
-                // (ADR-0011): a property `save` beside a module function
-                // `save` would credit the property's request to a function
-                // that does not make it, and two objects' `fetchIcons` would
-                // merge into one node that cannot say which made a request.
+                // The rule is older than full names (#301), which tell
+                // `api.save` from a module function `save`. It stays because
+                // the keys around a property are not part of its name:
+                // `api.users.list` and `api.orders.list` are both `api.list`.
                 // The file is the less specific answer, but not a wrong one.
                 if self.scope.is_empty() {
                     if let Some((name, function)) = property_function(node, self.source)
@@ -1633,8 +1632,7 @@ impl<'src> Walker<'src> {
             // scope stack: inside `memo(() => { const submit = () => … })`
             // the stack is empty too, and naming `submit` there would make a
             // file-level function out of a local one (review R-07). A class
-            // field is left alone as well: it would share a node with any
-            // module function of the same name (R-08).
+            // field is left alone as well (R-08).
             "variable_declarator" if self.scope.is_empty() && is_top_level_declarator(node) => {
                 if let Some(name) = self.function_binding(node, "name") {
                     self.scope.push(name);

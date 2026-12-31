@@ -156,7 +156,7 @@ fn a_chain_of_helpers_is_followed_hop_by_hop() {
         edges,
         [
             "app/services.py:open_orders -> app/helpers.py:load_orders",
-            "app/views.py:get -> app/services.py:open_orders",
+            "app/views.py:OrderView.get -> app/services.py:open_orders",
             "app/views.py:orders_view -> app/services.py:open_orders",
         ]
     );
@@ -478,7 +478,7 @@ fn an_import_in_an_enclosing_function_is_seen_by_a_nested_one() {
     assert_eq!(
         edges,
         [
-            "app/views.py:inner -> app/helpers.py:load_orders",
+            "app/views.py:orders_view.inner -> app/helpers.py:load_orders",
             "app/views.py:other_view -> app/helpers.py:load_orders",
         ]
     );

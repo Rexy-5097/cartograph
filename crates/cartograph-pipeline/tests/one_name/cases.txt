@@ -1,0 +1,290 @@
+Small projects in which one name is declared more than once in a file (#301).
+
+### NAME              a project
+--- PATH              a file of it; every one starts with what `HEAD` in
+                      one_name.rs holds, unless it is not Python
+=> FROM -> TO         an edge; the edges of a project are listed in full,
+                      without those between a model and its table
+=> nothing            it has none
+
+### the two methods of issue 301
+--- main.py
+class AuditRepo:
+    def create(self, s):
+        s.add(AuditLog())
+@app.post('/api/orders')
+def create(s):
+    s.add(Order())
+--- web/api.ts
+export function placeOrder() { return fetch('/api/orders', { method: 'POST' }); }
+=> AuditRepo.create -> AuditLog
+=> create -> Order
+=> placeOrder -> create
+
+### the methods of two class-based views
+--- main.py
+router = APIRouter()
+class Orders:
+    @router.post('/api/orders')
+    def create(self, s):
+        s.add(Order())
+class Audit:
+    @router.post('/api/audit')
+    def create(self, s):
+        s.add(AuditLog())
+app.include_router(router)
+--- web/api.ts
+export class Api {
+  save() { return fetch('/api/orders', { method: 'POST' }); }
+}
+export class Log {
+  save() { return fetch('/api/audit', { method: 'POST' }); }
+}
+=> Api.save -> Orders.create
+=> Audit.create -> AuditLog
+=> Log.save -> Audit.create
+=> Orders.create -> Order
+
+### the views of two factories
+--- main.py
+def create_app():
+    app = FastAPI()
+    @app.post('/api/orders')
+    def create(s):
+        s.add(Order())
+    return app
+def other():
+    def create(s):
+        s.add(AuditLog())
+app = create_app()
+--- web/api.ts
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> create_app.create -> Order
+=> other.create -> AuditLog
+=> send -> create_app.create
+
+### one name for two routes of a module
+--- main.py
+@app.get('/api/orders')
+def handler(session):
+    return session.query(AuditLog).all()
+@app.post('/api/orders')
+def handler(s):
+    s.add(Order())
+--- web/api.ts
+export const list = () => fetch('/api/orders');
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> handler -> AuditLog
+=> handler#2 -> Order
+=> list -> handler
+=> send -> handler#2
+
+### one of two definitions in an if and its else
+--- main.py
+if FLAG:
+    @app.post('/api/orders')
+    def create(s):
+        s.add(Order())
+else:
+    def create(s):
+        s.add(AuditLog())
+--- web/api.ts
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> create -> Order
+=> create#2 -> AuditLog
+=> send -> create
+
+### the getter and the setter of a property
+--- main.py
+class Box:
+    @property
+    def item(self):
+        return Order()
+    @item.setter
+    def item(self, value):
+        value.add(AuditLog())
+=> Box.item -> Order
+=> Box.item#2 -> AuditLog
+
+### the stubs of an overload are the function they describe
+--- main.py
+from typing import overload
+@overload
+def load(s: int) -> int: ...
+@overload
+def load(s: str) -> str: ...
+def load(s):
+    s.add(Order())
+@app.post('/api/orders')
+def create(s):
+    load(s)
+--- web/api.ts
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> load -> Order
+=> send -> create
+
+### a class in a method
+--- main.py
+class A:
+    def run(self):
+        class B:
+            def run(self, s):
+                s.add(AuditLog())
+        return Order()
+=> A.run -> Order
+=> A.run.B.run -> AuditLog
+
+### a helper that a method calls, under the name of the method
+--- helpers.py
+def create(s):
+    s.add(AuditLog())
+--- main.py
+from helpers import create
+class Repo:
+    def create(self, s):
+        create(s)
+@app.post('/api/orders')
+def place(s):
+    s.add(Order())
+--- web/api.ts
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> Repo.create -> create
+=> create -> AuditLog
+=> place -> Order
+=> send -> place
+
+### the lambda and the comprehension of a class body are no function
+--- main.py
+class A:
+    make = lambda s: s.add(Order())
+    def make_two(self):
+        return [AuditLog() for _ in range(2)]
+=> A.make_two -> AuditLog
+
+### a view that is registered from two classes
+--- main.py
+class Orders:
+    def __init__(self, app):
+        app.add_api_route('/api/orders', self.all, methods=['GET'])
+    def all(self, session):
+        return session.query(Order).all()
+class Audit:
+    def __init__(self, app):
+        app.add_api_route('/api/audit', self.all, methods=['GET'])
+    def all(self, session):
+        return session.query(AuditLog).all()
+Orders(app)
+Audit(app)
+--- web/api.ts
+export const orders = () => fetch('/api/orders');
+export const audit = () => fetch('/api/audit');
+=> Audit.all -> AuditLog
+=> Orders.all -> Order
+=> audit -> Audit.all
+=> orders -> Orders.all
+
+### a function that is registered where it is defined
+--- main.py
+def index(): ...
+def add_orders():
+    def index(s):
+        s.add(Order())
+    app.add_api_route('/api/orders', index, methods=['POST'])
+def add_audit():
+    def index(s):
+        s.add(AuditLog())
+    app.add_api_route('/api/audit', index, methods=['POST'])
+def add_home():
+    app.add_api_route('/api/home', index, methods=['GET'])
+--- web/api.ts
+export const orders = () => fetch('/api/orders', { method: 'POST' });
+export const audit = () => fetch('/api/audit', { method: 'POST' });
+export const home = () => fetch('/api/home');
+=> add_audit.index -> AuditLog
+=> add_orders.index -> Order
+=> audit -> add_audit.index
+=> home -> GET /api/home
+=> orders -> add_orders.index
+
+### which of two is registered depends on what ran
+--- main.py
+def add(flag):
+    if flag:
+        def index(): ...
+    else:
+        def index(): ...
+    app.add_api_route('/a', index, methods=['GET'])
+def given(index):
+    app.add_api_route('/b', index, methods=['GET'])
+def replaced():
+    def index(): ...
+    index = wrap(index)
+    app.add_api_route('/c', index, methods=['GET'])
+def imported():
+    def index(): ...
+    from views import index
+    app.add_api_route('/d', index, methods=['GET'])
+def index(): ...
+--- web/api.ts
+export const a = () => fetch('/a');
+export const b = () => fetch('/b');
+export const c = () => fetch('/c');
+export const d = () => fetch('/d');
+=> a -> GET /a
+=> b -> GET /b
+=> c -> GET /c
+=> d -> GET /d
+
+### a function that is decorated and registered
+--- main.py
+def detail(): ...
+@app.get('/api/first')
+def detail(s):
+    s.add(Order())
+app.add_api_route('/api/second', detail, methods=['GET'])
+--- web/api.ts
+export const first = () => fetch('/api/first');
+export const second = () => fetch('/api/second');
+=> detail#2 -> Order
+=> first -> detail#2
+=> second -> detail#2
+
+### the services of a generated client
+--- main.py
+@app.post('/api/users')
+def create_user(): ...
+@app.post('/api/private/users')
+def create_private(): ...
+--- web/sdk.ts
+export class UsersService {
+  static createUser() { return fetch('/api/users', { method: 'POST' }); }
+}
+export class PrivateService {
+  static createUser() { return fetch('/api/private/users', { method: 'POST' }); }
+}
+--- web/use.ts
+import { PrivateService, UsersService } from './sdk';
+export const addUser = () => UsersService.createUser();
+export const addPrivate = () => PrivateService.createUser();
+=> PrivateService.createUser -> create_private
+=> UsersService.createUser -> create_user
+=> addPrivate -> PrivateService.createUser
+=> addUser -> UsersService.createUser
+
+### a component and the functions in it
+--- main.py
+@app.post('/api/orders')
+def create(): ...
+--- web/page.tsx
+export function Page() {
+  const save = () => fetch('/api/orders', { method: 'POST' });
+  function submit() { return fetch('/api/orders', { method: 'POST' }); }
+  return submit;
+}
+export function Other() {
+  function submit() { return fetch('/api/orders', { method: 'POST' }); }
+  return submit;
+}
+=> Other.submit -> create
+=> Page -> create
+=> Page.submit -> create

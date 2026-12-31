@@ -41,11 +41,9 @@
 //!   ([`crate::orm`], issue #167). Another function's import is beside the
 //!   point when the call sees an import of its own and every import of the
 //!   name binds the same target (issue #204).
-//! - **A name declared twice.** The graph names a function by kind, name and
-//!   file (ADR-0011), so a callee whose name any other symbol in its file
-//!   also bears — a second `def`, a method, a variable, a class — would be
-//!   one node with them, and the edge could not say which it reaches. A name
-//!   both declared and imported in a file is refused for the same reason.
+//! - **A name declared twice.** Which of two a call reaches depends on what
+//!   ran, so a callee whose name any other symbol in its file also bears is
+//!   refused, and so is a name both declared and imported in a file.
 //! - **A decorated callee.** What the name is bound to is the decorator's
 //!   return value, which is not read here.
 //! - **A class.** `Order()` constructs; the ORM resolver already handles a
@@ -76,7 +74,8 @@ use crate::imports::{ModuleIndex, Resolution};
 use crate::orm::{AccessOwner, OrmAnalysis};
 use crate::urlconf::contains;
 
-/// A function, identified by its file and name: the graph's identity for it.
+/// A function, identified by its file and full name: the graph's identity for
+/// it. A callee is a function of its module, whose full name is its own.
 type FunctionId = (String, String);
 
 /// The declaration a call reaches, and how it was reached.
@@ -534,8 +533,8 @@ impl<'a> FileIndex<'a> {
             .map(|s| s.span.start_line)
     }
 
-    /// The function or method that makes a call, and the line it is declared
-    /// on.
+    /// The full name of the function or method that makes a call, and the line
+    /// it is declared on.
     ///
     /// The parser's scope, confirmed by a declaration that holds the call, as
     /// the `TypeScript` trace confirms it: a call in a class body is scoped to
@@ -552,7 +551,7 @@ impl<'a> FileIndex<'a> {
             // Of nested declarations that both hold it, the innermost starts
             // last.
             .max_by_key(|s| (s.span.start_line, s.span.start_column))
-            .map(|s| (s.name.clone(), s.span.start_line))
+            .map(|s| (s.qualified.clone(), s.span.start_line))
     }
 
     /// Whether `name` in this file is one undecorated module-level function,
@@ -851,7 +850,7 @@ mod tests {
                     && contains(s.span, call.span)
             })
             .max_by_key(|s| (s.span.start_line, s.span.start_column))
-            .map(|s| (s.name.clone(), s.span.start_line))
+            .map(|s| (s.qualified.clone(), s.span.start_line))
     }
 
     /// The scan [`FileIndex::callable_function`] replaced.

@@ -322,7 +322,7 @@ def create_app():
     class Me(Resource):
         def get(self): return {}
     return app
-? /api/users/me Me
+? /api/users/me create_app.Me
 ? /me -
 
 ### objects kept on self
@@ -418,7 +418,7 @@ def grow(ns):
     class Two(Resource):
         def get(self): return {}
 ? /one refused
-? /users/two Two
+? /users/two grow.Two
 ? /two -
 
 ### URLs of a resource
@@ -719,7 +719,7 @@ def routes(api):
     @api.route('/ping')
     class Ping(Resource):
         def get(self): return {}
-? /ping Ping
+? /ping routes.Ping
 
 ### the rest of a Flask application
 app = Flask(__name__)

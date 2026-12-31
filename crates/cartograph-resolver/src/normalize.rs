@@ -91,7 +91,11 @@ pub fn normalize_client_call(
         span: observation.span,
         raw_path: raw_text(&observation.url),
         handler: None,
-        enclosing: observation.enclosing.clone(),
+        // What the graph calls it: two classes may each have a `load` (#301).
+        enclosing: observation
+            .caller
+            .clone()
+            .or_else(|| observation.enclosing.clone()),
     };
     let methods = observation
         .method_hint

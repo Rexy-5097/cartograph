@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cartograph_graph::names::own_name;
 use cartograph_pipeline::pipeline::{self, Options, Totals};
 use cartograph_resolver::{MatchResult, NormalizationNote};
 
@@ -44,7 +45,7 @@ impl Drop for TempRepo {
 /// What a client call must come to.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
-    /// An edge to this handler.
+    /// An edge to the handler with this name of its own.
     Edge(&'static str),
     /// No edge.
     Nothing,
@@ -81,7 +82,13 @@ fn check(tag: &str, files: &[(&str, &str)], expected: &[(&str, Expect)]) {
             .accepted()
             .and_then(|c| c.route.provenance.handler.as_deref());
         match expect {
-            Edge(handler) => assert_eq!(edge, Some(*handler), "{tag}: {path}: {result:#?}"),
+            Edge(handler) => {
+                assert_eq!(
+                    edge.map(own_name),
+                    Some(*handler),
+                    "{tag}: {path}: {result:#?}"
+                );
+            }
             Nothing => assert_eq!(edge, None, "{tag}: {path}: {result:#?}"),
             Refused => {
                 assert_eq!(edge, None, "{tag}: {path}: {result:#?}");

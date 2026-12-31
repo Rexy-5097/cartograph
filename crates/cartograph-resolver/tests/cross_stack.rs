@@ -457,7 +457,7 @@ async def create_order(payload: dict):
     // site was not resolved; it is now, and a generated client's wrapper
     // function has to be a node in its own right or a component cannot be
     // linked through it to a backend handler.
-    assert_eq!(source.name(), "onSubmit");
+    assert_eq!(source.name(), "CheckoutButton.onSubmit");
     assert_eq!(
         source.location().map(cartograph_core::SourceLocation::file),
         Some("web/src/CheckoutButton.tsx"),
@@ -537,7 +537,7 @@ export function loadIcons() {
     assert_eq!(
         sources(&fixture),
         vec![
-            (NodeKind::Function, "fetchIcons".to_owned(), 4),
+            (NodeKind::Function, "store.fetchIcons".to_owned(), 4),
             (NodeKind::Function, "loadIcons".to_owned(), 9),
         ]
     );
@@ -563,7 +563,7 @@ export const useIconState = create<IconState>()((set, get) => ({
     );
     assert_eq!(
         sources(&fixture),
-        vec![(NodeKind::Function, "fetchIcons".to_owned(), 6)]
+        vec![(NodeKind::Function, "useIconState.fetchIcons".to_owned(), 6)]
     );
 }
 

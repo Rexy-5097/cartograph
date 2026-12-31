@@ -20,7 +20,9 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::model::{FileAnalysis, Import, SourceLanguage, Span, Symbol, SymbolKind};
+use crate::model::{
+    FileAnalysis, Import, RouteDeclarationStyle, SourceLanguage, Span, Symbol, SymbolKind,
+};
 
 /// How deep declarations are named after what is around them. One below this is
 /// named as if it were written directly in the last one counted: each name
@@ -114,9 +116,9 @@ fn within(inner: Span, outer: Span) -> bool {
     start(outer) <= start(inner) && end(inner) <= end(outer)
 }
 
-/// Sets [`Symbol::qualified`] and [`Symbol::container`] of every symbol, and
+/// Sets [`Symbol::qualified`] and [`Symbol::container`] of every symbol,
 /// [`HttpCallObservation::caller`](crate::model::HttpCallObservation::caller)
-/// of every request.
+/// of every request, and the handler of every route a decorator declares.
 pub(crate) fn assign(analysis: &mut FileAnalysis) {
     let scopes = Scopes::of(analysis);
     let names = Names::of(analysis, &scopes);
@@ -136,7 +138,27 @@ pub(crate) fn assign(analysis: &mut FileAnalysis) {
             Some(holder.map_or_else(|| scope.clone(), |place| names.holders[place].clone()))
         })
         .collect();
+    let handlers: Vec<Option<String>> = analysis
+        .routes
+        .iter()
+        .map(|route| {
+            // What it decorates is the next thing that is declared.
+            let next = scopes
+                .holders
+                .partition_point(|holder| start(holder.symbol.span) < end(route.span));
+            let decorated = scopes.holders.get(next)?.symbol;
+            let is_reference = matches!(
+                route.style,
+                RouteDeclarationStyle::UrlConfEntry | RouteDeclarationStyle::Registration
+            );
+            (!is_reference && route.handler.as_ref() == Some(&decorated.name))
+                .then(|| names.holders[next].clone())
+        })
+        .collect();
 
+    for (route, handler) in analysis.routes.iter_mut().zip(handlers) {
+        route.handler = handler.or_else(|| route.handler.take());
+    }
     for (symbol, (qualified, container)) in analysis.symbols.iter_mut().zip(symbols) {
         symbol.qualified = qualified;
         symbol.container = container;
@@ -407,6 +429,37 @@ mod tests {
                 .collect();
             assert_eq!(callers, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn a_decorated_handler_is_the_function_under_the_decorator() {
+        let source = "\
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/a')
+@app.post('/a')
+def handler(): ...
+@app.get('/b')
+async def handler(): ...
+def create_app():
+    @app.get('/c')
+    @cached
+    def handler(): ...
+app.add_api_route('/d', handler)
+";
+        let file = analyse("a.py", source);
+        let handlers = file.routes.iter().map(|r| r.handler.as_deref());
+        assert_eq!(
+            handlers.collect::<Vec<_>>(),
+            [
+                Some("handler"),
+                Some("handler"),
+                Some("handler#2"),
+                Some("create_app.handler"),
+                // A reference, as written.
+                Some("handler"),
+            ]
+        );
     }
 
     /// Every name holds the names around it, so what is nested without end
