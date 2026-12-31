@@ -34,6 +34,7 @@
 
 mod class_keys;
 mod class_table;
+mod depends;
 mod indentation;
 mod query_calls;
 mod restx;
@@ -142,6 +143,7 @@ impl PythonExtractor {
             module_facts: crate::model::ModuleFacts::default(),
             router_facts: crate::model::RouterFacts::default(),
             query_facts: crate::model::QueryFacts::default(),
+            depends: crate::depends::DependsFacts::default(),
             module_aliases: Vec::new(),
             diagnostics: Vec::new(),
         };
@@ -181,11 +183,13 @@ impl PythonExtractor {
             call_kind: root.language().id_for_node_kind("call", true),
             keyword_kind: root.language().id_for_node_kind("keyword_argument", true),
             names_read: std::cell::RefCell::default(),
+            depends: depends::Kept::default(),
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
         let nonlocals = std::mem::take(&mut walker.nonlocals);
         walker.keep_query_calls();
+        walker.keep_depends();
         walker.keep_router_facts();
         crate::clients::read_facts(
             nodes,
@@ -699,6 +703,8 @@ struct Walker<'a, 'm> {
     keyword_kind: u16,
     /// The names already read; see [`Walker::names_in`].
     names_read: std::cell::RefCell<NamesRead>,
+    /// See [`Walker::keep_depends`].
+    depends: depends::Kept<'a>,
 }
 
 /// The names of the expressions read so far, by where each starts: none is
@@ -1002,9 +1008,14 @@ impl<'a> Walker<'a, '_> {
                 self.record_target_field(node, "left");
                 self.note_classes_handed_on(node);
             }
-            "attribute" | "expression_list" | "list" | "tuple" | "set" | "pair" => {
+            "attribute" => {
+                self.note_classes_handed_on(node);
+                self.note_overrides(node);
+            }
+            "expression_list" | "list" | "tuple" | "set" | "pair" => {
                 self.note_classes_handed_on(node);
             }
+            "type_alias_statement" => self.extract_type_alias(node),
             "for_statement" => self.record_target_field(node, "left"),
             "as_pattern" | "except_clause" => {
                 self.record_target_field(node, "alias");
@@ -1174,6 +1185,7 @@ impl<'a> Walker<'a, '_> {
             match definition.kind() {
                 "function_definition" => {
                     self.note_view_methods(&nodes, definition);
+                    self.depends.decorated.push(node);
                     self.extract_function(definition, decorators, next);
                 }
                 "class_definition" => self.extract_class(definition, decorators, next),
@@ -1219,6 +1231,7 @@ impl<'a> Walker<'a, '_> {
 
         self.push_symbol(kind, &name, is_async, decorators, node);
         self.record_parameters(node, &name);
+        self.depends.functions.push(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -1250,6 +1263,7 @@ impl<'a> Walker<'a, '_> {
         self.keep_class_keys(node);
         self.keep_class_table(node);
         self.keep_class_methods(node);
+        self.note_metaclass(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
             next.push(Step::Children(body));
@@ -1347,6 +1361,7 @@ impl<'a> Walker<'a, '_> {
             }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.depends.values.push([node, left, right]);
                     self.keep_annotated(left, right);
                     self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);

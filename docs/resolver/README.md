@@ -39,7 +39,7 @@ produces no edge.
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
 | The base URL a request's client adds | `axios.rs`, `clients.rs` | [client-bases.md](client-bases.md) |
 | Client wrapper tracing: `Call` edges | `client_trace.rs` | [client-tracing.md](client-tracing.md) |
-| Python helper calls: `Call` edges to an ORM access | `python_calls.rs` | [python-calls.md](python-calls.md) |
+| Python helper calls and FastAPI dependencies: `Call` edges to an ORM access | `python_calls.rs`, `python_calls/`, `routers/levels.rs` | [python-calls.md](python-calls.md) |
 | Per-file cache for ORM access resolution, keyed on what each resolution read | `access_cache.rs`, `dependencies.rs` | [ADR-0014](../adr/ADR-0014-m10-scope-reconciliation.md) |
 
 ### What the resolver reads

@@ -820,6 +820,7 @@ fn python_analysis_round_trips_through_json() {
         // For the resolver only, and not in the document.
         analysis.router_facts = RouterFacts::default();
         analysis.module_facts = ModuleFacts::default();
+        analysis.depends = cartograph_parser::depends::DependsFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to

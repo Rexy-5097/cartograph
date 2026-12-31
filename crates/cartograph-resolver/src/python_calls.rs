@@ -28,6 +28,9 @@
 //! Only calls that reach an ORM access within four hops become edges. This is
 //! not a general call graph, for the reason the client trace is not one.
 //!
+//! What `FastAPI` calls before an endpoint is no call that is written, and has
+//! edges of the same kind: see [`depends`].
+//!
 //! # What refuses
 //!
 //! Resolution is by binding, never by name, and refuses whatever it cannot
@@ -76,6 +79,11 @@ use crate::imports::{ModuleIndex, Resolution};
 use crate::orm::{AccessOwner, OrmAnalysis};
 use crate::urlconf::contains;
 
+mod callables;
+mod depends;
+
+pub use depends::Dependencies;
+
 /// A function, identified by its file and full name: the graph's identity for
 /// it. A callee is a function of its module, whose full name is its own.
 type FunctionId = (String, String);
@@ -88,16 +96,52 @@ struct Target {
     how: String,
 }
 
-/// One call resolved to a module-level function.
+/// One call resolved to the function it runs.
 struct ResolvedCall {
     from: FunctionId,
     from_line: u32,
     to: Target,
     at_file: String,
     at: Span,
+    said: Said,
 }
 
-/// Adds `Call` edges along every Python call path that reaches an ORM access.
+/// Who makes a call, for the evidence.
+enum Said {
+    /// The function `from`, where it is written.
+    Calls,
+    /// `FastAPI`, before it calls `from` (#318).
+    Fastapi {
+        /// `FastAPI calls get_user for `user` of read_order`.
+        sentence: String,
+        /// What is taken for granted, each a clause.
+        assumes: Vec<String>,
+    },
+}
+
+/// Where a name is read.
+#[derive(Clone, Copy)]
+struct Site {
+    at: Span,
+    /// The function whose signature that is in. A default and an annotation are
+    /// evaluated when the `def` runs, and see neither its parameters nor its
+    /// locals: `current_user=Depends(current_user)` names the module's.
+    outside: Option<Span>,
+}
+
+impl Site {
+    fn of(at: Span) -> Self {
+        Self { at, outside: None }
+    }
+
+    /// Whether what `function`, which is around it, binds is seen here.
+    fn sees(&self, function: &Symbol) -> bool {
+        self.outside != Some(function.span)
+    }
+}
+
+/// Adds `Call` edges along every Python call path that reaches an ORM access,
+/// those of `dependencies` included.
 ///
 /// Runs after the ORM edges, so a caller that also queries a model and a
 /// helper that does are the nodes those edges already start from.
@@ -113,6 +157,7 @@ pub fn add_python_call_edges(
     files: &[FileAnalysis],
     modules: &ModuleIndex<'_>,
     orm: &OrmAnalysis,
+    dependencies: &Dependencies,
     commit: Option<&CommitId>,
 ) -> Result<usize, GraphError> {
     // A class's `queryset` is an access by the class, and a class is never a
@@ -128,13 +173,18 @@ pub fn add_python_call_edges(
     }
 
     let calls = resolve_calls(files, modules);
-    let reaching = reaching_functions(&calls, &accessing);
+    let by_calls = reaching_functions(&calls, &accessing);
+    let by_dependencies = dependencies.reaching(&by_calls);
 
-    let mut seen: HashSet<(FunctionId, FunctionId)> = HashSet::new();
+    let mut seen: HashSet<(&FunctionId, &FunctionId)> = HashSet::new();
     let mut added = 0;
-    for call in calls {
-        if !reaching.contains(&call.to.id) || !seen.insert((call.from.clone(), call.to.id.clone()))
-        {
+    // A call that is written comes first: it is the better evidence.
+    for call in calls.iter().chain(&dependencies.calls) {
+        let reaches = match call.said {
+            Said::Calls => by_calls.contains_key(&call.to.id),
+            Said::Fastapi { .. } => by_dependencies.contains_key(&call.to.id),
+        };
+        if !reaches || !seen.insert((&call.from, &call.to.id)) {
             continue;
         }
         let source = graph
@@ -151,26 +201,19 @@ pub fn add_python_call_edges(
                 SourceLocation::new(call.to.id.0.clone(), call.to.line).ok(),
             )
             .map_err(|_| bad_node())?;
-        let directly = accessing.contains(&call.to.id);
+        let ending = match by_calls.get(&call.to.id) {
+            Some(0) => "uses a model through the ORM",
+            Some(_) => "reaches one through a call it makes",
+            None => "reaches one through a dependency of its own",
+        };
         graph.add_edge(EdgeSpec {
             source,
             target,
             kind: EdgeKind::Call,
             confidence: Provenance::StaticImportResolution.prior_confidence(),
             provenance: Provenance::StaticImportResolution,
-            evidence: Evidence::new(format!(
-                "{} calls {}, {}, which {}",
-                call.from.1,
-                call.to.id.1,
-                call.to.how,
-                if directly {
-                    "uses a model through the ORM"
-                } else {
-                    "reaches one through a call it makes"
-                }
-            ))
-            .map_err(|_| bad_node())?,
-            location: SourceLocation::new(call.at_file, call.at.start_line)
+            evidence: Evidence::new(call.evidence(ending)).map_err(|_| bad_node())?,
+            location: SourceLocation::new(call.at_file.clone(), call.at.start_line)
                 .map_err(|_| bad_node())?,
             commit: commit.cloned(),
         })?;
@@ -179,8 +222,27 @@ pub fn add_python_call_edges(
     Ok(added)
 }
 
-/// The functions a call may end at: those an ORM access is fewer than
-/// [`MAX_CALL_HOPS`] calls away from, following calls backwards.
+impl ResolvedCall {
+    fn evidence(&self, ending: &str) -> String {
+        let how = &self.to.how;
+        match &self.said {
+            Said::Calls => format!(
+                "{} calls {}, {how}, which {ending}",
+                self.from.1, self.to.id.1
+            ),
+            Said::Fastapi { sentence, assumes } if assumes.is_empty() => {
+                format!("{sentence}, {how}, which {ending}")
+            }
+            Said::Fastapi { sentence, assumes } => format!(
+                "{sentence}, {how}, which {ending} [assumes {}]",
+                assumes.join("; ")
+            ),
+        }
+    }
+}
+
+/// The functions a call may end at, and how many calls each is from an ORM
+/// access: fewer than [`MAX_CALL_HOPS`], following calls backwards.
 ///
 /// Grown one layer per round, from the layer before it only, so a caller
 /// is never more than [`MAX_CALL_HOPS`] edges from the access however the
@@ -188,19 +250,20 @@ pub fn add_python_call_edges(
 fn reaching_functions(
     calls: &[ResolvedCall],
     accessing: &HashSet<FunctionId>,
-) -> HashSet<FunctionId> {
-    let mut reaching = accessing.clone();
+) -> HashMap<FunctionId, usize> {
+    let mut reaching: HashMap<FunctionId, usize> =
+        accessing.iter().map(|id| (id.clone(), 0)).collect();
     let mut layer = accessing.clone();
-    for _ in 1..MAX_CALL_HOPS {
+    for hops in 1..MAX_CALL_HOPS {
         let next: HashSet<FunctionId> = calls
             .iter()
-            .filter(|call| layer.contains(&call.to.id) && !reaching.contains(&call.from))
+            .filter(|call| layer.contains(&call.to.id) && !reaching.contains_key(&call.from))
             .map(|call| call.from.clone())
             .collect();
         if next.is_empty() {
             break;
         }
-        reaching.extend(next.iter().cloned());
+        reaching.extend(next.iter().map(|id| (id.clone(), hops)));
         layer = next;
     }
     reaching
@@ -256,7 +319,7 @@ fn resolve_calls<'a>(files: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> Ve
                 continue;
             };
             if index.shadows(root, call.span)
-                || index.import_unseen_or_disputed(modules, root, &call.callee, call.span)
+                || index.import_unseen_or_disputed(modules, root, &call.callee, Site::of(call.span))
             {
                 continue;
             }
@@ -270,6 +333,7 @@ fn resolve_calls<'a>(files: &'a [FileAnalysis], modules: &ModuleIndex<'a>) -> Ve
                 to: target,
                 at_file: file.path.clone(),
                 at: call.span,
+                said: Said::Calls,
             });
         }
     }
@@ -284,7 +348,29 @@ fn resolve_reference<'a>(
     callee: &Callee,
     reference: &str,
 ) -> Option<Target> {
-    let (declared_in, name, line, how) = match callee {
+    let (declared_in, name, line, how) = declared_by(modules, indexes, file, callee, reference)?;
+    let declaring = modules.file(&declared_in)?;
+    indexes
+        .of(declaring)
+        .callable_function(&name)
+        .then_some(Target {
+            id: (declared_in, name),
+            line,
+            how,
+        })
+}
+
+/// The module-level declaration a reference names: its file, its name, its line
+/// and how it was reached. What kind it is, and whether the name is bound to
+/// anything else there, is not asked.
+fn declared_by<'a>(
+    modules: &ModuleIndex<'a>,
+    indexes: &mut Indexes<'a>,
+    file: &'a FileAnalysis,
+    callee: &Callee,
+    reference: &str,
+) -> Option<(String, String, u32, String)> {
+    Some(match callee {
         Callee::Identifier { name } => {
             // What `ModuleIndex::resolve_python` answers first, without its
             // scan of the file's symbols.
@@ -330,16 +416,7 @@ fn resolve_reference<'a>(
             let how = format!("declared at {at}:{line} via {route}");
             (at, name, line, how)
         }
-    };
-    let declaring = modules.file(&declared_in)?;
-    indexes
-        .of(declaring)
-        .callable_function(&name)
-        .then_some(Target {
-            id: (declared_in, name),
-            line,
-            how,
-        })
+    })
 }
 
 /// Whether `from m import *` appears anywhere in the file.
@@ -384,6 +461,8 @@ struct FileIndex<'a> {
     symbols: HashMap<&'a str, Vec<usize>>,
     /// Indexes in `file.name_bindings`, by name.
     bindings: HashMap<&'a str, Vec<usize>>,
+    /// Indexes in `file.depends.bindings`, by name.
+    dependency_bindings: HashMap<&'a str, Vec<usize>>,
     /// Indexes in `file.imports` of the imports that bind each name: by a
     /// named import, as a module alias, or as the package of `import a.b`.
     imports: HashMap<&'a str, Vec<usize>>,
@@ -436,10 +515,13 @@ impl<'a> FileIndex<'a> {
                 }
             }
         }
-        let mut bindings: HashMap<&'a str, Vec<usize>> = HashMap::new();
-        for (i, b) in file.name_bindings.iter().enumerate() {
-            bindings.entry(b.name.as_str()).or_default().push(i);
-        }
+        let by_name = |all: &'a [NameBinding]| {
+            let mut bindings: HashMap<&'a str, Vec<usize>> = HashMap::new();
+            for (i, b) in all.iter().enumerate() {
+                bindings.entry(b.name.as_str()).or_default().push(i);
+            }
+            bindings
+        };
         let mut imports: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (i, import) in file.imports.iter().enumerate() {
             let named = import
@@ -461,7 +543,8 @@ impl<'a> FileIndex<'a> {
             has_star_import: has_star_import(file),
             covering,
             symbols,
-            bindings,
+            bindings: by_name(&file.name_bindings),
+            dependency_bindings: by_name(&file.depends.bindings),
             imports,
             import_scopes: RefCell::new(HashMap::new()),
         }
@@ -559,6 +642,13 @@ impl<'a> FileIndex<'a> {
     /// Whether `name` in this file is one undecorated module-level function,
     /// and nothing else in the file is bound to it.
     fn callable_function(&self, name: &str) -> bool {
+        self.only_declaration(name)
+            .is_some_and(|only| only.kind == SymbolKind::Function && only.decorators.is_empty())
+    }
+
+    /// The module-level declaration of `name`, when nothing else in the file is
+    /// bound to it.
+    fn only_declaration(&self, name: &str) -> Option<&'a Symbol> {
         if self.file.language != SourceLanguage::Python
             || self.has_star_import
             // `crate::handlers::binds_by_import`: a named import or a module
@@ -577,14 +667,12 @@ impl<'a> FileIndex<'a> {
             || (self.symbols_named(name).any(|s| s.enclosing.is_some())
                 && self.file.module_facts.bindings.iter().any(|b| b.name == name))
         {
-            return false;
+            return None;
         }
         // A method or a nested function does not bind the module's name.
         let mut named = self.symbols_named(name).filter(|s| s.enclosing.is_none());
-        let (Some(only), None) = (named.next(), named.next()) else {
-            return false;
-        };
-        only.kind == SymbolKind::Function && only.decorators.is_empty()
+        let only = named.next()?;
+        named.next().is_none().then_some(only)
     }
 
     /// [`crate::orm::shadows_model`], answered from the index: whether `name`
@@ -595,17 +683,17 @@ impl<'a> FileIndex<'a> {
             || self
                 .bindings_named(name)
                 .any(|b| b.function.is_none() && b.class.is_none())
-            || self.bound_in_an_enclosing_function(name, at)
+            || self.bound_in_an_enclosing_function(name, Site::of(at))
             || self.bound_in_the_class_body(name, at)
     }
 
     /// `crate::orm::bound_in_an_enclosing_function`: every function whose
     /// lines hold `at` covers its first line.
-    fn bound_in_an_enclosing_function(&self, name: &str, at: Span) -> bool {
-        self.covering(at.start_line)
+    fn bound_in_an_enclosing_function(&self, name: &str, site: Site) -> bool {
+        self.covering(site.at.start_line)
             .map(|(_, f)| f)
             .filter(|f| matches!(f.kind, SymbolKind::Function | SymbolKind::Method))
-            .filter(|f| lines_contain(f.span, at))
+            .filter(|f| lines_contain(f.span, site.at) && site.sees(f))
             .any(|f| {
                 let declared = self.symbols_named(name).any(|s| {
                     matches!(s.kind, SymbolKind::Class | SymbolKind::Function)
@@ -663,7 +751,7 @@ impl<'a> FileIndex<'a> {
         modules: &ModuleIndex<'_>,
         name: &'a str,
         callee: &Callee,
-        at: Span,
+        site: Site,
     ) -> bool {
         let mut scopes = self.import_scopes.borrow_mut();
         let scopes = scopes
@@ -673,9 +761,11 @@ impl<'a> FileIndex<'a> {
             return false;
         }
         let around: Vec<usize> = self
-            .covering(at.start_line)
+            .covering(site.at.start_line)
             .filter(|(_, f)| {
-                matches!(f.kind, SymbolKind::Function | SymbolKind::Method) && contains(f.span, at)
+                matches!(f.kind, SymbolKind::Function | SymbolKind::Method)
+                    && contains(f.span, site.at)
+                    && site.sees(f)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1023,5 +1113,80 @@ class L:
             large * 10 <= small * 25,
             "{small} entries read for 300 rounds, {large} for 600"
         );
+    }
+
+    /// Entries read and dependencies found for `n` routes that all have the
+    /// application's, one each of their own parameter, and a session by name.
+    fn work_of_dependencies(n: usize) -> (usize, usize) {
+        let mut big = String::from(
+            "from fastapi import APIRouter, Depends, FastAPI\n\
+             from app.deps import Db, get_user, verify\n\
+             app = FastAPI(dependencies=[Depends(verify)])\n\
+             router = APIRouter()\napp.include_router(router)\n",
+        );
+        for i in 0..n {
+            let _ = write!(
+                big,
+                "@router.get('/r{i}')\ndef r{i}(db: Db, get_user=Depends(get_user)): ...\n"
+            );
+        }
+        let files = analyze(&[
+            (
+                "app/deps.py",
+                "from typing import Annotated\nfrom fastapi import Depends\n\
+                 def get_db(): ...\nDb = Annotated[int, Depends(get_db)]\n\
+                 def verify(db: Db): ...\ndef get_user(db: Db): ...\n",
+            ),
+            ("app/main.py", &big),
+        ]);
+        let modules = ModuleIndex::build(&files);
+        let handlers = crate::handlers::HandlerIndex::build(&files, &modules);
+        let routers = crate::routers::RouterIndex::build(&files, &modules);
+        VISITED.with(|v| v.set(0));
+        let found = Dependencies::find(&files, &modules, &handlers, &routers);
+        (VISITED.with(std::cell::Cell::get), found.calls.len())
+    }
+
+    #[test]
+    fn a_dependency_of_an_application_is_worked_out_once() {
+        let (small, few) = work_of_dependencies(1_000);
+        let (large, many) = work_of_dependencies(2_000);
+        // Three for each route, and what the two dependencies need themselves.
+        assert_eq!((few, many), (3_002, 6_002));
+        assert!(
+            large * 10 <= small * 25,
+            "{small} for 1,000, {large} for 2,000"
+        );
+    }
+
+    /// The same for `n` routes that name one list, made of `n` others.
+    fn work_of_a_long_list(n: usize) -> usize {
+        let mut big = String::from(
+            "from fastapi import Depends, FastAPI\napp = FastAPI()\n\
+             def get_user(): ...\nL0 = [Depends(get_user)]\n",
+        );
+        for i in 1..=n {
+            let _ = writeln!(big, "L{i} = [*L{}]", i - 1);
+        }
+        for i in 0..n {
+            let _ = write!(
+                big,
+                "@app.get('/r{i}', dependencies=L{n})\ndef r{i}(): ...\n"
+            );
+        }
+        let files = analyze(&[("app/main.py", &big)]);
+        let modules = ModuleIndex::build(&files);
+        let handlers = crate::handlers::HandlerIndex::build(&files, &modules);
+        let routers = crate::routers::RouterIndex::build(&files, &modules);
+        VISITED.with(|v| v.set(0));
+        let found = Dependencies::find(&files, &modules, &handlers, &routers);
+        assert_eq!(found.calls.len(), n);
+        VISITED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_list_with_a_name_is_read_once() {
+        let (small, large) = (work_of_a_long_list(100), work_of_a_long_list(200));
+        assert!(large * 10 <= small * 25, "{small} for 100, {large} for 200");
     }
 }
