@@ -240,3 +240,135 @@ app.dependency_overrides[HTTPBearer] = other
         );
     }
 }
+
+/// An inclusion whose router is not identified may mount any of them without the
+/// list (#318). The link stays, and says so where that would make it untrue.
+#[test]
+fn an_inclusion_of_a_router_that_is_not_known_is_stated() {
+    let users = "\
+from fastapi import APIRouter, Depends
+from data import role
+router = APIRouter(dependencies=[Depends(role)])
+@router.get('/x')
+def x(): ...
+";
+    let items = "from fastapi import APIRouter\nrouter = APIRouter()\n";
+    let head = "\
+import routes
+from fastapi import APIRouter, Depends, FastAPI
+from data import key, user
+from elsewhere import theirs
+from routes import items, users
+app = FastAPI(dependencies=[Depends(key)])
+other = FastAPI()
+";
+    let listed = "app.include_router(users.router, dependencies=[Depends(user)])\n";
+    let on_other = "other.include_router(users.router, dependencies=[Depends(user)])\n";
+    let assumed = " [assumes the `include_router` at main.py:9 does not mount the router \
+                   without them]";
+    // What the project adds, its own inclusion, and what is said beside the edges
+    // by the inclusion's list and by the application's.
+    let cases = [
+        // In the same application, which adds its own to whichever it is.
+        (
+            "for r in [users.router, items.router]:\n    app.include_router(r)\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", assumed)],
+        ),
+        (
+            "for m in (users, items):\n    app.include_router(m.router)\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", assumed)],
+        ),
+        // The router that is protected is not in the loop, and the link is true.
+        (
+            "for r in [items.router]:\n    app.include_router(r)\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", assumed)],
+        ),
+        (
+            "versions = {'v1': users.router}\napp.include_router(versions['v1'])\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", assumed)],
+        ),
+        (
+            "\napp.include_router(getattr(routes, 'users').router)\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", assumed)],
+        ),
+        // Of another application.
+        (
+            "for r in [users.router]:\n    other.include_router(r)\n",
+            listed,
+            vec![("key", assumed), ("role", ""), ("user", assumed)],
+        ),
+        (
+            "def mount(target, r):\n    target.include_router(r)\nmount(other, users.router)\n",
+            listed,
+            vec![("key", assumed), ("role", ""), ("user", assumed)],
+        ),
+        (
+            "for r in [items.router]:\n    app.include_router(r)\n",
+            on_other,
+            vec![("role", ""), ("user", assumed)],
+        ),
+        // Each of these is known not to be the router.
+        ("", listed, vec![("key", ""), ("role", ""), ("user", "")]),
+        (
+            "app.include_router(theirs)\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", "")],
+        ),
+        (
+            "def make():\n    made = APIRouter()\n    return made\napp.include_router(make())\n",
+            listed,
+            vec![("key", ""), ("role", ""), ("user", "")],
+        ),
+        // A second mount that is known, and has no list.
+        (
+            "app.include_router(users.router, prefix='/public')\n",
+            listed,
+            vec![("key", ""), ("role", "")],
+        ),
+    ];
+    for (added, own, expected) in cases {
+        let main = format!("{head}{added}{own}");
+        let files = analyze(&[
+            ("main.py", &main),
+            ("routes/__init__.py", ""),
+            ("routes/users.py", users),
+            ("routes/items.py", items),
+        ]);
+        let mut found: Vec<(String, String)> = edges(&files)
+            .into_iter()
+            .map(|e| {
+                let (_, ending) = e.evidence.split_once("through the ORM").expect("a model");
+                (e.to, ending.to_owned())
+            })
+            .collect();
+        found.sort_unstable();
+        let found: Vec<(&str, &str)> = found.iter().map(|(a, b)| (&**a, &**b)).collect();
+        assert_eq!(found, expected, "{added}{own}");
+    }
+}
+
+/// Of two places that state one dependency, the edge cites what holds for sure.
+#[test]
+fn a_parameter_is_cited_before_a_list_that_may_not_hold() {
+    let source = "\
+from fastapi import APIRouter, Depends, FastAPI
+from data import user
+app = FastAPI()
+router = APIRouter()
+for r in given:
+    app.include_router(r)
+app.include_router(router, dependencies=[Depends(user)])
+@router.get('/x')
+def x(u=Depends(user)): ...
+";
+    let found = edges(&analyze(&[("main.py", source)]));
+    assert_eq!(found.len(), 1);
+    let evidence = &found[0].evidence;
+    assert!(evidence.contains("for `u` of x"), "{evidence}");
+    assert!(!evidence.contains("assumes"), "{evidence}");
+}

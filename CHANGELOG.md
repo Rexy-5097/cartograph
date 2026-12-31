@@ -20,7 +20,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `require_role("admin")` returns. The evidence names the parameter or the list.
 - No link is drawn where the code does not say which function runs: a decorated
   dependency, a name bound twice, a router whose mounts do not all have the list, or
-  a dependency that the application replaces with `dependency_overrides`.
+  a dependency that the application replaces with `dependency_overrides`. Where a
+  loop or a helper includes routers that are not identified, a link that rests on the
+  list of one inclusion says that it assumes this router is not among them.
   [Python helper calls](docs/resolver/python-calls.md#fastapi-dependencies) lists
   what is not followed.
 - Which requests match which routes does not change. A `diff` against a tree

@@ -167,6 +167,13 @@ only what all of them add: a router that is included once with a list and once
 without has one path that skips it. An application mounted in another answers for
 itself. An inclusion in a test file does not count.
 
+An `include_router` whose router cannot be identified, as in `for r in ROUTERS:
+app.include_router(r)`, may mount any router once more. It does not remove the edges,
+because most such loops hold other routers. Where it would add a path without the
+list, the edge says ``assumes the `include_router` at app/main.py:7 does not mount
+the router without them``. A router's own list needs no such note, nor does the list
+of an application that the unidentified router is put on too.
+
 ### What it leads to
 
 | `Depends(…)` is given | The function that runs |

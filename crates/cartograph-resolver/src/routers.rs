@@ -86,7 +86,7 @@ use crate::imports::{ModuleIndex, PythonModule, Resolution};
 use crate::urlconf::UrlConfIndex;
 
 use self::levels::Levels;
-pub(crate) use self::levels::{Level, LevelOf};
+pub(crate) use self::levels::{Holds, LevelOf};
 use self::restx::{Restx, RestxMounts, compose_restx, declarations, is_restx_class};
 
 /// A naming convention only. Keep every edge and never infer that an
@@ -255,6 +255,15 @@ struct Mount {
     step: Step,
 }
 
+/// An `include_router` whose router is not identified: it may be any.
+#[derive(Debug)]
+struct UnidentifiedMount {
+    /// What it is included in, where that is known.
+    parent: Option<RouterId>,
+    file: String,
+    line: u32,
+}
+
 /// The mounts each router may have, through an import that matches several
 /// files.
 type PossibleMounts = HashMap<RouterId, Vec<PossibleMount>>;
@@ -303,9 +312,9 @@ struct Mounts {
     /// Inclusions whose child's import matches more than one project file, by
     /// each router it may be.
     possible: PossibleMounts,
-    /// Whether some `include_router` names a child this analysis cannot
-    /// identify, which may be any router not visibly mounted.
-    unidentified_child: bool,
+    /// Each `include_router` that names a child this analysis cannot identify,
+    /// which may be any router not visibly mounted.
+    unidentified_children: Vec<UnidentifiedMount>,
     /// The same for a `register_blueprint` that may move what it registers,
     /// and the blueprints. One that adds no prefix, on an application, leaves
     /// whichever it registers at its own.
@@ -354,7 +363,7 @@ impl RouterIndex {
         let (mut unknown_parents, mut possible) = names.wrapped();
         // Included, but not built by a constructor recognised as a router.
         let mut unrecognised: HashSet<RouterId> = HashSet::new();
-        let (mut unidentified_child, mut unidentified_blueprint) = (false, false);
+        let (mut unidentified_children, mut unidentified_blueprint) = (Vec::new(), false);
         // Applications known only by the name another of the file has, and those
         // mounted at the root of something that is not identified.
         let (mut same_named, mut at_a_root) = (Vec::new(), Vec::new());
@@ -379,11 +388,17 @@ impl RouterIndex {
                         same_named.push(parent.clone());
                     }
                 }
-                let unidentified = if inclusion.registers_blueprint {
-                    &mut unidentified_blueprint
-                } else {
-                    &mut unidentified_child
-                };
+                if moves && !in_test && child.may_be_unidentified() {
+                    if inclusion.registers_blueprint {
+                        unidentified_blueprint = true;
+                    } else {
+                        unidentified_children.push(UnidentifiedMount {
+                            parent: parent.clone(),
+                            file: file.path.clone(),
+                            line: inclusion.span.start_line,
+                        });
+                    }
+                }
                 let child = match child {
                     Located::At(id) => id,
                     Located::Returned { router, variable } => {
@@ -393,23 +408,18 @@ impl RouterIndex {
                         unrecognised.extend(variable);
                         router
                     }
-                    Located::Opaque { id, suspect, .. } => {
+                    Located::Opaque { id, .. } => {
                         unrecognised.insert(id);
-                        *unidentified |= suspect && moves && !in_test;
                         continue;
                     }
                     // A router from a package this project does not contain
-                    // serves no route this analysis observes.
-                    Located::External => continue,
+                    // serves no route this analysis observes. One that is not
+                    // identified is noted above.
+                    Located::External | Located::Unknown | Located::Unbound => continue,
                     // One of these is mounted here, and which is not known.
                     Located::OneOf(children) => {
                         let mount = possible_mount(parent, inclusion);
-                        *unidentified |= moves && children.iter().any(Located::is_unidentified);
                         unrecognised.extend(mount_one_of(children, &mount, &mut possible));
-                        continue;
-                    }
-                    Located::Unknown | Located::Unbound => {
-                        *unidentified |= moves;
                         continue;
                     }
                 };
@@ -443,7 +453,7 @@ impl RouterIndex {
             parents,
             unknown_parents,
             possible,
-            unidentified_child,
+            unidentified_children,
             unidentified_blueprint,
             ninja_apis,
             ninja_parents,
@@ -868,6 +878,14 @@ impl Located {
             self,
             Self::Opaque { suspect: true, .. } | Self::Unknown | Self::Unbound
         )
+    }
+
+    /// The same, or one of several readings is.
+    fn may_be_unidentified(&self) -> bool {
+        match self {
+            Self::OneOf(readings) => readings.iter().any(Self::is_unidentified),
+            one => one.is_unidentified(),
+        }
     }
 
     /// One reading, or every one of several, without nesting.
@@ -3345,13 +3363,15 @@ fn compose(
             ),
         },
         // Possibly the router an unidentified `include_router` mounts.
-        0 if graph.unidentified_child && !declared.application => PrefixResolution::Unresolved {
-            reason: format!(
-                "`{}` is mounted nowhere this analysis can see, and the project \
+        0 if !graph.unidentified_children.is_empty() && !declared.application => {
+            PrefixResolution::Unresolved {
+                reason: format!(
+                    "`{}` is mounted nowhere this analysis can see, and the project \
                      includes a router it cannot identify",
-                id.name
-            ),
-        },
+                    id.name
+                ),
+            }
+        }
         // A root router: its own prefix is the whole prefix.
         0 => PrefixResolution::Known {
             prefix: own,

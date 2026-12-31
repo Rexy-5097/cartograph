@@ -26,12 +26,12 @@ use cartograph_parser::depends::{
 use cartograph_parser::model::{FileAnalysis, Span, Symbol, SymbolKind};
 
 use super::callables::{Callables, Runs};
-use super::{FunctionId, ResolvedCall, Said, Site, Target};
+use super::{FunctionId, ResolvedCall, Said, Site, Target, visit};
 use crate::client_trace::MAX_CALL_HOPS;
 use crate::dispatch::is_named_as_a_test;
 use crate::handlers::HandlerIndex;
 use crate::imports::ModuleIndex;
-use crate::routers::{Level, LevelOf, RouterIndex};
+use crate::routers::{Holds, LevelOf, RouterIndex};
 
 /// How many names are followed from a parameter or a list to a `Depends(…)`.
 const MAX_ALIASES: usize = 8;
@@ -61,6 +61,11 @@ impl Dependencies {
         walk.read_overrides(files);
         walk.read_endpoints(files, handlers, routers);
         walk.read_signatures();
+        // The first of two for one edge is its evidence: what assumes less.
+        walk.calls.sort_by_key(|call| match &call.said {
+            Said::Fastapi { assumes, .. } => assumes.len(),
+            Said::Calls => 0,
+        });
         Self { calls: walk.calls }
     }
 
@@ -184,6 +189,8 @@ struct Walk<'a, 'i> {
     met: HashMap<Place<'a>, usize>,
     /// What each list of a router or an inclusion names.
     listed: HashMap<Place<'a>, Rc<[Listed<'a>]>>,
+    /// The functions that each name for a list stands for.
+    named: HashMap<Place<'a>, Rc<[Runs<'a>]>>,
     calls: Vec<ResolvedCall>,
 }
 
@@ -197,6 +204,7 @@ impl<'a, 'i> Walk<'a, 'i> {
             signatures: Vec::new(),
             met: HashMap::new(),
             listed: HashMap::new(),
+            named: HashMap::new(),
             calls: Vec::new(),
         }
     }
@@ -250,11 +258,11 @@ impl<'a, 'i> Walk<'a, 'i> {
                 };
                 if let Some(value) = &endpoint.dependencies {
                     for one in self.list(file, value, Site::of(endpoint.at)) {
-                        self.link_listed((at, function), file, &one, "the route");
+                        self.link_listed((at, function), file, &one, "the route", None);
                     }
                 }
-                for level in routers.levels_of(&file.path, endpoint.at) {
-                    self.link_level((at, function), level);
+                for holds in routers.levels_of(&file.path, endpoint.at) {
+                    self.link_level((at, function), holds);
                 }
                 self.meet(at, function, behind);
             }
@@ -500,47 +508,86 @@ impl<'a, 'i> Walk<'a, 'i> {
     ) -> Vec<Listed<'a>> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
-        // Each value to read, where, and the name it is under.
-        let mut pending = vec![(file, value, site, None::<(Span, Through<'a>)>)];
-        while let Some((file, value, site, under)) = pending.pop() {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
             match value {
                 DependsValue::Marker { called, at } => {
-                    let stated = Stated {
-                        called: (file, called, site),
-                        class: None,
-                        through: under.map(|(_, through)| through),
-                    };
-                    if let Some(runs) = self.runs(&stated) {
-                        found.push(Listed {
-                            runs,
-                            line: under.map_or(*at, |(place, _)| place),
-                            through: stated.through,
-                        });
-                    }
+                    found.extend(self.listed_marker(file, called, site).map(|runs| Listed {
+                        runs,
+                        line: *at,
+                        through: None,
+                    }));
                 }
                 DependsValue::Name { name, at } => {
                     let held = self.held(file, name, site);
                     let held = held.filter(|h| seen.insert((&h.file.path, h.name.at)));
                     if let Some(held) = held {
-                        let site = Site::of(held.name.at);
-                        let under = under.or(Some((*at, held)));
-                        pending.push((held.file, &held.name.value, site, under));
+                        let named = self.named(held);
+                        found.extend(named.iter().map(|runs| Listed {
+                            runs: runs.clone(),
+                            line: *at,
+                            through: Some(held),
+                        }));
                     }
                 }
                 // The last is read first, so they come out in order.
-                DependsValue::List(items) => {
-                    let items = items.iter().rev();
-                    pending.extend(items.map(|item| (file, item, site, under)));
-                }
+                DependsValue::List(items) => pending.extend(items.iter().rev()),
                 _ => {}
             }
         }
         found
     }
 
+    /// The functions of a list, or a dependency, that has a name. Read once,
+    /// however many routes have the name in theirs.
+    fn named(&mut self, held: Through<'a>) -> Rc<[Runs<'a>]> {
+        let place = (held.file.path.as_str(), held.name.at);
+        if let Some(known) = self.named.get(&place) {
+            return Rc::clone(known);
+        }
+        let mut found = Vec::new();
+        let mut seen = HashSet::from([place]);
+        let mut pending = vec![(held.file, &held.name.value, Site::of(held.name.at))];
+        while let Some((file, value, site)) = pending.pop() {
+            visit(1);
+            match value {
+                DependsValue::Marker { called, .. } => {
+                    found.extend(self.listed_marker(file, called, site));
+                }
+                DependsValue::Name { name, .. } => {
+                    let held = self.held(file, name, site);
+                    let held = held.filter(|h| seen.insert((&h.file.path, h.name.at)));
+                    pending.extend(held.map(|h| (h.file, &h.name.value, Site::of(h.name.at))));
+                }
+                DependsValue::List(items) => {
+                    pending.extend(items.iter().rev().map(|item| (file, item, site)));
+                }
+                _ => {}
+            }
+        }
+        let found: Rc<[_]> = found.into();
+        self.named.insert(place, Rc::clone(&found));
+        found
+    }
+
+    /// What runs for a `Depends(…)` in a list, where no type stands beside it.
+    fn listed_marker(
+        &mut self,
+        file: &'a FileAnalysis,
+        called: &'a DependsCallable,
+        site: Site,
+    ) -> Option<Runs<'a>> {
+        self.runs(&Stated {
+            called: (file, called, site),
+            class: None,
+            through: None,
+        })
+    }
+
     /// What the list of a router or an inclusion names, which is read once
     /// however many routes it holds for.
-    fn link_level(&mut self, from: (&'a FileAnalysis, &'a Symbol), level: &Level) {
+    fn link_level(&mut self, from: (&'a FileAnalysis, &'a Symbol), holds: &Holds) {
+        let level = &holds.level;
         let Some(file) = self.callables.modules.file(&level.file) else {
             return;
         };
@@ -564,7 +611,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         };
         let of = format!("the {what} at {}:{}", level.file, level.on.start_line);
         for one in listed.iter() {
-            self.link_listed(from, file, one, &of);
+            self.link_listed(from, file, one, &of, holds.unless.as_deref());
         }
     }
 
@@ -574,6 +621,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         file: &'a FileAnalysis,
         listed: &Listed<'a>,
         of: &str,
+        unless: Option<&str>,
     ) {
         let sentence = format!(
             "FastAPI calls {} before {}, by `dependencies` of {of}{}",
@@ -581,8 +629,16 @@ impl<'a, 'i> Walk<'a, 'i> {
             from.1.qualified,
             through(listed.through)
         );
-        let runs = listed.runs.clone();
-        self.link(from, &runs, (file, listed.line), sentence, Vec::new());
+        let assumes = unless.map(|place| {
+            format!("the `include_router` at {place} does not mount the router without them")
+        });
+        self.link(
+            from,
+            &listed.runs,
+            (file, listed.line),
+            sentence,
+            assumes.into_iter().collect(),
+        );
     }
 
     // ── Edges ────────────────────────────────────────────────────────

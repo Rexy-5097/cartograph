@@ -1158,4 +1158,35 @@ class L:
             "{small} for 1,000, {large} for 2,000"
         );
     }
+
+    /// The same for `n` routes that name one list, made of `n` others.
+    fn work_of_a_long_list(n: usize) -> usize {
+        let mut big = String::from(
+            "from fastapi import Depends, FastAPI\napp = FastAPI()\n\
+             def get_user(): ...\nL0 = [Depends(get_user)]\n",
+        );
+        for i in 1..=n {
+            let _ = writeln!(big, "L{i} = [*L{}]", i - 1);
+        }
+        for i in 0..n {
+            let _ = write!(
+                big,
+                "@app.get('/r{i}', dependencies=L{n})\ndef r{i}(): ...\n"
+            );
+        }
+        let files = analyze(&[("app/main.py", &big)]);
+        let modules = ModuleIndex::build(&files);
+        let handlers = crate::handlers::HandlerIndex::build(&files, &modules);
+        let routers = crate::routers::RouterIndex::build(&files, &modules);
+        VISITED.with(|v| v.set(0));
+        let found = Dependencies::find(&files, &modules, &handlers, &routers);
+        assert_eq!(found.calls.len(), n);
+        VISITED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_list_with_a_name_is_read_once() {
+        let (small, large) = (work_of_a_long_list(100), work_of_a_long_list(200));
+        assert!(large * 10 <= small * 25, "{small} for 100, {large} for 200");
+    }
 }

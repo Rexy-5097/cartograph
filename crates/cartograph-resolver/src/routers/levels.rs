@@ -10,7 +10,11 @@
 //!
 //! A router keeps its own list wherever it is mounted. What its mounts add holds
 //! only where every one of them is known, and only what they all add: a list on
-//! one of two mounts runs for one path of the endpoint and not for the other.
+//! one of two mounts runs for one path of the endpoint and not for the other. An
+//! inclusion whose router is not identified (`for r in ROUTERS:
+//! app.include_router(r)`) may be one more mount of any router. It is not taken for
+//! one, which would leave most projects that have a loop without these links, but
+//! what holds only if it is none says so ([`Holds::unless`]).
 //!
 //! The way up ends at an application. One that is mounted in another answers for
 //! itself, and the other's dependencies do not run.
@@ -40,16 +44,24 @@ pub(crate) enum LevelOf {
     Inclusion,
 }
 
+/// A [`Level`] of one endpoint.
+#[derive(Debug)]
+pub(crate) struct Holds {
+    pub(crate) level: Level,
+    /// The place of an inclusion that may put the endpoint on a path without it.
+    pub(crate) unless: Option<String>,
+}
+
 /// The [`Level`]s of every endpoint that has any, by its file and place.
 #[derive(Default)]
 pub(super) struct Levels {
-    by_endpoint: HashMap<String, HashMap<Span, Rc<[Level]>>>,
+    by_endpoint: HashMap<String, HashMap<Span, Rc<[Holds]>>>,
 }
 
 impl RouterIndex {
     /// The lists of dependencies that hold for the endpoint at `at` in `file`,
     /// its own left aside: the nearest first.
-    pub(crate) fn levels_of(&self, file: &str, at: Span) -> &[Level] {
+    pub(crate) fn levels_of(&self, file: &str, at: Span) -> &[Holds] {
         let of_the_file = self.levels.by_endpoint.get(file);
         of_the_file
             .and_then(|levels| levels.get(&at))
@@ -77,7 +89,7 @@ impl Levels {
         for file in names.files {
             let mut of_the_file = HashMap::new();
             // One name means one thing throughout a function.
-            let mut placed: HashMap<_, Rc<[Level]>> = HashMap::new();
+            let mut placed: HashMap<_, Rc<[Holds]>> = HashMap::new();
             for endpoint in &file.depends.endpoints {
                 let place = (
                     names.function_of(file, endpoint.at),
@@ -86,7 +98,7 @@ impl Levels {
                 );
                 let found = placed.entry(place).or_insert_with(|| {
                     let on = routers_of(names, file, &endpoint.receiver, endpoint.at);
-                    walk.common(on.iter())
+                    walk.common(&on)
                 });
                 if !found.is_empty() {
                     of_the_file.insert(endpoint.at, Rc::clone(found));
@@ -214,9 +226,29 @@ struct Walk<'g> {
 
 impl Walk<'_> {
     /// What holds on every one of `routers`.
-    fn common<'r>(&mut self, routers: impl Iterator<Item = &'r RouterId>) -> Rc<[Level]> {
-        let all: Vec<_> = routers.map(|id| self.levels(id, 0)).collect();
-        shared(all)
+    fn common(&mut self, routers: &[RouterId]) -> Rc<[Holds]> {
+        let all = routers.iter().map(|id| self.levels(id, 0)).collect();
+        let common = shared(all);
+        let holds = common.iter().map(|level| Holds {
+            level: level.clone(),
+            unless: self.unless(routers, level),
+        });
+        holds.collect()
+    }
+
+    /// The first inclusion that may be of one of `routers` and lacks `level`. A
+    /// router has its own list wherever it is, and another inclusion in the same
+    /// application has what the application adds.
+    fn unless(&mut self, routers: &[RouterId], level: &Level) -> Option<String> {
+        if routers.iter().all(|id| self.own.get(id) == Some(level)) {
+            return None;
+        }
+        let mounts = self.mounts;
+        let without = mounts.unidentified_children.iter().find(|mount| {
+            let parent = mount.parent.as_ref();
+            !parent.is_some_and(|parent| self.levels(parent, 0).contains(level))
+        });
+        without.map(|mount| format!("{}:{}", mount.file, mount.line))
     }
 
     /// The lists that run for whatever is on `id`.
