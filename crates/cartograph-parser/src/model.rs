@@ -203,6 +203,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub query_facts: QueryFacts,
+    /// Python only: what `FastAPI` calls before an endpoint; see
+    /// [`crate::depends`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub depends: crate::depends::DependsFacts,
     /// TypeScript only: what each function does with a path it is given; see
     /// [`PathFacts`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).

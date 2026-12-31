@@ -36,6 +36,7 @@
 //! single place files are routed to one.
 
 pub mod clients;
+pub mod depends;
 pub mod diagnostics;
 pub mod error;
 pub mod model;
@@ -210,6 +211,7 @@ fn failed_analysis(
         module_facts: crate::model::ModuleFacts::default(),
         router_facts: crate::model::RouterFacts::default(),
         query_facts: crate::model::QueryFacts::default(),
+        depends: crate::depends::DependsFacts::default(),
         module_aliases: Vec::new(),
         diagnostics: vec![Diagnostic {
             severity: Severity::Error,
