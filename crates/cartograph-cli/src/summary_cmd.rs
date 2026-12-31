@@ -239,6 +239,14 @@ fn render_text(analysis: &Analysis) -> String {
         "  ambiguous models      {:>7}   names claimed by more than one class, no table or edge",
         totals.orm_ambiguous
     );
+    // Said only when there is one: most projects have none (#321).
+    let possible = analysis.orm.unresolved_candidates.len();
+    if possible > 0 {
+        let _ = writeln!(
+            out,
+            "  possible models       {possible:>7}   may be models, but not shown to be: no table or edge"
+        );
+    }
     let _ = writeln!(out);
     if analysis.no_backend_routes() {
         let _ = writeln!(out, "{}\n", output::wrapped(NO_BACKEND_ROUTES));
@@ -300,7 +308,8 @@ fn render_next(out: &mut String, analysis: &Analysis) {
     // The question a first run actually provokes is "why was so much refused?",
     // and until M09 the summary reported the count without saying where the
     // answer lives. `match` prints the reason for every single one.
-    let refused = totals.refused() + totals.orm_ambiguous;
+    let possible = analysis.orm.unresolved_candidates.len();
+    let refused = totals.refused() + totals.orm_ambiguous + possible;
     if refused > 0 {
         rows.push((
             format!("cartograph match {path}"),

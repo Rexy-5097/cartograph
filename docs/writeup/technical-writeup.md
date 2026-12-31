@@ -219,14 +219,14 @@ subsystems were added in answer to it:
 ### ORM resolution
 
 A class is a model only when the source says so: inheriting a recognised
-SQLAlchemy or Django base is the evidence, and a name that looks like a model is
-not ([orm.md](../resolver/orm.md)). Only module-scope classes count. A table name
+SQLAlchemy or Django base is the evidence, or a SQLModel one with `table=True`,
+and a name that looks like a model is not ([orm.md](../resolver/orm.md)). Only module-scope classes count. A table name
 comes from `__tablename__`, `db_table` or a shared declarative base; a table name
 that is not a literal is refused rather than invented.
 
 ### What the resolver does not do
 
-TypeScript, TSX and Python only. Class-based views and DRF routers, SQLModel,
+TypeScript, TSX and Python only. Class-based views and DRF routers,
 `session.query(Model)` and `select(Model)`, deployment-time URL rewrites and
 project-local prefix helpers are outside what it resolves — each is listed below
 as an unsolved finding rather than hidden.

@@ -335,7 +335,12 @@ impl<'a> Walker<'a, '_> {
             "call" => node.child_by_field_name("function").unwrap_or(node),
             _ => node,
         };
-        self.slice(read)
+        self.written_names(read)
+    }
+
+    /// Every name in the text of a node.
+    fn written_names(&self, node: Node<'_>) -> Vec<String> {
+        self.slice(node)
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .filter(|word| !word.is_empty())
             .map(str::to_owned)
@@ -376,7 +381,8 @@ impl<'a> Walker<'a, '_> {
             return;
         }
         if let Some(kind) = value.child_by_field_name("subscript") {
-            let kept = (self.text(name), self.words(kind));
+            // It may be quoted: `Annotated["Session", ...]`.
+            let kept = (self.text(name), self.written_names(kind));
             self.analysis.query_facts.annotated.push(kept);
         }
     }

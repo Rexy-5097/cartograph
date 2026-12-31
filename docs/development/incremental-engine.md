@@ -466,14 +466,15 @@ introduce an access, so it has a dependency set worth holding.
 
 ### The model-set fingerprint — deliberately narrow
 
-Tracing `discover_accesses` proves access resolution consults exactly two
-things about a model: whether its **name** is a key of the merged map
-(`classify_access`), and which **file declares it** (`resolves_to_the_model`,
-comparing `declared.file`). It never reads `flavor`, `base`, `table` or the
-model's span.
+Access resolution consults three things about a model: whether its **name** is
+a key of the merged map, which **file declares it** (`resolves_to_the_model`,
+comparing `declared.file`), and its **ORM**, since `Order.objects` is a query on
+a Django model only and `Order.model_validate(...)` on a SQLModel only. What else
+it reads of the class, such as whether it declares that method itself, it reads
+from the declaring file, which it records. It never reads `base` or `table`.
 
-So the canonical form is `name@file`, sorted, and the fingerprint covers that
-and nothing else. **Including the table would be an oversized dependency**: a
+So the canonical form is `name@file (ORM)`, sorted, and the fingerprint covers
+that and nothing else. **Including the table would be an oversized dependency**: a
 table rename changes the model-to-table edge that `add_table_edges` builds, but
 cannot change which accesses resolve, and folding it in would spuriously
 invalidate every access entry on an unrelated rename. A test pins that a table

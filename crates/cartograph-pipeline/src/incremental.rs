@@ -1860,7 +1860,90 @@ mod access_cache {
         assert!(has_access(&repo.run(&mut state).graph));
     }
 
-    /// PART 24 — two independent chains. Changing one must not invalidate the
+    /// #321 — whether a `SQLModel` class is a table is in its statement, and the
+    /// rest in its bases and in what makes it.
+    #[test]
+    fn a_sqlmodel_follows_its_statement_and_its_base() {
+        const BASE: &str = "from sqlmodel import SQLModel\nclass Base(SQLModel): pass\n";
+        const ORDER: &str =
+            "from app.base import Base\nclass Order(Base, table=True):\n    id: int\n";
+        let repo = Repo::new("sqlmodel");
+        repo.write("app/__init__.py", "")
+            .write("app/base.py", BASE)
+            .write("app/models.py", ORDER)
+            .write(
+                "app/crud.py",
+                "from app.models import Order\n\
+                 def make(data):\n    return Order.model_validate(data)\n",
+            );
+        let has_table = |graph: &cartograph_graph::ArchitectureGraph, table: &str| {
+            graph.nodes().any(|node| node.name() == table)
+        };
+        let mut state = IncrementalState::new();
+        let first = repo.run(&mut state).graph;
+        assert!(has_access(&first) && has_table(&first, "order"));
+
+        // Each change, the file it is in, and whether the access and which table
+        // are left after it.
+        let changes = [
+            (
+                "the keyword goes",
+                "app/models.py",
+                ORDER.replace(", table=True", ""),
+                false,
+                None,
+            ),
+            (
+                "and comes back",
+                "app/models.py",
+                ORDER.to_owned(),
+                true,
+                Some("order"),
+            ),
+            (
+                "the base is another library's",
+                "app/base.py",
+                "from pydantic import BaseModel\nclass Base(BaseModel): pass\n".to_owned(),
+                false,
+                None,
+            ),
+            (
+                "the base names the table",
+                "app/base.py",
+                BASE.replace("pass", "__tablename__ = 'orders'"),
+                true,
+                Some("orders"),
+            ),
+            (
+                "the base makes it in its own way",
+                "app/base.py",
+                BASE.replace("pass", "\n    def model_validate(data): ..."),
+                false,
+                Some("order"),
+            ),
+            (
+                "as at first",
+                "app/base.py",
+                BASE.to_owned(),
+                true,
+                Some("order"),
+            ),
+        ];
+        for (what, file, source, access, table) in changes {
+            repo.write(file, &source);
+            repo.assert_matches_clean(&mut state, what);
+            let graph = repo.run(&mut state).graph;
+            assert_eq!(has_access(&graph), access, "{what}");
+            for name in ["order", "orders"] {
+                assert_eq!(
+                    has_table(&graph, name),
+                    table == Some(name),
+                    "{what}: {name}"
+                );
+            }
+        }
+    }
+
     /// other, in either direction.
     #[test]
     fn independent_subgraphs_invalidate_independently() {

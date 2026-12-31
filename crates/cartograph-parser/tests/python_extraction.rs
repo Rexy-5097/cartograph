@@ -1317,7 +1317,7 @@ fn what_a_class_statement_says_of_a_table_is_kept() {
 #[test]
 fn an_annotated_alias_is_kept_by_its_type() {
     let analysis = analyze_source(
-        "import typing as t\nA = Annotated[Session, Depends(get_db)]\nB: TypeAlias = t.Annotated[AsyncSession | None, Depends(get_redis)]\nC = Annotated[db.Session, \"a cache\"]\nD = Optional[Session]\nE = Annotated\ndef f():\n    G = Annotated[Session, 1]\nclass H:\n    I = Annotated[Session, 1]\n",
+        "import typing as t\nA = Annotated[Session, Depends(get_db)]\nB: TypeAlias = t.Annotated[AsyncSession | None, Depends(get_redis)]\nC = Annotated[db.Session, \"a cache\"]\nQ = Annotated[\"Session\", 1]\nD = Optional[Session]\nE = Annotated\ndef f():\n    G = Annotated[Session, 1]\nclass H:\n    I = Annotated[Session, 1]\n",
     );
     let kept: Vec<(&str, Vec<&str>)> = analysis
         .query_facts
@@ -1332,6 +1332,7 @@ fn an_annotated_alias_is_kept_by_its_type() {
             ("A", vec!["Session"]),
             ("B", vec!["AsyncSession", "None"]),
             ("C", vec!["db", "Session"]),
+            ("Q", vec!["Session"]),
         ]
     );
 }

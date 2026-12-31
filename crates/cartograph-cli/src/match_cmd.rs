@@ -255,9 +255,9 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
                 .collect(),
         })
         .collect();
-    // A class that may be a model but whose base is outside the analysed tree
-    // (issue #162) is listed in the shape every unresolved model already has:
-    // no `table`, a `table_evidence` naming the unread base, and no accessor,
+    // A class that may be a model, but whose base (#162) or `table` (#321) is
+    // not read, is listed in the shape every unresolved model already has: no
+    // `table`, a `table_evidence` that says what is not read, and no accessor,
     // since no access is attributed to it. Not counted in `totals`.
     orm_rows.extend(orm.unresolved_candidates.iter().map(|m| JsonOrm {
         model: m.name.clone(),
@@ -685,14 +685,25 @@ fn render_totals(out: &mut String, totals: &Totals, analysis: &Analysis) {
             );
         }
     }
-    // Classes that may be models but have a base outside the analysed tree
-    // (issue #162).
-    let candidates = analysis.orm.unresolved_candidates.len();
-    if candidates > 0 {
+    // Classes that may be models: a base that is not read (#162, #255), or a
+    // `table` that is no literal (#321).
+    let candidates = &analysis.orm.unresolved_candidates;
+    if !candidates.is_empty() {
         let _ = writeln!(
             out,
-            "                   {candidates} possible model(s) whose base is outside the analysed tree — no table, no edge"
+            "                   {} possible model(s), not shown to be one — no table, no edge",
+            candidates.len()
         );
+        for model in candidates {
+            let _ = writeln!(
+                out,
+                "                     {}: {}:{}\n                       {}",
+                model.name,
+                model.file,
+                model.span.start_line,
+                model.table.explain()
+            );
+        }
     }
     if let Some(exclusion) = &totals.excluded_tests {
         let _ = writeln!(

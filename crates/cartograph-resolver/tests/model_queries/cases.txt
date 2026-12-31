@@ -707,6 +707,7 @@ StoreDep = Annotated[Redis, Depends(get_db)]
 Told = Annotated[Redis, "not a session"]
 Bag = Annotated[dict, Depends(get_db)]
 AnyDep = Annotated[Any, Depends(get_db)]
+Quoted = Annotated["Session", Depends(get_db)]
 Again = DatabaseDep
 class Plain: ...
 --- repo.py
@@ -719,7 +720,7 @@ from typing import Annotated
 from fastapi import Depends
 from sqlmodel import Session, select
 import deps
-from deps import Again, AnyDep, Bag, DatabaseDep, DbDep, Maybe, Plain, RepoDep, SessionDep, StoreDep, Told, Typed
+from deps import Again, AnyDep, Bag, DatabaseDep, DbDep, Maybe, Plain, Quoted, RepoDep, SessionDep, StoreDep, Told, Typed
 from package import Database
 from elsewhere import OutsideDep
 from models import Order
@@ -743,3 +744,4 @@ def p(db: OutsideDep): return db.get(Order, 1) #= Order
 def q(tx: Again): return tx.get(Order, 1) #= -
 def r(tx: Plain): return tx.get(Order, 1) #= -
 def s(tx: RepoDep): return tx.exec(select(Order)) #= Order
+def t(db: Quoted): return db.get(Order, 1) #= Order

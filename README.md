@@ -199,7 +199,7 @@ Cartograph works in three steps. None of them uses AI.
 |---|---|
 | **Frontend** | TypeScript and TSX: the global `fetch` (also as `window.fetch` / `globalThis.fetch`) and `fetch` imported from `node-fetch`-style libraries, `axios` (under any import name), clients named `client` / `http` / `api`, and generated OpenAPI clients |
 | **Backend** | Python: FastAPI routes (including router prefixes), Flask routes (including blueprint prefixes and flask-restx namespaces), and Django URL configs (including `include(...)`) |
-| **Database** | SQLAlchemy and Django ORM models, linked to their tables |
+| **Database** | SQLAlchemy, SQLModel and Django ORM models, linked to their tables |
 
 **Not supported yet:**
 - other languages, including plain JavaScript, JSX, Vue and Svelte files;
@@ -215,8 +215,7 @@ Cartograph works in three steps. None of them uses AI.
   got or wretch client, wherever Cartograph can follow the client to
   [what built it](docs/resolver/client-bases.md);
 - database accesses that do not name the model: a query kept in a variable,
-  `order.save()`, and raw SQL;
-- SQLModel models.
+  `order.save()`, and raw SQL.
 
 See the [complete list of limitations](docs/resolver/README.md#known-limitations).
 
