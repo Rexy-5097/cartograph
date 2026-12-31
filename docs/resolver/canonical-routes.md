@@ -161,7 +161,8 @@ Notes describe **the transformation** — `QuerySeparated`,
 confidence: confidence attaches to edges, and M03 produces none. One note
 describes composition rather than transformation: `MountPrefixUnknown` marks a
 Django URL-conf entry not known to be served where it is placed, so no request
-is joined to it ([urlconf.md](urlconf.md)).
+is joined to it ([urlconf.md](urlconf.md)), and a route on a router whose prefix
+is not known ([routers.md](routers.md)).
 
 ## Provenance
 

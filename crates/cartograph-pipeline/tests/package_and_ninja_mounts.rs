@@ -358,6 +358,10 @@ fn a_ninja_router_is_served_under_what_it_is_added_to() {
             "api.add_router(router=router, prefix='/events')",
         ),
         (
+            "constant",
+            "EVENTS = '/events'\napi.add_router(EVENTS, router)",
+        ),
+        (
             "nested",
             "mid = Router()\nmid.add_router('', router)\napi.add_router('/events/', mid)",
         ),

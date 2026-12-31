@@ -140,8 +140,9 @@ impl Serialize for StepStop {
 /// One hop, and everything reachable through it.
 #[derive(Debug, Serialize)]
 struct Step {
-    /// The relationship traversed, with its full evidence.
-    edge: JsonEdge,
+    /// The relationship traversed, with its full evidence. Boxed to keep the
+    /// frames small of what recurses over the steps, 500 deep at the most.
+    edge: Box<JsonEdge>,
     /// Where it led.
     to: JsonNode,
     /// Further hops from there.
@@ -520,7 +521,7 @@ fn render_steps_of(analysis: &Analysis, steps: &[TraceStep]) -> Vec<Step> {
             analysis.graph.edge(step.edge).map(|edge| {
                 let to = node_json(&analysis.graph, step.to);
                 Step {
-                    edge: json::json_edge(edge),
+                    edge: Box::new(json::json_edge(edge)),
                     stop: step.stop.map(|stop| StepStop::at(stop, &to, excluded)),
                     to,
                     next,
@@ -709,6 +710,14 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
     } else {
         render_no_table(&mut out, result.incomplete, excluded);
     }
+    let defaults = hops_on_a_default(&result.steps);
+    if defaults > 0 {
+        let _ = writeln!(
+            out,
+            "{defaults} hop{} on a default that a deployment may change: the evidence names it.",
+            if defaults == 1 { " rests" } else { "s rest" }
+        );
+    }
     let _ = writeln!(
         out,
         "Confidence values are uncalibrated priors, not measured probabilities."
@@ -721,6 +730,17 @@ fn render_text(analysis: &Analysis, result: &TraceResult) -> String {
     );
 
     out
+}
+
+/// How many hops shown rest on a default of the code (#328).
+fn hops_on_a_default(steps: &[Step]) -> usize {
+    let mut left: Vec<&Step> = steps.iter().collect();
+    let mut count = 0;
+    while let Some(step) = left.pop() {
+        count += usize::from(!step.edge.prefix_defaults.is_empty());
+        left.extend(&step.next);
+    }
+    count
 }
 
 /// The closing sentence for a finished walk that met no table.
@@ -937,7 +957,7 @@ mod tests {
 
     fn step(edge: EdgeKind, to: NodeKind, next: Vec<Step>) -> Step {
         Step {
-            edge: JsonEdge {
+            edge: Box::new(JsonEdge {
                 id: 0,
                 source: 0,
                 target: 0,
@@ -947,7 +967,8 @@ mod tests {
                 evidence: String::new(),
                 file: "f".to_owned(),
                 line: 1,
-            },
+                prefix_defaults: Vec::new(),
+            }),
             to: JsonNode {
                 id: 0,
                 kind: to,

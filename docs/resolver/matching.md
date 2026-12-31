@@ -230,6 +230,7 @@ a human — or a later milestone with more evidence — can decide.
 The text output of `match` states why a result is `Ambiguous` (#220). Only a
 tie reads "N equally plausible routes", and N counts the tied routes alone;
 when weaker candidates are listed beside them it adds "of M candidates".
+When the best route's prefix is a default and a proved route fits too, it says that.
 Otherwise it says there is no discriminating evidence (an unknown client value
 would have to equal a literal route segment, or the best route shares no static
 segment with the call), or that the best route's converter does not
@@ -254,6 +255,16 @@ route is joined as before. Refusing after classification can only ever remove
 an edge. The candidates are kept, as the evidence for the refusal.
 
 The same refusal applies to unresolved [router mounts](routers.md).
+
+**A route whose prefix is only a default** (#328,
+[ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)) is
+linked as `Strong`, never as `Exact`, with the reason `PrefixIsADefault` and at half
+the confidence. The candidates are ranked by how they fit, without that factor. When
+the best one rests on a default and a route whose prefix is fixed fits too, the
+result is `Ambiguous`, also when the first is more specific or declared first: were
+the setting changed, the other would take the request. A proved route that is itself
+the best match is linked as before. A route that shares no static segment, such as
+the page of a single-page application, is no rival here.
 
 A call whose URL is in an object given to a function that nothing shows to send
 requests is refused after ranking too, with `SenderUnknown`, whenever a route
@@ -356,6 +367,7 @@ Uncalibrated **priors** from the specification's ladder, not measurements.
 | Exact method + a position undetermined | 0.80 |
 | Exact method + matched only via a trailing wildcard | 0.65 |
 | Any of the above with an undeclared method | × 0.8 |
+| Any of the above when the route's prefix is [the default of a setting](routers.md#a-prefix-that-is-a-default) | × 0.5 |
 
 An edge marked 0.98 is **not yet** known to be correct 98% of the time.
 Establishing that is M08, which fits these against CrossStack-Bench and

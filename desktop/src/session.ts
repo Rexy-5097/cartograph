@@ -136,6 +136,18 @@ export interface EvidenceLocation {
 }
 
 /**
+ * A default that the path of a route rests on: `settings.API_V1_STR`, for which
+ * the code states `/api/v1` and a deployment may use another value (#328).
+ */
+export interface PrefixDefault {
+  setting: string;
+  value: string;
+  file: string;
+  line: number;
+  kind: string;
+}
+
+/**
  * Everything Cartograph knows about one edge.
  *
  * Every field is read off the edge in Rust. Nothing here is computed, and
@@ -158,6 +170,8 @@ export interface EvidenceRecord {
   /** Whether the producing analysis computes rather than estimates. */
   deterministic: boolean;
   evidence: string;
+  /** What the route's path rests on; absent when the code proves the path. */
+  prefixDefaults?: PrefixDefault[];
   location: EvidenceLocation;
 }
 
@@ -178,6 +192,8 @@ export interface ImpactedNode {
   confidence: number;
   /** The edge this artefact reaches the target through, on that route. */
   via: number;
+  /** Present, as `true`, when that route goes over an edge that rests on a default. */
+  restsOnDefault?: boolean;
 }
 
 /**

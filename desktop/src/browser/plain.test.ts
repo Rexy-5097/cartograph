@@ -194,4 +194,23 @@ describe("findings", () => {
     const out = findings(report([decision("web/a.ts", "strong")]), { ...scene, edges: [] }, isTest);
     expect(out.map((f) => f.title)).toEqual(["The screens are linked to the server."]);
   });
+
+  it("does not call a link proven that rests on a setting's default (#328)", () => {
+    const onDefault: RequestDecision = {
+      ...decision("web/a.ts", "strong"),
+      candidates: [{
+        route: "GET /api/v1/users", file: "app/main.py", line: 9, confidence: 0.49,
+        methodCompatibility: "Exact", pathCompatibility: "ExactStatic", reasons: ["PrefixIsADefault"],
+        prefixDefaults: [{ setting: "settings.API_V1_STR", value: "/api/v1", file: "app/config.py", line: 4, kind: "setting" }],
+      }],
+    };
+    const body = (decisions: RequestDecision[]) =>
+      findings(report(decisions), { ...scene, edges: [] }, isTest)[0]?.body ?? "";
+    expect(body([onDefault])).toBe(
+      "1 web request from frontend code reaches a server handler as long as a setting keeps its default.",
+    );
+    const both = body([onDefault, decision("web/b.ts", "exact")]);
+    expect(both).toContain("1 web request from frontend code is proven to reach a server handler.");
+    expect(both).toContain("as long as a setting keeps its default");
+  });
 });

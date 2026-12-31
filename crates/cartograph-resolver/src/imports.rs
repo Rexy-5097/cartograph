@@ -613,6 +613,17 @@ impl<'a> ModuleIndex<'a> {
         self.star_bound_after(file, name, 0, hop, visited, deps)
     }
 
+    /// Whether a star import of `file` below `line` may bind `name` again.
+    pub(crate) fn may_be_star_bound_after(
+        &self,
+        file: &FileAnalysis,
+        name: &str,
+        line: u32,
+    ) -> bool {
+        let (mut visited, mut deps) = (HashSet::new(), ResolutionContext::new());
+        self.star_bound_after(file, name, line, 0, &mut visited, &mut deps) != Resolution::NotBound
+    }
+
     fn star_bound_after(
         &self,
         file: &FileAnalysis,

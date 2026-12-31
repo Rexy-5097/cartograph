@@ -20,6 +20,7 @@ import type {
   EdgeKind,
   EvidenceRecord,
   NodeKind,
+  PrefixDefault,
 } from "../session";
 
 /** `/api/status`. */
@@ -42,6 +43,8 @@ export interface RouteCandidate {
   methodCompatibility: string;
   pathCompatibility: string;
   reasons: string[];
+  /** What the route's path rests on; absent when the code proves the path. */
+  prefixDefaults?: PrefixDefault[];
 }
 
 /** One request-matching decision, refusals included. */
@@ -51,6 +54,8 @@ export interface RequestDecision {
   clientRoute: string;
   status: "exact" | "strong" | "ambiguous" | "no-match" | "unsupported" | "other";
   unsupportedReason?: string;
+  /** Present, as `true`, when the best route is served there by a default only and a proved one fits too. */
+  provedRivalOfDefault?: boolean;
   candidates: RouteCandidate[];
 }
 
@@ -110,6 +115,8 @@ export interface TraceHop {
   edge: number;
   to: number;
   stop?: "chain-end" | "max-depth" | "cycle";
+  /** Present, as `true`, when the relationship rests on a setting's default. */
+  restsOnDefault?: boolean;
   next: TraceHop[];
 }
 

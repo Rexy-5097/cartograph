@@ -5,7 +5,7 @@
 //! the evidence and where it was seen. Every path is relative to its tree, and
 //! evidence holds no source.
 
-use cartograph_core::NodeIdentity;
+use cartograph_core::{NodeIdentity, PrefixDefault};
 use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, EdgeFacts, GraphDiff};
 use cartograph_pipeline::unproved::Unproved;
 
@@ -33,6 +33,10 @@ pub struct Observed {
     pub file: String,
     /// One-based line.
     pub line: u32,
+    /// The defaults the route's path rests on, which a deployment may change.
+    /// Absent when the code proves the path (#328).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
 }
 
 /// A relationship one of the trees has and the other does not.
@@ -77,6 +81,18 @@ pub(crate) struct Listed {
     pub changed: Vec<ChangedRelationship>,
     /// One note for each list that was cut.
     pub notes: Vec<String>,
+}
+
+impl Listed {
+    /// Whether an entry rests on a default, in either tree.
+    pub(crate) fn rests_on_a_default(&self) -> bool {
+        let one_side = self.added.iter().chain(&self.removed);
+        let changed = self.changed.iter();
+        one_side
+            .map(|entry| &entry.observed)
+            .chain(changed.flat_map(|entry| [&entry.before, &entry.after]))
+            .any(|observed| !observed.prefix_defaults.is_empty())
+    }
 }
 
 /// The first entries of each list. `why` holds, for each removed relationship
@@ -194,6 +210,7 @@ fn observed(facts: &EdgeFacts) -> Observed {
         evidence: facts.evidence.clone(),
         file: facts.file.clone(),
         line: facts.line,
+        prefix_defaults: facts.prefix_defaults.clone(),
     }
 }
 

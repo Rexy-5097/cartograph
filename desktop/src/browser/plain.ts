@@ -247,7 +247,10 @@ export function findings(
   }
 
   const front = report.decisions.filter((d) => /\.(tsx?|jsx?|mjs|cjs|vue)$/i.test(d.clientFile));
-  const frontLinked = front.filter((d) => d.status === "exact" || d.status === "strong").length;
+  const linked = front.filter((d) => d.status === "exact" || d.status === "strong");
+  const frontLinked = linked.length;
+  // An accepted decision lists the route it was linked to first.
+  const onDefault = linked.filter((d) => d.candidates[0]?.prefixDefaults !== undefined).length;
   if (front.length > 0 && frontLinked === 0) {
     const noMatch = front.filter((d) => d.status === "no-match").length;
     const unplaced = front.filter(
@@ -281,9 +284,17 @@ export function findings(
       body: `Cartograph found ${n(front.length)} web ${plural(front.length, "request", "requests")} in frontend code but could not prove where ${plural(front.length, "it goes", "they go")}${parts.length > 0 ? `: ${parts.join(", and ")}` : ""}. The map shows the two sides apart rather than guess a link.`,
     });
   } else if (frontLinked > 0) {
+    const proven = frontLinked - onDefault;
+    const parts: string[] = [];
+    if (proven > 0) {
+      parts.push(`${n(proven)} web ${plural(proven, "request", "requests")} from frontend code ${plural(proven, "is", "are")} proven to reach a server handler.`);
+    }
+    if (onDefault > 0) {
+      parts.push(`${n(onDefault)} web ${plural(onDefault, "request", "requests")} from frontend code ${plural(onDefault, "reaches", "reach")} a server handler as long as a setting keeps its default.`);
+    }
     out.push({
       title: "The screens are linked to the server.",
-      body: `${n(frontLinked)} web ${plural(frontLinked, "request", "requests")} from frontend code ${plural(frontLinked, "is", "are")} proven to reach a server handler.`,
+      body: parts.join(" "),
     });
   }
 

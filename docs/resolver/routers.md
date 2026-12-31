@@ -89,8 +89,7 @@ prefix, so which one it is changes no path.
 
 | Outcome | When |
 |---|---|
-| `Unresolved` | a `prefix=` is present but not a string literal, or a `**options` argument may carry one |
-| `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
+| `Unresolved` | a `prefix=`, on the router or at the inclusion site, is none of these: a string literal, [a constant that the code proves](#a-prefix-that-is-not-a-string-literal), [a default that the code states](#a-prefix-that-is-a-default). Or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
 | `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. So does a flask-restx namespace, by the names `ns`, `*_ns` and `*namespace`, at module scope too. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
@@ -136,19 +135,125 @@ one that mounts it, is taken to be served under the mount path alone. A request 
 its own path (`/orders` of a `v1` mounted at `/api/v1`) is then not linked.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
-It cannot produce an edge. For a simple attribute on a settings instance,
-Cartograph can show the path under a literal class default. The application
-may override that value. The candidate remains marked with
-`mount_prefix_unresolved` and the engine never reads environment values.
+It cannot produce an edge.
 
-The resolver recognises an imported `FastAPI` application, a literal
-`include_router` prefix and a router on a directly imported submodule.
+The resolver recognises an imported `FastAPI` application and a router on a
+directly imported submodule.
 A mount on a test path is ignored when resolving a non-test router.
 The [Django URL-conf rules](urlconf.md) also guard unconfirmed mounts.
 
 A trailing slash survives composition, because M03 keeps `/items` and `/items/`
 distinct: `@router.post("")` under `/pools` serves `/pools`, and
 `@router.get("/")` serves `/pools/`.
+
+## A prefix that is not a string literal
+
+```text
+API = "/api"                                  app/config.py
+V1 = f"{API}/v1"
+app.include_router(orders, prefix=config.V1)  ─► /api/v1/orders
+```
+
+A constant that the code proves counts as the text it holds (#328). It may stand
+wherever a prefix does: in `APIRouter(prefix=)`, `include_router(prefix=)`,
+`app.mount(path)`, a blueprint's `url_prefix=` and that of `register_blueprint`,
+the prefix and the paths of flask-restx, and the prefix of django-ninja's
+`add_router`. In Django's own `path(PREFIX, include(...))` it is not read.
+
+| Read | Example |
+|---|---|
+| a variable of the module, or of the function around the mount, that one statement binds | `PREFIX`, `PREFIX: Final = "/api"` |
+| one that is imported, handed on by another module, or named through its module | `config.PREFIX` |
+| the value of an enumeration's member | `Prefix.API.value`, and `Prefix.API` when the class derives from `str` too or is a `StrEnum` |
+| f-strings, `+` and literals side by side of any of these | `f"{API}/orders"`, `API + "/orders"` |
+
+Everything else is refused, and the reason names what was not known. So is a name
+that something may give another value:
+
+- a second assignment, `+=`, `global`, a loop or a `with` that binds it;
+- an assignment or an import under an `if` or a `try`;
+- a star import after it that may bring the name, or one that is the only place it can
+  come from;
+- any of these in a module that imports the name and hands it on, as a package's
+  `__init__.py` does. There a star import may be what brings it;
+- `config.PREFIX = "/v2"` or `setattr(config, "PREFIX", ...)` in another file that
+  is no test;
+- an import that matches more than one file of the project.
+
+In an f-string a member of a `(str, Enum)` class writes its name and not its value,
+so `f"{Prefix.API}/orders"` is refused there. A call, `.rstrip("/")`, `%`,
+`.format(...)`, a subscript and a format like `{API!r}` are not read.
+
+## A prefix that is a default
+
+```text
+class Settings(BaseSettings):                 app/core/config.py
+    API_V1_STR: str = "/api/v1"
+settings = Settings()
+app.include_router(api, prefix=settings.API_V1_STR)
+                                              ─► /api/v1/..., if the default holds
+```
+
+The environment may give the setting another value. Cartograph reads neither the
+environment nor an env file, so it cannot know. It takes the default that the code
+states, and says so everywhere
+([ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)): the
+link has half the confidence it would have, is never `exact`, and its evidence ends
+with `the prefix "/api/v1" is the default of settings.API_V1_STR in
+app/core/config.py:18, which the environment may change`. A route whose prefix is
+proved is never passed over for it: see
+[matching](matching.md#classification-and-acceptance).
+
+| Read | Example |
+|---|---|
+| a field of an object made once in a module, in the function around the mount, or in place | `settings.API`, `config.settings.API`, `Settings().API` |
+| an object that a function of the project returns, with `lru_cache` or `cache` or without a decorator | `get_settings().API`, `settings = get_settings()` |
+| an attribute of a class itself, of a dataclass, and of a `types.SimpleNamespace` | `Config.API` |
+| an object in an object | `settings.api.V1` |
+| the value the object is given where it is made | `Settings(API="/v2")` |
+| an environment variable that the code gives a default, in the call, in a variable or in a field | `os.getenv("API", "/api")`, `os.environ.get("API") or "/api"` |
+
+The default is that of the nearest class that states one: a literal, a constant,
+`Field("/x")` or `Field(default="/x")`. It must be empty or start with one `/`.
+
+**Refused, and shown as a candidate under that path**, when the code itself may give
+the setting another value:
+
+- it is set somewhere in the application, `settings.API = "/v2"` or `setattr`, on that
+  object, its class, or something that cannot be told apart from it. What a test does
+  is not counted, and neither is a setting of the same name in a class that is known
+  to be another;
+- the application sets the environment variable, `os.environ["API"] = "/v2"` or
+  `os.environ.setdefault("API", "/v2")`. For a field that is any variable of its name,
+  in capitals or not, with or without a prefix that ends in `_`;
+- a validator is on the field or on all fields, or a validator of the whole model or a
+  constructor sets it or names it. One that sets other fields only does not matter;
+- its type may change the value: anything but `str`, an optional one, or a `Literal`;
+- it has an alias and is given a value where the object is made.
+
+**Refused** otherwise, among others: a field with no default; a property or a computed
+field; a class with a base, a decorator or a metaclass that is not read; two classes
+above it that both state the field; an object or a class chosen by an `if`; a function
+with two `return`s or with parameters it is called with; `Settings(**options)`;
+`os.environ["API"]`.
+
+In the text of `match` the line below such a candidate says what may change it.
+
+Not seen: a value set through `settings.__dict__`, `vars(settings)` or
+`settings.model_copy(update=...)`; an environment variable set by
+`os.environ.update(...)`, `os.putenv` or a name that is not written out, and one that
+a field reads by an alias.
+
+A `setattr(row, name, value)` whose name is not written out counts when `row` is known
+to be the settings or cannot be told by its name. It does not count when `row` is a
+parameter, or what a call gives that is not read, such as `session.get(Hero, id)`:
+nearly every application updates its rows in such a loop. So settings that come from a
+function that is not read, `load(environment)`, may be changed in a loop unseen.
+
+pydantic was at hand when this was written, `pydantic-settings`, FastAPI, Flask-RESTX
+and django-ninja were not. That the environment comes before a default, and a value
+given to the constructor before the environment, is as documented by
+`pydantic-settings` and not checked against it.
 
 ## Flask blueprints
 
@@ -236,8 +341,8 @@ makes of the resulting URLs was.
 - **A namespace held by a class** is followed: `api = UserDto.api` after
   `class UserDto: api = Namespace("user")`.
 
-A route is `Unresolved` when a prefix or a path that counts is not a string
-literal, or may be in `**options`; when what the `Api` is made on, or what the
+A route is `Unresolved` when a prefix or a path that counts is not known, or may be
+in `**options`; when what the `Api` is made on, or what the
 namespace is added to, is not identified; when its namespace is added nowhere
 that can be seen; and when one name is given to two namespaces with different
 paths in one file. A namespace added at two different paths is `Ambiguous`.
@@ -290,7 +395,7 @@ is given, is django-ninja's.
 An API or a router is not served until it is mounted, so the refusals are
 stricter than for `FastAPI`. A route is `Unresolved` when no URL conf is seen to
 mount its API, when its router is added to nothing that can be seen, when a
-prefix is not a literal, and when the mount's pattern does not end in a slash:
+prefix is not known, and when the mount's pattern does not end in a slash:
 Django would then run `api` and `users` into `apiusers`. An API mounted, or a
 router added, at two different paths is `Ambiguous`.
 

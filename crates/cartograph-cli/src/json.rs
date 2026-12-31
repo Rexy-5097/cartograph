@@ -62,7 +62,11 @@
 //! what was held back from the graph: `result.refused` of a `blast`, requests
 //! that may reach the target (#317); `unproved` on an entry of a `diff`'s
 //! `removed` (#322); `summary.unread_routers` (#320). Only a document carrying
-//! one of them declares 1.7.
+//! one of them declares 1.7. **1.8** — an edge says which defaults its route's
+//! path rests on, `prefix_defaults`, and so does an entry of a `diff`; a
+//! `summary` counts such edges, `default_prefix_edges`; a dependent in a `blast`
+//! says that its route goes over one, `rests_on_default` (#328). Only a document
+//! carrying one of them declares 1.8, a `match` document included.
 //!
 //! # Compatibility
 //!
@@ -71,7 +75,7 @@
 //! exactly the node and edge shape those payloads already used, so adding the
 //! envelope around them is additive: existing readers keep working.
 
-use cartograph_core::{EdgeKind, NodeKind, Provenance};
+use cartograph_core::{EdgeKind, NodeKind, PrefixDefault, Provenance};
 use cartograph_graph::ArchitectureGraph;
 use serde::Serialize;
 
@@ -127,17 +131,35 @@ pub const SCHEMA_VERSION_GAPS: &str = "1.6";
 /// One minor above 1.6, whose optional fields it keeps.
 pub const SCHEMA_VERSION_HELD_BACK: &str = "1.7";
 
+/// The version a document declares when it says that a relationship rests on a
+/// default of the code, which a deployment may change (#328).
+///
+/// One minor above 1.7, whose optional fields it keeps.
+pub const SCHEMA_VERSION_DEFAULTS: &str = "1.8";
+
+/// The version a document with the edges of `analysis` declares, where
+/// `otherwise` is the one its other fields call for.
+#[must_use]
+pub fn schema_version_with_defaults(analysis: &Analysis, otherwise: &'static str) -> &'static str {
+    if analysis.default_prefix_edges() > 0 {
+        SCHEMA_VERSION_DEFAULTS
+    } else {
+        otherwise
+    }
+}
+
 /// The version a document with [`Summary::with_gaps`] declares, where
 /// `otherwise` is the one its other fields call for.
 #[must_use]
 pub fn schema_version_with_gaps(analysis: &Analysis, otherwise: &'static str) -> &'static str {
-    if !analysis.unread_routers.is_empty() {
+    let otherwise = if !analysis.unread_routers.is_empty() {
         SCHEMA_VERSION_HELD_BACK
     } else if analysis.unsupported.is_empty() && analysis.totals.orm_ambiguous == 0 {
         otherwise
     } else {
         SCHEMA_VERSION_GAPS
-    }
+    };
+    schema_version_with_defaults(analysis, otherwise)
 }
 
 /// The version a document declares, given whether its analysis left test code
@@ -192,6 +214,10 @@ pub struct JsonEdge {
     pub file: String,
     /// One-based line where the claim was observed.
     pub line: u32,
+    /// The defaults the route's path rests on, which a deployment may change.
+    /// Absent when the code proves the path. Added in 1.8 (#328).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
 }
 
 /// Serialises every node, in id order.
@@ -233,6 +259,7 @@ pub fn json_edge(edge: &cartograph_core::Edge) -> JsonEdge {
         evidence: edge.evidence().as_str().to_owned(),
         file: edge.location().file().to_owned(),
         line: edge.location().line(),
+        prefix_defaults: edge.prefix_defaults().to_vec(),
     }
 }
 
@@ -295,6 +322,11 @@ pub struct Summary {
     /// not read. Absent when there is none. Added in 1.7 (#320).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_routers: Option<usize>,
+    /// Edges whose route's path rests on a default, which a deployment may
+    /// change. They are counted in `edges` and `http_call_edges` too. Absent
+    /// when there is none. Added in 1.8 (#328).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_prefix_edges: Option<usize>,
 }
 
 impl Summary {
@@ -325,14 +357,17 @@ impl Summary {
             orm_ambiguous: None,
             unsupported_files: None,
             unread_routers: None,
+            default_prefix_edges: None,
         }
     }
 
     /// The counts of one analysis, with what `--exclude-tests` left out of it
-    /// when it was asked for.
+    /// when it was asked for, and the edges that rest on a default.
     #[must_use]
     pub fn of(analysis: &Analysis) -> Self {
+        let defaults = analysis.default_prefix_edges();
         Self {
+            default_prefix_edges: (defaults > 0).then_some(defaults),
             excluded_tests: analysis.test_exclusion.clone(),
             ..Self::from_totals(&analysis.totals, analysis.elapsed)
         }
@@ -478,6 +513,7 @@ mod tests {
             evidence: "POST /api/orders".to_owned(),
             file: "src/api.ts".to_owned(),
             line: 30,
+            prefix_defaults: Vec::new(),
         };
         let value = serde_json::to_value(&edge).expect("serialises");
 
@@ -498,5 +534,6 @@ mod tests {
         }
         assert_eq!(value["provenance"], "route-matcher");
         assert_eq!(value["kind"], "http-call");
+        assert!(value.get("prefix_defaults").is_none(), "absent, not empty");
     }
 }

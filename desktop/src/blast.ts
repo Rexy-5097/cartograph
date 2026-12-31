@@ -166,8 +166,13 @@ export function describeBlast(result: BlastResult | null): string | null {
   }
   const depth = Math.max(...result.reached.map((entry) => entry.depth));
   const count = result.reached.length;
+  const resting = result.reached.filter((entry) => entry.restsOnDefault === true).length;
+  const onDefault =
+    resting === 0
+      ? ""
+      : ` ${resting === count ? "That holds" : `${resting} of them`} only while a setting keeps its default.`;
   const found = `${count} artefact${count === 1 ? "" : "s"} depend${
     count === 1 ? "s" : ""
-  } on this, up to ${depth} hop${depth === 1 ? "" : "s"} away.`;
+  } on this, up to ${depth} hop${depth === 1 ? "" : "s"} away.${onDefault}`;
   return result.note === undefined ? found : `${found} ${result.note}`;
 }

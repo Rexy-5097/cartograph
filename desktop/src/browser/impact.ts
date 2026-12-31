@@ -47,6 +47,8 @@ export interface ImpactRow {
   confidence: number;
   /** The relationship it was reached through: its proof. */
   via: number;
+  /** Whether the path to it holds only while a setting keeps its default. */
+  restsOnDefault: boolean;
   test: boolean;
 }
 
@@ -209,6 +211,7 @@ export function groupImpact(
       depth: entry.depth,
       confidence: entry.confidence,
       via: entry.via,
+      restsOnDefault: entry.restsOnDefault === true,
       test: isTestPath(known?.file),
     };
   });

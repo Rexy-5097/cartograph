@@ -48,7 +48,7 @@ export const UNSUPPORTED_REASON: Record<string, { title: string; text: string }>
   },
   RoutePrefixUnknown: {
     title: "Route not known to be served there",
-    text: "The best route for this request is a Django URL entry that Cartograph cannot confirm is served at the address it matched: its list is mounted by something Cartograph could not follow, under a pattern it cannot read, or only under other prefixes. Joining them would assume it is served there, so no link is drawn.",
+    text: "Cartograph cannot confirm that the best route for this request is served at the address it matched. A router is included under a prefix the code does not fix, or a Django URL list is mounted by something Cartograph could not follow, under a pattern it cannot read, or only under other prefixes. Joining them would assume it is served there, so no link is drawn.",
   },
   SenderUnknown: {
     title: "May not be a request",
@@ -132,6 +132,8 @@ export function explainMatchReason(code: string): Explained {
       return known("the paths differ by a trailing slash");
     case "DeclaredFirst":
       return known("this route is declared before the others that fit, and the framework takes the first");
+    case "PrefixIsADefault":
+      return known("the start of the route's path is the default of a setting, which a deployment may change");
     case "NoDiscriminatingStaticSegment":
       return known(
         "no fixed path part is shared, so nothing distinguishes this route from any other of the same shape",
@@ -198,6 +200,15 @@ export function reasonOf(decision: RequestDecision): {
       return { key: why.code, title: why.title, text: why.text, code: why.code };
     }
     case "ambiguous":
+      // The resolver says so: a route that takes every path is no such rival.
+      if (decision.provedRivalOfDefault === true) {
+        return {
+          key: "ambiguous:default",
+          title: "The best route rests on a setting's default",
+          text: "More than one route fits, and the best one is served at this address only while a setting keeps its default. Cartograph does not pick between them.",
+          code: `Ambiguous, ${decision.candidates.length} candidates`,
+        };
+      }
       if (decision.candidates.length >= 2) {
         return {
           key: "ambiguous:several",

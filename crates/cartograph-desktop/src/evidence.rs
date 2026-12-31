@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind};
+use cartograph_core::{Edge, EdgeId, EdgeKind, Node, NodeId, NodeKind, PrefixDefault};
 use cartograph_graph::ArchitectureGraph;
 use cartograph_graph::layout::overview::OverviewLayout;
 use cartograph_pipeline::overview::OverviewIndex;
@@ -133,6 +133,10 @@ pub struct EvidenceRecord {
     pub deterministic: bool,
     /// The observation supporting the claim.
     pub evidence: String,
+    /// The defaults the route's path rests on, which a deployment may change.
+    /// Absent when the code proves the path (#328).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
     /// Where the claim was observed.
     pub location: Location,
 }
@@ -291,6 +295,7 @@ pub(crate) fn record(
         provenance: edge.provenance(),
         deterministic: edge.is_deterministic(),
         evidence: edge.evidence().as_str().to_owned(),
+        prefix_defaults: edge.prefix_defaults().to_vec(),
         location: Location {
             file: location.file().to_owned(),
             line: location.line(),

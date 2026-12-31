@@ -19,6 +19,7 @@ use crate::model::{
     HttpMethodHint, RouteDeclarationStyle, RouteObservation, RouterDeclaration, Span, SymbolKind,
     UrlObservation,
 };
+use crate::settings::StatedPath;
 use crate::syntax::span_of;
 
 /// Whether `library`, the first part of a module's name, is flask-restx.
@@ -102,11 +103,12 @@ impl Walker<'_, '_> {
             return None;
         }
         let object = function.child_by_field_name("object")?;
-        let (prefix, prefix_unresolved) = self.namespace_path(arguments);
+        let prefix = self.namespace_path(arguments);
         Some(RouterDeclaration {
             name: name.to_owned(),
-            prefix,
-            prefix_unresolved,
+            prefix: prefix.literal,
+            prefix_unresolved: prefix.unresolved,
+            prefix_expression: prefix.expression,
             constructor: "namespace".to_owned(),
             arguments: Vec::new(),
             flask_restx: true,
@@ -126,7 +128,7 @@ impl Walker<'_, '_> {
     ) -> Option<RouterDeclaration> {
         let (_, class) = self.library_class(function)?;
         let kind = MadeAs::by_name(&class).or_else(|| self.derived_here(&class))?;
-        let ((prefix, prefix_unresolved), made_on) = if kind == MadeAs::Api {
+        let (prefix, made_on) = if kind == MadeAs::Api {
             // Its place among the arguments the library's `Api` takes.
             let prefix = self.path_argument(arguments, "prefix", Some(18));
             (prefix, self.application_given(arguments))
@@ -135,8 +137,9 @@ impl Walker<'_, '_> {
         };
         Some(RouterDeclaration {
             name: name.to_owned(),
-            prefix,
-            prefix_unresolved,
+            prefix: prefix.literal,
+            prefix_unresolved: prefix.unresolved,
+            prefix_expression: prefix.expression,
             constructor: self.dotted(function)?,
             arguments: Vec::new(),
             flask_restx: true,
@@ -181,16 +184,17 @@ impl Walker<'_, '_> {
     /// The path a namespace is served under, and whether it is not known: its
     /// `path`, or `/` and its name when that is absent or empty. The library
     /// takes the slashes off the end.
-    fn namespace_path(&self, arguments: Option<Node<'_>>) -> (Option<String>, bool) {
-        let path = match self.path_argument(arguments, "path", Some(2)) {
-            (Some(path), _) if !path.is_empty() => path,
-            (None, true) => return (None, true),
-            _ => match self.path_argument(arguments, "name", Some(0)) {
-                (Some(name), _) => format!("/{name}"),
-                (None, _) => return (None, true),
+    fn namespace_path(&self, arguments: Option<Node<'_>>) -> StatedPath {
+        let stated = self.path_argument(arguments, "path", Some(2));
+        let path = match stated.literal {
+            Some(path) if !path.is_empty() => path,
+            None if stated.unresolved => return stated,
+            _ => match self.path_argument(arguments, "name", Some(0)).literal {
+                Some(name) => format!("/{name}"),
+                None => return StatedPath::unseen(),
             },
         };
-        (Some(path.trim_end_matches('/').to_owned()), false)
+        StatedPath::literal(path.trim_end_matches('/').to_owned())
     }
 
     /// `@ns.route("/me", "/self")` on a class, in a file that imports

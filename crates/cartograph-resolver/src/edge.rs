@@ -118,6 +118,7 @@ pub fn add_edge_for_match_with(
         },
         result.client.to_string(),
         candidate.route.to_string(),
+        candidate.route.dispatch.prefix_defaults.clone(),
     )?;
     Ok(Some(id))
 }
@@ -272,6 +273,10 @@ pub fn evidence_for(result: &MatchResult, candidate: &Candidate) -> Evidence {
     {
         summary.push_str("; string enum resolved through guarded URL helper");
     }
+    for (at, default) in backend.dispatch.prefix_defaults.iter().enumerate() {
+        summary.push_str(if at == 0 { "; " } else { " and " });
+        let _ = write!(summary, "{default}");
+    }
     // Evidence rejects an empty summary, and the format above cannot be empty.
     Evidence::new(summary)
         .unwrap_or_else(|_| Evidence::new("route matched").expect("non-empty literal"))
@@ -325,6 +330,8 @@ fn describe(reasons: &[MatchReason], method: MethodCompatibility) -> String {
             MatchReason::WildcardConsumedSuffix(n) => {
                 parts.push(format!("route wildcard consumed {n} trailing segment(s)"));
             }
+            // Told in full after the others, with what the default is.
+            MatchReason::PrefixIsADefault => {}
             MatchReason::DeclaredFirst => {
                 parts.push("declared before the other routes that fit".into());
             }

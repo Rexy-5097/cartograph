@@ -179,6 +179,14 @@ fn render_text(analysis: &Analysis) -> String {
         totals.cross_language_edges
     );
 
+    let defaults = analysis.default_prefix_edges();
+    if defaults > 0 {
+        let _ = writeln!(
+            out,
+            "  default prefixes      {defaults:>7}   edges that hold while a setting keeps its default"
+        );
+    }
+
     let by_kind = count_by_kind(analysis);
     if !by_kind.is_empty() {
         let _ = writeln!(out);

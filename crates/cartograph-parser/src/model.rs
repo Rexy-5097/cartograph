@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::Diagnostic;
+use crate::settings::TextExpression;
 
 /// A source language Cartograph can extract facts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,6 +204,11 @@ pub struct FileAnalysis {
     /// [`chained_calls`](Self::chained_calls).
     #[serde(skip)]
     pub query_facts: QueryFacts,
+    /// Python only: what decides a router prefix that is no literal; see
+    /// [`crate::settings`]. Not serialised, like
+    /// [`chained_calls`](Self::chained_calls).
+    #[serde(skip)]
+    pub setting_facts: crate::settings::SettingFacts,
     /// Python only: what `FastAPI` calls before an endpoint; see
     /// [`crate::depends`]. Not serialised, like
     /// [`chained_calls`](Self::chained_calls).
@@ -1699,6 +1705,10 @@ pub struct RouterDeclaration {
     /// Whether a `prefix=` argument was present but not a literal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
+    /// That argument, when it is not a literal; `None` when it may be in
+    /// `**options`. Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub prefix_expression: Option<Box<TextExpression>>,
     /// The constructor as written — `APIRouter`, `AirflowRouter`. A blueprint's
     /// or a Flask application's is named as its module declares it, whatever
     /// it is imported as. For a flask-restx object it is the class as written,
@@ -1831,6 +1841,10 @@ pub struct RouterInclusion {
     /// Whether a `prefix=` was present at the inclusion site but not literal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefix_unresolved: bool,
+    /// That prefix, when it is not a literal; `None` when it may be in
+    /// `**options`. Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub prefix_expression: Option<Box<TextExpression>>,
     /// Whether this is `register_blueprint`. Its `url_prefix` replaces the
     /// blueprint's own; an `include_router`'s goes before the router's (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

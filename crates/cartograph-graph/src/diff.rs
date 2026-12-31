@@ -75,7 +75,7 @@
 
 use std::collections::BTreeMap;
 
-use cartograph_core::{Edge, EdgeKind, NodeIdentity, Provenance, identity_of};
+use cartograph_core::{Edge, EdgeKind, NodeIdentity, PrefixDefault, Provenance, identity_of};
 
 use crate::ArchitectureGraph;
 
@@ -112,6 +112,10 @@ pub struct EdgeFacts {
     pub evidence: String,
     /// Canonical client and server methods and paths, independent of line moves.
     pub http_contract: Option<(String, String)>,
+    /// The defaults the route's path rests on (#328). Reported and not
+    /// compared: such an edge has a confidence of its own, and a default with
+    /// another value gives another path.
+    pub prefix_defaults: Vec<PrefixDefault>,
 }
 
 impl EdgeFacts {
@@ -263,6 +267,7 @@ fn describe(graph: &ArchitectureGraph, edge: &Edge) -> Option<(EdgeIdentity, Edg
             line: edge.location().line(),
             evidence: edge.evidence().as_str().to_owned(),
             http_contract: edge.http_contract().cloned(),
+            prefix_defaults: edge.prefix_defaults().to_vec(),
         },
     ))
 }

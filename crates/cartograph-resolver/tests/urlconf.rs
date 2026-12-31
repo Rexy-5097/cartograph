@@ -768,7 +768,8 @@ fn an_unmounted_conf_that_defines_urlpatterns_is_still_a_root() {
             prefix_of(&files, "proj/urls.py", "views.health"),
             PrefixResolution::Known {
                 prefix: String::new(),
-                chain: Vec::new()
+                chain: Vec::new(),
+                rests_on: Vec::new(),
             },
             "{source}"
         );

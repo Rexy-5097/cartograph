@@ -7,6 +7,42 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed — routes behind a setting with a default are linked, and marked
+
+In `app.include_router(api, prefix=settings.API_V1_STR)` the settings class states
+`"/api/v1"`, and the environment may change it. A request to such a route was shown
+with the route it may reach and no link (#328). It is now linked as long as the default
+holds, and says so: the evidence names the setting, its default and the line that
+states it. Such a link is never `exact`, has half the confidence it would have
+otherwise, and is below every link whose prefix is proved. When a proved route fits the
+request too, and not less well, the result is ambiguous and nothing is linked.
+
+- Read are fields of settings classes, dataclasses and plain classes, also through
+  `get_settings()` and in nested settings, and `os.getenv("API", "/api")`.
+- When the code may change the setting, by an assignment, a validator, a constructor,
+  a type that converts it or by setting its environment variable, the route is only
+  shown, as before, and `match` says why. A setting without a default links nothing.
+  Updating a row in a loop, `setattr(row, key, value)`, does not count as a change.
+- `match`, `trace`, `blast`, `diff` and the summary all mark such a link, and `--json`
+  has the setting, its default and the line in `prefix_defaults`. Documents that carry
+  it declare schema `1.8`; all others are unchanged. The MCP answers and the desktop
+  panels mark it too.
+- When a request has no match, `match` names the routes it may be one to that are
+  behind a prefix it could not read, with the reason. The request must end with the
+  part of the path that is known, router prefixes included.
+- Neither the environment nor an env file is read. The decision is
+  [ADR-0026](docs/adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md).
+
+### Fixed — a router prefix that is a constant is read
+
+`app.include_router(orders, prefix=PREFIX)` was refused, although `PREFIX = "/api"`
+stands in the code (#328). A constant now counts as the text it holds, wherever a
+prefix is given: FastAPI, Flask blueprints, flask-restx and django-ninja. It may be
+imported, named through its module (`config.PREFIX`), be the value of an
+enumeration's member, or be put together with an f-string or `+`. A name that
+anything may give another value, such as a second assignment, an `if`, a star import
+or an assignment from another module, is refused as before, and the reason names it.
+
 ### Fixed — a FastAPI endpoint is linked to its dependencies
 
 - FastAPI calls the functions in `Depends(…)` before the endpoint. The chain

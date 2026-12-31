@@ -22,9 +22,12 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use cartograph_core::PrefixDefault;
 use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
-use cartograph_resolver::matching::AmbiguityReason;
-use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, UnsupportedReason};
+use cartograph_resolver::matching::{AmbiguityReason, Candidate};
+use cartograph_resolver::{
+    CanonicalRoute, MatchResult, MatchStatus, NormalizationNote, UnsupportedReason,
+};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -39,8 +42,9 @@ use cartograph_pipeline::exclude_tests::TestExclusion;
 /// name, and the M07 results in `benchmarks/results/` were recorded through
 /// them. Renaming one silently invalidates a measurement.
 ///
-/// `excluded_tests` is the one optional field: present only under
-/// `--exclude-tests`, so a document produced without the flag is unchanged.
+/// Two fields are optional. `excluded_tests` is present only under
+/// `--exclude-tests`, and `default_prefix_edges` only when there is such an
+/// edge (#328), so every other document is unchanged.
 #[derive(Debug, Default, Serialize)]
 struct Totals {
     files_failed: usize,
@@ -68,6 +72,10 @@ struct Totals {
     dynamic_resolved: usize,
     /// Dynamic URLs partly determined, with the gaps kept explicit.
     dynamic_partial: usize,
+    /// Edges that rest on a default, counted in `edges` too. Absent when there
+    /// is none (schema 1.8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_prefix_edges: Option<usize>,
     /// What `--exclude-tests` left out; every count above already excludes
     /// it. Absent unless the flag was given (schema 1.4).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,7 +85,9 @@ struct Totals {
 impl Totals {
     /// Projects an analysis's counts onto this command's frozen field names.
     fn of(analysis: &Analysis) -> Self {
+        let defaults = analysis.default_prefix_edges();
         Self {
+            default_prefix_edges: (defaults > 0).then_some(defaults),
             excluded_tests: analysis.test_exclusion.clone(),
             ..Self::from_pipeline(&analysis.totals)
         }
@@ -106,6 +116,7 @@ impl Totals {
             client_call_edges: totals.client_call_edges,
             dynamic_resolved: totals.dynamic_resolved,
             dynamic_partial: totals.dynamic_partial,
+            default_prefix_edges: None,
             excluded_tests: None,
         }
     }
@@ -149,6 +160,10 @@ struct JsonCandidate {
     method_compatibility: String,
     path_compatibility: String,
     reasons: Vec<String>,
+    /// The defaults the route's path rests on. Absent when the code proves it
+    /// (schema 1.8).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prefix_defaults: Vec<PrefixDefault>,
 }
 
 /// One ORM relationship, in the shape `--json` promises.
@@ -274,7 +289,7 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
     orm_rows.sort_by(|a, b| (&a.model, &a.file, a.line).cmp(&(&b.model, &b.file, b.line)));
 
     let report = JsonReport {
-        schema_version: json::schema_version(analysis.test_exclusion.as_ref()),
+        schema_version: schema_version(analysis),
         command: "match",
         repository: &analysis.repository,
         elapsed_ms: analysis.elapsed.as_millis(),
@@ -302,6 +317,17 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
     })?;
     text.push('\n');
     Ok(text)
+}
+
+/// The version the document declares. A candidate that rests on a default may be
+/// one of an ambiguous request, which gives no edge.
+fn schema_version(analysis: &Analysis) -> &'static str {
+    let mut candidates = analysis.results.iter().flat_map(|r| &r.candidates);
+    if candidates.any(cartograph_resolver::matching::Candidate::rests_on_a_default) {
+        json::SCHEMA_VERSION_DEFAULTS
+    } else {
+        json::schema_version(analysis.test_exclusion.as_ref())
+    }
 }
 
 fn status_name(status: MatchStatus) -> &'static str {
@@ -345,6 +371,7 @@ fn json_match(result: &MatchResult) -> JsonMatch {
                 method_compatibility: format!("{:?}", c.method),
                 path_compatibility: format!("{:?}", c.path),
                 reasons: c.reasons.iter().map(|r| format!("{r:?}")).collect(),
+                prefix_defaults: c.route.dispatch.prefix_defaults.clone(),
             })
             .collect(),
     }
@@ -384,6 +411,9 @@ fn ambiguity_text(result: &MatchResult) -> String {
             .to_owned(),
         Some(AmbiguityReason::NoDiscriminatingStaticSegment) => "no discriminating evidence: \
             the best route shares no static segment with the call"
+            .to_owned(),
+        Some(AmbiguityReason::ProvedRivalOfADefault) => "the best route's prefix is only a \
+            default, and a route whose prefix is fixed fits too"
             .to_owned(),
         Some(AmbiguityReason::IntConverterRefusesLiteral) => "the best route's converter \
             does not accept this literal, and a rival route remains"
@@ -430,6 +460,7 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         .map(|h| format!("  → {h}"))
                         .unwrap_or_default()
                 );
+                render_defaults(out, candidate, "      ");
             }
             MatchStatus::Ambiguous => {
                 let _ = writeln!(
@@ -445,13 +476,51 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
                         candidate.route.provenance.span.start_line,
                         candidate.route
                     );
+                    render_defaults(out, candidate, "        ");
                 }
             }
             MatchStatus::Unsupported => render_refusal(out, result),
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");
+                render_behind_a_prefix(out, &analysis.may_be_behind_a_prefix(result));
             }
         }
+    }
+}
+
+/// The defaults a candidate's path rests on, a line each (#328).
+fn render_defaults(out: &mut String, candidate: &Candidate, pad: &str) {
+    for default in &candidate.route.dispatch.prefix_defaults {
+        let _ = writeln!(out, "{pad}rests on a default: {}", default.short());
+    }
+}
+
+/// The routes a request without a match may be one to, had their prefix been
+/// read (#328). The `--json` payload is frozen, so only the text says it.
+fn render_behind_a_prefix(out: &mut String, routes: &[CanonicalRoute]) {
+    const SHOWN: usize = 3;
+    let mut said: Vec<String> = Vec::new();
+    for route in routes {
+        let declared = &route.provenance;
+        let handler = declared.handler.as_ref();
+        let unread = route.dispatch.prefix_unread.as_ref();
+        let line = format!(
+            "{}:{}  {route}{}  ({})",
+            declared.file,
+            declared.span.start_line,
+            handler.map(|h| format!("  → {h}")).unwrap_or_default(),
+            unread.map_or("", |unread| unread.reason.as_str())
+        );
+        // A router that is included twice has each of its routes twice.
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    }
+    for line in said.iter().take(SHOWN) {
+        let _ = writeln!(out, "      may be {line}");
+    }
+    if said.len() > SHOWN {
+        let _ = writeln!(out, "      and {} more", said.len() - SHOWN);
     }
 }
 
@@ -528,6 +597,10 @@ fn render_refusal(out: &mut String, result: &MatchResult) {
                     .map(|h| format!("  → {h}"))
                     .unwrap_or_default()
             );
+            if let Some(unread) = &best.route.dispatch.prefix_unread {
+                let _ = writeln!(out, "        {}", unread.reason);
+            }
+            render_defaults(out, best, "      ");
         }
     }
     render_unread_route(out, result);
@@ -655,6 +728,12 @@ fn render_totals(out: &mut String, totals: &Totals, analysis: &Analysis) {
         );
     }
     let _ = writeln!(out, "HttpCall edges     {}", totals.edges);
+    if let Some(defaults) = totals.default_prefix_edges {
+        let _ = writeln!(
+            out,
+            "  default prefix   {defaults} (true while a setting keeps its default)"
+        );
+    }
     if totals.test_path_http_edges > 0 {
         let _ = writeln!(
             out,

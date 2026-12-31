@@ -710,8 +710,9 @@ fn audit_trace_python_helper_requires_a_unique_unshadowed_local_return() {
     }
 }
 
+/// The owner's decision on #328 (ADR-0026): linked, and marked as a default.
 #[test]
-fn audit_fastapi_settings_defaults_remain_candidates_never_edges() {
+fn audit_fastapi_settings_defaults_are_linked_and_never_exact() {
     let pair = Pair::new("settings-default");
     pair.write(
         "before",
@@ -727,18 +728,20 @@ fn audit_fastapi_settings_defaults_remain_candidates_never_edges() {
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["totals"]["edges"], 0);
+    assert_eq!(report["totals"]["edges"], 1, "{report}");
     assert_eq!(
         report["matches"][0]["candidates"][0]["mount_prefix_unresolved"],
-        true
+        false
     );
-    assert_eq!(
-        report["matches"][0]["unsupported_reason"], "RoutePrefixUnknown",
-        "{report}"
-    );
+    assert_eq!(report["matches"][0]["status"], "strong", "{report}");
     assert_eq!(
         report["matches"][0]["candidates"][0]["route"],
         "GET /api/v1/items/"
+    );
+    assert_eq!(report["schema_version"], "1.8", "{report}");
+    assert_eq!(
+        report["matches"][0]["candidates"][0]["prefix_defaults"][0]["setting"],
+        "settings.ROOT"
     );
 }
 

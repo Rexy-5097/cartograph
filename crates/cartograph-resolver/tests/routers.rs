@@ -36,6 +36,7 @@ fn resolution(files: &[(&str, &str)], file: &str, router: &str) -> PrefixResolut
         .cloned()
         .unwrap_or(PrefixResolution::Unresolved {
             reason: "no such router".into(),
+            ends_with: String::new(),
         })
 }
 
@@ -584,7 +585,7 @@ fn a_child_of_an_unidentified_parent_refuses() {
             "router",
         );
         assert!(
-            matches!(&r, PrefixResolution::Unresolved { reason } if reason.contains("parent")),
+            matches!(&r, PrefixResolution::Unresolved { reason, .. } if reason.contains("parent")),
             "{main}: {r:?}"
         );
     }
@@ -734,6 +735,11 @@ fn a_restx_prefix_that_is_not_known_says_why() {
         (
             "ns = Namespace('users')\napi.add_namespace(ns, path=PATH)",
             "ns",
+            "`ns` is added with a path that is not known: it cannot be told what PATH is",
+        ),
+        (
+            "ns = Namespace('users')\napi.add_namespace(ns, path=path_of('users'))",
+            "ns",
             "`ns` is added with a path that is not a string literal",
         ),
         (
@@ -754,7 +760,7 @@ fn a_restx_prefix_that_is_not_known_says_why() {
     ] {
         let source = format!("{head}{source}\n");
         match resolution(&[("app.py", &source)], "app.py", name) {
-            PrefixResolution::Unresolved { reason } => assert_eq!(reason, why, "{source}"),
+            PrefixResolution::Unresolved { reason, .. } => assert_eq!(reason, why, "{source}"),
             other => panic!("{source}: {other:?}"),
         }
     }
@@ -770,6 +776,7 @@ fn a_restx_prefix_names_what_it_was_composed_from() {
     let expected = PrefixResolution::Known {
         prefix: "/api/v1/people/".to_owned(),
         chain: vec!["bp".to_owned(), "api".to_owned(), "ns".to_owned()],
+        rests_on: Vec::new(),
     };
     assert_eq!(resolution(&[("app.py", source)], "app.py", "ns"), expected);
 }

@@ -17,6 +17,7 @@ import type { SceneNode } from "../session";
 import type { AnalysisReport, RequestDecision, RouteCandidate } from "./api";
 import { explainCompatibility, explainMatchReason, groupByReason, shownText } from "./gaps";
 import { STATUS_MEANING, groupDecisions } from "./model";
+import { defaultsWording } from "../evidence";
 import { PLAIN_STATUS } from "./plain";
 import ShowMore from "./ShowMore";
 import SourceLocation, { NoPreview } from "./SourceLocation";
@@ -73,6 +74,12 @@ function Candidate({ c, onSource, canPreview }: { c: RouteCandidate } & Links) {
         <dd>
           {path.text} <Code code={path.code} />
         </dd>
+        {c.prefixDefaults !== undefined && (
+          <>
+            <dt>Rests on a default</dt>
+            <dd>Served there only while {defaultsWording(c.prefixDefaults)}</dd>
+          </>
+        )}
         <dt>Reasons</dt>
         <dd>
           {c.reasons.length === 0 ? (

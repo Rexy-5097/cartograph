@@ -58,10 +58,10 @@
 
 use std::path::Path;
 
-use cartograph_core::Provenance;
+use cartograph_core::{PrefixDefault, Provenance};
 use serde::Serialize;
 
-use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, GraphDiff, diff};
+use cartograph_graph::diff::{ChangedEdge, EdgeAppearance, EdgeFacts, GraphDiff, diff};
 use cartograph_pipeline::discovery::describe_skipped_with;
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::exclude_tests::TestExclusion;
@@ -85,6 +85,11 @@ pub struct FactsJson {
     pub line: u32,
     /// The observation supporting the edge.
     pub evidence: String,
+    /// The defaults the route's path rests on, as an edge of the envelope has
+    /// them, and under the same name. Absent when there is none. Added in 1.8
+    /// (#328).
+    #[serde(rename = "prefix_defaults", skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
 }
 
 /// An edge present on one side only.
@@ -294,13 +299,14 @@ pub struct ExcludedJson {
     pub after: TestExclusion,
 }
 
-fn facts(f: &cartograph_graph::diff::EdgeFacts) -> FactsJson {
+fn facts(f: &EdgeFacts) -> FactsJson {
     FactsJson {
         confidence: f.confidence,
         provenance: f.provenance,
         file: f.file.clone(),
         line: f.line,
         evidence: f.evidence.clone(),
+        prefix_defaults: f.prefix_defaults.clone(),
     }
 }
 
@@ -570,12 +576,20 @@ fn render_json(
     let section = payload(left, right, result);
     // A document carrying `parsing` declares the version that defines it;
     // every other document is exactly what it was before #179.
-    let schema_version = if section.removed.iter().any(|gone| gone.unproved.is_some()) {
+    let otherwise = if section.removed.iter().any(|gone| gone.unproved.is_some()) {
         json::SCHEMA_VERSION_HELD_BACK
     } else if section.parsing.is_some() {
         json::SCHEMA_VERSION_DIFF_PARSING
     } else {
         json::schema_version(right.test_exclusion.as_ref())
+    };
+    // The before tree's defaults are in the document only where it differs.
+    let gone = section.removed.iter().map(|gone| &gone.facts);
+    let mut before = gone.chain(section.changed.iter().map(|change| &change.before));
+    let schema_version = if before.any(|facts| !facts.prefix_defaults.is_empty()) {
+        json::SCHEMA_VERSION_DEFAULTS
+    } else {
+        json::schema_version_with_defaults(right, otherwise)
     };
     let envelope = Envelope {
         schema_version,
@@ -698,17 +712,28 @@ fn section<'e>(
     }
 }
 
+/// Marks a relationship that rests on a default a deployment may change
+/// (#328). Its evidence, in the JSON form, names the setting.
+fn default_mark(facts: &EdgeFacts) -> &'static str {
+    if facts.prefix_defaults.is_empty() {
+        ""
+    } else {
+        " (default prefix)"
+    }
+}
+
 /// One relationship that only one side asserts.
 fn side_line(marker: char, entry: &EdgeAppearance) -> String {
     format!(
-        "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}",
+        "  {marker} {} -> {} [{}]  {:.2} {}  {}:{}{}",
         short(&entry.identity.source),
         short(&entry.identity.target),
         entry.identity.kind,
         entry.facts.confidence,
         provenance_token(entry.facts.provenance),
         entry.facts.file,
-        entry.facts.line
+        entry.facts.line,
+        default_mark(&entry.facts)
     )
 }
 
@@ -753,11 +778,12 @@ fn changes(out: &mut String, entries: &[ChangedEdge]) {
         for (label, facts) in [("before", &c.before), ("after ", &c.after)] {
             let _ = writeln!(
                 out,
-                "      {label} {:.2} {}  {}:{}",
+                "      {label} {:.2} {}  {}:{}{}",
                 facts.confidence,
                 provenance_token(facts.provenance),
                 facts.file,
-                facts.line
+                facts.line,
+                default_mark(facts)
             );
             if let Some((request, served)) = &facts.http_contract {
                 let _ = writeln!(out, "             {request} → {served}");
@@ -925,11 +951,12 @@ fn table(out: &mut String, heading: &str, note: &str, entries: &[&EdgeAppearance
     for entry in entries {
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {:.2} | {} |",
+            "| {} | {} | `{}` | {:.2}{} | {} |",
             code_span(&short(&entry.identity.source)),
             code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             entry.facts.confidence,
+            default_mark(&entry.facts),
             code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
         );
     }
@@ -957,11 +984,12 @@ fn unproved_table(out: &mut String, entries: &[(&EdgeAppearance, Unproved)]) {
     for (entry, why) in entries {
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {} | {} |",
+            "| {} | {} | `{}` | {}{} | {} |",
             code_span(&short(&entry.identity.source)),
             code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+            default_mark(&entry.facts),
             code_span(&why.detail),
         );
     }
@@ -989,15 +1017,17 @@ fn changed_table(out: &mut String, entries: &[ChangedEdge]) {
         let fields: Vec<&str> = entry.fields.iter().map(|f| f.token()).collect();
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {} | {:.2} {} {} | {:.2} {} {} |",
+            "| {} | {} | `{}` | {} | {:.2}{} {} {} | {:.2}{} {} {} |",
             code_span(&short(&entry.identity.source)),
             code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             fields.join(", "),
             entry.before.confidence,
+            default_mark(&entry.before),
             provenance_token(entry.before.provenance),
             code_span(&format!("{}:{}", entry.before.file, entry.before.line)),
             entry.after.confidence,
+            default_mark(&entry.after),
             provenance_token(entry.after.provenance),
             code_span(&format!("{}:{}", entry.after.file, entry.after.line)),
         );

@@ -18,6 +18,7 @@ use cartograph_parser::model::{
     ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
     StringFact, Symbol, SymbolKind, TableKeyword, TemplatePart, UrlObservation,
 };
+use cartograph_parser::settings::SettingFacts;
 
 fn fixtures_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python")
@@ -820,6 +821,7 @@ fn python_analysis_round_trips_through_json() {
         // For the resolver only, and not in the document.
         analysis.router_facts = RouterFacts::default();
         analysis.module_facts = ModuleFacts::default();
+        analysis.setting_facts = SettingFacts::default();
         analysis.depends = cartograph_parser::depends::DependsFacts::default();
         let json = serde_json::to_string(&analysis).unwrap();
         let back: FileAnalysis = serde_json::from_str(&json).unwrap();

@@ -29,6 +29,7 @@ pub mod id;
 pub mod identity;
 pub mod location;
 pub mod node;
+pub mod prefix_default;
 pub mod provenance;
 pub mod secret;
 pub mod sensitive;
@@ -43,6 +44,7 @@ pub use identity::{
 };
 pub use location::SourceLocation;
 pub use node::{Node, NodeKind};
+pub use prefix_default::{DefaultKind, PrefixDefault};
 pub use provenance::Provenance;
 pub use secret::Secret;
 pub use sensitive::{REDACTED, Sensitive};

@@ -7,7 +7,7 @@ document.** Changing one is an architecture decision and needs its own ADR.
 ## What a confidence number currently means
 
 It is an **uncalibrated prior selected by evidence class**, not a probability.
-Seven values exist. Grouping edges by confidence and grouping them by evidence
+Seven values existed when M08 measured them. Grouping edges by confidence and grouping them by evidence
 are the same partition, which is why the policy below is written in terms of
 evidence rather than numbers.
 
@@ -19,6 +19,12 @@ evidence rather than numbers.
 | **MEDIUM** — state with visible uncertainty | Model-to-table and handler-to-model resolution (0.80) | 9,630 verified, one false positive |
 | **LOW** — state as inference, never as fact | A route matched with an undeclared method, a wildcard suffix, or a client value the source does not fix (0.64–0.784) | **705 produced. 8 verified, all at 0.65 and all correct; the other 697 (0.64, 0.72, 0.784) are unverifiable.** Eight observations cannot support an estimate, so accuracy here is unmeasured |
 | **REFUSED** — no edge | Ambiguity, unresolvable imports, dynamic prefixes, non-literal table names | 1,544 ambiguous decisions produced no edge |
+
+**Since then.** A link that rests on the default of a setting has half the
+confidence it would otherwise have, 0.26 to 0.49, and is marked
+([ADR-0026](../adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md)).
+It belongs to the LOW band. M08 measured none, so nothing is known of how often
+such a link is right in a deployment: that depends on what the deployment sets.
 
 ## The rule this measurement suggests
 

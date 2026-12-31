@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use cartograph_parser::model::{
     ConcatPart, FileAnalysis, SourceLanguage, Span, StringFact, Symbol, SymbolKind, TemplatePart,
 };
+use cartograph_parser::settings::TextPart;
 
 use crate::symbolic::SymbolicValue;
 
@@ -53,6 +54,8 @@ pub struct Scope {
     /// import of the same name must not supply them (fifth review, W-05,
     /// W-06): the file's own binding, or its uncertainty, wins.
     declared: HashSet<String>,
+    /// The module variables that one statement binds, whatever it gives them.
+    bound_once: HashSet<String>,
     /// Names a Python import rebinds inside a function or class body, with
     /// the body's lines: a read there sees the import, not the module
     /// constant (seventh review, Y-06). Names a local binding shadows, with
@@ -76,6 +79,14 @@ impl Scope {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&SymbolicValue> {
         self.bindings.get(name)
+    }
+
+    /// Whether one unconditional statement of the module binds the variable
+    /// `name`, and no import can. Unlike [`Self::get`] this says nothing of its
+    /// value.
+    #[must_use]
+    pub(crate) fn is_bound_once(&self, name: &str) -> bool {
+        self.bound_once.contains(name)
     }
 
     /// How many names are bound.
@@ -148,6 +159,7 @@ impl Scope {
             .collect();
         reads.extend(request_reads(file));
         reads.extend(route_reads(file));
+        reads.extend(prefix_reads(file));
         let mut imported = Vec::new();
         let mut star_lines = Vec::new();
         let mut shadows = Vec::new();
@@ -299,6 +311,7 @@ impl Scope {
             {
                 continue;
             }
+            scope.bound_once.insert(symbol.name.clone());
             if let Some(fact) = strings_by_span.get(&value) {
                 scope.bind(&symbol.name, from_string_fact(fact));
             }
@@ -477,6 +490,24 @@ fn route_reads(file: &FileAnalysis) -> impl Iterator<Item = (u32, String)> + '_ 
         .iter()
         .map(|route| (route.span.start_line, url_sources(&route.path)))
         .filter(|(_, sources)| !sources.is_empty())
+}
+
+/// What the prefixes of a file's routers read, by line (#328).
+fn prefix_reads(file: &FileAnalysis) -> impl Iterator<Item = (u32, String)> + '_ {
+    let routers = file.routers.iter();
+    let routers = routers.map(|router| (router.span, &router.prefix_expression));
+    let mounts = file.router_inclusions.iter();
+    let mounts = mounts.map(|mount| (mount.span, &mount.prefix_expression));
+    routers
+        .chain(mounts)
+        .filter_map(|(at, prefix)| Some((at.start_line, prefix.as_ref()?)))
+        .map(|(line, prefix)| {
+            let names = prefix.parts.iter().filter_map(|part| match part {
+                TextPart::Read(read) => Some(read.written()),
+                _ => None,
+            });
+            (line, names.collect::<Vec<_>>().join(" "))
+        })
 }
 
 /// The expression source texts in a request's URL.

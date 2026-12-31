@@ -39,6 +39,7 @@ import { aiWording, askSummary, explanationOf, orderedEntries } from "./ask";
 import {
   formatLocation,
   kindWording,
+  defaultsWording,
   provenanceWording,
 } from "./evidence";
 import type { AskAnswer, EvidenceRecord, ExplanationRecord } from "./session";
@@ -120,6 +121,13 @@ function EvidenceBody({ record }: { record: EvidenceRecord }) {
             </span>
           )}
         </dd>
+
+        {record.prefixDefaults !== undefined && record.prefixDefaults.length > 0 && (
+          <>
+            <dt>Rests on a default</dt>
+            <dd>Holds only while {defaultsWording(record.prefixDefaults)}. A deployment may change it.</dd>
+          </>
+        )}
 
         <dt>Observed at</dt>
         <dd>

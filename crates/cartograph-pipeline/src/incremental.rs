@@ -400,6 +400,84 @@ mod differential {
         );
     }
 
+    /// Issue #328: whether a route is linked, and with what mark, depends on a
+    /// file that neither declares nor calls it. Every such change is seen.
+    #[test]
+    fn a_changed_setting_changes_the_links_that_rest_on_it() {
+        let config = |body: &str| {
+            format!(
+                "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n\
+                 {body}\nsettings = Settings()\n"
+            )
+        };
+        let repo = Repo::new("settings");
+        repo.write(
+            "app/main.py",
+            "from fastapi import APIRouter, FastAPI\nfrom config import settings\n\
+             from constants import JOBS\napp = FastAPI()\nr = APIRouter()\nj = APIRouter()\n\
+             @r.get('/a')\ndef a(): ...\n@j.get('/b')\ndef b(): ...\n\
+             app.include_router(r, prefix=settings.API)\napp.include_router(j, prefix=JOBS)\n",
+        )
+        .write("constants.py", "JOBS = '/jobs'\n")
+        .write("config.py", &config("    API: str = '/api'"))
+        .write(
+            "web/client.ts",
+            "export const a = () => fetch('/api/a');\nexport const b = () => fetch('/jobs/b');\n",
+        );
+        let mut cache = IncrementalState::new();
+        let analysis = repo.incremental(&mut cache);
+        let marked = |analysis: &pipeline::Analysis| {
+            let edges = analysis.graph.edges();
+            let marks: Vec<_> = edges.map(|edge| edge.prefix_defaults().len()).collect();
+            (marks.len(), marks.iter().sum::<usize>())
+        };
+        assert_eq!(marked(&analysis), (2, 1));
+
+        for (what, path, contents, expected) in [
+            (
+                "an assignment elsewhere",
+                "start.py",
+                Some("from config import settings\nsettings.API = '/v2'\n".to_owned()),
+                (1, 0),
+            ),
+            ("none any more", "start.py", None, (2, 1)),
+            (
+                "a validator",
+                "config.py",
+                Some(config(
+                    "    API: str = '/api'\n    @field_validator('API')\n    def c(cls, v): return v",
+                )),
+                (1, 0),
+            ),
+            (
+                "another default",
+                "config.py",
+                Some(config("    API: str = '/v2'")),
+                (1, 0),
+            ),
+            (
+                "the first one again",
+                "config.py",
+                Some(config("    # Moved.\n    API: str = '/api'")),
+                (2, 1),
+            ),
+            (
+                "another constant",
+                "constants.py",
+                Some("JOBS = '/work'\n".to_owned()),
+                (1, 1),
+            ),
+            ("no settings", "config.py", None, (0, 0)),
+        ] {
+            match contents {
+                Some(contents) => repo.write(path, &contents),
+                None => repo.delete(path),
+            };
+            assert_eq!(marked(&repo.incremental(&mut cache)), expected, "{what}");
+            repo.assert_incremental_matches_clean(&mut cache, what);
+        }
+    }
+
     /// PART 8 — a re-run with nothing changed must reuse everything and
     /// produce the same graph. Asserted on counts, because timing cannot tell
     /// a cache hit from a fast reparse.

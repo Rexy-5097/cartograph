@@ -377,6 +377,16 @@ impl Analysis {
         !self.unread().is_empty()
     }
 
+    /// How many edges lead to a route whose path rests on a default of the code
+    /// (#328). Counted in the graph, so without what `--exclude-tests` removed.
+    #[must_use]
+    pub fn default_prefix_edges(&self) -> usize {
+        let edges = self.graph.edges();
+        edges
+            .filter(|edge| !edge.prefix_defaults().is_empty())
+            .count()
+    }
+
     /// What was found under the path and not read, by path.
     #[must_use]
     pub fn unread(&self) -> Unread {

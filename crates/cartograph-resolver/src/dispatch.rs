@@ -6,11 +6,13 @@
 
 use std::collections::HashSet;
 
+use cartograph_core::PrefixDefault;
 use cartograph_parser::model::{
     FileAnalysis, HttpMethodHint, IncludedUrlConf, RouteObservation, Span, TemplatePart,
     UrlObservation,
 };
 
+use crate::canonical::CanonicalPath;
 use crate::imports::{ModuleIndex, PythonModule, is_python};
 use crate::routers::is_test_path;
 use crate::urlconf::contains;
@@ -31,6 +33,21 @@ pub struct Dispatch {
     pub names_no_view: bool,
     /// Whether it, or what mounts it, is in an `if`, and so may not be there.
     pub is_conditional: bool,
+    /// The defaults that the prefix it is served under rests on (#328). Empty
+    /// when the code proves the prefix.
+    pub prefix_defaults: Vec<PrefixDefault>,
+    /// What is known of the prefix it is served under, when that is not all.
+    pub prefix_unread: Option<UnreadPrefix>,
+}
+
+/// A route behind a prefix that is not known (#328).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnreadPrefix {
+    /// Why it is not known.
+    pub reason: String,
+    /// The route's path with what is known of the end of the prefix: a request
+    /// to the route ends with it.
+    pub path: CanonicalPath,
 }
 
 /// The methods a route serves that does not state them (#343). They only rule

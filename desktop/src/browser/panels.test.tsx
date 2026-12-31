@@ -17,14 +17,16 @@ import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { BlastResult } from "../session";
-import type { AnalysisReport, FileDiagnostic, RequestDecision } from "./api";
+import EvidencePanel from "../EvidencePanel";
+import type { BlastResult, EvidenceRecord, PrefixDefault, Scene } from "../session";
+import type { AnalysisReport, FileDiagnostic, RequestDecision, Totals } from "./api";
 import DiagnosticsView from "./DiagnosticsView";
 import GapsView from "./GapsView";
 import ImpactPanel from "./ImpactPanel";
 import type { ImpactNodeInfo } from "./impact";
 import { LAYER_COLOR, layerOf } from "./model";
 import { filterSummary } from "./plain";
+import Report from "./Report";
 import ShowMore from "./ShowMore";
 import { previewPredicate, previewableFiles } from "./sourceLinks";
 
@@ -87,12 +89,47 @@ describe("ImpactPanel", () => {
     expect(html).toContain("not a probability");
   });
 
+  it("marks the parts whose path rests on a setting's default, and no other (#328)", () => {
+    expect(html).not.toContain("(default)");
+    const one = reached.slice(0, 3).map((entry, i) => (i === 1 ? { ...entry, restsOnDefault: true } : entry));
+    const marked = renderToStaticMarkup(
+      <ImpactPanel blast={{ ...blast, reached: one } as BlastResult} label={(id) => `node ${id}`}
+        info={(id) => parts.get(id)} onNode={noop} onEdge={noop} onSource={noop} />,
+    );
+    expect(count(marked, "(default)")).toBe(1);
+    // Then not everything counted is proved, and the note says so.
+    expect(html).toContain("Only proven connections count, so anything under “Gaps in the map”");
+    expect(marked).not.toContain("Only proven connections count");
+    expect(marked).toContain("which hold only while a setting keeps its default. Anything under");
+  });
+
   it("says when nothing depends on the target", () => {
     const empty = renderToStaticMarkup(
       <ImpactPanel blast={{ ...blast, reached: [] } as BlastResult} label={() => "X"} info={() => undefined}
         onNode={noop} onEdge={noop} onSource={noop} />,
     );
     expect(empty).toContain("No other code is proven to depend on it.");
+  });
+});
+
+describe("EvidencePanel", () => {
+  const record: EvidenceRecord = {
+    analysis: 1, edge: 3, kind: "http-call",
+    source: { id: 0, label: "load", kind: "function" },
+    target: { id: 1, label: "read_users", kind: "function" },
+    confidence: 0.49, calibrated: false, provenance: "route-matcher", deterministic: true,
+    evidence: "GET /api/v1/users matched", location: { file: "web/api.ts", line: 1, column: null },
+  };
+  const shown = (r: EvidenceRecord) => renderToStaticMarkup(<EvidencePanel record={r} onClose={noop} />);
+
+  it("has a row for what an edge rests on, only when it rests on something (#328)", () => {
+    expect(shown(record)).not.toContain("Rests on a default");
+    const marked = shown({
+      ...record,
+      prefixDefaults: [{ setting: "settings.API_V1_STR", value: "/api/v1", file: "app/config.py", line: 4, kind: "setting" }],
+    });
+    expect(marked).toContain("Rests on a default");
+    expect(marked).toContain("(app/config.py:4)");
   });
 });
 
@@ -123,6 +160,23 @@ describe("GapsView", () => {
       canPreview={() => true} onRouteNode={noop} />,
   );
 
+  it("says which candidate rests on a setting's default (#328)", () => {
+    expect(html).not.toContain("Rests on a default");
+    const prefixDefaults = [{ setting: "settings.API", value: "/api", file: "app/config.py", line: 4, kind: "setting" }];
+    const tied: RequestDecision = {
+      clientFile: "web/items.ts", clientLine: 4, clientRoute: "GET /api/items", status: "ambiguous",
+      provedRivalOfDefault: true,
+      candidates: [{ ...candidate, prefixDefaults }, candidate],
+    };
+    const out = renderToStaticMarkup(
+      <GapsView report={report({ decisions: [tied] })} refusals={[tied]} routeNodes={[]} onSource={noop}
+        canPreview={() => true} onRouteNode={noop} />,
+    );
+    expect(count(out, "Rests on a default")).toBe(1);
+    expect(out).toContain("settings.API keeps its default");
+    expect(out).toContain("rests on a setting");
+  });
+
   it("explains each reason in plain language and keeps the code", () => {
     expect(html).toContain("Unknown start of the address");
     expect(html).toContain("ClientPrefixUnresolved");
@@ -145,6 +199,29 @@ describe("GapsView", () => {
 
   it("never presents a gap as proof of absence", () => {
     expect(html).toContain("A gap is not proof that nothing is connected.");
+  });
+});
+
+describe("Report", () => {
+  it("does not say that everything was proved when a link rests on a default (#328)", () => {
+    const linked = (prefixDefaults?: PrefixDefault[]): RequestDecision => ({
+      clientFile: "web/a.ts", clientLine: 1, clientRoute: "GET /api/users", status: "strong",
+      candidates: [{
+        route: "GET /api/users", file: "app/main.py", line: 9, confidence: 0.4, methodCompatibility: "Exact",
+        pathCompatibility: "ExactStatic", reasons: [], ...(prefixDefaults === undefined ? {} : { prefixDefaults }),
+      }],
+    });
+    const scene = { nodes: [], edges: [] } as unknown as Scene;
+    const shown = (decision: RequestDecision) =>
+      renderToStaticMarkup(
+        <Report repository="shop" scene={scene} layerOfNode={new Map()} isTest={() => false} technical={null}
+          report={report({ decisions: [decision], totals: { files: 2, nodes: 2, edges: 1, routes: 1, ambiguous: 0, no_match: 0, unsupported: 0 } as Totals, languages: {} })}
+          onOpenMap={noop} onOpenGaps={noop} onImpact={noop} onFollow={noop} />,
+      );
+    expect(shown(linked())).toContain("every connection it saw, it could prove");
+    const onDefault = shown(linked([{ setting: "settings.API", value: "/api", file: "c.py", line: 4, kind: "setting" }]));
+    expect(onDefault).not.toContain("every connection it saw, it could prove");
+    expect(onDefault).toContain("It refused nothing, but some connections hold only while a setting keeps the default");
   });
 });
 

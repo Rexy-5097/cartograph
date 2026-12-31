@@ -8,6 +8,7 @@ use crate::{
     evidence::Evidence,
     id::{CommitId, EdgeId, NodeId},
     location::SourceLocation,
+    prefix_default::PrefixDefault,
     provenance::Provenance,
 };
 
@@ -78,6 +79,8 @@ pub struct Edge {
     evidence: Evidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http_contract: Option<Box<(String, String)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefix_defaults: Vec<PrefixDefault>,
     location: SourceLocation,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<CommitId>,
@@ -100,6 +103,20 @@ impl Edge {
     #[must_use]
     pub fn http_contract(&self) -> Option<&(String, String)> {
         self.http_contract.as_deref()
+    }
+
+    /// Notes the defaults that the route's prefix rests on, before insertion.
+    #[must_use]
+    pub fn with_prefix_defaults(mut self, defaults: Vec<PrefixDefault>) -> Self {
+        self.prefix_defaults = defaults;
+        self
+    }
+
+    /// What this edge holds with: the defaults of the settings that the route's
+    /// prefix is made of (#328). Empty when the code proves the prefix.
+    #[must_use]
+    pub fn prefix_defaults(&self) -> &[PrefixDefault] {
+        &self.prefix_defaults
     }
 
     /// Constructs an edge.
@@ -130,6 +147,7 @@ impl Edge {
             provenance,
             evidence,
             http_contract: None,
+            prefix_defaults: Vec::new(),
             location,
             commit,
             created_at,
@@ -246,6 +264,24 @@ mod tests {
         let json = serde_json::to_string(&edge).unwrap();
         let restored: Edge = serde_json::from_str(&json).unwrap();
         assert_eq!(edge, restored);
+    }
+
+    #[test]
+    fn what_it_rests_on_is_kept_and_absent_when_there_is_nothing() {
+        let json = serde_json::to_value(cross_stack_edge()).unwrap();
+        assert!(json.get("prefix_defaults").is_none());
+
+        let default = PrefixDefault {
+            setting: "settings.API".to_owned(),
+            value: "/api".to_owned(),
+            file: "config.py".to_owned(),
+            line: 3,
+            kind: crate::DefaultKind::Setting,
+        };
+        let edge = cross_stack_edge().with_prefix_defaults(vec![default.clone()]);
+        let json = serde_json::to_string(&edge).unwrap();
+        let restored: Edge = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.prefix_defaults(), [default]);
     }
 
     #[test]

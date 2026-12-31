@@ -71,6 +71,11 @@ export default function ImpactPanel({ blast, label, info, onNode, onEdge, onSour
       <span className="bx-impact-dist">{distanceText(r.depth)}</span>
       <span className="bx-impact-conf" title="Confidence along the path: an uncalibrated prior, not a probability">
         {r.confidence.toFixed(2)}
+        {r.restsOnDefault && (
+          <span title="Holds only while a setting keeps the default the code states; the proof names it">
+            {" "}(default)
+          </span>
+        )}
       </span>
       <button type="button" className="bx-hop" onClick={() => onEdge(r.via)}
         title="Show the relationship it was reached through, with its evidence">
@@ -148,8 +153,11 @@ export default function ImpactPanel({ blast, label, info, onNode, onEdge, onSour
             {summary.maxDepth > 1 ? `; the furthest is ${summary.maxDepth} steps away` : ""}.
           </p>
           <p className="bx-muted bx-impact-note">
-            Every part is listed below; closed groups show their count. Only proven connections
-            count, so anything under “Gaps in the map” could add more. Confidence is an
+            Every part is listed below; closed groups show their count.{" "}
+            {blast.reached.some((r) => r.restsOnDefault === true)
+              ? "Counted are proven connections, and those marked “default”, which hold only while a setting keeps its default. Anything"
+              : "Only proven connections count, so anything"}{" "}
+            under “Gaps in the map” could add more. Confidence is an
             uncalibrated prior, not a probability.
           </p>
           <div className="bx-impact-tools">

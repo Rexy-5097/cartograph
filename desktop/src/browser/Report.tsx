@@ -55,6 +55,9 @@ export default function Report({
   const t = report.totals;
   const { parts, within, flows } = systemFlows(scene, layerOfNode);
   const found = findings(report, scene, isTest);
+  const onDefault = report.decisions.some(
+    (d) => (d.status === "exact" || d.status === "strong") && d.candidates[0]?.prefixDefaults !== undefined,
+  );
   const hubs = mostDependedOn(scene, 5);
   const top = hubs[0];
   const example = requestExample(scene, isTest);
@@ -133,6 +136,7 @@ export default function Report({
           Code is grouped by file type: TypeScript and JavaScript as screens, Python as server code.
           A line means a connection Cartograph proved; “no proven link” means it found none it could
           prove, not that none exists.
+          {onDefault && " Some lines hold only while a setting keeps the default its code states."}
         </p>
       </section>
 
@@ -183,7 +187,9 @@ export default function Report({
             <p className="bx-question">What couldn’t Cartograph prove?</p>
             <p className="bx-answer">
               {refused === 0
-                ? "Nothing: every connection it saw, it could prove."
+                ? onDefault
+                  ? "It refused nothing, but some connections hold only while a setting keeps the default its code states."
+                  : "Nothing: every connection it saw, it could prove."
                 : `${n(refused)} connections, each listed with the reason it stopped short.`}
             </p>
             <button type="button" className="bx-button" onClick={onOpenGaps}>
