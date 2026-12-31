@@ -746,6 +746,44 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
         // `s = None`, until it is given one.
         let mut values = values.filter(|words| !matches!(words, [none] if none == "None"));
         let words = values.next()?;
+        self.judged_words(words, method, deps).or_else(|| {
+            let mut words = words.iter();
+            words.find_map(|word| self.judged_alias(word, method, deps))
+        })
+    }
+
+    /// [`Self::judged_words`], for a word that is the project's name for
+    /// another type: `DatabaseDep = Annotated[Session, Depends(get_db)]`, here
+    /// or in the module it is imported from (#321). An alias of an alias is not
+    /// followed.
+    fn judged_alias(&self, word: &str, method: &str, deps: &mut ResolutionContext) -> Option<bool> {
+        let (declaring, name) = match self.index.resolve_python_tracked(self.file, word, deps) {
+            Resolution::Local { .. } => (self.file, word.to_owned()),
+            Resolution::Declared { file, name, .. } => {
+                deps.record_file(&file);
+                (self.index.file(&file)?, name)
+            }
+            _ => return None,
+        };
+        let mut aliases = declaring.query_facts.annotated.iter().rev();
+        let (_, words) = aliases.find(|(alias, _)| *alias == name)?;
+        let queries = Queries {
+            file: declaring,
+            models: self.models,
+            index: self.index,
+            aliases: Vec::new(),
+        };
+        queries.judged_words(words, method, deps)
+    }
+
+    /// Whether a value that these words annotate or make is a session, `None`
+    /// when they do not say.
+    fn judged_words(
+        &self,
+        words: &[String],
+        method: &str,
+        deps: &mut ResolutionContext,
+    ) -> Option<bool> {
         if words.iter().any(|word| {
             NO_SESSION.contains(&word.as_str()) || word.to_lowercase().contains("cache")
         }) || words

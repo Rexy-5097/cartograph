@@ -684,3 +684,62 @@ from grid import col
 from sqlmodel import select
 from models import Order
 def a(s): return s.exec(select(col(Order.id))) #= -
+
+### a session under a name of the project's own
+--- models.py
+@sqlmodel
+--- deps.py
+import typing
+from typing import Annotated, Any, TypeAlias
+from fastapi import Depends
+from redis import Redis
+from sqlmodel import Session
+from sqlmodel.ext.asyncio.session import AsyncSession
+from repo import OrderRepo
+def get_db(): ...
+SessionDep = Annotated[Session, Depends(get_db)]
+DatabaseDep = Annotated[Session, Depends(get_db)]
+DbDep = typing.Annotated[AsyncSession, Depends(get_db)]
+Typed: TypeAlias = Annotated[Session, Depends(get_db)]
+Maybe = Annotated[Session | None, Depends(get_db)]
+RepoDep = Annotated[OrderRepo, Depends(get_db)]
+StoreDep = Annotated[Redis, Depends(get_db)]
+Told = Annotated[Redis, "not a session"]
+Bag = Annotated[dict, Depends(get_db)]
+AnyDep = Annotated[Any, Depends(get_db)]
+Again = DatabaseDep
+class Plain: ...
+--- repo.py
+class OrderRepo:
+    def get(self, model, pk): ...
+--- package/__init__.py
+from deps import DatabaseDep as Database
+--- api.py
+from typing import Annotated
+from fastapi import Depends
+from sqlmodel import Session, select
+import deps
+from deps import Again, AnyDep, Bag, DatabaseDep, DbDep, Maybe, Plain, RepoDep, SessionDep, StoreDep, Told, Typed
+from package import Database
+from elsewhere import OutsideDep
+from models import Order
+Here = Annotated[Session, Depends(deps.get_db)]
+def a(tx: DatabaseDep): return tx.get(Order, 1) #= Order
+def b(s: SessionDep): return s.get(Order, 1) #= Order
+async def c(conn: DbDep): return await conn.get(Order, 1) #= Order
+def d(tx: Typed): return tx.get(Order, 1) #= Order
+def e(tx: Maybe): return tx.get(Order, 1) #= Order
+def f(tx: Here): return tx.get(Order, 1) #= Order
+def g(tx: Database): return tx.get(Order, 1) #= Order
+def h(tx: Annotated[Session, Depends(deps.get_db)]): return tx.get(Order, 1) #= Order
+def i(db: DatabaseDep): return db.get(Order, 1) #= Order
+def j(tx: DatabaseDep): return tx.query(Order).all() #= Order
+def k(db: RepoDep): return db.get(Order, 1) #= -
+def l(db: Bag): return db.get(Order, 1) #= -
+def m(kv: StoreDep): return kv.get(Order, 1) #= -
+def n(kv: Told): return kv.get(Order, 1) #= -
+def o(db: AnyDep): return db.get(Order, 1) #= Order
+def p(db: OutsideDep): return db.get(Order, 1) #= Order
+def q(tx: Again): return tx.get(Order, 1) #= -
+def r(tx: Plain): return tx.get(Order, 1) #= -
+def s(tx: RepoDep): return tx.exec(select(Order)) #= Order

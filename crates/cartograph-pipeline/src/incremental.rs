@@ -1831,6 +1831,35 @@ mod access_cache {
         assert!(!named(&last));
     }
 
+    /// #321 — whether a call is a session's follows the module that says what
+    /// the name of its annotation stands for.
+    #[test]
+    fn what_an_annotated_alias_stands_for_is_read_again() {
+        let deps = |of: &str| {
+            format!(
+                "from typing import Annotated\nfrom x import Redis, Session\n\
+                 DatabaseDep = Annotated[{of}, Depends(get)]\n"
+            )
+        };
+        let repo = Repo::new("annotated-alias");
+        repo.write("app/__init__.py", "")
+            .write("app/models.py", MODELS)
+            .write("app/deps.py", &deps("Session"))
+            .write(
+                "app/crud.py",
+                "from app.deps import DatabaseDep\nfrom app.models import Order\n\
+                 def one(tx: DatabaseDep):\n    return tx.get(Order, 1)\n",
+            );
+        let mut state = IncrementalState::new();
+        assert!(has_access(&repo.run(&mut state).graph));
+        repo.write("app/deps.py", &deps("Redis"));
+        repo.assert_matches_clean(&mut state, "the alias stands for something else");
+        assert!(!has_access(&repo.run(&mut state).graph));
+        repo.write("app/deps.py", &deps("Session"));
+        repo.assert_matches_clean(&mut state, "and for a session again");
+        assert!(has_access(&repo.run(&mut state).graph));
+    }
+
     /// PART 24 — two independent chains. Changing one must not invalidate the
     /// other, in either direction.
     #[test]

@@ -683,6 +683,11 @@ pub struct QueryFacts {
     /// a session's, `db = SQLAlchemy()`, in source order. Kept in a file
     /// without calls too: another imports the name.
     pub module_held: Vec<(String, Vec<String>)>,
+    /// The module's names for a type with what goes with it, and the names in
+    /// the type alone: `Session` for
+    /// `DatabaseDep = Annotated[Session, Depends(get_db)]` (#321). Kept in a
+    /// file without calls too.
+    pub annotated: Vec<(String, Vec<String>)>,
 }
 
 /// A call given names by position: `select(Order)`,

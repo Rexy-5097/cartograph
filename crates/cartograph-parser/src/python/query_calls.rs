@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::Walker;
+use super::{Walker, dotted_name, unwrap_python_value};
 use crate::model::{NameBinding, QueryCall, QueryFacts, Span};
 use crate::syntax::{parent_of, span_of};
 
@@ -115,6 +115,7 @@ impl<'a> Walker<'a, '_> {
             bindings,
             held,
             module_held,
+            annotated: std::mem::take(&mut self.analysis.query_facts.annotated),
         };
     }
 
@@ -358,6 +359,25 @@ impl<'a> Walker<'a, '_> {
             .collect();
         if !names.is_empty() {
             self.expression_names.insert(call.id(), names);
+        }
+    }
+
+    /// Keeps a module's `Name = Annotated[Type, ...]`; see
+    /// [`QueryFacts::annotated`]. What stands beside the type, a `Depends(...)`
+    /// or a description, says how it is made and not what it is.
+    pub(super) fn keep_annotated(&mut self, name: Node<'a>, value: Node<'a>) {
+        let value = unwrap_python_value(value);
+        let is_annotated = value.kind() == "subscript"
+            && value
+                .child_by_field_name("value")
+                .and_then(|head| dotted_name(head, self.source))
+                .is_some_and(|head| head.rsplit('.').next() == Some("Annotated"));
+        if !is_annotated {
+            return;
+        }
+        if let Some(kind) = value.child_by_field_name("subscript") {
+            let kept = (self.text(name), self.words(kind));
+            self.analysis.query_facts.annotated.push(kept);
         }
     }
 

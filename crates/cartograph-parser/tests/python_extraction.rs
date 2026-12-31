@@ -1315,6 +1315,28 @@ fn what_a_class_statement_says_of_a_table_is_kept() {
 }
 
 #[test]
+fn an_annotated_alias_is_kept_by_its_type() {
+    let analysis = analyze_source(
+        "import typing as t\nA = Annotated[Session, Depends(get_db)]\nB: TypeAlias = t.Annotated[AsyncSession | None, Depends(get_redis)]\nC = Annotated[db.Session, \"a cache\"]\nD = Optional[Session]\nE = Annotated\ndef f():\n    G = Annotated[Session, 1]\nclass H:\n    I = Annotated[Session, 1]\n",
+    );
+    let kept: Vec<(&str, Vec<&str>)> = analysis
+        .query_facts
+        .annotated
+        .iter()
+        .map(|(name, words)| (name.as_str(), words.iter().map(String::as_str).collect()))
+        .collect();
+    // What stands beside the type is left out, and only a module's are kept.
+    assert_eq!(
+        kept,
+        vec![
+            ("A", vec!["Session"]),
+            ("B", vec!["AsyncSession", "None"]),
+            ("C", vec!["db", "Session"]),
+        ]
+    );
+}
+
+#[test]
 fn a_value_decided_option_bound_in_a_form_not_read_is_recorded_without_a_value() {
     let analysis = analyze_source(
         "class Meta:\n    if A:\n        abstract = True\n    try:\n        proxy = True\n    except E:\n        pass\n    x, abstract = 1, True\n    (proxy := True)\n    abstract |= B\n    if A:\n        ordering = [\"id\"]\n        x, y = 1, 2\n",

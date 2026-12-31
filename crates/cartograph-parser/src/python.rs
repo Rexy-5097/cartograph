@@ -1347,6 +1347,7 @@ impl<'a> Walker<'a, '_> {
             }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.keep_annotated(left, right);
                     self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);
                     if value != RouterValue::default() {
