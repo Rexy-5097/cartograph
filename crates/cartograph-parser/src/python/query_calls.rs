@@ -194,6 +194,7 @@ impl<'a> Walker<'a, '_> {
     /// The name an argument is: `Order`, `models.Order.id`, and for a call of
     /// a column's method, `Order.id.label("n")`, that chain.
     fn given_name(&self, argument: Node<'_>) -> Option<Vec<String>> {
+        let argument = self.in_col(argument).unwrap_or(argument);
         let named = match argument.kind() {
             "call" => argument
                 .child_by_field_name("function")
@@ -202,6 +203,62 @@ impl<'a> Walker<'a, '_> {
         };
         self.chain(named)
             .filter(|chain| chain.iter().all(|name| !name.ends_with("()")))
+    }
+
+    /// What `col` of `sqlmodel` is given, in an argument that starts with it:
+    /// `Order.id` of `col(Order.id)` and of `col(Order.id).label("n")` (#321).
+    /// It returns its argument, and tells a type checker that it is a column.
+    fn in_col<'t>(&self, argument: Node<'t>) -> Option<Node<'t>> {
+        let mut current = argument;
+        for _ in 0..LONGEST_CHAIN {
+            current = match current.kind() {
+                "call" => {
+                    let function = current.child_by_field_name("function")?;
+                    if self.is_col(function) {
+                        let arguments = current.child_by_field_name("arguments")?;
+                        let mut cursor = arguments.walk();
+                        let mut given = arguments.named_children(&mut cursor);
+                        return given.find(|argument| argument.kind() != "comment");
+                    }
+                    function
+                }
+                "attribute" => current.child_by_field_name("object")?,
+                "parenthesized_expression" => current.named_child(0)?,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    /// Whether a callee is the `col` of `sqlmodel`, by the file's imports.
+    fn is_col(&self, function: Node<'_>) -> bool {
+        const PACKAGE: &str = "sqlmodel";
+        let mut imports = self.analysis.imports.iter();
+        match function.kind() {
+            "identifier" => {
+                let written = self.slice(function);
+                imports.any(|import| {
+                    let of = import.specifier.split('.').next();
+                    of == Some(PACKAGE)
+                        && import.named.iter().any(|named| {
+                            named.imported == "col"
+                                && named.local.as_deref().unwrap_or("col") == written
+                        })
+                })
+            }
+            "attribute" => {
+                let part = |field| function.child_by_field_name(field).map(|n| self.slice(n));
+                part("attribute") == Some("col")
+                    && part("object").is_some_and(|object| {
+                        imports.any(|import| {
+                            import.specifier == PACKAGE
+                                && import.named.is_empty()
+                                && import.namespace_name.as_deref().unwrap_or(PACKAGE) == object
+                        })
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// A chain of names, calls and string keys from its first name:

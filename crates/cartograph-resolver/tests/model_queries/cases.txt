@@ -619,3 +619,68 @@ def a(session: Session): return session.exec(select(Order)) #= Order
 def b(session: Session): return session.get(models.Order, 1) #= Order
 def c(session: Session): return session.exec(select(models.Order)) #= Order
 def d(session: Session): return session.get(Customer, 1) #= Customer
+
+### a SQLModel made from something else
+--- models.py
+@sqlmodel
+class Shared(SQLModel):
+    @classmethod
+    def model_validate(cls, row): return registry[row]
+class Line(Shared, table=True):
+    id: int = Field(primary_key=True)
+--- legacy.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Audit(Base):
+    __tablename__ = "audits"
+    @classmethod
+    def model_validate(cls, row): return row
+class Plain(Base):
+    __tablename__ = "plain"
+--- crud.py
+import models
+from models import Customer, Line, Order, OrderCreate, OrderRead
+from legacy import Audit, Plain
+def a(session, data):
+    order = Order.model_validate(data, update={"id": 1}) #= Order
+    session.add(order) #= -
+def b(data): return Order.from_orm(data) #= Order
+def c(data): return models.Order.parse_obj(data) #= Order
+def d(data): return Order.model_validate_json(data) #= Order
+def e(data): return Order.model_construct(**data) #= Order
+def f(rows): return [Order.model_validate(row) for row in rows] #= Order
+def g(data): return Customer.from_orm(data) #= -
+def h(data): return Customer.model_validate(data) #= Customer
+def i(data): return Line.model_validate(data) #= -
+def j(data): return Line.parse_obj(data) #= Line
+def k(data): return OrderCreate.model_validate(data) #= -
+def l(order): return OrderRead.model_validate(order) #= -
+def m(): return Order.model_json_schema() #= -
+def n(order): return Order.model_dump(order) #= -
+def o(row): return Audit.model_validate(row) #= -
+def p(row): return Plain.from_orm(row) #= -
+def q(Order, data): return Order.model_validate(data) #= -
+
+### a column in col
+--- models.py
+@sqlmodel
+--- crud.py
+import sqlmodel
+import sqlmodel as sm
+from sqlmodel import col, func, select
+from sqlmodel import col as c
+from models import Order
+def a(s): return s.exec(select(col(Order.id))) #= Order
+def b(s): return s.exec(select(func.count(col(Order.id)))) #= Order
+def d(s): return s.exec(select(col(Order.id).label("n"))) #= Order
+def e(s): return s.exec(select(c(Order.id))) #= Order
+def f(s): return s.exec(select(sqlmodel.col(Order.id), 1)) #= Order
+def g(s): return s.exec(select(sm.col(Order.id).desc())) #= Order
+def h(s): return s.exec(select((col(Order.id)))) #= Order
+def i(s): return col(Order.id) #= -
+def j(s): return s.exec(select(1).where(col(Order.id) == 1)) #= -
+--- other.py
+from grid import col
+from sqlmodel import select
+from models import Order
+def a(s): return s.exec(select(col(Order.id))) #= -

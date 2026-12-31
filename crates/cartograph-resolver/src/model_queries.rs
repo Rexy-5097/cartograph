@@ -22,8 +22,9 @@ use cartograph_parser::model::{Callee, FileAnalysis, QueryCall, Span, Symbol, Sy
 use crate::dependencies::ResolutionContext;
 use crate::imports::{ModuleIndex, Resolution};
 use crate::orm::{
-    AccessKind, OrmFlavor, OrmModel, bound_in_an_enclosing_function, import_binds, module_is_in,
-    resolves_to_the_model, shadows_model, within,
+    AccessKind, Ancestor, OrmFlavor, OrmModel, bound_in_an_enclosing_function, class_at,
+    class_bindings, import_binds, linearize, module_is_in, resolves_to_the_model, shadows_model,
+    within,
 };
 
 /// `Django` queryset methods that express a query. Those that begin with `a`
@@ -121,6 +122,18 @@ const NO_QUERY_METHODS: [&str; 7] = [
 
 /// The names `Django` itself gives a model's manager.
 const MANAGERS: [&str; 3] = ["objects", "_default_manager", "_base_manager"];
+
+/// The methods that make an instance of a `SQLModel` from something else (#321).
+/// The last four are the names of the first pydantic.
+const MAKES_ONE: [&str; 7] = [
+    "model_validate",
+    "model_validate_json",
+    "model_construct",
+    "from_orm",
+    "parse_obj",
+    "parse_raw",
+    "construct",
+];
 
 /// The packages whose `select`, `func` and the like build a `SQLAlchemy` query.
 const SQLALCHEMY: [&str; 2] = ["sqlalchemy", "sqlmodel"];
@@ -322,8 +335,15 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
             |name: &String| self.models.contains_key(name) || self.aliases.contains(&name.as_str());
         // Cheap, and answers for nearly every call there is.
         let place = path.iter().position(may_be_one)?;
-        let kind = match &path[place + 1..] {
+        let rest = &path[place + 1..];
+        let made_by = match rest {
+            [method] if MAKES_ONE.contains(&method.as_str()) => Some(method.as_str()),
+            _ => None,
+        };
+        let kind = match rest {
             [] => AccessKind::Persist,
+            // `Order.model_validate(data)` is `Order(...)` in other words.
+            [_] if made_by.is_some() => AccessKind::Persist,
             [manager, method] if MANAGERS.contains(&manager.as_str()) => {
                 if DJANGO_WRITE_METHODS.contains(&method.as_str()) {
                     AccessKind::Persist
@@ -357,6 +377,9 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
         {
             return None;
         }
+        if made_by.is_some_and(|method| !self.is_made_by(&reached.model, method, deps)) {
+            return None;
+        }
         // `objects` is Django's manager on a Django model only.
         if kind == AccessKind::Unknown && !self.is_of(&reached.model, OrmFlavor::Django) {
             return None;
@@ -385,6 +408,38 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
                         && within(symbol.span, model.span)
                 })
             })
+    }
+
+    /// Whether `method` of a model is the one of `SQLModel` that makes an
+    /// instance: not on another ORM's model, and not where the model or a class
+    /// of the project that it inherits from declares its own.
+    fn is_made_by(&self, model: &str, method: &str, deps: &mut ResolutionContext) -> bool {
+        let Some(model) = self.models.get(model) else {
+            return false;
+        };
+        let declared = self.index.file(&model.file).and_then(|file| {
+            let class = class_at(file, &model.name, model.span.start_line)?;
+            Some((file, class))
+        });
+        let Some((file, class)) = declared.filter(|_| model.flavor == OrmFlavor::SqlModel) else {
+            return false;
+        };
+        let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
+        let (mut stack, mut memo) = (Vec::new(), HashMap::new());
+        let order = linearize(self.index, file, class, &me, &mut stack, deps, &mut memo);
+        order.is_some_and(|(order, _)| {
+            !order.iter().any(|ancestor| {
+                let Ancestor::Class(path, name, line) = ancestor else {
+                    return false;
+                };
+                self.index
+                    .file(path)
+                    .and_then(|file| Some((file, class_at(file, name, *line)?)))
+                    .is_some_and(|(file, class)| {
+                        class_bindings(file, class, method).next().is_some()
+                    })
+            })
+        })
     }
 
     /// Whether a model is, or may be, one of this ORM's.
