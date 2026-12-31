@@ -39,7 +39,7 @@ produces no edge.
 | ORM resolution: `OrmAccess` and `Queries` | `orm.rs` | [orm.md](orm.md) |
 | The base URL a request's client adds | `axios.rs`, `clients.rs` | [client-bases.md](client-bases.md) |
 | Client wrapper tracing: `Call` edges | `client_trace.rs` | [client-tracing.md](client-tracing.md) |
-| Python helper calls: `Call` edges to an ORM access | `python_calls.rs` | [python-calls.md](python-calls.md) |
+| Python helper calls and FastAPI dependencies: `Call` edges to an ORM access | `python_calls.rs`, `python_calls/`, `routers/levels.rs` | [python-calls.md](python-calls.md) |
 | Per-file cache for ORM access resolution, keyed on what each resolution read | `access_cache.rs`, `dependencies.rs` | [ADR-0014](../adr/ADR-0014-m10-scope-reconciliation.md) |
 
 ### What the resolver reads
@@ -166,12 +166,12 @@ in [`benchmarks/acceptance/m07-acceptance-evaluation.json`](../../benchmarks/acc
   #325). What the file requests in turn is not joined to that request.
 - **No OpenAPI confirmation.** A specification is not read as evidence, though
   the domain model has a provenance and prior reserved for it.
-- **ORM: SQLAlchemy and Django only**, and only accesses that name the model
+- **ORM: SQLAlchemy, SQLModel and Django only**, and only accesses that name the model
   inside a handler — `Model(...)`, `Model.objects.…`, `session.query(Model)`,
   `select(Model)`, `get_object_or_404(Model)` — or a class-based view's
   `queryset`, its own or inherited. An access made through a service or
-  repository layer is not followed; raw SQL is not linked to models; SQLModel
-  and other ORMs are not recognised ([orm.md](orm.md)).
+  repository layer is not followed; raw SQL is not linked to models; other ORMs
+  are not recognised ([orm.md](orm.md)).
 - **Django `re_path` patterns** are recorded but not normalised, so they do not
   match. A request that one may take before the route it fits is refused
   ([matching.md](matching.md#a-route-that-was-not-read)). A `re_path` *mount* composes only when its pattern is an anchored

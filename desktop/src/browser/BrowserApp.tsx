@@ -1287,8 +1287,8 @@ function TracePanel({
                       {plainEdge(edgeKindOf(hop.edge)).verb}
                     </button>
                     {hop.restsOnDefault === true && (
-                      <span className="bx-muted" title="Holds only while a setting keeps the default the code states; the proof names it">
-                        (default)
+                      <span className="bx-muted" title="The proof names the setting and the line that states its default">
+                        only while a setting keeps its default
                       </span>
                     )}
                     <span className="bx-step-node">

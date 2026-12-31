@@ -1909,7 +1909,119 @@ mod access_cache {
         assert!(!named(&last));
     }
 
-    /// PART 24 — two independent chains. Changing one must not invalidate the
+    /// #321 — whether a call is a session's follows the module that says what
+    /// the name of its annotation stands for.
+    #[test]
+    fn what_an_annotated_alias_stands_for_is_read_again() {
+        let deps = |of: &str| {
+            format!(
+                "from typing import Annotated\nfrom x import Redis, Session\n\
+                 DatabaseDep = Annotated[{of}, Depends(get)]\n"
+            )
+        };
+        let repo = Repo::new("annotated-alias");
+        repo.write("app/__init__.py", "")
+            .write("app/models.py", MODELS)
+            .write("app/deps.py", &deps("Session"))
+            .write(
+                "app/crud.py",
+                "from app.deps import DatabaseDep\nfrom app.models import Order\n\
+                 def one(tx: DatabaseDep):\n    return tx.get(Order, 1)\n",
+            );
+        let mut state = IncrementalState::new();
+        assert!(has_access(&repo.run(&mut state).graph));
+        repo.write("app/deps.py", &deps("Redis"));
+        repo.assert_matches_clean(&mut state, "the alias stands for something else");
+        assert!(!has_access(&repo.run(&mut state).graph));
+        repo.write("app/deps.py", &deps("Session"));
+        repo.assert_matches_clean(&mut state, "and for a session again");
+        assert!(has_access(&repo.run(&mut state).graph));
+    }
+
+    /// #321 — whether a `SQLModel` class is a table is in its statement, and the
+    /// rest in its bases and in what makes it.
+    #[test]
+    fn a_sqlmodel_follows_its_statement_and_its_base() {
+        const BASE: &str = "from sqlmodel import SQLModel\nclass Base(SQLModel): pass\n";
+        const ORDER: &str =
+            "from app.base import Base\nclass Order(Base, table=True):\n    id: int\n";
+        let repo = Repo::new("sqlmodel");
+        repo.write("app/__init__.py", "")
+            .write("app/base.py", BASE)
+            .write("app/models.py", ORDER)
+            .write(
+                "app/crud.py",
+                "from app.models import Order\n\
+                 def make(data):\n    return Order.model_validate(data)\n",
+            );
+        let has_table = |graph: &cartograph_graph::ArchitectureGraph, table: &str| {
+            graph.nodes().any(|node| node.name() == table)
+        };
+        let mut state = IncrementalState::new();
+        let first = repo.run(&mut state).graph;
+        assert!(has_access(&first) && has_table(&first, "order"));
+
+        // Each change, the file it is in, and whether the access and which table
+        // are left after it.
+        let changes = [
+            (
+                "the keyword goes",
+                "app/models.py",
+                ORDER.replace(", table=True", ""),
+                false,
+                None,
+            ),
+            (
+                "and comes back",
+                "app/models.py",
+                ORDER.to_owned(),
+                true,
+                Some("order"),
+            ),
+            (
+                "the base is another library's",
+                "app/base.py",
+                "from pydantic import BaseModel\nclass Base(BaseModel): pass\n".to_owned(),
+                false,
+                None,
+            ),
+            (
+                "the base names the table",
+                "app/base.py",
+                BASE.replace("pass", "__tablename__ = 'orders'"),
+                true,
+                Some("orders"),
+            ),
+            (
+                "the base makes it in its own way",
+                "app/base.py",
+                BASE.replace("pass", "\n    def model_validate(data): ..."),
+                false,
+                Some("order"),
+            ),
+            (
+                "as at first",
+                "app/base.py",
+                BASE.to_owned(),
+                true,
+                Some("order"),
+            ),
+        ];
+        for (what, file, source, access, table) in changes {
+            repo.write(file, &source);
+            repo.assert_matches_clean(&mut state, what);
+            let graph = repo.run(&mut state).graph;
+            assert_eq!(has_access(&graph), access, "{what}");
+            for name in ["order", "orders"] {
+                assert_eq!(
+                    has_table(&graph, name),
+                    table == Some(name),
+                    "{what}: {name}"
+                );
+            }
+        }
+    }
+
     /// other, in either direction.
     #[test]
     fn independent_subgraphs_invalidate_independently() {
@@ -2050,6 +2162,86 @@ mod access_cache {
             "the old entry must not be served for the new state"
         );
         repo.assert_matches_clean(&mut state, "dependency became unparseable");
+    }
+
+    /// What a `Depends(…)` means is decided by files that hold neither the
+    /// endpoint nor the function (#318), and none of it is kept between runs.
+    #[test]
+    fn the_dependencies_of_an_endpoint_follow_every_file_they_go_through() {
+        const DEPS: &str = "from typing import Annotated\n\
+                            from fastapi import Depends\n\
+                            from .models import Order\n\
+                            def one(db): return db.query(Order).first()\n\
+                            def two(db): return db.query(Order).first()\n";
+        const ONE: &str = "Needed = Annotated[Order, Depends(one)]\n";
+        const MAIN: &str = "from fastapi import Depends, FastAPI\n\
+                            from . import deps\n\
+                            from .routes import router\n\
+                            app = FastAPI()\n";
+        const INCLUDED: &str = "app.include_router(router)\n";
+        let repo = Repo::new("depends");
+        repo.write("app/__init__.py", "")
+            .write("app/models.py", MODELS)
+            .write("app/deps.py", &format!("{DEPS}{ONE}"))
+            .write("app/main.py", &format!("{MAIN}{INCLUDED}"))
+            .write(
+                "app/routes.py",
+                "from fastapi import APIRouter\n\
+                 from .deps import Needed\n\
+                 router = APIRouter()\n\
+                 @router.get('/x')\n\
+                 def view(order: Needed): ...\n",
+            );
+        let mut state = IncrementalState::new();
+        let mut check = |context: &str, expected: &[&str]| {
+            let found = repo.run(&mut state).graph;
+            let mut called: Vec<String> = found
+                .edges()
+                .filter(|e| e.kind() == cartograph_core::EdgeKind::Call)
+                .map(|e| found.node(e.target()).expect("a node").name().to_owned())
+                .collect();
+            called.sort_unstable();
+            assert_eq!(called, expected, "{context}");
+            repo.assert_matches_clean(&mut state, context);
+        };
+        check("as it is written", &["one"]);
+
+        let two = ONE.replace("one", "two");
+        repo.write("app/deps.py", &format!("{DEPS}{two}"));
+        check("the name means another function", &["two"]);
+        repo.write("app/deps.py", &format!("{DEPS}{ONE}"));
+
+        let list = "app.include_router(router, dependencies=[Depends(deps.two)])\n";
+        repo.write("app/main.py", &format!("{MAIN}{list}"));
+        check("the inclusion has a list", &["one", "two"]);
+        repo.write("app/main.py", &format!("{MAIN}{list}{INCLUDED}"));
+        check("and there is one without", &["one"]);
+        repo.write("app/main.py", &format!("{MAIN}{list}"));
+        check("which is gone", &["one", "two"]);
+
+        repo.write(
+            "app/setup.py",
+            "from .deps import two\nfrom .main import app\n",
+        );
+        check("another file", &["one", "two"]);
+        repo.write(
+            "app/setup.py",
+            "from .deps import two\nfrom .main import app\napp.dependency_overrides[two] = 1\n",
+        );
+        check("replaces it", &["one"]);
+        repo.delete("app/setup.py");
+        check("and is gone", &["one", "two"]);
+
+        let decorated = DEPS.replace("def one", "@cache\ndef one");
+        repo.write("app/deps.py", &format!("{decorated}{ONE}"));
+        check("the function is decorated", &["two"]);
+        let renamed = DEPS.replace("def one", "def first");
+        repo.write("app/deps.py", &format!("{renamed}{ONE}"));
+        check("it has another name", &["two"]);
+        repo.write("app/deps.py", &format!("{DEPS}{ONE}"));
+        check("it is back", &["one", "two"]);
+        repo.delete("app/deps.py");
+        check("its file is gone", &[]);
     }
 }
 

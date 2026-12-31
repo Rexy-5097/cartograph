@@ -26,10 +26,10 @@ use cartograph_graph::ArchitectureGraph;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::{FileAnalysis, ParseStatus, SourceLanguage};
 use cartograph_resolver::{
-    AxiosBases, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis, ProjectConfig,
-    RouteIndex, UrlValueIndex, add_client_call_edges, add_edge_for_match_with, add_orm_edges,
-    add_python_call_edges, collect_exported_constants, match_client, normalize_client_call,
-    resolve_url, scope_for_file_in, show_declarations, with_resolved_url,
+    AxiosBases, Dependencies, HandlerIndex, MatchResult, MatchStatus, ModuleIndex, OrmAnalysis,
+    ProjectConfig, RouteIndex, UrlValueIndex, add_client_call_edges, add_edge_for_match_with,
+    add_orm_edges, add_python_call_edges, collect_exported_constants, match_client,
+    normalize_client_call, resolve_url, scope_for_file_in, show_declarations, with_resolved_url,
 };
 use serde::Serialize;
 
@@ -1053,7 +1053,10 @@ fn resolve(
     // A view that queries a model through a helper reaches it through a
     // `Call` edge into the helper (issue #163). Not a separate total: the
     // published counts are frozen, and the graph's own edge count holds it.
-    add_python_call_edges(&mut graph, analyses, &modules, &orm, None)
+    // What FastAPI calls before a handler is a call too, that no line of the
+    // project makes (#318).
+    let dependencies = Dependencies::find(analyses, &modules, &handlers, serving.routers());
+    add_python_call_edges(&mut graph, analyses, &modules, &orm, &dependencies, None)
         .map_err(|e| graph_failure(&e))?;
     show_declarations(&mut graph, analyses);
     Ok(Resolved {

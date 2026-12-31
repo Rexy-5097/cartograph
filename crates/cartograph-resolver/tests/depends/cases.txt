@@ -1,0 +1,903 @@
+What FastAPI calls before an endpoint (#318). Each case is a project: a line that
+starts with three hashes names it and lists every `Call` edge it has, the text
+after it is `main.py`, and `--- path` starts another file. `models.py` has a model,
+and `data.py` four functions: `user`, `role` and `key` query it, `idle` does not. A
+line `$` stands for the imports and `app = FastAPI()`.
+
+### a default: x -> user
+$
+@app.get("/x")
+def x(u=Depends(user)): ...
+
+### the marker under its other names: a -> user, b -> user, c -> user, d -> user, e -> user, f -> user
+import fastapi
+import fastapi as fa
+from fastapi import Depends as Needs, Security, params
+from data import user
+app = fastapi.FastAPI()
+@app.get("/a")
+def a(u=fastapi.Depends(user)): ...
+@app.get("/b")
+def b(u=Needs(user)): ...
+@app.get("/c")
+def c(u=Security(user, scopes=["me"])): ...
+@app.get("/d")
+def d(u=fa.Depends(user, use_cache=False)): ...
+@app.get("/e")
+def e(u=Needs(dependency=user)): ...
+@app.get("/f")
+def f(u=params.Depends(user)): ...
+
+### a dependency that reaches no model is not drawn: none
+$
+@app.get("/x")
+def x(u=Depends(idle)): ...
+
+### a dependency may be asynchronous, or give its value and go on: x -> one, x -> two
+$
+from models import User
+async def one(db): return await db.scalar(db.query(User))
+def two(db):
+    yield db.query(User).first()
+@app.get("/x")
+async def x(a=Depends(one), b=Depends(two)): ...
+
+### an annotation: x -> user, x -> role
+$
+@app.get("/x")
+def x(u: Annotated[int, Depends(user)], r: Annotated[int | None, "text", Depends(role)] = None): ...
+
+### the last thing of FastAPI's own in an annotation counts: x -> role
+$
+from fastapi import Query
+@app.get("/x")
+def x(r: Annotated[int, Depends(user), Depends(role)], q: Annotated[int, Depends(key), Query()]): ...
+
+### a class among the annotations is not FastAPI's, and a value may be: x -> user
+$
+class Doc: ...
+note = make()
+@app.get("/x")
+def x(u: Annotated[int, Depends(user), Doc], r: Annotated[int, Depends(role), note]): ...
+
+### a name for an annotation: a -> user, b -> user, c -> user
+$
+from typing import TypeAlias
+One = Annotated[int, Depends(user)]
+Two: TypeAlias = Annotated[int, Depends(user)]
+type Three = Annotated[int, Depends(user)]
+@app.get("/a")
+def a(u: One): ...
+@app.get("/b")
+def b(u: Two = None): ...
+@app.get("/c")
+def c(u: Three): ...
+
+### a name for a name, and an annotation around one: a -> user, b -> user, c -> role
+$
+One = Annotated[int, Depends(user)]
+Two = One
+@app.get("/a")
+def a(u: Two): ...
+@app.get("/b")
+def b(u: Annotated[One, "text"]): ...
+@app.get("/c")
+def c(u: Annotated[One, Depends(role)]): ...
+
+### a type statement is looked through where it is the whole annotation: a -> user
+$
+type One = Annotated[int, Depends(user)]
+type Two = One
+@app.get("/a")
+def a(u: One): ...
+@app.get("/b")
+def b(u: Two): ...
+@app.get("/c")
+def c(u: Annotated[One, "text"]): ...
+
+### a name for an annotation from another module: a -> user, b -> user, c -> user
+from fastapi import FastAPI
+from app.api.deps import CurrentUser
+from app.api import CurrentUser as Handed, deps
+app = FastAPI()
+@app.get("/a")
+def a(u: CurrentUser): ...
+@app.get("/b")
+def b(u: Handed): ...
+@app.get("/c")
+def c(u: deps.CurrentUser): ...
+--- app/__init__.py
+--- app/api/__init__.py
+from .deps import CurrentUser
+--- app/api/deps.py
+from typing import Annotated
+from fastapi import Depends
+from data import user
+CurrentUser = Annotated[int, Depends(user)]
+
+### FastAPI looks through no Optional and no union, and a quoted name is not read: none
+$
+from typing import Optional
+One = Annotated[int, Depends(user)]
+@app.get("/a")
+def a(u: Optional[One] = None): ...
+@app.get("/b")
+def b(u: One | None = None): ...
+@app.get("/c")
+def c(u: "One"): ...
+@app.get("/d")
+def d(u: list[One]): ...
+
+### a name for a default: a -> role, b -> role
+$
+from guards import admin_only
+import guards
+@app.get("/a")
+def a(r=admin_only): ...
+@app.get("/b")
+def b(r=guards.admin_only): ...
+--- guards.py
+from fastapi import Depends
+from data import role
+admin_only = Depends(role)
+
+### a name bound twice may be either: none
+$
+One = Annotated[int, Depends(user)]
+One = Annotated[int, Depends(role)]
+if app:
+    Two = Annotated[int, Depends(user)]
+else:
+    Two = Annotated[int, Depends(role)]
+guard = Depends(user)
+def switch():
+    global guard
+    guard = Depends(role)
+@app.get("/x")
+def x(a: One, b: Two, c=guard): ...
+
+### the parameter may have the name of the dependency: x -> user, y -> role
+$
+@app.get("/x")
+def x(user=Depends(user)): ...
+@app.get("/y")
+def y(role: Annotated[int, Depends(role)]):
+    role = 1
+
+### what the endpoint binds itself is not seen by its signature: x -> user
+$
+@app.get("/x")
+def x(u=Depends(user)):
+    from data import user
+    user = 1
+
+### a function around the endpoint binds the name: build.inner -> role
+$
+def build(user):
+    @app.get("/x")
+    def inner(u=Depends(user), r=Depends(role)): ...
+def other():
+    role = 1
+
+### an import in a function around the endpoint: build.inner -> user
+from fastapi import Depends, FastAPI
+def build():
+    from data import user
+    app = FastAPI()
+    @app.get("/x")
+    def inner(u=Depends(user)): ...
+    return app
+
+### an import in another function is not seen: none
+from fastapi import Depends, FastAPI
+app = FastAPI()
+def build():
+    from data import user
+@app.get("/x")
+def x(u=Depends(user)): ...
+
+### a function that is defined in a function is not followed: none
+$
+from models import User
+def build():
+    def load(db): return db.query(User).first()
+    @app.get("/x")
+    def inner(u=Depends(load)): ...
+
+### a function that is called gets the object, not its value: x -> role
+$
+def helper(u=Depends(user)): return u
+@app.get("/x")
+def x(r=Depends(role)): return helper()
+
+### the same function is a dependency elsewhere: x -> helper, helper -> user
+$
+def helper(u=Depends(user)): return u
+@app.get("/x")
+def x(h=Depends(helper)): ...
+
+### a call does not run what the function called depends on: x -> middle, middle -> user
+$
+def middle(u=Depends(user)): return u
+def plain(): return middle(1)
+@app.get("/x")
+def x(m=Depends(middle)): return plain()
+
+### a dependency that calls a function: x -> one, one -> two, two -> user
+$
+def two(): return user(1)
+def one(): return two()
+@app.get("/x")
+def x(a=Depends(one)): ...
+
+### four steps to the model are drawn: x -> a, a -> b, b -> c, c -> user
+$
+def c(u=Depends(user)): ...
+def b(u=Depends(c)): ...
+def a(u=Depends(b)): ...
+@app.get("/x")
+def x(u=Depends(a)): ...
+
+### and with five the first is not: a -> b, b -> c, c -> d, d -> user
+$
+def d(u=Depends(user)): ...
+def c(u=Depends(d)): ...
+def b(u=Depends(c)): ...
+def a(u=Depends(b)): ...
+@app.get("/x")
+def x(u=Depends(a)): ...
+
+### dependencies that depend on each other end: x -> a, a -> b, a -> user, b -> a
+$
+def a(o=Depends(b), u=Depends(user)): ...
+def b(o=Depends(a)): ...
+@app.get("/x")
+def x(u=Depends(a)): ...
+
+### a call that is written is the one that is drawn: x -> user
+$
+@app.get("/x")
+def x(u=Depends(user)): return user(1)
+
+### what is no endpoint: none
+$
+@app.on_event("startup")
+def a(u=Depends(user)): ...
+@app.middleware("http")
+def b(u=Depends(user)): ...
+@app.route("/c")
+def c(u=Depends(user)): ...
+@app.exception_handler(ValueError)
+def d(u=Depends(user)): ...
+
+### every method of a route, and a websocket: a -> user, b -> user, c -> user, d -> user, e -> user
+$
+router = APIRouter()
+@router.post("/a")
+def a(u=Depends(user)): ...
+@router.api_route("/b", methods=["GET"])
+def b(u=Depends(user)): ...
+@router.websocket("/c")
+async def c(socket, u=Depends(user)): ...
+@app.websocket("/d")
+async def d(socket, u: Annotated[int, Depends(user)]): ...
+@app.trace("/e")
+def e(u=Depends(user)): ...
+
+### an endpoint that a call registers: a -> user, a -> role, c -> user, Pages.index -> user
+$
+from views import c
+import views
+def a(u=Depends(user)): ...
+def b(u=Depends(user)): ...
+class Pages:
+    def __init__(self):
+        app.add_api_route("/p", self.index)
+    def index(self, u=Depends(user)): ...
+app.add_api_route("/a", a, dependencies=[Depends(role)])
+app.add_api_route("/c", endpoint=c)
+app.add_event_handler("startup", b)
+--- views.py
+from fastapi import Depends
+from data import user
+def c(u=Depends(user)): ...
+
+### a websocket that a call registers: a -> user, a -> key, a -> role, b -> user, b -> key
+$
+import views
+router = APIRouter(dependencies=[Depends(key)])
+def a(socket, u=Depends(user)): ...
+router.add_api_websocket_route("/a", a, dependencies=[Depends(role)])
+router.add_api_websocket_route("/b", views.b)
+--- views.py
+from fastapi import Depends
+from data import user
+def b(socket, u=Depends(user)): ...
+
+### another library has a Depends of its own: none
+$
+from fast_depends import Depends as Other
+from taskiq import Depends as Task
+from mine import Depends as Mine
+@app.get("/x")
+def x(a=Other(user), b=Task(user), c=Mine(user)): ...
+--- mine.py
+def Depends(f): ...
+
+### a marker that may be another library's: none
+from fastapi import FastAPI
+from data import user
+try:
+    from fastapi import Depends
+except ImportError:
+    from fast_depends import Depends
+app = FastAPI()
+@app.get("/x")
+def x(a=Depends(user)): ...
+
+### a name that only a type checker sees: none
+$
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from data import user as load
+@app.get("/x")
+def x(a=Depends(load)): ...
+
+### a name that is imported in two ways: none
+$
+try:
+    from data import user as load
+except ImportError:
+    from data import role as load
+@app.get("/x")
+def x(a=Depends(load)): ...
+
+### a star import may bind any name, and one between the two is followed: y -> user
+from fastapi import Depends, FastAPI
+from data import *
+app = FastAPI()
+@app.get("/x")
+def x(a=Depends(user)): ...
+--- other.py
+from fastapi import Depends, FastAPI
+from handed import user
+app = FastAPI()
+@app.get("/y")
+def y(a=Depends(user)): ...
+--- handed.py
+from data import *
+
+### what a dependency is wrapped in decides what it does: none
+$
+from functools import lru_cache, partial
+from models import User
+@lru_cache
+def cached(db): return db.query(User).first()
+kept = user
+@app.get("/x")
+def x(
+    a=Depends(cached), b=Depends(lambda: user(1)), c=Depends(partial(user, 1)),
+    d=Depends(kept), e=Depends([user][0]), f=Depends(user if app else role),
+): ...
+
+### of two functions with the name, which runs is not known: none
+$
+from models import User
+def load(db): return db.query(User).first()
+def load(db): return db.query(User).all()
+@app.get("/x")
+def x(a=Depends(load)): ...
+
+### a class runs its constructor, and an instance its call: a -> Both.__init__, b -> Both.__call__, c -> Both.__call__, d -> Both.__call__
+$
+from models import User
+import data
+class Both:
+    def __init__(self, db): db.query(User)
+    def __call__(self, db): db.query(User)
+both = Both(1)
+@app.get("/a")
+def a(f=Depends(Both)): ...
+@app.get("/b")
+def b(f=Depends(Both(1))): ...
+@app.get("/c")
+def c(f=Depends(both)): ...
+@app.get("/d", dependencies=[Depends(both)])
+def d(): ...
+
+### a class that the parameter's type names: a -> Filter.__init__, b -> Filter.__init__, c -> Filter.__init__, d -> Filter.__init__
+$
+import filters
+from filters import Filter
+@app.get("/a")
+def a(f: Filter = Depends()): ...
+@app.get("/b")
+def b(f: Annotated[Filter, Depends()]): ...
+@app.get("/c")
+def c(f: Annotated[filters.Filter, Depends()]): ...
+@app.get("/d")
+def d(f: filters.Filter = Depends(use_cache=False)): ...
+@app.get("/e")
+def e(f=Depends(), g: user = Depends()): ...
+--- filters.py
+from models import User
+class Filter:
+    def __init__(self, db): db.query(User)
+
+### what a class depends on itself: x -> Service.__init__, Service.__init__ -> user
+$
+class Service:
+    def __init__(self, u=Depends(user)): ...
+@app.get("/x")
+def x(s: Annotated[Service, Depends()]): ...
+
+### a method that is inherited: a -> Base.__init__, b -> Base.__call__, c -> Base.load
+$
+from abc import ABC
+from typing import Protocol
+from base import Base
+class One(ABC, Base): ...
+class Two(One): ...
+two = Two()
+@app.get("/a")
+def a(s=Depends(Two)): ...
+@app.get("/b")
+def b(s=Depends(two)): ...
+@app.get("/c")
+def c(s=Depends(two.load)): ...
+--- base.py
+from models import User
+class Base:
+    def __init__(self, db): db.query(User)
+    def __call__(self, db): db.query(User)
+    def load(self, db): db.query(User)
+
+### a class that something else may decide for: none
+$
+from models import User
+from library import Part
+@decorated
+class A:
+    def __init__(self, db): db.query(User)
+class B:
+    def __new__(cls): ...
+    def __init__(self, db): db.query(User)
+class C:
+    def __init__(self, db): db.query(User)
+class D(Part, C): ...
+class E(metaclass=Single):
+    def __init__(self, db): db.query(User)
+class F:
+    @wrapped
+    def __init__(self, db): db.query(User)
+class G:
+    if app:
+        def __init__(self, db): db.query(User)
+    else:
+        def __init__(self): ...
+class H(C[int]): ...
+@app.get("/x")
+def x(a=Depends(A), b=Depends(B), d=Depends(D), e=Depends(E), f=Depends(F), g=Depends(G), h=Depends(H)): ...
+
+### its own constructor is a class's whatever its base is: x -> A.__init__
+$
+from models import User
+from library import Part
+class A(Part[int]):
+    def __init__(self, db): db.query(User)
+@app.get("/x")
+def x(a=Depends(A)): ...
+
+### a class without a constructor, and an instance of a library's: none
+$
+from fastapi.security import OAuth2PasswordBearer
+from dataclasses import dataclass
+from models import User
+scheme = OAuth2PasswordBearer(tokenUrl="x")
+@dataclass
+class Page:
+    u: int = Depends(user)
+@app.get("/x")
+def x(a=Depends(scheme), b: Page = Depends(), c=Depends(User)): ...
+
+### an instance that is given to a name twice: none
+$
+from models import User
+class A:
+    def __call__(self, db): db.query(User)
+class B:
+    def __call__(self, db): db.query(User)
+a = A()
+if app:
+    a = B()
+b = A() if app else B()
+def switch():
+    global c
+    c = B()
+c = A()
+@app.get("/x")
+def x(a=Depends(a), b=Depends(b), c=Depends(c)): ...
+
+### a method of an instance or of a class: a -> S.load, b -> S.load, c -> S.load, d -> S.count, e -> S.make, f -> S.count
+$
+import services
+from services import S, service
+@app.get("/a")
+def a(s=Depends(service.load)): ...
+@app.get("/b")
+def b(s=Depends(services.service.load)): ...
+@app.get("/c")
+def c(s=Depends(S().load)): ...
+@app.get("/d")
+def d(s=Depends(S.count)): ...
+@app.get("/e")
+def e(s=Depends(services.S.make)): ...
+@app.get("/f")
+def f(s=Depends(service.count)): ...
+--- services.py
+from models import User
+class S:
+    def load(self, db): db.query(User)
+    @staticmethod
+    def count(db): db.query(User)
+    @classmethod
+    def make(cls, db): db.query(User)
+service = S()
+
+### a method that is not called as it is written: none
+$
+from models import User
+class S:
+    def load(self, db): db.query(User)
+    @property
+    def one(self): return self.query(User)
+    @cached
+    def two(self, db): db.query(User)
+    def need(self, role):
+        def check(db): db.query(User)
+        return check
+    @app.get("/s")
+    def page(self, s=Depends(self.load)): ...
+service = S()
+@app.get("/x")
+def x(a=Depends(S.load), b=Depends(service.one), c=Depends(service.two), d=Depends(service.need("x")), e=Depends(service.none)): ...
+
+### the function that a function makes: a -> need.check, b -> need.check, need.check -> user
+$
+from guards import need
+admin = need("admin")
+@app.get("/a")
+def a(r=Depends(need("x"))): ...
+@app.get("/b", dependencies=[Depends(admin)])
+def b(): ...
+--- guards.py
+from fastapi import Depends
+from data import user
+def need(role):
+    def check(u=Depends(user)): return u
+    return check
+
+### a function that may make another, or a wrapper: none
+$
+from functools import wraps
+from models import User
+def one(role):
+    def a(db): return db.query(User)
+    def b(db): return db.query(User)
+    if role:
+        return a
+    return b
+def two(f):
+    @wraps(f)
+    def inner(db): return db.query(User)
+    return inner
+@wrapped
+def three(role):
+    def a(db): return db.query(User)
+    return a
+@app.get("/x")
+def x(a=Depends(one(1)), b=Depends(two(user)), c=Depends(three(1)), d=Depends(one)): ...
+
+### the method of a class is what its other methods name: C.page -> user
+$
+from models import User
+class C:
+    def role(self): ...
+    @app.get("/x")
+    def page(self, a=Depends(role), u=Depends(user)): ...
+
+### the list of a route: x -> user, x -> role, y -> key
+$
+@app.get("/x", dependencies=[Depends(user), Security(role)])
+def x(): ...
+@app.post("/y", dependencies=(Depends(key),))
+def y(): ...
+
+### the list of a router: x -> user, y -> user, y -> role
+$
+router = APIRouter(prefix="/r", dependencies=[Depends(user)])
+@router.get("/x")
+def x(): ...
+@router.get("/y", dependencies=[Depends(role)])
+def y(): ...
+@app.get("/z")
+def z(): ...
+
+### the lists on the way to the application: x -> user, x -> role, x -> key, y -> key
+from fastapi import Depends, FastAPI
+from routes import router
+from data import key, role
+app = FastAPI(dependencies=[Depends(key)])
+app.include_router(router, dependencies=[Depends(role)])
+@app.get("/y")
+def y(): ...
+--- routes.py
+from fastapi import APIRouter, Depends
+from data import user
+router = APIRouter(dependencies=[Depends(user)])
+@router.get("/x")
+def x(): ...
+
+### a router in a router: x -> user, x -> role, x -> key
+$
+inner = APIRouter()
+outer = APIRouter(dependencies=[Depends(user)])
+outer.include_router(inner, dependencies=[Depends(role)])
+app.include_router(outer, dependencies=[Depends(key)])
+@inner.get("/x")
+def x(): ...
+
+### a list under a name, or put together: a -> user, b -> user, b -> role, c -> user, c -> key, d -> user
+$
+from lists import COMMON
+MORE = [*COMMON, Depends(role)]
+guard = Depends(user)
+@app.get("/a", dependencies=COMMON)
+def a(): ...
+@app.get("/b", dependencies=MORE)
+def b(): ...
+@app.get("/c", dependencies=COMMON + [Depends(key)])
+def c(): ...
+@app.get("/d", dependencies=[guard])
+def d(): ...
+--- lists.py
+from fastapi import Depends
+from data import user
+COMMON = [Depends(user)]
+
+### a list that is not read, and one with an item that is not: b -> user
+$
+@app.get("/a", dependencies=[Depends(user)] if app else [])
+def a(): ...
+@app.get("/b", dependencies=[make(), Depends(user), Depends(lambda: 1)])
+def b(): ...
+@app.get("/c", dependencies=make(Depends(user)))
+def c(): ...
+@app.get("/d", dependencies=[Depends(f) for f in (user, role)])
+def d(): ...
+
+### an application that is mounted answers for itself: x -> role
+$
+main = FastAPI(dependencies=[Depends(user)])
+sub = FastAPI(dependencies=[Depends(role)])
+main.mount("/sub", sub)
+@sub.get("/x")
+def x(): ...
+
+### one router under two applications has what both add: x -> user
+$
+one = FastAPI(dependencies=[Depends(role)])
+two = FastAPI()
+router = APIRouter(dependencies=[Depends(user)])
+one.include_router(router, dependencies=[Depends(key)])
+two.include_router(router)
+@router.get("/x")
+def x(): ...
+
+### one router twice in one application has what that adds: x -> user
+$
+one = FastAPI(dependencies=[Depends(user)])
+router = APIRouter()
+one.include_router(router, prefix="/v1")
+one.include_router(router, prefix="/v2", dependencies=[Depends(role)])
+@router.get("/x")
+def x(): ...
+
+### a router on something that is not known has its own list only: x -> user
+$
+router = APIRouter(dependencies=[Depends(user)])
+def install(target):
+    target.include_router(router, dependencies=[Depends(role)])
+app.include_router(router, dependencies=[Depends(key)])
+@router.get("/x")
+def x(): ...
+
+### a router in itself ends: x -> user
+$
+a = APIRouter(dependencies=[Depends(user)])
+b = APIRouter()
+a.include_router(b)
+b.include_router(a)
+@a.get("/x")
+def x(): ...
+
+### a router with a prefix that is not read keeps its list: x -> user, x -> role
+$
+router = APIRouter(prefix=make(), dependencies=[Depends(user)])
+app.include_router(router, prefix=make(), dependencies=[Depends(role)])
+@router.get("/x")
+def x(): ...
+
+### a router that is made twice: none
+$
+if app:
+    router = APIRouter(dependencies=[Depends(user)])
+else:
+    router = APIRouter()
+other = APIRouter(dependencies=[Depends(user)])
+other = wrap(other)
+@router.get("/x")
+def x(): ...
+@other.get("/y")
+def y(): ...
+
+### a router of the project's own class: a -> user
+$
+class Plain(APIRouter):
+    kind = 1
+class PlainRouter(Plain): ...
+class OwnRouter(APIRouter):
+    def __init__(self, **given): super().__init__()
+class MixedRouter(Mixin, APIRouter): ...
+one = PlainRouter(dependencies=[Depends(user)])
+two = OwnRouter(dependencies=[Depends(user)])
+three = MixedRouter(dependencies=[Depends(user)])
+@one.get("/a")
+def a(): ...
+@two.get("/b")
+def b(): ...
+@three.get("/c")
+def c(): ...
+
+### another library's router of the name: none
+$
+from somewhere import APIRouter as TheirRouter, OtherRouter
+one = TheirRouter(dependencies=[Depends(user)])
+two = OtherRouter(dependencies=[Depends(user)])
+@one.get("/a")
+def a(): ...
+@two.get("/b")
+def b(): ...
+
+### routers that a function is given have what they share: register.view -> user, register.view -> key, register.view -> role
+$
+one = FastAPI(dependencies=[Depends(user), Depends(key)])
+def register(target):
+    @target.get("/x")
+    def view(u=Depends(role)): ...
+register(one)
+
+### two that differ share nothing: register.view -> role
+$
+one = FastAPI(dependencies=[Depends(user)])
+two = FastAPI(dependencies=[Depends(key)])
+def register(target):
+    @target.get("/x")
+    def view(u=Depends(role)): ...
+register(one)
+register(two)
+
+### an application that a function makes: make.inner -> user, x -> user, x -> role
+$
+from routes import router
+def make():
+    built = FastAPI(dependencies=[Depends(user)])
+    built.include_router(router)
+    @built.get("/i")
+    def inner(): ...
+    return built
+--- routes.py
+from fastapi import APIRouter, Depends
+from data import role
+router = APIRouter(dependencies=[Depends(role)])
+@router.get("/x")
+def x(): ...
+
+### a router that a class holds: Pages.index -> user
+$
+class Pages:
+    def __init__(self):
+        self.router = APIRouter(dependencies=[Depends(user)])
+        self.router.add_api_route("/i", self.index)
+    def index(self): ...
+
+### a test that mounts a router changes nothing: x -> user, x -> role
+$
+router = APIRouter(dependencies=[Depends(user)])
+app.include_router(router, dependencies=[Depends(role)])
+@router.get("/x")
+def x(): ...
+--- tests/test_x.py
+from fastapi import FastAPI
+from main import router
+app = FastAPI()
+app.include_router(router)
+
+### a test that replaces a dependency changes nothing: x -> user
+$
+@app.get("/x")
+def x(u=Depends(user)): ...
+--- conftest.py
+from data import user
+from main import app
+app.dependency_overrides[user] = lambda: 1
+--- tests/helpers.py
+from data import user
+from main import app
+app.dependency_overrides = {user: lambda: 1}
+
+### what the application itself replaces may never run: x -> own
+$
+import data
+from guards import Need, guard, service
+from models import User
+def own(db): return db.query(User)
+@app.get("/x")
+def x(a=Depends(user), b=Depends(role), c=Depends(key), d=Depends(Need), e=Depends(guard), f=Depends(service.load), g=Depends(own)): ...
+app.dependency_overrides[data.user] = other
+app.dependency_overrides.update({role: other, Need: other})
+app.dependency_overrides.setdefault(key, other)
+app.dependency_overrides = {guard: other, service.load: other}
+--- guards.py
+from models import User
+class Need:
+    def __init__(self, db): db.query(User)
+    def __call__(self, db): db.query(User)
+class Service:
+    def load(self, db): db.query(User)
+guard = Need(1)
+service = Service()
+
+### one instance that is replaced is not the others: x -> Need.__call__
+$
+from models import User
+class Need:
+    def __call__(self, db): db.query(User)
+one = Need()
+two = Need()
+@app.get("/x")
+def x(a=Depends(two)): ...
+@app.get("/y")
+def y(a=Depends(one)): ...
+app.dependency_overrides[one] = other
+
+### what replaces nothing: x -> user
+$
+@app.get("/x")
+def x(u=Depends(user)): ...
+app.dependency_overrides.clear()
+app.dependency_overrides.pop(user, None)
+app.dependency_overrides = {}
+del app.dependency_overrides[user]
+if user in app.dependency_overrides: ...
+
+### a decorator under the route's: x -> user, y -> user, z -> role
+$
+@app.get("/x")
+@limiter.limit("5/minute")
+def x(u=Depends(user)): ...
+@limited
+@app.get("/y")
+def y(u=Depends(user)): ...
+@app.get("/z", dependencies=[Depends(role)])
+@limited
+def z(): ...
+
+### an endpoint in the tests: test_app -> user
+$
+--- tests/test_app.py
+from fastapi import Depends, FastAPI
+from data import user
+app = FastAPI()
+@app.get("/x")
+def test_app(u=Depends(user)): ...

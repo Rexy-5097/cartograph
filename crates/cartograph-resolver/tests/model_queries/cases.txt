@@ -2,7 +2,7 @@ Which models each function reaches (#308, #309). Each case is a project: a
 line starting with three hashes names it, `--- path` starts a file, and `#= A B`
 at the end of a line says the models the function around that line reaches with
 the calls on it, `#= -` that it reaches none.
-`@django` and `@sqlalchemy` stand for the models below.
+`@django`, `@sqlalchemy` and `@sqlmodel` stand for the models below.
 
 @django
 from django.db import models
@@ -32,6 +32,26 @@ class Customer(Base):
 class SearchLog(Base):
     __tablename__ = "search_log"
     query: Mapped[str] = mapped_column()
+@end
+
+@sqlmodel
+from sqlmodel import Field, SQLModel
+
+class OrderBase(SQLModel):
+    query: str
+
+class Order(OrderBase, table=True):
+    id: int = Field(primary_key=True)
+
+class OrderCreate(OrderBase): pass
+
+class OrderRead(Order): pass
+
+class Customer(SQLModel, table=True):
+    id: int = Field(primary_key=True)
+
+    @classmethod
+    def from_orm(cls, row): return cls.cached(row)
 @end
 
 ### django manager methods
@@ -556,3 +576,234 @@ def f(s: Session, ks): return [x for Order in ks for x in s.query(Order)] #= -
 def g(s: Session, ks): return lambda Order: s.query(Order).all() #= -
 def h(s: Session, ks): return (lambda q=s.query(Order): q)() #= Order
 def i(s: Session, ks): return [Order.query.all() for Order in ks] #= -
+
+### a session's queries of a SQLModel
+--- models.py
+@sqlmodel
+--- crud.py
+import models
+from sqlmodel import Session, delete, func, select, update
+from sqlmodel.ext.asyncio.session import AsyncSession
+from models import Customer, Order, OrderCreate, OrderRead
+def a(session: Session): return session.exec(select(Order)) #= Order
+def b(session: Session): return session.exec(select(Order).where(Order.id == 1)).first() #= Order
+def c(session: Session): return session.exec(select(Order).offset(1).limit(2)).one() #= Order
+def d(session: Session): return session.exec(select(func.count()).select_from(Order)).all() #= Order
+def e(session: Session): return session.get(Order, 1) #= Order
+def f(session: Session): return session.exec(delete(Order)) #= Order
+def g(session: Session): return session.exec(update(models.Order).values(x=1)) #= Order
+def h(session: Session): return session.exec(select(Order, Customer).join(Customer)) #= Order Customer
+def i(session: Session): session.add(Order(id=1)) #= Order
+def j(session: Session, order): session.add(order) #= -
+async def k(s: AsyncSession): return await s.get(Order, 1) #= Order
+async def l(s: AsyncSession): return (await s.exec(select(Order))).all() #= Order
+def m(session: Session): return session.query(Order).all() #= Order
+def n(session: Session): return session.exec(select(OrderCreate)) #= -
+def o(session: Session): return session.get(OrderRead, 1) #= -
+def p(): return OrderCreate(query="x") #= -
+def q(cache): return cache.get(Order, 1) #= -
+def r(): return Order.query.desc() #= -
+def s(kinds): return kinds.get(Order, 1) #= -
+
+### a session's queries of a SQLModel handed on by its package
+--- app/models/__init__.py
+from .order import Order as Order
+from .order import *
+--- app/models/order.py
+@sqlmodel
+--- app/crud.py
+from app import models
+from app.models import Customer, Order
+from sqlmodel import Session, select
+def a(session: Session): return session.exec(select(Order)) #= Order
+def b(session: Session): return session.get(models.Order, 1) #= Order
+def c(session: Session): return session.exec(select(models.Order)) #= Order
+def d(session: Session): return session.get(Customer, 1) #= Customer
+
+### a SQLModel made from something else
+--- models.py
+@sqlmodel
+class Shared(SQLModel):
+    @classmethod
+    def model_validate(cls, row): return registry[row]
+class Line(Shared, table=True):
+    id: int = Field(primary_key=True)
+--- legacy.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Audit(Base):
+    __tablename__ = "audits"
+    @classmethod
+    def model_validate(cls, row): return row
+class Plain(Base):
+    __tablename__ = "plain"
+--- crud.py
+import models
+from models import Customer, Line, Order, OrderCreate, OrderRead
+from legacy import Audit, Plain
+def a(session, data):
+    order = Order.model_validate(data, update={"id": 1}) #= Order
+    session.add(order) #= -
+def b(data): return Order.from_orm(data) #= Order
+def c(data): return models.Order.parse_obj(data) #= Order
+def d(data): return Order.model_validate_json(data) #= Order
+def e(data): return Order.model_construct(**data) #= Order
+def f(rows): return [Order.model_validate(row) for row in rows] #= Order
+def g(data): return Customer.from_orm(data) #= -
+def h(data): return Customer.model_validate(data) #= Customer
+def i(data): return Line.model_validate(data) #= -
+def j(data): return Line.parse_obj(data) #= Line
+def k(data): return OrderCreate.model_validate(data) #= -
+def l(order): return OrderRead.model_validate(order) #= -
+def m(): return Order.model_json_schema() #= -
+def n(order): return Order.model_dump(order) #= -
+def o(row): return Audit.model_validate(row) #= -
+def p(row): return Plain.from_orm(row) #= -
+def q(Order, data): return Order.model_validate(data) #= -
+
+### a star import that brings another class of the model's name
+--- models.py
+@sqlmodel
+--- legacy.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Plain(Base):
+    __tablename__ = "plain"
+--- schemas.py
+from pydantic import BaseModel
+class Order(BaseModel):
+    id: int
+class Plain(BaseModel):
+    id: int
+--- both.py
+from models import Order
+from legacy import Plain
+--- held.py
+Order = find_model("Order")
+--- a.py
+from schemas import *
+def a(data): return Order.model_validate(data) #= -
+def b(): return Order(id=1) #= -
+def c(): return Plain(id=1) #= -
+def d(session): return session.get(Order, 1) #= -
+def e(data): return Customer.model_validate(data) #= Customer
+--- f.py
+from schemas import *
+def a(data):
+    from models import Order
+    return Order.model_validate(data) #= Order
+--- b.py
+from models import *
+from legacy import *
+def a(data): return Order.model_validate(data) #= Order
+def b(): return Plain(id=1) #= Plain
+--- c.py
+from both import *
+def a(data): return Order.model_validate(data) #= Order
+def b(): return Plain(id=1) #= Plain
+--- d.py
+from held import *
+def a(data): return Order.model_validate(data) #= Order
+--- e.py
+from schemas import *
+from thirdparty import *
+def a(data): return Order.model_validate(data) #= Order
+
+### a SQLModel and one other model of its name
+--- legacy.py
+@sqlalchemy
+--- models.py
+@sqlmodel
+--- a.py
+from legacy import Order
+def a(session): return session.query(Order).all() #= Order
+--- b.py
+from models import Order
+def a(session): return session.query(Order).all() #= -
+def b(data): return Order.model_validate(data) #= -
+def c(): return Order(id=1) #= -
+
+### a column in col
+--- models.py
+@sqlmodel
+--- crud.py
+import sqlmodel
+import sqlmodel as sm
+from sqlmodel import col, func, select
+from sqlmodel import col as c
+from models import Order
+def a(s): return s.exec(select(col(Order.id))) #= Order
+def b(s): return s.exec(select(func.count(col(Order.id)))) #= Order
+def d(s): return s.exec(select(col(Order.id).label("n"))) #= Order
+def e(s): return s.exec(select(c(Order.id))) #= Order
+def f(s): return s.exec(select(sqlmodel.col(Order.id), 1)) #= Order
+def g(s): return s.exec(select(sm.col(Order.id).desc())) #= Order
+def h(s): return s.exec(select((col(Order.id)))) #= Order
+def i(s): return col(Order.id) #= -
+def j(s): return s.exec(select(1).where(col(Order.id) == 1)) #= -
+--- other.py
+from grid import col
+from sqlmodel import select
+from models import Order
+def a(s): return s.exec(select(col(Order.id))) #= -
+
+### a session under a name of the project's own
+--- models.py
+@sqlmodel
+--- deps.py
+import typing
+from typing import Annotated, Any, TypeAlias
+from fastapi import Depends
+from redis import Redis
+from sqlmodel import Session
+from sqlmodel.ext.asyncio.session import AsyncSession
+from repo import OrderRepo
+def get_db(): ...
+SessionDep = Annotated[Session, Depends(get_db)]
+DatabaseDep = Annotated[Session, Depends(get_db)]
+DbDep = typing.Annotated[AsyncSession, Depends(get_db)]
+Typed: TypeAlias = Annotated[Session, Depends(get_db)]
+Maybe = Annotated[Session | None, Depends(get_db)]
+RepoDep = Annotated[OrderRepo, Depends(get_db)]
+StoreDep = Annotated[Redis, Depends(get_db)]
+Told = Annotated[Redis, "not a session"]
+Bag = Annotated[dict, Depends(get_db)]
+AnyDep = Annotated[Any, Depends(get_db)]
+Quoted = Annotated["Session", Depends(get_db)]
+Again = DatabaseDep
+class Plain: ...
+--- repo.py
+class OrderRepo:
+    def get(self, model, pk): ...
+--- package/__init__.py
+from deps import DatabaseDep as Database
+--- api.py
+from typing import Annotated
+from fastapi import Depends
+from sqlmodel import Session, select
+import deps
+from deps import Again, AnyDep, Bag, DatabaseDep, DbDep, Maybe, Plain, Quoted, RepoDep, SessionDep, StoreDep, Told, Typed
+from package import Database
+from elsewhere import OutsideDep
+from models import Order
+Here = Annotated[Session, Depends(deps.get_db)]
+def a(tx: DatabaseDep): return tx.get(Order, 1) #= Order
+def b(s: SessionDep): return s.get(Order, 1) #= Order
+async def c(conn: DbDep): return await conn.get(Order, 1) #= Order
+def d(tx: Typed): return tx.get(Order, 1) #= Order
+def e(tx: Maybe): return tx.get(Order, 1) #= Order
+def f(tx: Here): return tx.get(Order, 1) #= Order
+def g(tx: Database): return tx.get(Order, 1) #= Order
+def h(tx: Annotated[Session, Depends(deps.get_db)]): return tx.get(Order, 1) #= Order
+def i(db: DatabaseDep): return db.get(Order, 1) #= Order
+def j(tx: DatabaseDep): return tx.query(Order).all() #= Order
+def k(db: RepoDep): return db.get(Order, 1) #= -
+def l(db: Bag): return db.get(Order, 1) #= -
+def m(kv: StoreDep): return kv.get(Order, 1) #= -
+def n(kv: Told): return kv.get(Order, 1) #= -
+def o(db: AnyDep): return db.get(Order, 1) #= Order
+def p(db: OutsideDep): return db.get(Order, 1) #= Order
+def q(tx: Again): return tx.get(Order, 1) #= -
+def r(tx: Plain): return tx.get(Order, 1) #= -
+def s(tx: RepoDep): return tx.exec(select(Order)) #= Order
+def t(db: Quoted): return db.get(Order, 1) #= Order

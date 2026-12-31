@@ -408,6 +408,10 @@ routes are refused.
 
 ## What is out of scope
 
+The `dependencies=` of a router, an inclusion or an application take no part in a
+path. They are followed along the same mounts, as
+[Python helper calls](python-calls.md#fastapi-dependencies) says.
+
 A route is declared by a decorator, by `FastAPI`'s `add_api_route` or by
 Flask's `add_url_rule` (#323), and each is served where its router is. The
 handler given to a call is a reference and is followed as in a

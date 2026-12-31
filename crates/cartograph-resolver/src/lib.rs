@@ -44,7 +44,8 @@
 //!   handlers to the models they use.
 //! - [`python_calls`] — a Python function's call to a module-level helper,
 //!   resolved through the file's bindings, kept where the helper reaches an
-//!   ORM access within a bounded number of hops.
+//!   ORM access within a bounded number of hops. The functions that `FastAPI`
+//!   calls before an endpoint, `Depends(…)`, are followed there too.
 //! - [`access_cache`] and [`dependencies`] — the per-file cache for ORM access
 //!   resolution, keyed on what each resolution actually read.
 //!
@@ -97,9 +98,9 @@
 //!   model is resolved: `Model(...)`, `Model.objects.…`, `Model.query.…`, and
 //!   the calls of `SQLAlchemy` and Django that are given it, `select(Model)`,
 //!   `session.query(Model)`, `get_object_or_404(Model)`. A handler reaches one
-//!   in a helper only through a call to a module-level function
-//!   ([`python_calls`]): a method on a service or repository object is not
-//!   followed, and raw SQL is not linked to models.
+//!   in a helper only through a call to a module-level function, or through a
+//!   dependency of `FastAPI` ([`python_calls`]): a call of a method on a service
+//!   or repository object is not followed, and raw SQL is not linked to models.
 //! - **Compose every prefix.** An `include_router` or `register_blueprint`
 //!   whose child is not followed to its declaration, or a prefix applied by a
 //!   project-local helper, does not compose.
@@ -146,6 +147,7 @@ pub mod urlconf;
 mod receivers;
 pub mod senders;
 mod shared_table;
+mod sqlmodel;
 mod view_methods;
 mod wrappers;
 
@@ -186,7 +188,7 @@ pub use orm::{
     discover_accesses, discover_accesses_tracked, discover_models,
 };
 pub use packages::{Followed, ProjectConfig};
-pub use python_calls::add_python_call_edges;
+pub use python_calls::{Dependencies, add_python_call_edges};
 pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix, with_known_end};
 pub use senders::Senders;
 pub use symbolic::SymbolicValue;

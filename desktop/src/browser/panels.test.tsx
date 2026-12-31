@@ -97,6 +97,10 @@ describe("ImpactPanel", () => {
         info={(id) => parts.get(id)} onNode={noop} onEdge={noop} onSource={noop} />,
     );
     expect(count(marked, "(default)")).toBe(1);
+    // Then not everything counted is proved, and the note says so.
+    expect(html).toContain("Only proven connections count, so anything under “Gaps in the map”");
+    expect(marked).not.toContain("Only proven connections count");
+    expect(marked).toContain("which hold only while a setting keeps its default. Anything under");
   });
 
   it("says when nothing depends on the target", () => {

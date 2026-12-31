@@ -18,6 +18,7 @@ ORM base is the evidence; a name that looks like a model is not.
 | Framework | Recognised bases |
 |---|---|
 | SQLAlchemy | `DeclarativeBase`; `db.Model`, unless it is shown to be something else; `<object>.Model`, when the object is shown to be a Flask-SQLAlchemy one (below); `Base` or `Model`, when it is shown to be a declarative base (below) |
+| SQLModel | `SQLModel` of `sqlmodel`, or a class of the project that inherits from it; and the class itself says `table=True` ([below](#sqlmodel-321)) |
 | Django | `models.Model`, unless it is shown to be something else; `Model`, when it is shown to be Django's (below) |
 
 Only module-scope classes are considered; a model defined inside a function is
@@ -158,6 +159,7 @@ and every edge. An import never resolves to a stub either
 | Flask-SQLAlchemy model without `__tablename__`, its base the `Model` of a `db` traced to `SQLAlchemy(...)` | `Derived` — the class name in snake case, `blog_post` for `BlogPost` ([below](#flask-sqlalchemys-default-329)) |
 | SQLAlchemy model without `__tablename__` that inherits from a model with a table | `Shared` — the parent's table; under Flask-SQLAlchemy only when it has no primary key of its own ([below](#a-model-that-inherits-from-another-one-343)) |
 | any other SQLAlchemy model without `__tablename__` | **Unresolved** |
+| SQLModel model without `__tablename__` | `Derived` — the class name in lower case, `heroteam` for `HeroTeam`, or the `__tablename__` of a base ([below](#sqlmodel-321)) |
 | Django without `db_table`, the model's own `Meta.app_label` is a string literal | `Derived` — `<app_label>_<modelname>` |
 | Django without `db_table`, `Meta.app_label` assigned something else | **Unresolved** |
 | Django model whose base, at any depth, sets `app_label` or `db_table` in its `Meta`, or `proxy` to anything but a literal `False`; or a `Meta` in the chain extends a class outside the model's bases, or is bound by assignment; or a base inside the project does not resolve to one class | **Unresolved** — the option may be inherited |
@@ -314,6 +316,60 @@ A base from outside the project is assumed not to decide it, and the evidence
 says so: ``assumes UserMixin (outside the project) set no __tablename__ and no
 primary key``.
 
+### SQLModel (#321)
+
+```python
+class UserBase(SQLModel):              # a schema, no table
+    email: str
+
+class User(UserBase, table=True):      # the table `user`
+    id: int | None = Field(default=None, primary_key=True)
+
+class UserPublic(UserBase):            # a schema again
+    id: int
+```
+
+**Only `table=True` makes a model**, in the statement of the class itself. A
+class without it is no model, no candidate and no rival, whatever it is called
+and whatever it inherits from: `class LogRead(Log)` under a table model `Log` has
+no table, and neither has a class with `table=False`. So the schemas beside a
+model never make its name ambiguous.
+
+**`SQLModel` is read by what binds it**, as `Model` is above: imported from
+`sqlmodel` or a module in it, under any name, as `sm.SQLModel`, by
+`from sqlmodel import *`, or handed on by modules of the project. A class of the
+project that inherits from it counts too, at any depth and under any name:
+`class Base(SQLModel)`, or one that is called `SQLModel` itself. Every binding
+that runs has to be one.
+
+The table is the first of these that applies:
+
+| Written | Table |
+|---|---|
+| `registry=...` in the class statement, `__abstract__ = True`, or an `__abstract__` that is not read | **Unresolved** — such a class is a base |
+| a base, at any depth, that is a table model itself, or may be | **Unresolved**, also with a `__tablename__` |
+| `__tablename__ = "orders"` in the class, annotated or not | `Declared` |
+| any other `__tablename__` or a `__table__` in the class | **Unresolved** |
+| a base that does not resolve to one class, or is not a name (`Generic[T]`, a call); a metaclass; a base with an `__init_subclass__` | **Unresolved** |
+| the nearest base that has a `__tablename__`, in the order Python looks, is under `SQLModel` and gives a string literal | that name; the evidence says which base |
+| that base has a method, `@declared_attr def __tablename__(cls)`, another value, or a `__table__`; or it is a plain mixin | **Unresolved** — it says what the table is called |
+| none of these | the class name in lower case, with no underscores |
+
+A base from outside the project is assumed not to name the table, and the
+evidence says so: ``assumes Audited (outside the project) set no
+__tablename__``.
+
+Where `table` is not a literal, `table=IS_TABLE` or `**options`, it is not known
+whether the class is a model. It is listed as a candidate, as a class whose base
+is not read is ([below](#a-base-outside-the-analysed-tree-162)). So is one that
+says `table=True` under a base from a library:
+`class Account(SQLModelBaseUserDB, table=True)`. Under a base that is known to be
+something else, such as pydantic's `BaseModel`, `table=True` means nothing.
+
+These rules are taken from SQLModel's documentation and from what is known of its
+source; they were not checked by running the library. The least certain is the
+one for a table model under another table model, which is why it is refused.
+
 ## A base outside the analysed tree (#162)
 
 ```python
@@ -334,6 +390,11 @@ inherits it directly (``inherited through `LogBase` ``):
 
 > base `AbstractLogEntry` (imported from `auditlog.models`) is not in the
 > analysed tree, so whether the class is a model, and its table, are unknown
+
+The summary counts these as `possible models`, when there are any, and the text
+of `match` lists each with its place and its reason. A SQLModel class whose
+`table` is not a literal is one of them too, with that as the reason (#321), and
+so is a SQLModel that shares its name with a model of SQLAlchemy or Django.
 
 `match --json` lists it in `orm` in the shape every model with an unresolved
 table already has: no `table`, that reason in `table_evidence`
@@ -403,11 +464,16 @@ Only a call that names the model is an access.
 | `.join(Customer)`, `.outerjoin`, `.select_from`, `.with_entities`, `.add_columns` on any of these queries | `Query` |
 | `Order.query.filter_by(…)`, Flask-SQLAlchemy's, unless the model declares `query` itself | `Query`, or `Persist` for `delete` and `update` |
 | `Order(...)` | `Persist` |
+| `Order.model_validate(...)`, `model_validate_json`, `model_construct`, and the older `from_orm`, `parse_obj`, `parse_raw`, `construct`, on a SQLModel model, unless it or a base in the project declares that method itself (#321) | `Persist` |
 
 `_default_manager` and `_base_manager` are read like `objects`. The model may
 be written `models.Order`, through the import that binds `models`, or under
 another name, `from shop.models import Order as OrderModel`. Several models in
-one call are each an access.
+one call are each an access. SQLAlchemy's calls take a SQLModel model as well as
+one of its own, and `session.exec(select(Order))` is read by its `select`. A
+column in SQLModel's `col` is the column: `select(col(Order.id))` (#321). A model
+that is made is shown as `Persist` whether or not it is then saved; the
+`session.add(order)` after it is not read.
 
 **An argument alone proves nothing** (#309): `cache.get(Order, key)` and
 `registry.query(Order)` read no table. The call has to be the ORM's. A function
@@ -416,7 +482,11 @@ known by
 
 - what the code says it holds: `s: Session`, `with SessionLocal() as s`,
   `s = Session(engine)`, `db = SQLAlchemy()` in this module or the one it is
-  imported from. The last value before the call counts;
+  imported from. The last value before the call counts. A name for a type with
+  something beside it is read by the type: `tx: DatabaseDep` is a session when
+  this module, or the one that `DatabaseDep` is imported from, says
+  `DatabaseDep = Annotated[Session, Depends(get_db)]`, and `db: RepoDep` is none
+  when that type is a class of the project with a `get` of its own (#321);
 - where nothing says, its name: one that ends in `session`, `db` or one ending
   in `_db`, on any object (`self._session`, `db.session`,
   `info.context["db"]`), or a call of a name with `session` in it,
@@ -466,7 +536,9 @@ an import.
 **A builtin's name is the builtin.** `raise Warning("…")` in a file that binds
 no `Warning` raises Python's, although a model is called `Warning` (#266). Other
 names that nothing in the file binds are still taken for the model, since a star
-import may supply them; for a builtin's name, the star import has to be one that
+import may supply them. They are not when the star imports are known to bring
+another class of the name: `User` after `from app.schemas import *`, where
+`app/schemas.py` declares a `User` of its own (#321). For a builtin's name, the star import has to be one that
 brings the model in. `Warning.objects.all()` is always the model's: the builtin
 has no `objects`.
 
@@ -475,6 +547,13 @@ removed from the model set entirely and listed in `ambiguous` — 25 such names
 in SQLAlchemy's own repository, 158 in Django's. The framework makes no
 difference, nor does the spelling of the base: `class User(database.Model)` in
 one service and `class User(Base)` in another are both refused.
+
+There is one exception. When one class is a model of SQLAlchemy or Django and
+every other class of the name is a SQLModel, as in a project on its way to
+SQLModel, the one that is no SQLModel is used, and its links are drawn as if it
+were alone (#321). Each SQLModel is listed with the possible models, with the
+place of the other as the reason, and nothing reaches it: an import that leads to
+it is no access to the other one either.
 
 ## Class-based views: `queryset` (#126) and `model` (#333)
 
@@ -624,17 +703,25 @@ Raw SQL mapping is a possible future milestone.
 - `session` and `db` are read by name: a class from outside the project, bound
   to such a name and asked for a model, `db.get(Order, key)`, is taken for a
   session.
-- Only SQLAlchemy and Django. The models of SQLModel, Peewee, Tortoise, ormar,
+- Only SQLAlchemy, SQLModel and Django. The models of Peewee, Tortoise, ormar,
   PynamoDB, cqlengine, umongo, Redis OM and other Python ORMs are not
   recognised, although several call their base `Model` or `models.Model`: no
-  node, no access edge, and no table under Django's rules. The FastAPI template
-  in the corpus uses SQLModel, and correctly yields zero models. A `db.Model`
+  node, no access edge, and no table under Django's rules. A `db.Model`
   from a library that is neither known nor read is taken for Flask-SQLAlchemy's
   (above).
+- Of SQLModel these are not read: what a `__tablename__` method of the project
+  returns, such as one that makes snake case; `table` set in `model_config`
+  rather than in the class statement; a model kept in a variable,
+  `CRUDBase(User)` with `session.get(self.model, id)`; and queries whose `select`
+  comes only from `from sqlmodel import *`.
+- An alias of an alias, `Db = DatabaseDep`, a `type` statement, and an alias
+  written with its module, `deps.DatabaseDep`, are not followed to the type of a
+  session. Nor is the annotation of a parameter that is kept on an object:
+  `self.tx = tx`.
 - Django's default table is derived only from a literal `Meta.app_label` or
   from the `apps.py` of the model's own package (see above). An `apps.py` in a
   parent package is not used.
-- The schema (`__table_args__`), the database a session or `Base` is bound to,
+- The schema (`__table_args__`, `MetaData(schema=...)`), the database a session or `Base` is bound to,
   `__bind_key__` and Django's `managed = False` are not read: tables of one name
   are one node (see [Edges](#edges)).
 - A base from outside the project (a library mixin) cannot be read. It is
@@ -663,8 +750,9 @@ Raw SQL mapping is a possible future milestone.
 - `__tablename__ = None`, and a `@declared_attr` that returns `None`, ask
   SQLAlchemy for the parent's table. They are not read, and the table stays
   unresolved.
-- Relationships between models (`ForeignKey`, `relationship(...)`) are not
-  read.
+- Relationships between models (`ForeignKey`, `relationship(...)`, SQLModel's
+  `Relationship(...)`, `foreign_key=` and `link_model=`) are not read. A link
+  table that is a class of its own is a model.
 - Shadow detection is file-wide rather than flow-sensitive, so it is
   conservative — it can drop a valid access.
 - Inside a function, a `del` of the model's name, a capture pattern in a
