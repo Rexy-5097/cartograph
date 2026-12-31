@@ -22,8 +22,9 @@ use cartograph_parser::model::{Callee, FileAnalysis, QueryCall, Span, Symbol, Sy
 use crate::dependencies::ResolutionContext;
 use crate::imports::{ModuleIndex, Resolution};
 use crate::orm::{
-    AccessKind, OrmFlavor, OrmModel, bound_in_an_enclosing_function, import_binds, module_is_in,
-    resolves_to_the_model, shadows_model, within,
+    AccessKind, Ancestor, OrmFlavor, OrmModel, bound_in_an_enclosing_function, class_at,
+    class_bindings, import_binds, linearize, module_is_in, resolves_to_the_model, shadows_model,
+    within,
 };
 
 /// `Django` queryset methods that express a query. Those that begin with `a`
@@ -121,6 +122,18 @@ const NO_QUERY_METHODS: [&str; 7] = [
 
 /// The names `Django` itself gives a model's manager.
 const MANAGERS: [&str; 3] = ["objects", "_default_manager", "_base_manager"];
+
+/// The methods that make an instance of a `SQLModel` from something else (#321).
+/// The last four are the names of the first pydantic.
+const MAKES_ONE: [&str; 7] = [
+    "model_validate",
+    "model_validate_json",
+    "model_construct",
+    "from_orm",
+    "parse_obj",
+    "parse_raw",
+    "construct",
+];
 
 /// The packages whose `select`, `func` and the like build a `SQLAlchemy` query.
 const SQLALCHEMY: [&str; 2] = ["sqlalchemy", "sqlmodel"];
@@ -322,8 +335,15 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
             |name: &String| self.models.contains_key(name) || self.aliases.contains(&name.as_str());
         // Cheap, and answers for nearly every call there is.
         let place = path.iter().position(may_be_one)?;
-        let kind = match &path[place + 1..] {
+        let rest = &path[place + 1..];
+        let made_by = match rest {
+            [method] if MAKES_ONE.contains(&method.as_str()) => Some(method.as_str()),
+            _ => None,
+        };
+        let kind = match rest {
             [] => AccessKind::Persist,
+            // `Order.model_validate(data)` is `Order(...)` in other words.
+            [_] if made_by.is_some() => AccessKind::Persist,
             [manager, method] if MANAGERS.contains(&manager.as_str()) => {
                 if DJANGO_WRITE_METHODS.contains(&method.as_str()) {
                     AccessKind::Persist
@@ -357,6 +377,9 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
         {
             return None;
         }
+        if made_by.is_some_and(|method| !self.is_made_by(&reached.model, method, deps)) {
+            return None;
+        }
         // `objects` is Django's manager on a Django model only.
         if kind == AccessKind::Unknown && !self.is_of(&reached.model, OrmFlavor::Django) {
             return None;
@@ -372,25 +395,63 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
     /// Whether `query` of a model is its query: the model is `SQLAlchemy`'s,
     /// and has no column of that name (`SearchLog.query.desc()`).
     fn has_a_query(&self, model: &str) -> bool {
-        self.is_of(model, OrmFlavor::SqlAlchemy)
-            && self
-                .models
-                .get(model)
-                .and_then(|model| Some((model, self.index.file(&model.file)?)))
-                .is_some_and(|(model, declaring)| {
-                    !declaring.symbols.iter().any(|symbol| {
-                        symbol.name == "query"
-                            && symbol.enclosing.as_deref() == Some(model.name.as_str())
-                            && within(symbol.span, model.span)
-                    })
+        self.models
+            .get(model)
+            // A SQLModel has no `query`; what is called so is a column, which
+            // its base may declare.
+            .filter(|model| matches!(model.flavor, OrmFlavor::SqlAlchemy | OrmFlavor::Unspecified))
+            .and_then(|model| Some((model, self.index.file(&model.file)?)))
+            .is_some_and(|(model, declaring)| {
+                !declaring.symbols.iter().any(|symbol| {
+                    symbol.name == "query"
+                        && symbol.enclosing.as_deref() == Some(model.name.as_str())
+                        && within(symbol.span, model.span)
                 })
+            })
+    }
+
+    /// Whether `method` of a model is the one of `SQLModel` that makes an
+    /// instance: not on another ORM's model, and not where the model or a class
+    /// of the project that it inherits from declares its own.
+    fn is_made_by(&self, model: &str, method: &str, deps: &mut ResolutionContext) -> bool {
+        let Some(model) = self.models.get(model) else {
+            return false;
+        };
+        let declared = self.index.file(&model.file).and_then(|file| {
+            let class = class_at(file, &model.name, model.span.start_line)?;
+            Some((file, class))
+        });
+        let Some((file, class)) = declared.filter(|_| model.flavor == OrmFlavor::SqlModel) else {
+            return false;
+        };
+        let me = Ancestor::Class(file.path.clone(), class.name.clone(), class.span.start_line);
+        let (mut stack, mut memo) = (Vec::new(), HashMap::new());
+        let order = linearize(self.index, file, class, &me, &mut stack, deps, &mut memo);
+        order.is_some_and(|(order, _)| {
+            !order.iter().any(|ancestor| {
+                let Ancestor::Class(path, name, line) = ancestor else {
+                    return false;
+                };
+                self.index
+                    .file(path)
+                    .and_then(|file| Some((file, class_at(file, name, *line)?)))
+                    .is_some_and(|(file, class)| {
+                        class_bindings(file, class, method).next().is_some()
+                    })
+            })
+        })
     }
 
     /// Whether a model is, or may be, one of this ORM's.
     pub(crate) fn is_of(&self, model: &str, flavor: OrmFlavor) -> bool {
         self.models
             .get(model)
-            .is_some_and(|model| model.flavor == flavor || model.flavor == OrmFlavor::Unspecified)
+            .is_some_and(|model| match model.flavor {
+                OrmFlavor::Unspecified => true,
+                // `SQLAlchemy` runs a SQLModel's queries.
+                OrmFlavor::SqlModel => flavor == OrmFlavor::SqlAlchemy,
+                own => own == flavor,
+            })
     }
 
     /// What a call does with the models it is given: `select(Order)`,
@@ -685,6 +746,44 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
         // `s = None`, until it is given one.
         let mut values = values.filter(|words| !matches!(words, [none] if none == "None"));
         let words = values.next()?;
+        self.judged_words(words, method, deps).or_else(|| {
+            let mut words = words.iter();
+            words.find_map(|word| self.judged_alias(word, method, deps))
+        })
+    }
+
+    /// [`Self::judged_words`], for a word that is the project's name for
+    /// another type: `DatabaseDep = Annotated[Session, Depends(get_db)]`, here
+    /// or in the module it is imported from (#321). An alias of an alias is not
+    /// followed.
+    fn judged_alias(&self, word: &str, method: &str, deps: &mut ResolutionContext) -> Option<bool> {
+        let (declaring, name) = match self.index.resolve_python_tracked(self.file, word, deps) {
+            Resolution::Local { .. } => (self.file, word.to_owned()),
+            Resolution::Declared { file, name, .. } => {
+                deps.record_file(&file);
+                (self.index.file(&file)?, name)
+            }
+            _ => return None,
+        };
+        let mut aliases = declaring.query_facts.annotated.iter().rev();
+        let (_, words) = aliases.find(|(alias, _)| *alias == name)?;
+        let queries = Queries {
+            file: declaring,
+            models: self.models,
+            index: self.index,
+            aliases: Vec::new(),
+        };
+        queries.judged_words(words, method, deps)
+    }
+
+    /// Whether a value that these words annotate or make is a session, `None`
+    /// when they do not say.
+    fn judged_words(
+        &self,
+        words: &[String],
+        method: &str,
+        deps: &mut ResolutionContext,
+    ) -> Option<bool> {
         if words.iter().any(|word| {
             NO_SESSION.contains(&word.as_str()) || word.to_lowercase().contains("cache")
         }) || words

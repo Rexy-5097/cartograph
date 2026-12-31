@@ -33,6 +33,7 @@
 //!   `__all__`, which is Python's genuine export list.
 
 mod class_keys;
+mod class_table;
 mod indentation;
 mod query_calls;
 mod restx;
@@ -1247,6 +1248,7 @@ impl<'a> Walker<'a, '_> {
             symbol.other_bases = other_bases;
         }
         self.keep_class_keys(node);
+        self.keep_class_table(node);
         self.keep_class_methods(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
@@ -1345,6 +1347,7 @@ impl<'a> Walker<'a, '_> {
             }
             if let Some(right) = node.child_by_field_name("right") {
                 if self.scope.is_empty() {
+                    self.keep_annotated(left, right);
                     self.keep_model_options(unwrap_python_value(right));
                     let value = self.router_value(right);
                     if value != RouterValue::default() {

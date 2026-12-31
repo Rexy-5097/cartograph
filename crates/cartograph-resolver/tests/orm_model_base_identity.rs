@@ -451,7 +451,7 @@ fn issue_255_a_tablename_with_no_base_outside_the_tree_is_no_candidate() {
 #[test]
 fn issue_255_a_tablename_is_a_candidate_whatever_the_outside_base_is_called() {
     let a = row_in(
-        "from sqlmodel import SQLModel\n\nclass Row(SQLModel):\n    __tablename__ = \"rows\"\n",
+        "from tables import TableModel\n\nclass Row(TableModel):\n    __tablename__ = \"rows\"\n",
         &[],
     );
     assert!(a.models.is_empty() && a.accesses.is_empty());
@@ -906,7 +906,7 @@ fn issue_255_subclasses_of_an_unproven_model_are_candidates_too() {
 #[test]
 fn issue_255_a_subclass_of_a_candidate_takes_its_orm() {
     let a = row_in(
-        "from sqlmodel import SQLModel\n\nclass User(SQLModel):\n    __tablename__ = \"u\"\n\nclass Row(User):\n    pass\n",
+        "from tables import TableModel\n\nclass User(TableModel):\n    __tablename__ = \"u\"\n\nclass Row(User):\n    pass\n",
         &[],
     );
     assert_eq!(candidate(&a, "User").0, OrmFlavor::SqlAlchemy);

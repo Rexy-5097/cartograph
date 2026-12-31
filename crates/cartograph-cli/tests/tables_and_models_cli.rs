@@ -1,5 +1,6 @@
 //! What `trace` and `blast` say of a table that more than one model has: a
 //! model that shares its parent's (#343), and models that each name it (#327).
+//! And what a project written with `SQLModel` reaches (#321).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -351,4 +352,78 @@ fn a_table_of_refused_models_is_explained_beside_a_function_of_its_name() {
             assert!(said.contains(function) && !said.contains(table), "{said}");
         }
     }
+}
+
+// ── SQLModel (#321) ─────────────────────────────────────────────────────
+
+/// The project of the issue.
+#[test]
+fn a_request_reaches_the_table_of_a_sqlmodel() {
+    let tree = Tree::new(
+        "sqlmodel",
+        &[
+            (
+                "main.py",
+                "from fastapi import FastAPI\nfrom sqlmodel import Session, select\n\
+                 from models import Order\napp = FastAPI()\n\n\
+                 @app.get(\"/api/orders\")\ndef list_orders(session: Session):\n    \
+                 return session.exec(select(Order)).all()\n",
+            ),
+            (
+                "models.py",
+                "from sqlmodel import Field, SQLModel\n\n\
+                 class OrderRead(SQLModel):\n    id: int\n\n\
+                 class Order(SQLModel, table=True):\n    \
+                 id: int | None = Field(default=None, primary_key=True)\n",
+            ),
+            (
+                "web/api.ts",
+                "export const listOrders = () => fetch(\"/api/orders\");\n",
+            ),
+        ],
+    );
+    let summary = tree.text(&["."]);
+    for line in [
+        "ORM models 1 classes recognised",
+        "database tables 1 models that resolved",
+    ] {
+        assert!(summary.contains(line), "{line}: {summary}");
+    }
+    assert!(!summary.contains("possible models"), "{summary}");
+    let trace = tree.text(&["trace", "listOrders"]);
+    assert!(
+        trace.contains(
+            "Order maps to table \"order\"; derived \"order\" by SQLModel's default, the class name in lower case"
+        ),
+        "{trace}"
+    );
+}
+
+/// What is not known to be a table is counted, and `match` says why.
+#[test]
+fn a_sqlmodel_whose_table_is_not_a_literal_is_said_to_be_refused() {
+    let tree = Tree::new(
+        "sqlmodel-refused",
+        &[(
+            "models.py",
+            "from sqlmodel import SQLModel\nfrom flags import IS_TABLE\n\n\
+             class Order(SQLModel, table=IS_TABLE):\n    id: int\n",
+        )],
+    );
+    let summary = tree.text(&["."]);
+    for line in [
+        "ORM models 0 classes",
+        "possible models 1 may be models, but are not used: no table or edge",
+        "cartograph match . why the refusal happened",
+    ] {
+        assert!(summary.contains(line), "{line}: {summary}");
+    }
+    let text = tree.text(&["match", "."]);
+    assert!(
+        text.contains(
+            "1 possible model(s), not used — no table, no edge Order: models.py:4 \
+             table not resolved: `table` is given `IS_TABLE`, which is not a literal"
+        ),
+        "{text}"
+    );
 }

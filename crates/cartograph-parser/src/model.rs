@@ -324,6 +324,8 @@ pub struct ModuleFacts {
     /// What each class body says about a primary key, for the classes that say
     /// anything: one that is not here declares none.
     pub class_keys: Vec<ClassKeys>,
+    /// What each class statement says of a table, for those that say anything.
+    pub class_tables: Vec<ClassTable>,
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
@@ -451,6 +453,30 @@ pub struct ClassKeys {
     pub reaches_subclasses: bool,
     /// Whether `__table_args__` may hold a `PrimaryKeyConstraint`.
     pub args_may_hold_one: bool,
+}
+
+/// What the keywords of a class statement say of a table (#321):
+/// `class Order(SQLModel, table=True)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassTable {
+    /// The class.
+    pub class: Span,
+    /// Its `table`.
+    pub table: TableKeyword,
+    /// Whether it is given a `registry`, which makes it a base and no table.
+    pub has_registry: bool,
+}
+
+/// What a class statement says for `table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableKeyword {
+    /// Nothing.
+    Absent,
+    /// `True` or `False`; `None` is no table either.
+    Is(bool),
+    /// Something else, or `**options` that may hold it, with the name it is
+    /// written as when it is one.
+    Unread(Option<String>),
 }
 
 /// What a file says about the values its module-scope names hold, so that a
@@ -657,6 +683,11 @@ pub struct QueryFacts {
     /// a session's, `db = SQLAlchemy()`, in source order. Kept in a file
     /// without calls too: another imports the name.
     pub module_held: Vec<(String, Vec<String>)>,
+    /// The module's names for a type with what goes with it, and the names in
+    /// the type alone: `Session` for
+    /// `DatabaseDep = Annotated[Session, Depends(get_db)]` (#321). Kept in a
+    /// file without calls too.
+    pub annotated: Vec<(String, Vec<String>)>,
 }
 
 /// A call given names by position: `select(Order)`,

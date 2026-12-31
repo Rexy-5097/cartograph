@@ -31,7 +31,8 @@ fn every_query_reaches_the_models_the_table_says() {
                 let (path, source) = file.split_once('\n').unwrap_or((file, ""));
                 let source = source
                     .replace("@django\n", shared("django"))
-                    .replace("@sqlalchemy\n", shared("sqlalchemy"));
+                    .replace("@sqlalchemy\n", shared("sqlalchemy"))
+                    .replace("@sqlmodel\n", shared("sqlmodel"));
                 (path.trim().to_owned(), source)
             })
             .collect();

@@ -40,6 +40,7 @@ use crate::model_base::{
 };
 use crate::model_queries::{Access, Queries};
 use crate::shared_table::share_tables;
+use crate::sqlmodel::{self, says_it_is_a_table};
 use cartograph_parser::model::{
     AssignedValue, CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact,
     Symbol, SymbolKind, TypeCheckingBlock,
@@ -54,6 +55,9 @@ use serde::{Deserialize, Serialize};
 pub enum OrmFlavor {
     /// A `SQLAlchemy` declarative model.
     SqlAlchemy,
+    /// A `SQLModel` class that says `table=True` (#321). `SQLAlchemy` runs its
+    /// queries, but names its table differently.
+    SqlModel,
     /// A `Django` model.
     Django,
     /// A model whose base is bound to more than one ORM's, declaring neither
@@ -366,6 +370,9 @@ pub struct OrmAnalysis {
     /// name ambiguous, no access resolves to them, and they get no node or
     /// edge. Listed so that a refusal is visible rather than silent. Sorted
     /// by file, then line.
+    ///
+    /// A `SQLModel` that shares its name with one model of another ORM is here
+    /// too, with that as the reason (#321).
     pub unresolved_candidates: Vec<OrmModel>,
     /// Access sites whose model resolved.
     pub accesses: Vec<OrmAccessSite>,
@@ -444,13 +451,21 @@ impl OrmAnalysis {
             .filter(|f| !is_stub(&f.path))
             .collect();
         let mut trace = ModelTrace::new(Some(&index));
-        let discovered = discover_project_models(&declaring, &index, &mut trace);
+        let mut discovered = discover_project_models(&declaring, &index, &mut trace);
+        let sqlmodel = sqlmodel::discover(&declaring, &index, &mut trace);
+        for model in sqlmodel.models {
+            let same = |known: &OrmModel| known.file == model.file && known.span == model.span;
+            if !discovered.iter().any(same) {
+                discovered.push(model);
+            }
+        }
         let recognised: HashMap<(String, String), OrmFlavor> = discovered
             .iter()
             .map(|m| ((m.file.clone(), m.name.clone()), m.flavor))
             .collect();
         analysis.unresolved_candidates =
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
+        analysis.unresolved_candidates.extend(sqlmodel.refused);
         let mut models = discovered;
         models.retain(|model| !is_the_declarative_base(model, &index));
         for model in &mut models {
@@ -464,6 +479,9 @@ impl OrmAnalysis {
             by_name.entry(model.name.clone()).or_default().push(model);
         }
         for (name, mut classes) in by_name {
+            analysis
+                .unresolved_candidates
+                .extend(sqlmodel::giving_way(&mut classes));
             match classes.pop() {
                 Some(only) if classes.is_empty() => {
                     analysis.models.insert(name, only);
@@ -479,6 +497,10 @@ impl OrmAnalysis {
                 }
             }
         }
+
+        analysis
+            .unresolved_candidates
+            .sort_by(|a, b| (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line)));
 
         analysis.model_fingerprint = ModelSetFingerprint::of(&analysis.models);
 
@@ -1276,7 +1298,8 @@ fn discover_project_models(
                         let evidence = parent.and_then(|parent| match parent.flavor {
                             OrmFlavor::Django => Some(BaseEvidence::Django),
                             OrmFlavor::SqlAlchemy => Some(BaseEvidence::SqlAlchemy),
-                            OrmFlavor::Unspecified => None,
+                            // `table=True` is not inherited.
+                            OrmFlavor::SqlModel | OrmFlavor::Unspecified => None,
                         });
                         if let Some(evidence) = evidence {
                             let inherited = parent.and_then(|parent| parent.assumes.as_ref());
@@ -1429,6 +1452,16 @@ fn discover_unresolved_candidates(
                         .as_ref()?;
                     Some((target.1.clone(), taken.get(target)?))
                 });
+                // Whatever such a base is, its schemas have no table (#321).
+                let is_a_schema = |flavor: OrmFlavor| {
+                    flavor == OrmFlavor::SqlModel && !says_it_is_a_table(file, class)
+                };
+                if parent
+                    .as_ref()
+                    .is_some_and(|(_, parent)| is_a_schema(parent.flavor))
+                {
+                    continue;
+                }
                 let this = if let Some((parent_name, parent)) = parent {
                     Taken {
                         flavor: spoken_orm(file, class).unwrap_or(parent.flavor),
@@ -1449,7 +1482,7 @@ fn discover_unresolved_candidates(
                             });
                         possible_flavor(declarations, index, recognised, &taken)
                     });
-                    let Some(flavor) = flavor else {
+                    let Some(flavor) = flavor.filter(|flavor| !is_a_schema(*flavor)) else {
                         continue;
                     };
                     Taken {
@@ -1458,6 +1491,9 @@ fn discover_unresolved_candidates(
                         ambiguous: true,
                     }
                 };
+                if trace.sqlmodel_base(file, class).is_some() {
+                    continue;
+                }
                 let candidate = unresolved_candidate(python, index, file, class, &this);
                 if candidate.is_some() || this.unproven.is_some() || this.ambiguous {
                     added.push((key, this, candidate));
@@ -1488,13 +1524,23 @@ fn taken_for_itself(
     class: &Symbol,
     trace: &mut ModelTrace<'_, '_>,
 ) -> Option<Taken> {
+    let is_a_table = says_it_is_a_table(file, class);
     let unproven = class
         .bases
         .iter()
         .find(|base| {
-            is_model_spelling(base) && trace.base(file, base) == Some(BaseVerdict::Unproven)
+            if is_a_table {
+                trace.verdict(file, base) == BaseVerdict::Unproven
+            } else {
+                is_model_spelling(base) && trace.base(file, base) == Some(BaseVerdict::Unproven)
+            }
         })
         .cloned();
+    // `table=True` means nothing where every base is known to be another
+    // library's or the project's own.
+    if is_a_table && unproven.is_none() {
+        return None;
+    }
     let flavor = match (spoken_orm(file, class), &unproven) {
         (Some(flavor), _) => flavor,
         (None, Some(base)) => match conventional_evidence(base) {
@@ -1504,6 +1550,10 @@ fn taken_for_itself(
         },
         (None, None) => return None,
     };
+    // `crate::sqlmodel` has decided what this is.
+    if trace.sqlmodel_base(file, class).is_some() {
+        return None;
+    }
     Some(Taken {
         flavor,
         unproven: unproven.map(|base| (base, None)),
@@ -1541,7 +1591,7 @@ fn possible_flavor(
 }
 
 /// The module-level classes of a file.
-fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
+pub(crate) fn top_level(file: &FileAnalysis) -> impl Iterator<Item = &Symbol> {
     file.symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Class && s.enclosing.is_none())
@@ -1768,10 +1818,12 @@ fn unread_reason(unread: &[UnreadBase]) -> String {
 }
 
 /// The ORM only whose models say what a class says of itself:
-/// `__tablename__` is `SQLAlchemy`'s, a model field or a model-only `Meta`
-/// option Django's.
+/// `table=True` is `SQLModel`'s, `__tablename__` `SQLAlchemy`'s, a model field or
+/// a model-only `Meta` option Django's.
 fn spoken_orm(file: &FileAnalysis, class: &Symbol) -> Option<OrmFlavor> {
-    if declares_tablename(file, class) {
+    if says_it_is_a_table(file, class) {
+        Some(OrmFlavor::SqlModel)
+    } else if declares_tablename(file, class) {
         Some(OrmFlavor::SqlAlchemy)
     } else {
         speaks_django_vocabulary(file, class).then_some(OrmFlavor::Django)
@@ -2282,7 +2334,7 @@ fn resolve_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Tabl
         // SQLAlchemy 2.0 requires __tablename__ on a declarative model; a
         // model without one is either abstract or uses a naming callback this
         // analysis cannot see.
-        OrmFlavor::SqlAlchemy => TableName::Unresolved {
+        OrmFlavor::SqlAlchemy | OrmFlavor::SqlModel => TableName::Unresolved {
             reason: "no __tablename__ declared".into(),
         },
         // Django derives `applabel_modelname`, and the app label comes from
@@ -2300,12 +2352,18 @@ fn resolve_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Tabl
 }
 
 /// An explicitly declared table name, if the class states one.
-fn declared_table(file: &FileAnalysis, class: &Symbol, flavor: OrmFlavor) -> Option<TableName> {
+pub(crate) fn declared_table(
+    file: &FileAnalysis,
+    class: &Symbol,
+    flavor: OrmFlavor,
+) -> Option<TableName> {
     // SQLAlchemy declares on the class; Django declares inside a nested Meta.
     let (attribute, assignment) = match flavor {
         // A method alone (`@declared_attr`) declares no name to read.
-        OrmFlavor::SqlAlchemy if !declares_tablename(file, class) => return None,
-        OrmFlavor::SqlAlchemy => (
+        OrmFlavor::SqlAlchemy | OrmFlavor::SqlModel if !declares_tablename(file, class) => {
+            return None;
+        }
+        OrmFlavor::SqlAlchemy | OrmFlavor::SqlModel => (
             "__tablename__",
             one_assignment(
                 "__tablename__",
@@ -2822,8 +2880,9 @@ pub(crate) fn within(inner: Span, outer: Span) -> bool {
 /// The one permissive case is [`Resolution::NotBound`]: a star import, a
 /// conditional import or a name bound by machinery this analysis does not
 /// model. Refusing those would trade M07's false positives for false
-/// negatives, so they are allowed and the reason is recorded here. A builtin's
-/// name is the exception: see [`is_the_builtin`].
+/// negatives, so they are allowed and the reason is recorded here. There are
+/// two exceptions: a builtin's name, see [`is_the_builtin`], and a name that a
+/// star import is known to bind to another class, see [`star_brings_another`].
 pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
@@ -2851,8 +2910,32 @@ pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
         Resolution::Unresolved { .. }
         | Resolution::Ambiguous { .. }
         | Resolution::Module { .. } => false,
-        Resolution::NotBound => true,
+        Resolution::NotBound => !star_brings_another(file, declared, index, deps),
     }
+}
+
+/// Whether the star imports of `file` bind the name of `model` to another
+/// class: `from app.schemas import *`, where `schemas` has a `User` of its own
+/// (#321).
+///
+/// Only a class says so. What a variable of that name holds is not read, and
+/// `User = get_user_model()` is the model itself.
+fn star_brings_another(
+    file: &FileAnalysis,
+    model: &OrmModel,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let Resolution::Declared { file: at, name, .. } =
+        index.resolve_python_star_tracked(file, &model.name, deps)
+    else {
+        return false;
+    };
+    let is_a_class = |module: &FileAnalysis| {
+        let mut symbols = module.symbols.iter();
+        symbols.any(|s| s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name)
+    };
+    (at != model.file || name != model.name) && index.file(&at).is_some_and(is_a_class)
 }
 
 /// Whether `name(...)` in `file` calls Python's builtin of that name rather
