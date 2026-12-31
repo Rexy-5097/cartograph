@@ -242,6 +242,9 @@ impl<'a, 'i> ClassViews<'a, 'i> {
             || self.handed_on.contains(class.name.as_str())
             || is_named_as_a_test(&file.path)
                 && self.handed_on_in_tests.contains(class.name.as_str())
+            // `except ImportError: class Upload(View)` declares the class for
+            // when the import of another one fails.
+            || !self.means_one_thing(file, &class.name)
             || !class.bases.iter().all(|b| self.means_one_thing(file, b))
         {
             return None;

@@ -361,6 +361,90 @@ add_export(views.Given)
 => POST /broken/ = strong broken.Broken.as_view
 => POST /control/ = no-match
 
+### a class that may be either of two leaves the view as it was
+--- shop/urls.py
+from django.urls import path
+from . import starred, views
+urlpatterns = [
+    path('itself/', views.Itself.as_view()),
+    path('ours/', views.Ours.as_view()),
+    path('starred/', starred.Starred.as_view()),
+    path('beside/', starred.Beside.as_view()),
+    path('taken/', views.Taken.as_view()),
+    path('later/', views.Later.as_view()),
+    path('mixed/', views.Mixed.as_view()),
+    path('based/', views.Based.as_view()),
+    path('one/', views.One.as_view()),
+    path('control/', views.Control.as_view()),
+]
+--- shop/views.py
+from django.views import View
+from .compat import Base, Mix, Single
+try:
+    from extra_views import Itself
+except ImportError:
+    class Itself(View):
+        def get(self, request): ...
+try:
+    from .paid import Ours
+except ImportError:
+    class Ours(View):
+        def get(self, request): ...
+try:
+    import extra_views
+    Taken = extra_views.Taken
+except ImportError:
+    class Taken(View):
+        def get(self, request): ...
+class Later(View):
+    def get(self, request): ...
+try:
+    from extra_views import Later
+except ImportError:
+    pass
+class Mixed(Mix, View):
+    def get(self, request): ...
+class Based(Base): ...
+class One(Single): ...
+class Control(View):
+    def get(self, request): ...
+--- shop/compat.py
+from django.views import View
+try:
+    from extra_views import Base, Mix
+except ImportError:
+    class Mix: ...
+    class Base(View):
+        def get(self, request): ...
+class Single(View):
+    def get(self, request): ...
+--- shop/paid.py
+from django.views import View
+class Ours(View):
+    def post(self, request): ...
+--- shop/starred.py
+from django.views.generic import TemplateView
+try:
+    from .everything import *
+except ImportError:
+    class Starred(TemplateView): ...
+class Beside(TemplateView): ...
+--- shop/everything.py
+from django.views import View
+class Starred(View):
+    def post(self, request): ...
+=> POST /itself/ = strong views.Itself.as_view
+=> POST /ours/ = strong views.Ours.as_view
+=> POST /starred/ = strong starred.Starred.as_view
+=> POST /beside/ = no-match
+=> POST /taken/ = strong views.Taken.as_view
+=> POST /later/ = strong views.Later.as_view
+=> POST /mixed/ = strong views.Mixed.as_view
+=> POST /based/ = strong views.Based.as_view
+=> GET /one/ = strong views.One.as_view
+=> POST /one/ = no-match
+=> POST /control/ = no-match
+
 ### and what cannot add one does not
 --- shop/urls.py
 from django.urls import path

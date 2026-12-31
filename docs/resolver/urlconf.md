@@ -290,9 +290,12 @@ framework that the URL conf names itself, `TemplateView.as_view(…)`.
 
 The methods are taken as **not known**, and the view keeps every request, when:
 
-- a base is not in the table and not read, such as one of another library, one
-  that may be either of two (`try` / `except ImportError`), a call or
-  `ListView[Order]`; view sets are such a base;
+- a base is not in the table and not read, such as one of another library, a call
+  or `ListView[Order]`; view sets are such a base;
+- the class itself or a base may be either of two, in the file that declares it or
+  in the one that names it: `try: from lib import Upload` with a `class Upload` of
+  the project under `except ImportError`. An import of the same name counts
+  wherever it stands in the file, and so does a star import that may bring it;
 - a class has a metaclass, a `dispatch`, `setup`, `as_view`,
   `http_method_not_allowed`, `__getattr__`, `__getattribute__`, `__new__` or
   `__init_subclass__` of its own, uses `locals()`, `exec` and the like, or sets

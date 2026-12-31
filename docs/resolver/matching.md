@@ -85,7 +85,8 @@ is weaker for it.
 `HEAD` goes where `GET` does, and `OPTIONS` is never ruled out. Methods that are
 stated and not read (`methods=NAMES`, `**options`) rule nothing out. Nor does
 a class under a route decorator, unless it is a [Flask-RESTX](routers.md)
-resource, or a route on an object whose class is derived from the frameworks'.
+resource. Nor does a route on an object whose class is derived from the
+frameworks'.
 
 A string passed to the global fetch (bare, or as `window.fetch`,
 `globalThis.fetch` or `self.fetch`) with no method option rules out
