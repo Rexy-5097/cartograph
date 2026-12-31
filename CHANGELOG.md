@@ -26,6 +26,8 @@ request too, and not less well, the result is ambiguous and nothing is linked.
   has the setting, its default and the line in `prefix_defaults`. Documents that carry
   it declare schema `1.8`; all others are unchanged. The MCP answers and the desktop
   panels mark it too.
+- When a request has no match, `match` names the routes it may be one to that are
+  behind a prefix it could not read, with the reason.
 - Neither the environment nor an env file is read. The decision is
   [ADR-0026](docs/adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md).
 

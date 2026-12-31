@@ -25,7 +25,9 @@ use std::path::Path;
 use cartograph_core::PrefixDefault;
 use cartograph_pipeline::absence::NO_BACKEND_ROUTES;
 use cartograph_resolver::matching::{AmbiguityReason, Candidate};
-use cartograph_resolver::{MatchResult, MatchStatus, NormalizationNote, UnsupportedReason};
+use cartograph_resolver::{
+    CanonicalRoute, MatchResult, MatchStatus, NormalizationNote, UnsupportedReason,
+};
 use serde::Serialize;
 
 use crate::error::{CliError, ErrorCode, ExitCode};
@@ -479,6 +481,7 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
             MatchStatus::Unsupported => render_refusal(out, result),
             _ => {
                 let _ = writeln!(out, "    ↓ no matching route");
+                render_behind_a_prefix(out, &analysis.may_be_behind_a_prefix(result));
             }
         }
     }
@@ -488,6 +491,34 @@ fn render_decisions(out: &mut String, analysis: &Analysis) {
 fn render_defaults(out: &mut String, candidate: &Candidate, pad: &str) {
     for default in &candidate.route.dispatch.prefix_defaults {
         let _ = writeln!(out, "{pad}rests on a default: {}", default.short());
+    }
+}
+
+/// The routes a request without a match may be one to, had their prefix been
+/// read (#328). The `--json` payload is frozen, so only the text says it.
+fn render_behind_a_prefix(out: &mut String, routes: &[&CanonicalRoute]) {
+    const SHOWN: usize = 3;
+    let mut said: Vec<String> = Vec::new();
+    for route in routes {
+        let declared = &route.provenance;
+        let handler = declared.handler.as_ref();
+        let line = format!(
+            "{}:{}  {route}{}  ({})",
+            declared.file,
+            declared.span.start_line,
+            handler.map(|h| format!("  → {h}")).unwrap_or_default(),
+            route.dispatch.prefix_unread.as_deref().unwrap_or_default()
+        );
+        // A router that is included twice has each of its routes twice.
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    }
+    for line in said.iter().take(SHOWN) {
+        let _ = writeln!(out, "      may be {line}");
+    }
+    if said.len() > SHOWN {
+        let _ = writeln!(out, "      and {} more", said.len() - SHOWN);
     }
 }
 

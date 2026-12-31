@@ -397,6 +397,18 @@ Every match decision with its candidates, confidence and evidence, including
 the refusals. This command's `--json` document is the input to the M07 benchmark
 and the M08 calibration dataset, so its payload shape is frozen.
 
+Under a request without a match, the text names the routes it may be one to, when they
+are served behind a prefix that was not read and the request ends with their path (#328).
+It says why the prefix is not known, names three at most, and counts the rest:
+
+```text
+web/api.ts:4  UNKNOWN /beta/thing
+    ↓ no matching route
+      may be app/routers.py:24  GET /thing  → beta_thing  (`beta` is included with a prefix that is not known: settings.beta_prefix has no default)
+```
+
+This is a reason to look, and no link. `--json` does not have it.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--exclude-tests` | off | Leave out client calls observed in a test path, with their decisions, and every relationship whose source is in one. See [Leaving test code out](#leaving-test-code-out). |

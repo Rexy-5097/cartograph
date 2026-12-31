@@ -151,6 +151,28 @@ impl Analysis {
         })
     }
 
+    /// The routes that a request with no match may be one to, because they are
+    /// served behind a prefix that was not read (#328): the end of the request is
+    /// the path the route is declared with. Empty for any other decision.
+    #[must_use]
+    pub fn may_be_behind_a_prefix(&self, result: &MatchResult) -> Vec<&CanonicalRoute> {
+        if result.status != MatchStatus::NoMatch {
+            return Vec::new();
+        }
+        let excluded = self.test_exclusion.is_some();
+        let from_test = is_test(&result.client.provenance.file);
+        let routes = self.endpoints.iter().map(|endpoint| &endpoint.route);
+        routes
+            .filter(|route| route.dispatch.prefix_unread.is_some())
+            .filter(|route| !(excluded && is_test(&route.provenance.file)))
+            // The application sends nothing to what only a test serves.
+            .filter(|route| from_test || !route.dispatch.in_tests)
+            // A prefix makes the path longer and never shorter.
+            .filter(|route| result.client.path.segments.len() >= route.path.segments.len())
+            .filter(|route| may_reach_route(result, route))
+            .collect()
+    }
+
     /// The refused requests written in the file that declares `node`, by line,
     /// at most `limit`. Not necessarily written in `node`.
     #[must_use]
