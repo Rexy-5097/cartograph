@@ -2,7 +2,7 @@ Which models each function reaches (#308, #309). Each case is a project: a
 line starting with three hashes names it, `--- path` starts a file, and `#= A B`
 at the end of a line says the models the function around that line reaches with
 the calls on it, `#= -` that it reaches none.
-`@django` and `@sqlalchemy` stand for the models below.
+`@django`, `@sqlalchemy` and `@sqlmodel` stand for the models below.
 
 @django
 from django.db import models
@@ -32,6 +32,26 @@ class Customer(Base):
 class SearchLog(Base):
     __tablename__ = "search_log"
     query: Mapped[str] = mapped_column()
+@end
+
+@sqlmodel
+from sqlmodel import Field, SQLModel
+
+class OrderBase(SQLModel):
+    query: str
+
+class Order(OrderBase, table=True):
+    id: int = Field(primary_key=True)
+
+class OrderCreate(OrderBase): pass
+
+class OrderRead(Order): pass
+
+class Customer(SQLModel, table=True):
+    id: int = Field(primary_key=True)
+
+    @classmethod
+    def from_orm(cls, row): return cls.cached(row)
 @end
 
 ### django manager methods
@@ -556,3 +576,46 @@ def f(s: Session, ks): return [x for Order in ks for x in s.query(Order)] #= -
 def g(s: Session, ks): return lambda Order: s.query(Order).all() #= -
 def h(s: Session, ks): return (lambda q=s.query(Order): q)() #= Order
 def i(s: Session, ks): return [Order.query.all() for Order in ks] #= -
+
+### a session's queries of a SQLModel
+--- models.py
+@sqlmodel
+--- crud.py
+import models
+from sqlmodel import Session, delete, func, select, update
+from sqlmodel.ext.asyncio.session import AsyncSession
+from models import Customer, Order, OrderCreate, OrderRead
+def a(session: Session): return session.exec(select(Order)) #= Order
+def b(session: Session): return session.exec(select(Order).where(Order.id == 1)).first() #= Order
+def c(session: Session): return session.exec(select(Order).offset(1).limit(2)).one() #= Order
+def d(session: Session): return session.exec(select(func.count()).select_from(Order)).all() #= Order
+def e(session: Session): return session.get(Order, 1) #= Order
+def f(session: Session): return session.exec(delete(Order)) #= Order
+def g(session: Session): return session.exec(update(models.Order).values(x=1)) #= Order
+def h(session: Session): return session.exec(select(Order, Customer).join(Customer)) #= Order Customer
+def i(session: Session): session.add(Order(id=1)) #= Order
+def j(session: Session, order): session.add(order) #= -
+async def k(s: AsyncSession): return await s.get(Order, 1) #= Order
+async def l(s: AsyncSession): return (await s.exec(select(Order))).all() #= Order
+def m(session: Session): return session.query(Order).all() #= Order
+def n(session: Session): return session.exec(select(OrderCreate)) #= -
+def o(session: Session): return session.get(OrderRead, 1) #= -
+def p(): return OrderCreate(query="x") #= -
+def q(cache): return cache.get(Order, 1) #= -
+def r(): return Order.query.desc() #= -
+def s(kinds): return kinds.get(Order, 1) #= -
+
+### a session's queries of a SQLModel handed on by its package
+--- app/models/__init__.py
+from .order import Order as Order
+from .order import *
+--- app/models/order.py
+@sqlmodel
+--- app/crud.py
+from app import models
+from app.models import Customer, Order
+from sqlmodel import Session, select
+def a(session: Session): return session.exec(select(Order)) #= Order
+def b(session: Session): return session.get(models.Order, 1) #= Order
+def c(session: Session): return session.exec(select(models.Order)) #= Order
+def d(session: Session): return session.get(Customer, 1) #= Customer

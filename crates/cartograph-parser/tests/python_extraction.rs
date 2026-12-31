@@ -16,7 +16,7 @@ use cartograph_parser::diagnostics::DiagnosticKind;
 use cartograph_parser::model::{
     AssignedValue, Callee, ConcatPart, ExportStatus, FileAnalysis, HttpMethodHint, IncludedUrlConf,
     ModuleFacts, ParseStatus, RouteDeclarationStyle, RouteObservation, RouterFacts, SourceLanguage,
-    StringFact, Symbol, SymbolKind, TemplatePart, UrlObservation,
+    StringFact, Symbol, SymbolKind, TableKeyword, TemplatePart, UrlObservation,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -1278,6 +1278,40 @@ fn bases_that_are_not_names_and_dunder_all_are_recorded_for_the_resolver() {
     let json = serde_json::to_value(&analysis).unwrap();
     assert!(json.get("dunder_all").is_none(), "{json}");
     assert!(json["symbols"][1].get("other_bases").is_none(), "{json}");
+}
+
+#[test]
+fn what_a_class_statement_says_of_a_table_is_kept() {
+    let analysis = analyze_source(
+        "class A(M, table=True): ...\nclass B(M, table=False): ...\nclass C(M, table=(True)): ...\nclass D(M, table=FLAG): ...\nclass E(M, table=conf.TABLES): ...\nclass F(M, table=not x): ...\nclass G(M, **opts): ...\nclass H(M, table=None): ...\nclass I(M, registry=r): ...\nclass J(M, table=True, **opts): ...\nclass K(M): ...\nclass L(M, metaclass=T, frozen=True): ...\nclass N: ...\n",
+    );
+    let unread = |name: Option<&str>| TableKeyword::Unread(name.map(str::to_owned));
+    let expected = [
+        ("A", TableKeyword::Is(true), false),
+        ("B", TableKeyword::Is(false), false),
+        ("C", TableKeyword::Is(true), false),
+        ("D", unread(Some("FLAG")), false),
+        ("E", unread(Some("conf.TABLES")), false),
+        ("F", unread(None), false),
+        ("G", unread(Some("**opts")), false),
+        ("H", TableKeyword::Is(false), false),
+        ("I", TableKeyword::Absent, true),
+        ("J", TableKeyword::Is(true), false),
+    ];
+    let found = &analysis.module_facts.class_tables;
+    // A class that says nothing of a table is not among them.
+    assert_eq!(found.len(), expected.len());
+    for (said, (class, table, has_registry)) in found.iter().zip(expected) {
+        assert_eq!(said.class, find(&analysis, class).span, "{class}");
+        assert_eq!(
+            (&said.table, said.has_registry),
+            (&table, has_registry),
+            "{class}"
+        );
+    }
+    // The `parse --json` document does not change.
+    let json = serde_json::to_string(&analysis).unwrap();
+    assert!(!json.contains("class_tables"), "{json}");
 }
 
 #[test]

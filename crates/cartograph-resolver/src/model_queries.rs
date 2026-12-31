@@ -372,25 +372,31 @@ impl<'q, 'f, S: BuildHasher> Queries<'q, 'f, S> {
     /// Whether `query` of a model is its query: the model is `SQLAlchemy`'s,
     /// and has no column of that name (`SearchLog.query.desc()`).
     fn has_a_query(&self, model: &str) -> bool {
-        self.is_of(model, OrmFlavor::SqlAlchemy)
-            && self
-                .models
-                .get(model)
-                .and_then(|model| Some((model, self.index.file(&model.file)?)))
-                .is_some_and(|(model, declaring)| {
-                    !declaring.symbols.iter().any(|symbol| {
-                        symbol.name == "query"
-                            && symbol.enclosing.as_deref() == Some(model.name.as_str())
-                            && within(symbol.span, model.span)
-                    })
+        self.models
+            .get(model)
+            // A SQLModel has no `query`; what is called so is a column, which
+            // its base may declare.
+            .filter(|model| matches!(model.flavor, OrmFlavor::SqlAlchemy | OrmFlavor::Unspecified))
+            .and_then(|model| Some((model, self.index.file(&model.file)?)))
+            .is_some_and(|(model, declaring)| {
+                !declaring.symbols.iter().any(|symbol| {
+                    symbol.name == "query"
+                        && symbol.enclosing.as_deref() == Some(model.name.as_str())
+                        && within(symbol.span, model.span)
                 })
+            })
     }
 
     /// Whether a model is, or may be, one of this ORM's.
     pub(crate) fn is_of(&self, model: &str, flavor: OrmFlavor) -> bool {
         self.models
             .get(model)
-            .is_some_and(|model| model.flavor == flavor || model.flavor == OrmFlavor::Unspecified)
+            .is_some_and(|model| match model.flavor {
+                OrmFlavor::Unspecified => true,
+                // `SQLAlchemy` runs a SQLModel's queries.
+                OrmFlavor::SqlModel => flavor == OrmFlavor::SqlAlchemy,
+                own => own == flavor,
+            })
     }
 
     /// What a call does with the models it is given: `select(Order)`,

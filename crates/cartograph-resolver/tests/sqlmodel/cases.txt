@@ -1,0 +1,410 @@
+What each SQLModel class is (#321). Each case is a project: a line that starts
+with three hashes names it, the text after it is `models.py`, and `--- path`
+starts another file. After a class, `#= ` is its table and what that rests on;
+`#= ? ` is a part of the reason why a model has none, `#= ~ ` a part of the
+reason why it is not known to be a model, and `#= -` says that it is nothing at
+all. No case may have an ambiguous name, or a model that it does not state.
+
+### the default
+from sqlmodel import Field, SQLModel
+class Order(SQLModel, table=True): #= order
+    id: int | None = Field(default=None, primary_key=True)
+class HeroTeam(SQLModel, table=True): #= heroteam
+    id: int = Field(primary_key=True)
+class HTTPLog(SQLModel, table=True): #= httplog
+    id: int = Field(primary_key=True)
+class Order_Line(SQLModel, table=True): #= order_line
+    id: int = Field(primary_key=True)
+class Said(SQLModel, table=(True)): #= said
+    id: int = Field(primary_key=True)
+
+### a model and its schemas
+from sqlmodel import Field, Relationship, SQLModel
+class UserBase(SQLModel): #= -
+    email: str = Field(index=True)
+class User(UserBase, table=True): #= user
+    id: int = Field(primary_key=True)
+    items: list["Item"] = Relationship(back_populates="owner")
+class UserCreate(UserBase): #= -
+    password: str
+class UserPublic(UserBase): #= -
+    id: int
+class UsersPublic(SQLModel): #= -
+    data: list[UserPublic]
+class Item(SQLModel, table=True): #= item
+    id: int = Field(primary_key=True)
+    owner_id: int = Field(foreign_key="user.id")
+    owner: User = Relationship(back_populates="items")
+
+### a schema of the same name elsewhere is no rival
+from sqlmodel import Field, SQLModel
+class Note(SQLModel, table=True): #= note
+    id: int = Field(primary_key=True)
+--- schemas.py
+from sqlmodel import SQLModel
+from pydantic import BaseModel
+class Note(SQLModel): #= -
+    text: str
+--- api.py
+from pydantic import BaseModel
+class Note(BaseModel): #= -
+    text: str
+
+### a class that inherits from a table is none
+from sqlmodel import Field, SQLModel
+class Log(SQLModel, table=True): #= log
+    id: int = Field(primary_key=True)
+class LogRead(Log): #= -
+    extra: str = ""
+class Named(Log): #= -
+    __tablename__ = "named"
+class Off(Log, table=False): #= -
+    extra: str = ""
+class Deeper(LogRead): #= -
+    extra: str = ""
+
+### said not to be one
+from sqlmodel import SQLModel
+class A(SQLModel, table=False): #= -
+    pass
+class B(SQLModel, table=None): #= -
+    pass
+class C(SQLModel): #= -
+    __tablename__ = "c"
+
+### what it states
+from typing import ClassVar
+from sqlmodel import Field, MetaData, SQLModel
+class A(SQLModel, table=True): #= declared orders
+    __tablename__ = "orders"
+class B(SQLModel, table=True): #= declared lines
+    __tablename__: str = "lines"
+class C(SQLModel, table=True): #= declared cs
+    __tablename__: ClassVar[str] = "cs"
+class D(SQLModel, table=True): #= d
+    __table_args__ = {"schema": "shop"}
+class E(SQLModel, table=True): #= e
+    metadata = MetaData(schema="shop")
+class F(SQLModel, table=True): #= declared fs
+    __tablename__ = "fs"  # type: ignore
+    __table_args__ = ({"extend_existing": True},)
+
+### a name that is not a literal
+from sqlmodel import SQLModel
+from sqlalchemy.orm import declared_attr
+NAME = "computed"
+class A(SQLModel, table=True): #= ? __tablename__ is not a string literal
+    __tablename__ = NAME
+class B(SQLModel, table=True): #= ? __tablename__ is not a string literal
+    __tablename__ = f"{NAME}_b"
+class C(SQLModel, table=True): #= ? __tablename__ is not a string literal
+    @declared_attr
+    def __tablename__(cls): return "c"
+class D(SQLModel, table=True): #= ? __table__ is not a string literal
+    __table__ = make_table()
+
+### how SQLModel is imported
+import sqlmodel
+import sqlmodel as sm
+from sqlmodel import SQLModel as Table
+from sqlmodel.main import SQLModel
+class A(sqlmodel.SQLModel, table=True): #= a
+    pass
+class B(sm.SQLModel, table=True): #= b
+    pass
+class C(Table, table=True): #= c
+    pass
+class D(SQLModel, table=True): #= d
+    pass
+--- starred.py
+from sqlmodel import *
+class E(SQLModel, table=True): #= e
+    pass
+
+### a library that may be missing
+try:
+    from sqlmodel import SQLModel
+except ImportError:
+    SQLModel = object
+class A(SQLModel, table=True): #= a
+    pass
+
+### handed on by the project
+from app.db import SQLModel
+from app import db
+from app.starred import *
+class A(SQLModel, table=True): #= a
+    pass
+class B(db.SQLModel, table=True): #= b
+    pass
+class C(Root, table=True): #= c
+    pass
+--- app/__init__.py
+--- app/db.py
+from sqlmodel import Field, SQLModel
+--- app/starred.py
+from sqlmodel import SQLModel as Root
+
+### a base of the project's own
+from app.base import Base, Model, SQLModel
+from app import base as bases
+class A(Base, table=True): #= a
+    pass
+class B(Model, table=True): #= b
+    pass
+class C(SQLModel, table=True): #= c
+    pass
+class D(bases.Model, table=True): #= d
+    pass
+class Out(Model): #= -
+    pass
+class OutToo(Base): #= -
+    __tablename__ = "out"
+--- app/__init__.py
+--- app/base.py
+import sqlmodel
+class Base(sqlmodel.SQLModel): #= -
+    pass
+class Model(Base): #= -
+    pass
+class SQLModel(sqlmodel.SQLModel): #= -
+    pass
+
+### a name from a base
+from sqlmodel import SQLModel
+class ProductBase(SQLModel): #= -
+    __tablename__ = "products"
+class Product(ProductBase, table=True): #= products the __tablename__ of its base `ProductBase` (models.py:2)
+    pass
+class Nearer(ProductBase): #= -
+    __tablename__: str = "nearer"
+class Near(Nearer, table=True): #= nearer the __tablename__ of its base `Nearer` (models.py:6)
+    pass
+class Own(ProductBase, table=True): #= declared own
+    __tablename__ = "own"
+class Other(SQLModel): #= -
+    pass
+class Second(Other, ProductBase, table=True): #= products the __tablename__ of its base `ProductBase` (models.py:2)
+    pass
+
+### a name made by a base
+from sqlalchemy.orm import declared_attr
+from sqlmodel import SQLModel
+class Base(SQLModel): #= -
+    @declared_attr
+    def __tablename__(cls): return snake(cls.__name__)
+class A(Base, table=True): #= ? no __tablename__ declared; its base `Base` says what a table is called
+    pass
+class B(Base, table=True): #= declared bs
+    __tablename__ = "bs"
+class Namer: #= -
+    __tablename__ = "x"
+class C(Namer, SQLModel, table=True): #= ? its base `Namer` says what a table is called
+    pass
+class D(SQLModel, Namer, table=True): #= ? its base `Namer` says what a table is called
+    pass
+class Given(SQLModel): #= -
+    __tablename__ = NAME
+class E(Given, table=True): #= ? its base `Given` says what a table is called
+    pass
+
+### mixins
+from abc import ABC
+from pydantic import BaseModel
+from somewhere import Audited
+from sqlmodel import SQLModel
+class Stamped(SQLModel): #= -
+    created: int
+class Plain: #= -
+    def show(self): ...
+class A(Stamped, SQLModel, table=True): #= a
+    pass
+class B(Plain, SQLModel, table=True): #= b
+    pass
+class C(Audited, SQLModel, table=True): #= c assumes Audited (outside the project) set no __tablename__
+    pass
+class D(ABC, BaseModel, SQLModel, table=True): #= d
+    pass
+class E(Audited, SQLModel, table=True): #= declared es
+    __tablename__ = "es"
+
+### a registry
+from sqlalchemy.orm import registry
+from sqlmodel import SQLModel
+class Legacy(SQLModel, registry=registry()): #= -
+    pass
+class Old(Legacy, table=True): #= old
+    pass
+class Both(SQLModel, table=True, registry=registry()): #= ? the class is given `registry=`
+    pass
+
+### abstract
+from sqlmodel import SQLModel
+class A(SQLModel, table=True): #= ? the class says `__abstract__ = True`, so it has no table
+    __abstract__ = True
+class B(SQLModel, table=True): #= ? whether the class is abstract is not known
+    __abstract__ = FLAG
+class C(SQLModel): #= -
+    __abstract__ = True
+class D(C, table=True): #= d
+    pass
+
+### a table under a table
+from sqlmodel import SQLModel
+class Log(SQLModel, table=True): #= log
+    pass
+class Special(Log, table=True): #= ? it inherits from the table model `Log`
+    pass
+class Named(Log, table=True): #= ? it inherits from the table model `Log`
+    __tablename__ = "named"
+class Read(Log): #= -
+    pass
+class Under(Read, table=True): #= ? it inherits from the table model `Log`
+    pass
+class Perhaps(SQLModel, table=FLAG): #= ~ `table` is given `FLAG`
+    pass
+class Below(Perhaps, table=True): #= ? it inherits from `Perhaps`, and whether that is a table model is not known
+    pass
+class ReadPerhaps(Perhaps): #= -
+    pass
+
+### bases that cannot be read
+from typing import Generic, TypeVar
+from sqlmodel import SQLModel
+from gone import *
+T = TypeVar("T")
+class Paged(SQLModel, Generic[T]): #= -
+    pass
+class A(Paged, table=True): #= ? a base or metaclass of `Paged` is not a name
+    pass
+class B(SQLModel, make_base(), table=True): #= ? a base or metaclass of `B` is not a name
+    pass
+class Watcher(SQLModel): #= -
+    def __init_subclass__(cls, **kw): cls.__tablename__ = cls.__name__
+class C(Watcher, table=True): #= ? its base `Watcher` has an `__init_subclass__`
+    pass
+class D(SQLModel, Unknown, table=True): #= ? base `Unknown` does not resolve to one class
+    pass
+class X(SQLModel): #= -
+    pass
+class Y(SQLModel): #= -
+    pass
+class XY(X, Y): #= -
+    pass
+class YX(Y, X): #= -
+    pass
+class E(XY, YX, table=True): #= ? the order of its bases is not known
+    pass
+class F(Paged, table=True): #= declared fs
+    __tablename__ = "fs"
+
+### a table keyword that is not a literal
+import settings
+from flags import IS_TABLE
+from sqlmodel import SQLModel
+OPTIONS = {"table": True}
+class A(SQLModel, table=IS_TABLE): #= ~ `table` is given `IS_TABLE`, which is not a literal `True` or `False`, so whether the class is a model
+    pass
+class B(SQLModel, table=settings.TABLES): #= ~ `table` is given `settings.TABLES`
+    pass
+class C(SQLModel, table=IS_TABLE and 1): #= ~ `table` is given an expression that is not read
+    pass
+class D(SQLModel, **OPTIONS): #= ~ the class is given `**OPTIONS`, which may hold `table`
+    pass
+class E(SQLModel, table=1): #= ~ `table` is given an expression that is not read
+    pass
+class F(SQLModel, table=IS_TABLE): #= -
+    __abstract__ = True
+
+### a base that is not read
+from fastapi_users_db_sqlmodel import SQLModelBaseUserDB
+from somewhere import Model
+class Account(SQLModelBaseUserDB, table=True): #= ~ base `SQLModelBaseUserDB` (imported from `fastapi_users_db_sqlmodel`) is not in the analysed tree
+    pass
+class AccountRead(Account): #= -
+    pass
+class A(Model, table=True): #= ~ base `Model` (imported from `somewhere`) is not in the analysed tree
+    pass
+class Local(SQLModelBaseUserDB): #= -
+    pass
+class B(Local, table=True): #= ~ inherited through `Local`
+    pass
+class C(Made, table=True): #= ~ base `Made` is not shown to be an ORM's model base
+    pass
+
+### a table keyword that is not SQLModel's
+from pydantic import BaseModel
+class A(BaseModel, table=True): #= -
+    pass
+class Plain: #= -
+    def __init_subclass__(cls, table=False): ...
+class B(Plain, table=True): #= -
+    pass
+class C(table=True): #= -
+    pass
+
+### not at module level, or not run
+from typing import TYPE_CHECKING
+from sqlmodel import SQLModel
+def make():
+    class A(SQLModel, table=True): #= -
+        pass
+    return A
+class Outer:
+    class B(SQLModel, table=True): #= -
+        pass
+if TYPE_CHECKING:
+    class C(SQLModel, table=True): #= -
+        pass
+--- stubs.pyi
+from sqlmodel import SQLModel
+class D(SQLModel, table=True): #= -
+    pass
+
+### two services that each have a base
+--- users/models.py
+from .base import Model
+class User(Model, table=True): #= user
+    pass
+--- users/base.py
+from sqlmodel import SQLModel
+class Model(SQLModel): #= -
+    pass
+--- billing/models.py
+from .base import Model
+class Bill(Model, table=True): #= bill
+    pass
+--- billing/base.py
+from sqlmodel import SQLModel
+class Model(SQLModel): #= -
+    pass
+
+### a name that two things bind
+import flags
+if flags.OLD:
+    from sqlalchemy.orm import DeclarativeBase as Root
+else:
+    from sqlmodel import SQLModel as Root
+class A(Root, table=True): #= ~ base `Root` is not shown to be an ORM's model base
+    pass
+
+### a base called SQLModel that extends SQLModel
+from app.base import SQLModel
+from app.alias import Root
+class A(SQLModel, table=True): #= ?
+    pass
+class B(Root, table=True): #= ? base `Root` does not resolve to one class
+    pass
+class C(SQLModel, table=True): #= declared cs
+    __tablename__ = "cs"
+--- app/__init__.py
+--- app/base.py
+from sqlmodel import SQLModel
+class SQLModel(SQLModel): #= -
+    @declared_attr
+    def __tablename__(cls): return snake(cls.__name__)
+--- app/alias.py
+from sqlmodel import SQLModel
+class Named(SQLModel): #= -
+    __tablename__ = "named"
+Root = Named

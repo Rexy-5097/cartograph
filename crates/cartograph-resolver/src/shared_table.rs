@@ -462,7 +462,7 @@ impl<'m, 'f> Family<'m, 'f> {
 }
 
 /// `; assumes Extra (outside the project) set no __tablename__`.
-fn assuming(outside: &BTreeSet<String>, what: &str) -> String {
+pub(crate) fn assuming(outside: &BTreeSet<String>, what: &str) -> String {
     if outside.is_empty() {
         return String::new();
     }

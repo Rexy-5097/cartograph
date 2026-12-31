@@ -33,6 +33,7 @@
 //!   `__all__`, which is Python's genuine export list.
 
 mod class_keys;
+mod class_table;
 mod indentation;
 mod query_calls;
 mod restx;
@@ -1247,6 +1248,7 @@ impl<'a> Walker<'a, '_> {
             symbol.other_bases = other_bases;
         }
         self.keep_class_keys(node);
+        self.keep_class_table(node);
         self.keep_class_methods(node);
         self.scope.push(name);
         if let Some(body) = node.child_by_field_name("body") {
