@@ -162,6 +162,7 @@ impl PythonExtractor {
             scope: Vec::new(),
             concat_depth: 0,
             exported_names: Vec::new(),
+            nonlocals: Vec::new(),
             frames: Vec::new(),
             binders: std::collections::HashMap::new(),
             assigned: Vec::new(),
@@ -181,6 +182,7 @@ impl PythonExtractor {
         };
         let nodes = walker.walk(root, &self.client_kinds);
         let exported = std::mem::take(&mut walker.exported_names);
+        let nonlocals = std::mem::take(&mut walker.nonlocals);
         walker.keep_query_calls();
         walker.keep_router_facts();
         crate::clients::read_facts(
@@ -192,7 +194,7 @@ impl PythonExtractor {
                 builder.read_python(node, scope);
             },
         );
-        find_inner_handlers(&mut analysis);
+        find_inner_handlers(&mut analysis, &nonlocals);
         keep_lists_of_url_entries(&mut analysis);
         keep_bindings_calls_go_through(&mut analysis);
         apply_dunder_all(&mut analysis, &exported);
@@ -211,7 +213,11 @@ impl PythonExtractor {
 }
 
 /// The analysis of a file that nothing was read from, and why.
-fn failed(mut analysis: FileAnalysis, kind: DiagnosticKind, message: &str) -> FileAnalysis {
+pub(crate) fn failed(
+    mut analysis: FileAnalysis,
+    kind: DiagnosticKind,
+    message: &str,
+) -> FileAnalysis {
     analysis.status = ParseStatus::Failed;
     analysis.diagnostics.push(Diagnostic {
         severity: Severity::Error,
@@ -387,11 +393,13 @@ fn keep_lists_of_url_entries(analysis: &mut FileAnalysis) {
     parts.retain(|part| holding.contains(&part.list));
 }
 
-/// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) what a
-/// function or class around a URL-conf entry binds: a parameter, a local or a
-/// nested `def`. [`Walker`] has added what an expression does.
-fn find_inner_handlers(analysis: &mut FileAnalysis) {
+/// Adds to [`ModuleFacts::inner_handlers`](crate::model::ModuleFacts) and
+/// `inner_registrations` what a function or class around a URL-conf entry or a
+/// registration binds: a parameter, a local or a nested `def`. [`Walker`] has
+/// added what an expression does.
+fn find_inner_handlers(analysis: &mut FileAnalysis, nonlocals: &[(String, Span)]) {
     let mut found: Vec<String> = Vec::new();
+    let mut registrations: Vec<Span> = Vec::new();
     for route in &analysis.routes {
         let Some(root) = route
             .handler
@@ -423,29 +431,41 @@ fn find_inner_handlers(analysis: &mut FileAnalysis) {
             .symbols
             .iter()
             .any(|symbol| symbol.name == root && symbol.enclosing.is_some() && around(symbol.span));
-        if bound || declared {
+        if !bound && !declared {
+            continue;
+        }
+        if route.style == RouteDeclarationStyle::Registration {
+            registrations.push(route.span);
+        } else {
             found.push(root.to_owned());
         }
     }
     let nested = analysis.routes.iter().filter_map(|route| {
-        let view = nested_view(analysis, route)?;
+        let view = nested_view(analysis, route, nonlocals)?;
         Some(NestedView {
             route: route.span,
             view,
         })
     });
     let nested = nested.collect();
-    analysis.module_facts.nested_views = nested;
-    analysis.module_facts.inner_handlers.extend(found);
+    let facts = &mut analysis.module_facts;
+    facts.nested_views = nested;
+    facts.inner_handlers.extend(found);
+    facts.inner_registrations.extend(registrations);
 }
 
 /// Where the handler of a registration is defined, when that is in a function
 /// around it. The nearest function that binds the name decides, and only a
 /// `def` that is all it binds the name to, above the registration, is known to
 /// be meant.
-fn nested_view(analysis: &FileAnalysis, route: &RouteObservation) -> Option<Span> {
+fn nested_view(
+    analysis: &FileAnalysis,
+    route: &RouteObservation,
+    nonlocals: &[(String, Span)],
+) -> Option<Span> {
     let name = route.handler.as_ref()?;
-    let of_an_expression = analysis.module_facts.inner_handlers.contains(name);
+    let inner = &analysis.module_facts.inner_registrations;
+    let of_an_expression = inner.contains(&route.span);
     if route.style != RouteDeclarationStyle::Registration || of_an_expression {
         return None;
     }
@@ -460,7 +480,9 @@ fn nested_view(analysis: &FileAnalysis, route: &RouteObservation) -> Option<Span
             binding.name == *name
                 && binding.function.as_ref() == Some(&function.name)
                 && inside(binding.span)
-        });
+        }) || nonlocals
+            .iter()
+            .any(|(rebound, at)| rebound == name && inside(*at));
         let imported = analysis.imports.iter().any(|import| {
             let mut named = import.named.iter();
             inside(import.span)
@@ -632,6 +654,9 @@ struct Walker<'a, 'm> {
     concat_depth: u32,
     /// Names listed in a module-level `__all__`.
     exported_names: Vec<String>,
+    /// The names that `nonlocal` statements give, and where: a function there
+    /// may bind such a name for one around it.
+    nonlocals: Vec<(String, Span)>,
     /// The ancestors of the node being visited that [`is_frame`] accepts,
     /// outermost first: every ancestor a scope question reads (#214).
     frames: Vec<Frame<'a>>,
@@ -981,6 +1006,7 @@ impl<'a> Walker<'a, '_> {
             "named_expression" => self.record_target_field(node, "name"),
             "delete_statement" => self.extract_deletion(node),
             "global_statement" => self.record_global(node),
+            "nonlocal_statement" => self.record_nonlocal(node),
             "return_statement" => self.returns.push(node),
             "if_statement" => {
                 self.record_type_checking_block(node);
@@ -1763,6 +1789,17 @@ impl<'a> Walker<'a, '_> {
             .collect();
         for name in names {
             self.push_binding(self.text(name), &Owner::File, name);
+        }
+    }
+
+    /// `nonlocal a, b`.
+    fn record_nonlocal(&mut self, node: Node<'_>) {
+        let mut cursor = node.walk();
+        for name in node.named_children(&mut cursor) {
+            if name.kind() == "identifier" {
+                let name = (self.text(name), span_of(name, self.source));
+                self.nonlocals.push(name);
+            }
         }
     }
 
@@ -3029,7 +3066,11 @@ impl<'a> Walker<'a, '_> {
             }
         }
         let handler = view.and_then(|view| self.handler_reference(view));
-        self.keep_inner_handler(handler.as_deref(), call.start_byte());
+        if self.is_inner_handler(handler.as_deref(), call.start_byte()) {
+            let span = span_of(call, self.source);
+            let facts = &mut self.analysis.module_facts;
+            facts.inner_registrations.push(span);
+        }
         self.record_expression_bindings(path_node);
         // What `X.as_view()` returns states the methods of its class.
         let is_class = handler.as_ref().is_some_and(|h| h.ends_with(".as_view"));
@@ -3310,7 +3351,11 @@ impl<'a> Walker<'a, '_> {
         }
 
         let handler = positional.get(1).and_then(|h| self.handler_reference(*h));
-        self.keep_inner_handler(handler.as_deref(), call.start_byte());
+        if self.is_inner_handler(handler.as_deref(), call.start_byte()) {
+            let root = handler.as_deref().and_then(|h| h.split('.').next());
+            let facts = &mut self.analysis.module_facts;
+            facts.inner_handlers.extend(root.map(str::to_owned));
+        }
         self.record_expression_bindings(path_node);
         self.analysis.routes.push(RouteObservation {
             style: RouteDeclarationStyle::UrlConfEntry,
@@ -3348,13 +3393,10 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// Notes a handler whose name a lambda or comprehension around it binds.
-    fn keep_inner_handler(&mut self, handler: Option<&str>, at: usize) {
+    /// Whether a lambda or comprehension around a handler binds its name.
+    fn is_inner_handler(&self, handler: Option<&str>, at: usize) -> bool {
         let root = handler.and_then(|h| h.split('.').next());
-        if let Some(root) = root.filter(|root| self.expression_binding(root, at).is_some()) {
-            let root = root.to_owned();
-            self.analysis.module_facts.inner_handlers.push(root);
-        }
+        root.is_some_and(|root| self.expression_binding(root, at).is_some())
     }
 
     /// What `include(...)` mounts, when `node` is a call to it.

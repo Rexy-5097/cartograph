@@ -354,7 +354,7 @@ has, so neither `reaches_table: false` nor a short branch is complete.
 One entry for each node, or each node of the kind asked for, by kind, then
 name, file and line. `query` is the shortest form that selects this symbol and
 no other: its name, else `file:name`, else `kind:name`. The first of two with one
-full name is `file:name#1`. It is absent when none
+full name is asked for by its number, `Box.item#1`. It is absent when none
 does, which takes two nodes of one kind whose shared name has a colon in it.
 
 ## The `version` document

@@ -761,34 +761,37 @@ fn describe_candidates(
 /// appended to the ambiguity message.
 ///
 /// Which forms can work is [`cartograph_graph::trace::qualifiers`]' decision,
-/// the same the CLI's hint uses: the file form only when it can reach a
-/// candidate, and a `kind:name` example only when it selects one (#205).
+/// the same the CLI's hint uses: each example is a query that selects one of
+/// them (#205).
 fn qualifier_advice(
     graph: &cartograph_graph::ArchitectureGraph,
     matches: &[cartograph_core::NodeId],
 ) -> String {
     let offered = cartograph_graph::trace::qualifiers(graph, matches);
+    let first = offered.note_on_numbers();
     if let Some(name) = offered.by_name {
-        let by_file = if offered.by_file {
-            ", or as `file:name`"
-        } else {
-            ""
-        };
+        let by_file = offered.by_file.map_or_else(String::new, |file| {
+            format!(", or as `file:name`, for example `{file}`")
+        });
         let by_kind = offered.by_kind.map_or_else(String::new, |kind| {
             format!(
                 ", or, for a symbol listed without a file, as `kind:name`, for example `{kind}`"
             )
         });
-        return format!(". Select one by its full name, for example `{name}`{by_file}{by_kind}");
+        return format!(
+            ". Select one by its full name, for example `{name}`{by_file}{by_kind}{first}"
+        );
     }
     match (offered.by_file, offered.by_kind) {
-        (true, Some(kind)) => format!(
-            ". Select one as `file:name`, or, for a symbol listed without a file, as \
-             `kind:name`, for example `{kind}`"
+        (Some(file), Some(kind)) => format!(
+            ". Select one as `file:name`, for example `{file}`, or, for a symbol listed \
+             without a file, as `kind:name`, for example `{kind}`{first}"
         ),
-        (true, None) => ". Select one as `file:name`".to_owned(),
-        (false, Some(kind)) => format!(". Select one as `kind:name`, for example `{kind}`"),
-        (false, None) => {
+        (Some(file), None) => {
+            format!(". Select one as `file:name`, for example `{file}`{first}")
+        }
+        (None, Some(kind)) => format!(". Select one as `kind:name`, for example `{kind}`"),
+        (None, None) => {
             ". No `file:name` or `kind:name` qualifier selects just one of them".to_owned()
         }
     }

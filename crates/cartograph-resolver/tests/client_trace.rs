@@ -948,6 +948,38 @@ fn a_plain_call_reaches_the_function_that_is_visible_there() {
     }
 }
 
+/// Nor does a function in a callback that nothing names hide the module's.
+#[test]
+fn a_function_in_an_unnamed_callback_is_reached_from_that_callback_only() {
+    let request = "return fetch('/api/x');";
+    let cases: [(&str, String, &[&str]); 3] = [
+        (
+            "one in a callback that nothing names is not what the module calls",
+            format!(
+                "export function load() {{ {request} }}\n$(() => {{ function load() {{ return 1; }} load(); }});\nexport function go() {{ return load(); }}"
+            ),
+            &["go -> load"],
+        ),
+        (
+            "nor is it where the module has none",
+            format!(
+                "$(() => {{ function load() {{ {request} }} }});\nexport function go() {{ return load(); }}"
+            ),
+            &[],
+        ),
+        (
+            "of two such callbacks, one inside the other, the nearer",
+            format!(
+                "$(() => {{ function load() {{ return 1; }}\n  $(() => {{ function load() {{ {request} }}\n    function go() {{ return load(); }} }});\n  function out() {{ return load(); }} }});"
+            ),
+            &["go -> load#2"],
+        ),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(pairs(&source), expected, "{name}");
+    }
+}
+
 #[test]
 fn a_function_declared_in_a_module_level_callback_is_still_reached() {
     let edges = call_edges(&[(

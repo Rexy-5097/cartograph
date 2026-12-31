@@ -11,7 +11,9 @@
 //! own name only, the method and the function above were one node, and whatever
 //! called the function reached what the method does. So a declaration is named
 //! by the declarations around it as well, and of several that still have one
-//! name the later ones are numbered: `create`, `create#2`.
+//! name the later ones are numbered: `create`, `create#2`. What is declared in a
+//! function that nothing names, `run(() => { function load() {} })`, has no name
+//! to go by there, and is numbered after the module's own.
 //!
 //! The names are made here, once for each file and from positions alone, and
 //! every analysis uses them: two that describe one declaration then agree on
@@ -161,7 +163,8 @@ pub(crate) fn assign(analysis: &mut FileAnalysis) {
     }
     for (symbol, (qualified, container)) in analysis.symbols.iter_mut().zip(symbols) {
         symbol.qualified = qualified;
-        symbol.container = container;
+        // What the walk has set stands where no declaration is around it.
+        symbol.container = container.or(symbol.container);
     }
     for (call, caller) in analysis.http_calls.iter_mut().zip(callers) {
         call.caller = caller;
@@ -183,14 +186,31 @@ impl Names {
         };
         // A class and a function of one name are nodes of two kinds.
         let mut met: HashMap<(bool, String), usize> = HashMap::new();
+        // Those in a function that nothing names, by what comes before them.
+        let mut unnamed: HashMap<(bool, &str), usize> = HashMap::new();
+        let is_unnamed =
+            |holder: &Holder<'_>| holder.around.is_none() && holder.symbol.container.is_some();
+        let is_class = |symbol: &Symbol| symbol.kind == SymbolKind::Class;
+        if scopes.holders.iter().any(is_unnamed) {
+            for holder in &scopes.holders {
+                if holder.around.is_none() && !is_unnamed(holder) {
+                    let key = (is_class(holder.symbol), &*holder.symbol.name);
+                    *unnamed.entry(key).or_default() += 1;
+                }
+            }
+        }
         for holder in &scopes.holders {
             let around = names.naming(scopes, holder.around);
             let name = names.under(around, &holder.symbol.name);
             let count = if is_overload(analysis, holder.symbol) {
                 1
             } else {
-                let is_class = holder.symbol.kind == SymbolKind::Class;
-                let count = met.entry((is_class, name.clone())).or_default();
+                let is_class = is_class(holder.symbol);
+                let count = if is_unnamed(holder) {
+                    unnamed.entry((is_class, &holder.symbol.name)).or_default()
+                } else {
+                    met.entry((is_class, name.clone())).or_default()
+                };
                 *count += 1;
                 *count
             };
@@ -389,8 +409,17 @@ mod tests {
                 "const load = () => { function go() {} }\nexport { load as fetchAll }\n",
                 "load load.go load",
             ),
-            // In a callback that nothing names.
+            // In a callback that nothing names: after the module's own, which
+            // is what the file calls by the name, wherever it is written.
             ("run(() => { function go() {} })\n", "go"),
+            (
+                "run(() => { function go() { function on() {} } })\nrun(function () { function go() {} })\nexport function go() {}\n",
+                "go#2 go#2.on go#3 go",
+            ),
+            (
+                "run(() => { class A { go() {} } })\nclass A { go() {} }\n",
+                "A#2 A#2.go A A.go",
+            ),
         ] {
             assert_eq!(names("a.ts", source).join(" "), expected, "{source}");
         }

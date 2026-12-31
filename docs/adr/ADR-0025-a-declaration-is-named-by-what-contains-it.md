@@ -24,6 +24,12 @@ dot: `AuditRepo.create`, `create_app.create`. In TypeScript a top-level variable
 counts as the container of what its value declares. A declaration of the module
 keeps its plain name. Beyond 32 levels the name is cut.
 
+Two things that contain declarations give them no name. What is declared in a
+function that nothing names, `run(() => { function load() {} })`, is numbered
+after the module's own declarations of its name, wherever it is written. A
+TypeScript `namespace` is not read as a container either: the `load` of two of
+them are `load` and `load#2`.
+
 Declarations whose full names are still equal are numbered in source order. The
 first keeps the name; later ones are `create#2`, `create#3`. Stubs marked with
 `typing.overload` declare no function of their own and are not numbered.
@@ -58,7 +64,10 @@ change, so its schema version does not either. The desktop map seeds positions
 from names, so it may place those nodes differently once.
 
 Comparing two trees is not affected, since one binary reads both. Adding a class
-to a file changes no relationship of another declaration in it.
+to a file changes no relationship of a function that has the name of one of its
+methods. One case is as before: a method with the name of an imported module,
+`def crud(self)` beside `from app import crud`, still refuses what the file reaches
+through that module, `crud.get_users()`.
 
 Relationships that were refused only because two declarations shared a node are
 drawn: a call to `PrivateService.createUser()` beside `UsersService.createUser`,

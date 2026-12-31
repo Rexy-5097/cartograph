@@ -286,7 +286,7 @@ pub(crate) fn resolve_symbol(
             format!("`{query}` matches {} symbols", matches.len()),
         )
         .with_candidates(describe_all(graph, &matches))
-        .with_hint(ambiguity_hint(graph, query, &matches, command)),
+        .with_hint(ambiguity_hint(graph, &matches, command)),
     })
 }
 
@@ -296,20 +296,15 @@ pub(crate) fn resolve_symbol(
 /// through an ORM model has none, so a hint that offered only `file:name`
 /// when a table was listed suggested something that cannot select it (#205).
 /// Which forms can work is [`trace::qualifiers`]' decision, shared with the
-/// MCP server; the kind example it returns is checked against the lookup, so
-/// the hint never offers a query that would not select its candidate.
-fn ambiguity_hint(
-    graph: &ArchitectureGraph,
-    query: &str,
-    matches: &[NodeId],
-    command: &str,
-) -> String {
-    let (_, name) = trace::split_query(query);
+/// MCP server; each example it returns is checked against the lookup, so the
+/// hint never offers a query that would not select its candidate.
+fn ambiguity_hint(graph: &ArchitectureGraph, matches: &[NodeId], command: &str) -> String {
     let offered = trace::qualifiers(graph, matches);
+    let first = offered.note_on_numbers();
 
-    let by_file = offered.by_file.then(|| {
-        format!("with its file, for example `cartograph {command} path/to/file.py:{name}`")
-    });
+    let by_file = offered
+        .by_file
+        .map(|qualified| format!("with its file, for example `cartograph {command} {qualified}`"));
     let by_kind = offered
         .by_kind
         .map(|qualified| format!("with its kind, for example `cartograph {command} {qualified}`"));
@@ -324,14 +319,15 @@ fn ambiguity_hint(
         (Some(one), None) | (None, Some(one)) => Some(format!("by qualifying the name {one}")),
         (None, None) => None,
     };
-    match (by_name, qualified) {
+    let hint = match (by_name, qualified) {
         (Some(name), Some(qualified)) => format!("{name}, or {qualified}"),
         (Some(name), None) => name,
         (None, Some(qualified)) => format!("select one of them {qualified}"),
         (None, None) => {
             "no `file:name` or `kind:name` qualifier selects just one of these symbols".to_owned()
         }
-    }
+    };
+    format!("{hint}{first}")
 }
 
 /// Describes each node, in the order given.

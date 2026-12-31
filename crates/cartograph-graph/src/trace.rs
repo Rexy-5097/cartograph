@@ -49,7 +49,10 @@ use cartograph_core::{
 use serde::Serialize;
 
 use crate::ArchitectureGraph;
-use crate::names::{is_declaration, is_whole, may_mean, own_name, with_every_number};
+use crate::names::{
+    asks_for_a_first, has_a_number, is_declaration, is_whole, may_mean, name_around, own_name,
+    with_first_numbers,
+};
 
 /// How deep a trace walks before stopping.
 ///
@@ -319,22 +322,36 @@ fn normalised(hint: &str) -> String {
 ///
 /// Advice a client gives after [`SymbolError::Ambiguous`]. Lookup logic rather
 /// than wording — each client phrases it its own way — and here so that every
-/// client offers only a form this module would accept.
+/// client offers only a form this module would accept: each is a query that was
+/// checked against [`resolve_symbol`] to select one candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qualifiers {
-    /// The full name of the first candidate that it alone selects,
-    /// `AuditRepo.create`, checked against [`resolve_symbol`] (#301).
+    /// The full name of a candidate, `AuditRepo.create` (#301), or that of the
+    /// first of several with its number, `handler#1`.
     pub by_name: Option<String>,
-    /// Whether `file:name` can select a candidate: one has a file, and the
-    /// name has no colon of its own for the file qualifier to end at. Not
-    /// where a full name can and no file does, as for two methods of a file.
-    pub by_file: bool,
-    /// A `kind:name` query that selects exactly one candidate, checked
-    /// against [`resolve_symbol`] rather than assumed. When `by_name` or
+    /// A candidate's file and its own name, `main.py:create`. Where no full
+    /// name can select one, also its file and its full name. `None` for a name
+    /// with a colon of its own, which the file qualifier would end at.
+    pub by_file: Option<String>,
+    /// A `kind:name` query that selects a candidate. When `by_name` or
     /// `by_file` is offered, only candidates without a file are considered —
     /// those forms already reach the others — so this is `None` when none
     /// needs it.
     pub by_kind: Option<String>,
+}
+
+impl Qualifiers {
+    /// What `#1` is, to say after an example that has it, or nothing: in a list
+    /// of the candidates the first of several has no number.
+    #[must_use]
+    pub fn note_on_numbers(&self) -> &'static str {
+        let mut offered = [&self.by_name, &self.by_file].into_iter().flatten();
+        if offered.any(|query| asks_for_a_first(query)) {
+            "; `#1` asks for the first of several with one name, listed without a number"
+        } else {
+            ""
+        }
+    }
 }
 
 /// The qualified forms that can select one of `matches` — see [`Qualifiers`].
@@ -342,20 +359,33 @@ pub struct Qualifiers {
 pub fn qualifiers(graph: &ArchitectureGraph, matches: &[NodeId]) -> Qualifiers {
     let nodes: Vec<&Node> = matches.iter().filter_map(|id| graph.node(*id)).collect();
     let selects = |query: &str, node: &Node| resolve_symbol(graph, query) == Ok(node.id());
+    // `create#1` is only for where a `create#2` is listed.
+    let numbered = nodes
+        .iter()
+        .any(|node| is_declaration(node.kind()) && has_a_number(node.name()));
+    // Each try reads the whole graph, and one that fails for a candidate mostly
+    // fails for the next: of eight thousand, the last is no better an example.
     let by_name = nodes
         .iter()
-        .find(|node| is_declaration(node.kind()) && selects(node.name(), node))
-        .map(|node| node.name().to_owned());
-    let by_file = nodes.iter().any(|node| {
-        let file = node.location().filter(|_| !node.name().contains(':'));
-        file.is_some_and(|location| {
-            let query = || format!("{}:{}", location.file(), own_name(node.name()));
-            by_name.is_none() || selects(&query(), node)
-        })
-    });
+        .filter(|node| is_declaration(node.kind()))
+        .take(MAX_TRIED)
+        .find_map(|node| full_names(node, numbered).find(|name| selects(name, node)));
+    let by_file = nodes
+        .iter()
+        .filter(|node| node.location().is_some() && !node.name().contains(':'))
+        .take(MAX_TRIED)
+        .find_map(|node| {
+            let file = node.location()?.file();
+            // With a full name offered, only what is shorter than that.
+            let longer = full_names(node, numbered).filter(|_| by_name.is_none());
+            std::iter::once(called(node).to_owned())
+                .chain(longer)
+                .map(|name| format!("{file}:{name}"))
+                .find(|query| selects(query, node))
+        });
     let by_kind = nodes
         .iter()
-        .filter(|node| (!by_file && by_name.is_none()) || node.location().is_none())
+        .filter(|node| (by_file.is_none() && by_name.is_none()) || node.location().is_none())
         .find_map(|node| {
             let query = format!("{}:{}", kind_token(node.kind()), node.name());
             selects(&query, node).then_some(query)
@@ -367,45 +397,59 @@ pub fn qualifiers(graph: &ArchitectureGraph, matches: &[NodeId]) -> Qualifiers {
     }
 }
 
+/// How many candidates [`qualifiers`] looks for a full name and a file in.
+const MAX_TRIED: usize = 20;
+
+/// The full name of `node`, and if `numbered`, for a declaration, what asks for
+/// the first of several that have it.
+fn full_names(node: &Node, numbered: bool) -> impl Iterator<Item = String> + '_ {
+    let numbers = numbered && is_declaration(node.kind());
+    let numbers = numbers.then(|| with_first_numbers(node.name()));
+    std::iter::once(node.name().to_owned()).chain(numbers.into_iter().flatten())
+}
+
 /// The query that selects each node of a graph, for a client that lists them.
 ///
 /// Holds the nodes by what they are called, so asking about every node of a graph does not
-/// search the whole graph for each.
+/// search the whole graph for each; and a declaration also by that and the name
+/// around it, since thousands of classes may each have a `get`.
 #[derive(Debug)]
 pub struct Selectors<'g> {
-    by_name: HashMap<&'g str, Vec<&'g Node>>,
+    by_name: HashMap<(Option<&'g str>, &'g str), Vec<&'g Node>>,
 }
 
 impl<'g> Selectors<'g> {
     /// Indexes `graph`.
     #[must_use]
     pub fn of(graph: &'g ArchitectureGraph) -> Self {
-        let mut by_name: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut by_name: HashMap<_, Vec<&Node>> = HashMap::new();
         for node in graph.nodes() {
-            by_name.entry(called(node)).or_default().push(node);
+            by_name.entry((None, called(node))).or_default().push(node);
+            let around = name_around(node.name()).filter(|_| is_declaration(node.kind()));
+            if around.is_some() {
+                let key = (around, called(node));
+                by_name.entry(key).or_default().push(node);
+            }
         }
         Self { by_name }
     }
 
-    /// The shortest form of query for which [`resolve_symbol`] returns `node`:
-    /// its bare name, else `file:name`, else `kind:name`. The first of several
-    /// declarations with one name in a file is asked for by its number,
-    /// `file:name#1`.
+    /// The first of these for which [`resolve_symbol`] returns `node`: its
+    /// name, `file:name`, `kind:name`, and then the same with the number of
+    /// the first of several declarations, `name#1`.
     ///
     /// `None` when no form does: the name has a colon, so no file can qualify
     /// it, and another node of its kind has it too.
     #[must_use]
     pub fn query(&self, node: &Node) -> Option<String> {
-        let forms = |name: &str| {
+        let forms = |name: String| {
             let file = node.location().map(SourceLocation::file);
             let by_file = file.map(|file| format!("{file}:{name}"));
-            [by_file, Some(format!("{}:{name}", kind_token(node.kind())))]
+            let by_kind = format!("{}:{name}", kind_token(node.kind()));
+            [Some(name), by_file, Some(by_kind)].into_iter().flatten()
         };
-        let first = is_declaration(node.kind()).then(|| forms(&with_every_number(node.name())));
-        std::iter::once(Some(node.name().to_owned()))
-            .chain(forms(node.name()))
-            .chain(first.into_iter().flatten())
-            .flatten()
+        full_names(node, true)
+            .flat_map(forms)
             .find(|query| self.selects(query, node))
     }
 
@@ -413,10 +457,10 @@ impl<'g> Selectors<'g> {
     fn selects(&self, query: &str, node: &Node) -> bool {
         let (qualifier, name) = split_query(query);
         // Asked for by the end of its name, or by all of it.
-        let own = Some(own_name(name)).filter(|own| *own != name);
-        let named = [Some(name), own].into_iter().flatten();
+        let own = Some((name_around(name), own_name(name))).filter(|(_, own)| *own != name);
+        let named = [Some((None, name)), own].into_iter().flatten();
         let named = named
-            .filter_map(|name| self.by_name.get(name))
+            .filter_map(|name| self.by_name.get(&name))
             .flatten()
             .copied()
             .filter(|node| may_mean(name, node));
@@ -1382,7 +1426,7 @@ mod tests {
             qualifiers(&graph, &[class, table]),
             Qualifiers {
                 by_name: None,
-                by_file: true,
+                by_file: Some("app/models.py:Customer".to_owned()),
                 by_kind: Some("table:Customer".to_owned()),
             }
         );
@@ -1405,7 +1449,7 @@ mod tests {
             qualifiers(&two_classes, &ids),
             Qualifiers {
                 by_name: None,
-                by_file: true,
+                by_file: Some("a.py:User".to_owned()),
                 by_kind: None,
             }
         );
@@ -1431,7 +1475,7 @@ mod tests {
             )
             .expect("node");
         let offered = qualifiers(&graph, &[route, function]);
-        assert!(!offered.by_file);
+        assert_eq!(offered.by_file, None);
         let example = offered.by_kind.expect("a kind example");
         assert_eq!(resolve_symbol(&graph, &example), Ok(route));
     }
@@ -1533,7 +1577,7 @@ mod tests {
             offered(["create", "AuditRepo.create"]),
             Qualifiers {
                 by_name: Some("AuditRepo.create".to_owned()),
-                by_file: true,
+                by_file: Some("main.py:create".to_owned()),
                 by_kind: None,
             }
         );
@@ -1542,14 +1586,57 @@ mod tests {
             offered(["OrderRepo.list", "AuditRepo.list"]),
             Qualifiers {
                 by_name: Some("OrderRepo.list".to_owned()),
-                by_file: false,
+                by_file: None,
                 by_kind: None,
             }
         );
+        // The second is seen to have a number; that the first has one is not.
         assert_eq!(
             offered(["handler", "handler#2"]).by_name.as_deref(),
-            Some("handler#2")
+            Some("handler#1")
         );
+    }
+
+    /// Two files that declare the same names: the advice for what it advised
+    /// before must not be that again.
+    #[test]
+    fn what_is_offered_leads_to_a_symbol_when_files_repeat_the_full_names() {
+        let graph_of = |names: &[&str]| {
+            let mut graph = ArchitectureGraph::new();
+            for file in ["v1/api.py", "v2/api.py"] {
+                for name in names {
+                    let at = SourceLocation::new(file, 1).expect("location");
+                    let node = graph.node_for(NodeKind::Function, *name, Some(at));
+                    node.expect("node");
+                }
+            }
+            graph
+        };
+        let two_classes = graph_of(&["UserRepo.create", "ItemRepo.create"]);
+        let if_and_else = graph_of(&["load", "load#2"]);
+        let one_class_twice = graph_of(&["A.get", "A#2.get"]);
+        for (graph, query, offered) in [
+            (&two_classes, "create", "v1/api.py:UserRepo.create"),
+            (
+                &two_classes,
+                "v2/api.py:create",
+                "v2/api.py:UserRepo.create",
+            ),
+            (&two_classes, "UserRepo.create", "v1/api.py:create"),
+            (&if_and_else, "load", "v1/api.py:load#1"),
+            (&if_and_else, "v2/api.py:load", "v2/api.py:load#1"),
+            (&one_class_twice, "get", "v1/api.py:A#1.get"),
+        ] {
+            let Err(SymbolError::Ambiguous { matches }) = resolve_symbol(graph, query) else {
+                panic!("{query} is ambiguous");
+            };
+            let by_file = qualifiers(graph, &matches).by_file.expect("a query");
+            if query != "UserRepo.create" {
+                assert_eq!(by_file, offered, "{query}");
+            }
+            let found = resolve_symbol(graph, &by_file).expect("one symbol");
+            assert!(matches.contains(&found), "{query}: {by_file}");
+        }
     }
 
     #[test]
@@ -1566,7 +1653,7 @@ mod tests {
             Some("AuditRepo.delete")
         );
         assert_eq!(query("create").as_deref(), Some("main.py:create"));
-        assert_eq!(query("handler").as_deref(), Some("main.py:handler#1"));
+        assert_eq!(query("handler").as_deref(), Some("handler#1"));
         assert_eq!(query("handler#2").as_deref(), Some("handler#2"));
     }
 

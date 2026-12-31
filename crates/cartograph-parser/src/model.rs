@@ -327,9 +327,11 @@ pub struct ModuleFacts {
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
-    /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
-    /// too.
+    /// what the entry means by it.
     pub inner_handlers: Vec<String>,
+    /// The same for a [`RouteDeclarationStyle::Registration`]: those, by their
+    /// spans, whose handler something around them binds.
+    pub inner_registrations: Vec<Span>,
     /// The registrations in a function whose handler is a `def` of that
     /// function, or of one around it: `add_url_rule("/x", view_func=index)`
     /// in a `create_app()` that defines `index` (#301).
@@ -1207,8 +1209,9 @@ pub struct Symbol {
     #[serde(skip)]
     pub qualified: String,
     /// Where the innermost declaration around this one is: in TypeScript also
-    /// a `const` whose value holds it, which [`enclosing`](Self::enclosing)
-    /// does not name. Not serialised either.
+    /// a `const` whose value holds it, or a function that nothing names,
+    /// `run(() => { … })`, neither of which [`enclosing`](Self::enclosing)
+    /// names. Not serialised either.
     #[serde(skip)]
     pub container: Option<Span>,
 }

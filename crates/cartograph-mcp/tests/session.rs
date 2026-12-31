@@ -820,6 +820,7 @@ fn the_tools_say_how_to_select_an_ambiguous_symbol() {
     let trace = refusal(&session.trace(&repo, "Customer", 10).expect_err("ambiguous"));
     for message in [&blast, &trace] {
         assert!(message.contains("`file:name`"), "{message}");
+        assert!(message.contains("`app/models.py:Customer`"), "{message}");
         assert!(message.contains("`table:Customer`"), "{message}");
     }
 

@@ -220,8 +220,28 @@ export const home = () => fetch('/api/home');
 => add_audit.index -> AuditLog
 => add_orders.index -> Order
 => audit -> add_audit.index
-=> home -> GET /api/home
+=> home -> index
 => orders -> add_orders.index
+
+### a function of the module that is registered beside a factory's own
+--- main.py
+@app.get('/api/first')
+def index(s):
+    s.add(Order())
+app.add_api_route('/api/second', index, methods=['GET'])
+def create_app():
+    app = FastAPI()
+    def index(s):
+        s.add(AuditLog())
+    app.add_api_route('/api/third', index, methods=['GET'])
+    each = [app.add_api_route('/api/fourth', index) for index in VIEWS]
+--- web/api.ts
+export const first = () => fetch('/api/first');
+export const second = () => fetch('/api/second');
+=> create_app.index -> AuditLog
+=> first -> index
+=> index -> Order
+=> second -> index
 
 ### which of two is registered depends on what ran
 --- main.py
@@ -241,16 +261,25 @@ def imported():
     def index(): ...
     from views import index
     app.add_api_route('/d', index, methods=['GET'])
+def swapped():
+    def index(): ...
+    def swap():
+        nonlocal index
+        index = other
+    swap()
+    app.add_api_route('/e', index, methods=['GET'])
 def index(): ...
 --- web/api.ts
 export const a = () => fetch('/a');
 export const b = () => fetch('/b');
 export const c = () => fetch('/c');
 export const d = () => fetch('/d');
+export const e = () => fetch('/e');
 => a -> GET /a
 => b -> GET /b
 => c -> GET /c
 => d -> GET /d
+=> e -> GET /e
 
 ### a function that is decorated and registered
 --- main.py
@@ -287,6 +316,21 @@ export const addPrivate = () => PrivateService.createUser();
 => UsersService.createUser -> create_user
 => addPrivate -> PrivateService.createUser
 => addUser -> UsersService.createUser
+
+### a function of the module after a callback that has one of its name
+--- main.py
+@app.post('/api/orders')
+def create(): ...
+--- web/orders.ts
+window.addEventListener('load', () => { function load() { return 1; } load(); });
+export function load() { return fetch('/api/orders', { method: 'POST' }); }
+export function again() { return load(); }
+--- web/page.ts
+import { load } from './orders';
+export function page() { return load(); }
+=> again -> load
+=> load -> create
+=> page -> load
 
 ### a component and the functions in it
 --- main.py

@@ -19,12 +19,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once.
 - `trace`, `blast`, the MCP tools and the desktop search still find a method by its
   own name. When several match, the first three list them and ask, and
-  `AuditRepo.create` or `main.py:create` selects one.
+  `AuditRepo.create` or `main.py:create` selects one. The example in the message is
+  a query that selects one of those listed.
 - A call to `PrivateService.createUser()` is linked when another class of the file
   has a `createUser` too, and so are a helper and a Django view that share their
   name with a method. They were refused before.
 - `add_url_rule` and `add_api_route` lead to the function when two classes each
   register a `self.orders`, and when the function that registers a view defines it.
+  A function of the module that is registered is found when another function
+  registers one of its own with that name.
+- In TypeScript, `load()` and an import of `load` reach the function of the module
+  when a callback in the file, `run(() => { function load() {} })`, declares another.
 - Adding a class to a file no longer removes relationships of other functions in it
   that have the name of one of its methods.
 - A handler `create` that calls `repo.create()` in its own file no longer reaches

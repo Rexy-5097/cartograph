@@ -193,14 +193,8 @@ impl TypeScriptExtractor {
         // `parse` yields None only for cancellation/timeouts, which M01 does
         // not configure.
         let Some(tree) = parser.parse(source, None) else {
-            analysis.status = ParseStatus::Failed;
-            analysis.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                kind: DiagnosticKind::SyntaxError,
-                message: "parser returned no tree".to_owned(),
-                span: None,
-            });
-            return analysis;
+            let message = "parser returned no tree";
+            return crate::python::failed(analysis, DiagnosticKind::SyntaxError, message);
         };
 
         let source = &Source::new(source);
@@ -218,6 +212,7 @@ impl TypeScriptExtractor {
             module_names,
             hidden_names,
             this: This::Unknown,
+            unnamed: None,
             assigned: crate::receivers::Assigned::default(),
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
@@ -326,6 +321,9 @@ struct Walker<'a> {
     module_names: std::collections::HashSet<String>,
     /// What `this` is at the node being visited.
     this: This,
+    /// The innermost function around it that nothing names, where no named
+    /// symbol is around it either: the callback of `run(() => { … })`.
+    unnamed: Option<crate::model::Span>,
     /// What the file assigns to its names.
     assigned: crate::receivers::Assigned,
     /// The module's own `var`s given a value so far: a second `var` of the
@@ -382,6 +380,8 @@ enum Step<'t> {
     LeaveScope,
     /// Leave what has a `this` of its own, back to what it was around it.
     LeaveThis(This),
+    /// Leave a function that nothing names, back to the one around it.
+    LeaveUnnamed(Option<crate::model::Span>),
     /// Close a `+` chain already recorded as one concatenation.
     LeaveConcat,
 }
@@ -1519,7 +1519,11 @@ impl<'src> Walker<'src> {
             match step {
                 Step::Visit(node, export) => {
                     let around = self.this;
+                    let unnamed = self.unnamed;
                     self.visit(node, export, &mut next);
+                    if self.unnamed != unnamed {
+                        next.push(Step::LeaveUnnamed(unnamed));
+                    }
                     if self.this != around {
                         next.push(Step::LeaveThis(around));
                     }
@@ -1540,6 +1544,7 @@ impl<'src> Walker<'src> {
                     self.scope.pop();
                 }
                 Step::LeaveThis(around) => self.this = around,
+                Step::LeaveUnnamed(around) => self.unnamed = around,
                 Step::LeaveConcat => self.concat_depth -= 1,
             }
         }
@@ -1687,8 +1692,9 @@ impl<'src> Walker<'src> {
         next.push(Step::Children(node));
     }
 
-    /// Notes what `this` is below `node`, whose kind it returns. An object
-    /// literal's method is no class's.
+    /// Notes what `this` is below `node`, whose kind it returns, and whether it
+    /// is a function that nothing names: one that has a name opened its scope
+    /// where it gets it. An object literal's method is no class's.
     fn enter(&mut self, node: Node<'_>) -> &'static str {
         let kind = node.kind();
         self.this = match (kind, self.this) {
@@ -1712,6 +1718,13 @@ impl<'src> Walker<'src> {
             ) => This::Unknown,
             (_, around) => around,
         };
+        let is_value = matches!(
+            kind,
+            "arrow_function" | "function_expression" | "generator_function"
+        );
+        if is_value && self.scope.is_empty() {
+            self.unnamed = Some(span_of(node, self.source));
+        }
         kind
     }
 
@@ -3430,7 +3443,8 @@ impl<'src> Walker<'src> {
             assigned: None,
             other_bases: Vec::new(),
             qualified: String::new(),
-            container: None,
+            // `names::assign` replaces it where a declaration is around this.
+            container: self.unnamed.filter(|_| self.scope.is_empty()),
         });
     }
 

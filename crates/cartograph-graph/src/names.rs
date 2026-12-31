@@ -56,17 +56,42 @@ pub fn own_name(name: &str) -> &str {
     numbered(name.rsplit('.').next().unwrap_or(name)).0
 }
 
-/// `name` with a number on every part: the first of several is asked for by
-/// `create#1`.
-pub(crate) fn with_every_number(name: &str) -> String {
-    let parts: Vec<String> = name
-        .split('.')
-        .map(|part| match numbered(part) {
-            (_, Some(_)) => part.to_owned(),
-            (part, None) => format!("{part}#1"),
-        })
-        .collect();
-    parts.join(".")
+/// `name` with a `#1` where it has no number, which asks for the first of
+/// several: on one part of it, the last before the others, and then on all.
+pub(crate) fn with_first_numbers(name: &str) -> impl Iterator<Item = String> + '_ {
+    let parts: Vec<&str> = name.split('.').collect();
+    let bare = |at: &usize| numbered(parts[*at]).1.is_none();
+    let bare: Vec<usize> = (0..parts.len()).filter(bare).collect();
+    let one = bare.iter().rev().map(|at| vec![*at]);
+    let mut chosen: Vec<Vec<usize>> = one.collect();
+    if bare.len() > 1 {
+        chosen.push(bare);
+    }
+    chosen.into_iter().map(move |chosen| {
+        let part = |(at, part): (usize, &&str)| {
+            let number = if chosen.contains(&at) { "#1" } else { "" };
+            format!("{part}{number}")
+        };
+        let parts: Vec<String> = parts.iter().enumerate().map(part).collect();
+        parts.join(".")
+    })
+}
+
+/// [`own_name`] of the declaration directly around the one called `name`.
+pub(crate) fn name_around(name: &str) -> Option<&str> {
+    name.rsplit_once('.').map(|(around, _)| own_name(around))
+}
+
+/// Whether an earlier declaration has `name`'s, or that of one around it.
+pub(crate) fn has_a_number(name: &str) -> bool {
+    name.split('.').any(|part| numbered(part).1.is_some())
+}
+
+/// Whether `query` asks for the first of several by its number, which no name
+/// shows: `create#1`.
+#[must_use]
+pub fn asks_for_a_first(query: &str) -> bool {
+    query.split('.').any(|part| numbered(part).1 == Some("1"))
 }
 
 /// A part of a name and its number. The private `#total` of a TypeScript class
@@ -121,6 +146,19 @@ mod tests {
         assert_eq!(own_name("AuditRepo.create"), "create");
         assert_eq!(own_name("create#2"), "create");
         assert_eq!(own_name("Cart.#total"), "#total");
-        assert_eq!(with_every_number("A.create#2"), "A#1.create#2");
+    }
+
+    #[test]
+    fn the_first_of_several_is_asked_for_by_the_part_that_has_a_namesake() {
+        let forms = |name| with_first_numbers(name).collect::<Vec<_>>();
+        assert_eq!(forms("create"), ["create#1"]);
+        assert_eq!(
+            forms("A.create"),
+            ["A.create#1", "A#1.create", "A#1.create#1"]
+        );
+        assert_eq!(forms("A.create#2"), ["A#1.create#2"]);
+        assert!(forms("create#2").is_empty());
+        assert!(asks_for_a_first("app/main.py:A#1.create"));
+        assert!(!asks_for_a_first("app/main.py:A.create#2"));
     }
 }

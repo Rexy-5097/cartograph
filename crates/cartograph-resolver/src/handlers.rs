@@ -273,9 +273,8 @@ fn registered_handler(
         let view = symbols.find(|s| s.kind != SymbolKind::Variable && s.span == nested.view)?;
         return Some(declared(view, "defined around the registration".to_owned()));
     }
-    let root = reference.split('.').next()?;
-    let mut inner = from.module_facts.inner_handlers.iter();
-    if inner.any(|name| name == root) {
+    // Of this call only: what another function binds is nothing to it.
+    if from.module_facts.inner_registrations.contains(&route.span) {
         return None;
     }
     resolve(modules, from, reference).or_else(|| {
