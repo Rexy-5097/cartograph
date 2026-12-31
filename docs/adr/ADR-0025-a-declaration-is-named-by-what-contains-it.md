@@ -65,9 +65,10 @@ from names, so it may place those nodes differently once.
 
 Comparing two trees is not affected, since one binary reads both. Adding a class
 to a file changes no relationship of a function that has the name of one of its
-methods. One case is as before: a method with the name of an imported module,
+methods. Two cases are as before. A method with the name of an imported module,
 `def crud(self)` beside `from app import crud`, still refuses what the file reaches
-through that module, `crud.get_users()`.
+through that module, `crud.get_users()`. And a view that the file rebinds through
+`global` is refused once a method has its name too.
 
 Relationships that were refused only because two declarations shared a node are
 drawn: a call to `PrivateService.createUser()` beside `UsersService.createUser`,
