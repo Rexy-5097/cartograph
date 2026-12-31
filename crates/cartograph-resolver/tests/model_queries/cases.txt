@@ -661,6 +661,54 @@ def o(row): return Audit.model_validate(row) #= -
 def p(row): return Plain.from_orm(row) #= -
 def q(Order, data): return Order.model_validate(data) #= -
 
+### a star import that brings another class of the model's name
+--- models.py
+@sqlmodel
+--- legacy.py
+from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase): pass
+class Plain(Base):
+    __tablename__ = "plain"
+--- schemas.py
+from pydantic import BaseModel
+class Order(BaseModel):
+    id: int
+class Plain(BaseModel):
+    id: int
+--- both.py
+from models import Order
+from legacy import Plain
+--- held.py
+Order = find_model("Order")
+--- a.py
+from schemas import *
+def a(data): return Order.model_validate(data) #= -
+def b(): return Order(id=1) #= -
+def c(): return Plain(id=1) #= -
+def d(session): return session.get(Order, 1) #= -
+def e(data): return Customer.model_validate(data) #= Customer
+--- f.py
+from schemas import *
+def a(data):
+    from models import Order
+    return Order.model_validate(data) #= Order
+--- b.py
+from models import *
+from legacy import *
+def a(data): return Order.model_validate(data) #= Order
+def b(): return Plain(id=1) #= Plain
+--- c.py
+from both import *
+def a(data): return Order.model_validate(data) #= Order
+def b(): return Plain(id=1) #= Plain
+--- d.py
+from held import *
+def a(data): return Order.model_validate(data) #= Order
+--- e.py
+from schemas import *
+from thirdparty import *
+def a(data): return Order.model_validate(data) #= Order
+
 ### a column in col
 --- models.py
 @sqlmodel

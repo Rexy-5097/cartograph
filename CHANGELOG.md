@@ -31,6 +31,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When two classes of a project are models of one name, both are refused, as before.
   A SQLModel now counts as one of them.
 
+### Fixed — a star import that brings another class of a model's name
+
+After `from app.schemas import *`, where `app/schemas.py` has a `User` of its own,
+`User(id=1)` was linked to the model `User` in another module. It is not linked now.
+A name that no star import is known to bind to another class is read as before (#321).
+
 ### Fixed — a session under the project's own name for it is known
 
 `DatabaseDep = Annotated[Session, Depends(get_db)]` is how a FastAPI project names its

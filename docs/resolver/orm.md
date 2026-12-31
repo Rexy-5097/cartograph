@@ -535,7 +535,9 @@ an import.
 **A builtin's name is the builtin.** `raise Warning("…")` in a file that binds
 no `Warning` raises Python's, although a model is called `Warning` (#266). Other
 names that nothing in the file binds are still taken for the model, since a star
-import may supply them; for a builtin's name, the star import has to be one that
+import may supply them. They are not when the star imports are known to bring
+another class of the name: `User` after `from app.schemas import *`, where
+`app/schemas.py` declares a `User` of its own (#321). For a builtin's name, the star import has to be one that
 brings the model in. `Warning.objects.all()` is always the model's: the builtin
 has no `objects`.
 

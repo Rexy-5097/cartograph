@@ -122,7 +122,8 @@ any of the matching files, so none of those is left looking unmounted ([routers.
 import, or a name bound by machinery this analysis does not model all land
 there, and callers decide what it means for them. The ORM resolver treats it as
 permissive, because refusing it would trade M07's false positives for false
-negatives.
+negatives. It does refuse when the star imports in the file are known, by the
+rules below, to bind the name to a class other than the model (#321).
 
 That holds for a star import **in the file that uses the name**. A star import
 one hop away, in the module a name is imported from, is followed (#190):
@@ -155,7 +156,8 @@ then `class Order(TimeStamped)`, #203), through
 `ModuleIndex::resolve_python_star`. So it does for a name taken from a module
 that is itself imported, `models.Order` or `views.list_orders` after
 `from shop import models, views`, and for a view that a URL conf has only from
-`from .views import *` (#335). A use-site star import is otherwise still
+`from .views import *` (#335), and for a model's name that a star import may
+bind to another class (#321). A use-site star import is otherwise still
 `NotBound`.
 
 ## What an axios instance's import names

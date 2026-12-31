@@ -2873,8 +2873,9 @@ pub(crate) fn within(inner: Span, outer: Span) -> bool {
 /// The one permissive case is [`Resolution::NotBound`]: a star import, a
 /// conditional import or a name bound by machinery this analysis does not
 /// model. Refusing those would trade M07's false positives for false
-/// negatives, so they are allowed and the reason is recorded here. A builtin's
-/// name is the exception: see [`is_the_builtin`].
+/// negatives, so they are allowed and the reason is recorded here. There are
+/// two exceptions: a builtin's name, see [`is_the_builtin`], and a name that a
+/// star import is known to bind to another class, see [`star_brings_another`].
 pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
     file: &FileAnalysis,
     model: &str,
@@ -2902,8 +2903,32 @@ pub(crate) fn resolves_to_the_model<S: std::hash::BuildHasher>(
         Resolution::Unresolved { .. }
         | Resolution::Ambiguous { .. }
         | Resolution::Module { .. } => false,
-        Resolution::NotBound => true,
+        Resolution::NotBound => !star_brings_another(file, declared, index, deps),
     }
+}
+
+/// Whether the star imports of `file` bind the name of `model` to another
+/// class: `from app.schemas import *`, where `schemas` has a `User` of its own
+/// (#321).
+///
+/// Only a class says so. What a variable of that name holds is not read, and
+/// `User = get_user_model()` is the model itself.
+fn star_brings_another(
+    file: &FileAnalysis,
+    model: &OrmModel,
+    index: &ModuleIndex<'_>,
+    deps: &mut ResolutionContext,
+) -> bool {
+    let Resolution::Declared { file: at, name, .. } =
+        index.resolve_python_star_tracked(file, &model.name, deps)
+    else {
+        return false;
+    };
+    let is_a_class = |module: &FileAnalysis| {
+        let mut symbols = module.symbols.iter();
+        symbols.any(|s| s.kind == SymbolKind::Class && s.enclosing.is_none() && s.name == name)
+    };
+    (at != model.file || name != model.name) && index.file(&at).is_some_and(is_a_class)
 }
 
 /// Whether `name(...)` in `file` calls Python's builtin of that name rather
