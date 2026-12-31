@@ -149,7 +149,7 @@ export const STATUS_MEANING: Record<RequestDecision["status"], string> = {
   exact:
     "Accepted: exactly one compatible route, with a declared method and every path position determined. The graph gets an edge for it.",
   strong:
-    "Accepted: exactly one compatible route, with something undetermined (an undeclared method or an unknown path value). The graph gets an edge for it.",
+    "Accepted: exactly one compatible route, with something undetermined (an undeclared method or an unknown path value), or whose path rests on a setting's default. The graph gets an edge for it.",
   ambiguous:
     "Not decided, so no edge: several routes remain equally plausible, or the best one would only match by accepting an unknown value or a whole class of paths. This is not evidence that no connection exists.",
   "no-match":

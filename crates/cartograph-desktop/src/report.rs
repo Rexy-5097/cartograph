@@ -23,7 +23,7 @@ use serde::Serialize;
 use cartograph_pipeline::pipeline::{Analysis, FileDiagnostic, Languages, Totals};
 use cartograph_resolver::{MatchResult, MatchStatus};
 
-use cartograph_core::NodeId;
+use cartograph_core::{NodeId, PrefixDefault};
 
 use crate::evidence::AnalysisId;
 
@@ -70,6 +70,10 @@ pub struct RouteCandidate {
     pub path_compatibility: String,
     /// The reasons recorded for this comparison.
     pub reasons: Vec<String>,
+    /// The defaults the route's path rests on, which a deployment may change.
+    /// Absent when the code proves the path (#328).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
 }
 
 /// Where one node is declared, as `cartograph --json` lists it.
@@ -152,6 +156,7 @@ fn decision(result: &MatchResult) -> RequestDecision {
                 method_compatibility: format!("{:?}", c.method),
                 path_compatibility: format!("{:?}", c.path),
                 reasons: c.reasons.iter().map(|r| format!("{r:?}")).collect(),
+                prefix_defaults: c.route.dispatch.prefix_defaults.clone(),
             })
             .collect(),
     }

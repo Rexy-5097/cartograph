@@ -1475,6 +1475,75 @@ fn a_diff_says_how_a_relationship_changed() {
     }
 }
 
+/// What rests on a default is marked in every answer, with one note (#328), and
+/// an answer about anything else is as it was.
+#[test]
+fn an_answer_marks_what_rests_on_a_default() {
+    let fixture = Fixture::new("defaults");
+    let tree = |name: &str, prefix: &str| {
+        let root = a_tree(&fixture, name, &["/health"], "");
+        let server = format!(
+            "from fastapi import APIRouter, FastAPI\nfrom config import settings\n\
+             app = FastAPI()\nusers = APIRouter()\n\n@users.get('/users')\n\
+             def read_users():\n    return []\n\n\
+             app.include_router(users, prefix={prefix})\n"
+        );
+        let config = "from pydantic_settings import BaseSettings\n\n\
+                      class Settings(BaseSettings):\n    API: str = '/v1'\n\n\
+                      settings = Settings()\n";
+        let client = "export const load = () => fetch('/v1/users');\n";
+        for (file, text) in [
+            ("main.py", server.as_str()),
+            ("config.py", config),
+            ("web.ts", client),
+        ] {
+            std::fs::write(root.join(file), text).expect("write");
+        }
+        root
+    };
+    let (literal, setting) = (tree("literal", "'/v1'"), tree("setting", "settings.API"));
+    let session = session(vec![literal.clone(), setting.clone()]);
+    let ask = |tool: &str, tree: &Path| {
+        let symbol = if tool == "blast" {
+            "read_users"
+        } else {
+            "load"
+        };
+        let args = if tool == "map" {
+            serde_json::json!({ "tree": tree })
+        } else {
+            serde_json::json!({ "tree": tree, "symbol": symbol })
+        };
+        answer(&session, tool, &args)
+    };
+    for tool in ["map", "trace", "blast"] {
+        let said = ask(tool, &setting);
+        let about: Vec<&str> = notes(&said)
+            .into_iter()
+            .filter(|note| note.contains("a default that the code states"))
+            .collect();
+        assert_eq!(about.len(), 1, "{tool}: {said:#}");
+        let without = ask(tool, &literal).to_string();
+        assert!(!without.contains("default"), "{tool}: {without}");
+    }
+    let hop = &ask("trace", &setting)["steps"][0];
+    assert_eq!(hop["prefix_defaults"][0]["setting"], "settings.API");
+    assert_eq!(hop["prefix_defaults"][0]["value"], "/v1");
+    assert_eq!(
+        ask("blast", &setting)["dependents"][0]["rests_on_default"],
+        true
+    );
+
+    let changed = as_json(&session.diff(&literal, &setting).expect("answers"));
+    let entry = &changed["changed_relationships"][0];
+    assert!(
+        entry["before"].get("prefix_defaults").is_none(),
+        "{entry:#}"
+    );
+    assert_eq!(entry["after"]["prefix_defaults"][0]["file"], "config.py");
+    assert_eq!(notes(&changed).len(), 1, "{changed:#}");
+}
+
 /// Thirty removed: all counted, twenty-five listed, and the note says so.
 #[test]
 fn a_long_list_is_cut_and_says_so() {

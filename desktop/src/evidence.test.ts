@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { formatLocation, kindWording, provenanceWording } from "./evidence";
+import { defaultsWording, formatLocation, kindWording, provenanceWording } from "./evidence";
 
 describe("wording", () => {
   it("reads known kinds and provenances as prose", () => {
@@ -74,6 +74,20 @@ describe("source location", () => {
     const file = "packages/web/src/features/checkout/api.ts";
     expect(formatLocation({ file, line: 120, column: null })).toBe(
       `${file}:120`,
+    );
+  });
+});
+
+describe("what an edge rests on (#328)", () => {
+  it("names each setting, the value the code states and where", () => {
+    const stated = (setting: string, value: string, line: number) => ({
+      setting, value, file: "app/config.py", line, kind: "setting",
+    });
+    expect(defaultsWording([stated("settings.API", "/api", 4)])).toBe(
+      'settings.API keeps its default "/api" (app/config.py:4)',
+    );
+    expect(defaultsWording([stated("settings.API", "/api", 4), stated("settings.V1", "/v1", 5)])).toContain(
+      ' and settings.V1 keeps its default "/v1" (app/config.py:5)',
     );
   });
 });

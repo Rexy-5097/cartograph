@@ -24,7 +24,8 @@ request too, and not less well, the result is ambiguous and nothing is linked.
   default links nothing.
 - `match`, `trace`, `blast`, `diff` and the summary all mark such a link, and `--json`
   has the setting, its default and the line in `prefix_defaults`. Documents that carry
-  it declare schema `1.8`; all others are unchanged.
+  it declare schema `1.8`; all others are unchanged. The MCP answers and the desktop
+  panels mark it too.
 - Neither the environment nor an env file is read. The decision is
   [ADR-0026](docs/adr/ADR-0026-a-stated-default-is-linked-at-lower-confidence.md).
 

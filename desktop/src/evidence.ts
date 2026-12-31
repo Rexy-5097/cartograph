@@ -11,7 +11,7 @@
  * Extracted from the component so these rules can be tested directly.
  */
 
-import type { EvidenceLocation } from "./session";
+import type { EvidenceLocation, PrefixDefault } from "./session";
 
 /** Human wording for a provenance value. */
 const PROVENANCE_WORDING: Record<string, string> = {
@@ -40,6 +40,16 @@ const KIND_WORDING: Record<string, string> = {
 /** Wording for a provenance, or the raw value when it is not recognised. */
 export function provenanceWording(provenance: string): string {
   return PROVENANCE_WORDING[provenance] ?? provenance;
+}
+
+/**
+ * What an edge that rests on defaults needs to hold:
+ * `settings.API_V1_STR keeps its default "/api/v1" (app/config.py:18)`.
+ */
+export function defaultsWording(defaults: readonly PrefixDefault[]): string {
+  return defaults
+    .map((d) => `${d.setting} keeps its default "${d.value}" (${d.file}:${d.line})`)
+    .join(" and ");
 }
 
 /** Wording for an edge kind, or the raw value when it is not recognised. */

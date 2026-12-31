@@ -285,3 +285,50 @@ fn a_dense_trace_is_cut_and_the_payload_says_so() {
             .contains("truncated")
     );
 }
+
+/// Each payload marks what rests on a default, and only that (#328).
+#[test]
+fn a_link_behind_a_setting_is_marked_in_every_payload() {
+    let fixture = Fixture::new("defaults");
+    fixture.write(
+        "shop/config.py",
+        "from pydantic_settings import BaseSettings\n\nclass Settings(BaseSettings):\n    API: str = '/v1'\n\nsettings = Settings()\n",
+    );
+    fixture.write(
+        "shop/main.py",
+        "from fastapi import APIRouter, FastAPI\nfrom shop.config import settings\n\napp = FastAPI()\nusers = APIRouter()\n\n\n@users.get('/users')\ndef list_users():\n    return []\n\n\napp.include_router(users, prefix=settings.API)\n",
+    );
+    fixture.write(
+        "web/users.ts",
+        "export function loadUsers() {\n  return fetch('/v1/users');\n}\n",
+    );
+    let repository = validate(fixture.path()).expect("valid");
+    let id = AnalysisId::first();
+    let (_, report, session) = analyze_report_as(&repository, id).expect("analyses");
+    let graph = session.graph();
+    let node = |name: &str| {
+        let mut nodes = graph.nodes();
+        nodes.find(|node| node.name() == name).expect(name).id()
+    };
+
+    for (path, expected) in [("web/users.ts", 1), ("web/api.ts", 0)] {
+        let mut decisions = report.decisions.iter();
+        let decision = decisions.find(|d| d.client_file == path).expect(path);
+        assert_eq!(decision.candidates[0].prefix_defaults.len(), expected);
+        let json = serde_json::to_value(decision).expect("serialises");
+        let mark = json["candidates"][0].get("prefixDefaults");
+        assert_eq!(mark.is_some(), expected == 1, "{json:#}");
+    }
+    for (handler, marked) in [("list_users", true), ("list_orders", false)] {
+        let radius = cartograph_desktop::blast::radius(&session, id, node(handler)).expect("known");
+        let entry = radius.reached[0];
+        assert_eq!(entry.rests_on_default, marked, "{handler}");
+        let evidence = session.evidence(id, entry.via).expect("known");
+        let json = serde_json::to_value(&evidence).expect("serialises");
+        assert_eq!(json.get("prefixDefaults").is_some(), marked, "{json:#}");
+        if marked {
+            assert_eq!(evidence.prefix_defaults[0].setting, "settings.API");
+            assert_eq!(json["prefixDefaults"][0]["file"], "shop/config.py");
+        }
+    }
+}

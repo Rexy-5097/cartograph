@@ -21,6 +21,7 @@ import type Sigma from "sigma";
 import EvidencePanel from "../EvidencePanel";
 import GraphView, { type GraphViewOptions } from "../GraphView";
 import { describeBlast, impactedNodeKeys } from "../blast";
+import { defaultsWording } from "../evidence";
 import { edgeColor } from "../graph";
 import { type FramableRenderer, fitRenderer } from "../readability";
 import { findNodes } from "../search";
@@ -953,6 +954,7 @@ export default function BrowserApp() {
             <h2>How to read this</h2>
             <ul className="bx-prose">
               <li>Every line on the map is a relationship Cartograph established from source, with evidence. Click it to see that evidence.</li>
+              <li>A connection that rests on a setting&rsquo;s default holds only while a deployment keeps it. Its evidence names the setting.</li>
               <li>A missing line is not proof of no connection. Requests Cartograph could not resolve are listed under <em>Unresolved</em>, with the reason.</li>
               <li>Confidence values are uncalibrated priors chosen by evidence class — not probabilities.</li>
               <li>Node colours show the file language (TypeScript → frontend, Python → backend) or kind (route, table); they are a reading aid, not an analysis result.</li>
@@ -1135,10 +1137,12 @@ export default function BrowserApp() {
                 {relationSentence(evidence.kind, evidence.source.label, evidence.target.label)}
               </p>
               <p className="bx-muted">
-                Proven by line {evidence.location.line} of <code className="bx-path">{evidence.location.file}</code>.
+                {evidence.prefixDefaults === undefined ? "Proven by" : "Seen at"} line {evidence.location.line} of{" "}
+                <code className="bx-path">{evidence.location.file}</code>.
+                {evidence.prefixDefaults !== undefined && ` Holds only while ${defaultsWording(evidence.prefixDefaults)}.`}
               </p>
             </div>
-            <h3 className="bx-proof-heading">The proof</h3>
+            <h3 className="bx-proof-heading">{evidence.prefixDefaults === undefined ? "The proof" : "The evidence"}</h3>
             <EvidencePanel record={evidence} onClose={clearSelection} />
             <div className="bx-inspector-actions">
               <button type="button" className="bx-button"

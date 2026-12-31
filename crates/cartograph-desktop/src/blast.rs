@@ -53,6 +53,10 @@ pub struct ImpactedNode {
     /// evidence panel already knows how to fetch an edge's provenance and
     /// location. Duplicating them here would be two records of one fact.
     pub via: EdgeId,
+    /// Whether that route goes over an edge that rests on a default, which a
+    /// deployment may change. Present, as `true`, only then (#328).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rests_on_default: bool,
 }
 
 /// What depends on the selected artefact.
@@ -136,6 +140,7 @@ pub fn radius(
 
     // The one call that matters. Everything else here is shaping.
     let computed = blast_radius(graph, node);
+    let defaults = computed.prefix_defaults(graph);
 
     Ok(BlastPayload {
         analysis,
@@ -149,6 +154,7 @@ pub fn radius(
                 // Copied, never recomputed or rounded.
                 confidence: entry.confidence,
                 via: entry.via,
+                rests_on_default: defaults.contains_key(&entry.node),
             })
             .collect(),
         calibrated: cartograph_core::confidence::CALIBRATED,

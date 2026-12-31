@@ -35,6 +35,26 @@ pub(crate) fn may_be_reached(refused: usize) -> String {
     )
 }
 
+/// Said when something in the answer rests on a default (#328).
+pub(crate) const RESTS_ON_DEFAULT: &str = "What has `prefix_defaults` or `rests_on_default` holds \
+     only while a deployment keeps a default that the code states for the prefix of a route. \
+     Neither the environment nor an env file was read, so whether it does is not known.";
+
+/// The same for a map, which only counts relationships.
+pub(crate) fn counted_on_a_default(edges: usize) -> Option<String> {
+    let (rest, hold) = if edges == 1 {
+        ("relationship rests", "it holds")
+    } else {
+        ("relationships rest", "they hold")
+    };
+    (edges > 0).then(|| {
+        format!(
+            "{edges} {rest} on a default that the code states for the prefix of a route: {hold} \
+             only while a deployment keeps it. `trace` says which."
+        )
+    })
+}
+
 /// Said when several models name the table a blast is about, or one that was
 /// refused (#327).
 pub(crate) fn named_by(table: &str, models: &[NamedBy]) -> String {

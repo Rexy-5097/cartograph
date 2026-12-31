@@ -50,7 +50,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cartograph_core::NodeId;
+use cartograph_core::{NodeId, PrefixDefault};
 use cartograph_pipeline::authorization::{
     AuthorizationError, AuthorizedRepository, AuthorizedTree, RepositoryIdentity, SessionCache,
 };
@@ -327,10 +327,12 @@ impl Session {
     /// could not do.
     pub fn map(&self, tree: &Path) -> Result<MapAnswer, QueryError> {
         let analysis = self.analyse(tree)?;
+        let mut notes = notes::notes(&analysis);
+        notes.extend(notes::counted_on_a_default(analysis.default_prefix_edges()));
         Ok(MapAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
-            notes: notes::notes(&analysis),
+            notes,
             map: map::system_map(&analysis.graph),
         })
     }
@@ -371,6 +373,10 @@ impl Session {
         if !refused.is_empty() {
             notes.insert(0, notes::REFUSED_BESIDE.to_owned());
         }
+        let steps = steps_of(graph, &walk.steps);
+        if rests_on_a_default(&steps) {
+            notes.push(notes::RESTS_ON_DEFAULT.to_owned());
+        }
         Ok(TraceAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
@@ -379,7 +385,7 @@ impl Session {
             from: describe_node(graph, walk.from),
             max_depth: walk.max_depth,
             reaches_table: reaches_table(graph, &walk.steps),
-            steps: steps_of(graph, &walk.steps),
+            steps,
             stop: walk.stop.map(stop_token),
             truncated: walk.truncated,
             max_paths: walk.truncated.then_some(walk.max_paths),
@@ -412,6 +418,10 @@ impl Session {
         if let Some(node) = graph.node(target).filter(|_| !named_by.is_empty()) {
             notes.insert(0, notes::named_by(node.name(), &named_by));
         }
+        let defaults = radius.prefix_defaults(graph);
+        if !defaults.is_empty() {
+            notes.push(notes::RESTS_ON_DEFAULT.to_owned());
+        }
         Ok(BlastAnswer {
             warning: parsing::warning(&analysis),
             parsing: parsing::parsing(&analysis),
@@ -425,6 +435,7 @@ impl Session {
                     node: describe_node(graph, entry.node),
                     confidence: entry.confidence,
                     depth: entry.depth,
+                    rests_on_default: defaults.contains_key(&entry.node),
                 })
                 .collect(),
         })
@@ -460,6 +471,9 @@ impl Session {
         let unproved: Vec<_> = why.iter().flatten().cloned().collect();
         let listed = changes::listed(&result, &why);
         let mut notes = notes::unproved(&unproved);
+        if listed.rests_on_a_default() {
+            notes.push(notes::RESTS_ON_DEFAULT.to_owned());
+        }
         notes.extend(listed.notes);
         Ok(DiffAnswer {
             warning: parsing::diff_warning(&left, &right),
@@ -546,6 +560,10 @@ pub struct Step {
     pub provenance: String,
     /// The observation behind it.
     pub evidence: String,
+    /// The defaults the route's path rests on, which a deployment may change.
+    /// Absent when the code proves the path (#328).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix_defaults: Vec<PrefixDefault>,
     /// Where it led.
     pub to: NodeRef,
     /// Further hops.
@@ -623,6 +641,10 @@ pub struct Dependent {
     pub confidence: f32,
     /// How many hops away.
     pub depth: u32,
+    /// Whether that route goes over a relationship that rests on a default.
+    /// Present, as `true`, only then (#328).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rests_on_default: bool,
 }
 
 /// A blast radius.
@@ -827,12 +849,25 @@ fn steps_of(
                 confidence: edge.confidence().get(),
                 provenance: format!("{:?}", edge.provenance()),
                 evidence: edge.evidence().as_str().to_owned(),
+                prefix_defaults: edge.prefix_defaults().to_vec(),
                 to: describe_node(graph, step.to),
                 next: steps_of(graph, &step.next),
                 stop: step.stop.map(stop_token),
             })
         })
         .collect()
+}
+
+/// Whether a hop of a trace rests on a default.
+fn rests_on_a_default(steps: &[Step]) -> bool {
+    let mut left: Vec<&Step> = steps.iter().collect();
+    while let Some(step) = left.pop() {
+        if !step.prefix_defaults.is_empty() {
+            return true;
+        }
+        left.extend(&step.next);
+    }
+    false
 }
 
 /// The refused requests written in the files where the walk came to an end

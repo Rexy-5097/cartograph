@@ -20,6 +20,7 @@ import type {
   EdgeKind,
   EvidenceRecord,
   NodeKind,
+  PrefixDefault,
 } from "../session";
 
 /** `/api/status`. */
@@ -42,6 +43,8 @@ export interface RouteCandidate {
   methodCompatibility: string;
   pathCompatibility: string;
   reasons: string[];
+  /** What the route's path rests on; absent when the code proves the path. */
+  prefixDefaults?: PrefixDefault[];
 }
 
 /** One request-matching decision, refusals included. */
