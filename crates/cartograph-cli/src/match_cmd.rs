@@ -496,18 +496,19 @@ fn render_defaults(out: &mut String, candidate: &Candidate, pad: &str) {
 
 /// The routes a request without a match may be one to, had their prefix been
 /// read (#328). The `--json` payload is frozen, so only the text says it.
-fn render_behind_a_prefix(out: &mut String, routes: &[&CanonicalRoute]) {
+fn render_behind_a_prefix(out: &mut String, routes: &[CanonicalRoute]) {
     const SHOWN: usize = 3;
     let mut said: Vec<String> = Vec::new();
     for route in routes {
         let declared = &route.provenance;
         let handler = declared.handler.as_ref();
+        let unread = route.dispatch.prefix_unread.as_ref();
         let line = format!(
             "{}:{}  {route}{}  ({})",
             declared.file,
             declared.span.start_line,
             handler.map(|h| format!("  → {h}")).unwrap_or_default(),
-            route.dispatch.prefix_unread.as_deref().unwrap_or_default()
+            unread.map_or("", |unread| unread.reason.as_str())
         );
         // A router that is included twice has each of its routes twice.
         if !said.contains(&line) {
@@ -595,6 +596,9 @@ fn render_refusal(out: &mut String, result: &MatchResult) {
                     .map(|h| format!("  → {h}"))
                     .unwrap_or_default()
             );
+            if let Some(unread) = &best.route.dispatch.prefix_unread {
+                let _ = writeln!(out, "        {}", unread.reason);
+            }
             render_defaults(out, best, "      ");
         }
     }

@@ -7,8 +7,9 @@ use cartograph_graph::names::own_name;
 use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation, Span};
 use cartograph_resolver::{
     Allowed, CanonicalRoute, Dispatch, HandlerIndex, ModuleIndex, NormalizationNote, Place,
-    PrefixResolution, RouterIndex, Scope, Unread, UrlConfIndex, normalize_route_declaration,
-    read_route_path, test_only_files, with_composed_prefix,
+    PrefixResolution, RouterIndex, Scope, Unread, UnreadPrefix, UrlConfIndex,
+    normalize_route_declaration, read_route_path, test_only_files, with_composed_prefix,
+    with_known_end,
 };
 
 use crate::pipeline::Totals;
@@ -168,10 +169,7 @@ impl<'a> Serving<'a> {
                     unread: None,
                     allowed: self.allowed(analysis, route),
                     prefix_defaults: mount.map_or_else(Vec::new, |m| m.rests_on().to_vec()),
-                    prefix_unread: match mount {
-                        Some(PrefixResolution::Unresolved { reason }) => Some(reason.clone()),
-                        _ => None,
-                    },
+                    prefix_unread: None,
                 };
                 placed
             };
@@ -182,6 +180,14 @@ impl<'a> Serving<'a> {
                     .and_then(|m| with_composed_prefix(route, m));
                 let mut candidate = placed(conditional.as_ref());
                 candidate.notes.push(NormalizationNote::MountPrefixUnknown);
+                if let Some(mount @ PrefixResolution::Unresolved { reason, .. }) = mount {
+                    let ending = with_known_end(route, mount).filter(|_| conditional.is_none());
+                    let ending = ending.map(|route| placed(Some(&route)).path);
+                    candidate.dispatch.prefix_unread = Some(UnreadPrefix {
+                        reason: reason.clone(),
+                        path: ending.unwrap_or_else(|| candidate.path.clone()),
+                    });
+                }
                 backend.push(candidate);
                 continue;
             }

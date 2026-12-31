@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use cartograph_core::{NodeId, NodeKind};
 use cartograph_graph::blast::BlastRadius;
-use cartograph_resolver::canonical::Segment;
+use cartograph_resolver::canonical::{CanonicalPath, Segment};
 use cartograph_resolver::{
     CanonicalRoute, HandlerIndex, MatchResult, MatchStatus, NormalizationNote, UnsupportedReason,
 };
@@ -153,9 +153,10 @@ impl Analysis {
 
     /// The routes that a request with no match may be one to, because they are
     /// served behind a prefix that was not read (#328): the end of the request is
-    /// the path the route is declared with. Empty for any other decision.
+    /// what is known of the path the route is served at, which is the path each
+    /// is given with. Empty for any other decision.
     #[must_use]
-    pub fn may_be_behind_a_prefix(&self, result: &MatchResult) -> Vec<&CanonicalRoute> {
+    pub fn may_be_behind_a_prefix(&self, result: &MatchResult) -> Vec<CanonicalRoute> {
         if result.status != MatchStatus::NoMatch {
             return Vec::new();
         }
@@ -163,13 +164,17 @@ impl Analysis {
         let from_test = is_test(&result.client.provenance.file);
         let routes = self.endpoints.iter().map(|endpoint| &endpoint.route);
         routes
-            .filter(|route| route.dispatch.prefix_unread.is_some())
-            .filter(|route| !(excluded && is_test(&route.provenance.file)))
+            .filter_map(|route| Some((route, &route.dispatch.prefix_unread.as_ref()?.path)))
+            .filter(|(route, _)| !(excluded && is_test(&route.provenance.file)))
             // The application sends nothing to what only a test serves.
-            .filter(|route| from_test || !route.dispatch.in_tests)
+            .filter(|(route, _)| from_test || !route.dispatch.in_tests)
             // A prefix makes the path longer and never shorter.
-            .filter(|route| result.client.path.segments.len() >= route.path.segments.len())
-            .filter(|route| may_reach_route(result, route))
+            .filter(|(_, path)| result.client.path.segments.len() >= path.segments.len())
+            .filter(|(route, path)| may_reach_at(result, route, path))
+            .map(|(route, path)| CanonicalRoute {
+                path: path.clone(),
+                ..route.clone()
+            })
             .collect()
     }
 
@@ -238,6 +243,11 @@ impl Analysis {
 
 /// Whether a refused request may be one to `route`.
 fn may_reach_route(result: &MatchResult, route: &CanonicalRoute) -> bool {
+    may_reach_at(result, route, &route.path)
+}
+
+/// [`may_reach_route`], for a route that is served at `path`.
+fn may_reach_at(result: &MatchResult, route: &CanonicalRoute, path: &CanonicalPath) -> bool {
     let same = |other: &CanonicalRoute| {
         other.provenance.file == route.provenance.file
             && other.provenance.span == route.provenance.span
@@ -272,7 +282,7 @@ fn may_reach_route(result: &MatchResult, route: &CanonicalRoute) -> bool {
         None if behind_a_prefix => (segments, false),
         _ => return false,
     };
-    fits(known, &route.path.segments, whole, behind_a_prefix)
+    fits(known, &path.segments, whole, behind_a_prefix)
 }
 
 /// The segments of a path that is relative to the page, without the dots it

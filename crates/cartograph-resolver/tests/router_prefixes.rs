@@ -49,7 +49,7 @@ fn outcome(files: &[(String, String)]) -> String {
             });
             return format!("{prefix:?}{}", defaults.collect::<String>());
         }
-        [PrefixResolution::Unresolved { reason }] => reason,
+        [PrefixResolution::Unresolved { reason, .. }] => reason,
         other => panic!("{other:?}"),
     };
     let reason = reason

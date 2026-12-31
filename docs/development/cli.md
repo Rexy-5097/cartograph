@@ -398,8 +398,12 @@ the refusals. This command's `--json` document is the input to the M07 benchmark
 and the M08 calibration dataset, so its payload shape is frozen.
 
 Under a request without a match, the text names the routes it may be one to, when they
-are served behind a prefix that was not read and the request ends with their path (#328).
-It says why the prefix is not known, names three at most, and counts the rest:
+are served behind a prefix that was not read (#328). The request must end with all that
+is known of the path: the route's own, after the router's own prefix and those of the
+inclusions within the unread one. That path is shown. A prefix in it that is only a
+default, and all before it, is left out, and so is a blueprint's own prefix when what
+registers it is not read, which may replace it. The line says why the prefix is not
+known; three are named at most, and the rest counted:
 
 ```text
 web/api.ts:4  UNKNOWN /beta/thing
@@ -407,7 +411,9 @@ web/api.ts:4  UNKNOWN /beta/thing
       may be app/routers.py:24  GET /thing  → beta_thing  (`beta` is included with a prefix that is not known: settings.beta_prefix has no default)
 ```
 
-This is a reason to look, and no link. `--json` does not have it.
+This is a reason to look, and no link. `--json` does not have it, nor the line below a
+route of an `UNSUPPORTED — RoutePrefixUnknown` request that says why its prefix is not
+known, with the file and line that may change a setting.
 
 | Flag | Default | Meaning |
 |---|---|---|

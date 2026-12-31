@@ -321,15 +321,22 @@ pub(super) fn compose_restx(
     }
     let mounts = graph.restx.get(id).map(Vec::as_slice).unwrap_or_default();
     agreed(mounts.iter().map(|mount| {
+        let path = mount.path.read(graph.trusting);
         let Some(parent) = &mount.parent else {
+            // The path takes the place of its own, unless that is empty.
+            let inner = path.ok().and_then(|path| match path.text() {
+                "" if path.rests_on.is_empty() => own.as_ref().ok().copied(),
+                _ => Some(path),
+            });
             return refuse(match kind {
                 Restx::Api => {
                     "is made on an application or a blueprint this analysis cannot identify"
                 }
                 Restx::Namespace => "is added to an `Api` this analysis cannot identify",
-            });
+            })
+            .followed_by(inner, concatenated);
         };
-        let path = match mount.path.read(graph.trusting) {
+        let path = match path {
             Ok(path) => path,
             Err(why) => return refuse(&format!("is added with a path {why}")),
         };
@@ -355,7 +362,11 @@ pub(super) fn compose_restx(
                     rests_on,
                 }
             }
-            other => other,
+            // An empty default decides too.
+            other => {
+                let is_known = path.rests_on.is_empty();
+                other.followed_by(is_known.then_some(inner), concatenated)
+            }
         }
     }))
     .unwrap_or_else(|| match kind {

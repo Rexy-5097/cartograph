@@ -984,11 +984,12 @@ fn unproved_table(out: &mut String, entries: &[(&EdgeAppearance, Unproved)]) {
     for (entry, why) in entries {
         let _ = writeln!(
             out,
-            "| {} | {} | `{}` | {} | {} |",
+            "| {} | {} | `{}` | {}{} | {} |",
             code_span(&short(&entry.identity.source)),
             code_span(&short(&entry.identity.target)),
             entry.identity.kind,
             code_span(&format!("{}:{}", entry.facts.file, entry.facts.line)),
+            default_mark(&entry.facts),
             code_span(&why.detail),
         );
     }

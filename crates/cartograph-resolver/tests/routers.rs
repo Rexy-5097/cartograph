@@ -36,6 +36,7 @@ fn resolution(files: &[(&str, &str)], file: &str, router: &str) -> PrefixResolut
         .cloned()
         .unwrap_or(PrefixResolution::Unresolved {
             reason: "no such router".into(),
+            ends_with: String::new(),
         })
 }
 
@@ -584,7 +585,7 @@ fn a_child_of_an_unidentified_parent_refuses() {
             "router",
         );
         assert!(
-            matches!(&r, PrefixResolution::Unresolved { reason } if reason.contains("parent")),
+            matches!(&r, PrefixResolution::Unresolved { reason, .. } if reason.contains("parent")),
             "{main}: {r:?}"
         );
     }
@@ -759,7 +760,7 @@ fn a_restx_prefix_that_is_not_known_says_why() {
     ] {
         let source = format!("{head}{source}\n");
         match resolution(&[("app.py", &source)], "app.py", name) {
-            PrefixResolution::Unresolved { reason } => assert_eq!(reason, why, "{source}"),
+            PrefixResolution::Unresolved { reason, .. } => assert_eq!(reason, why, "{source}"),
             other => panic!("{source}: {other:?}"),
         }
     }

@@ -174,6 +174,19 @@ fn a_diff_says_which_side_rests_on_a_default() {
     );
     let said = text(&["diff", bare.path(), setting.path(), "--markdown"]);
     assert!(said.contains("| 0.39 (default prefix) |"), "{said}");
+
+    // The later tree may give the setting another value: no longer proved.
+    let changed = Tree::template("after-changed", "settings.API_V1_STR");
+    changed.write(
+        "app/start.py",
+        "from app.config import settings\n\nsettings.API_V1_STR = read()\n",
+    );
+    let said = text(&["diff", setting.path(), changed.path(), "--markdown"]);
+    let (_, unproved) = said.split_once("### No longer proved (1)").expect(&said);
+    assert!(
+        unproved.contains("| `web/api.ts:1` (default prefix) |"),
+        "{said}"
+    );
 }
 
 // ── A request without a match, and a prefix that is not known ───────────
@@ -255,4 +268,191 @@ fn a_request_that_cannot_be_to_the_route_names_none() {
     let tree = Tree::template("known", "settings.API_V1_STR");
     let (routes, _) = named(&tree, "export const a = () => fetch('/v2/users');\n");
     assert!(routes.is_empty(), "{routes:?}");
+}
+
+/// What `match` names for `request`, in a project with this server.
+fn named_in(tag: &str, server: &str, request: &str) -> Vec<String> {
+    let tree = Tree::new(tag);
+    tree.write(
+        "config.py",
+        "from pydantic_settings import BaseSettings\n\nclass Settings(BaseSettings):\n    \
+         API: str\n    KNOWN: str = '/known'\n\nsettings = Settings()\n",
+    );
+    tree.write("main.py", server);
+    let (routes, _) = named(
+        &tree,
+        &format!("export const a = () => fetch('{request}');\n"),
+    );
+    let route = |line: String| {
+        let route = line.split_once("  ").map(|(_, route)| route.to_owned());
+        let route = route.unwrap_or(line);
+        route
+            .split_once("  (")
+            .map(|(route, _)| route.to_owned())
+            .unwrap_or(route)
+    };
+    routes.into_iter().map(route).collect()
+}
+
+/// What is known of the prefix behind the part that is not is in the path a
+/// request must end with: here four routers have a route of one name, and one
+/// of them can serve the request.
+#[test]
+fn the_known_end_of_a_prefix_decides_which_routes_are_named() {
+    use std::fmt::Write as _;
+
+    let head = "from fastapi import APIRouter, FastAPI\nfrom config import settings\n\
+                app = FastAPI()\n";
+    let mut server = head.to_owned();
+    for name in ["billing", "orders", "reports", "users"] {
+        let _ = write!(
+            server,
+            "{name} = APIRouter(prefix='/{name}')\n@{name}.get('/stats')\n\
+             def {name}_stats(): ...\n@{name}.get('/{{item_id}}')\ndef {name}_one(): ...\n\
+             app.include_router({name}, prefix=settings.API)\n"
+        );
+    }
+    let named = |request: &str| named_in("own", &server, request);
+    assert_eq!(
+        named("/api/users/stats"),
+        [
+            "GET /users/stats  → users_stats",
+            "GET /users/{item_id}  → users_one"
+        ]
+    );
+    assert_eq!(named("/api/users/5"), ["GET /users/{item_id}  → users_one"]);
+    assert!(named("/api/other/stats").is_empty());
+
+    // The prefixes of the inclusions within the one that is not known.
+    let nested = format!(
+        "{head}api = APIRouter()\nusers = APIRouter()\n@users.get('/stats')\n\
+         def users_stats(): ...\napi.include_router(users, prefix='/users')\n\
+         app.include_router(api, prefix=settings.API)\n"
+    );
+    let named = |request: &str| named_in("nested", &nested, request);
+    assert_eq!(
+        named("/api/users/stats"),
+        ["GET /users/stats  → users_stats"]
+    );
+    assert!(named("/api/other/stats").is_empty());
+
+    // A part that is only a default says nothing of what stands before it.
+    let rests = nested.replace("prefix='/users'", "prefix=settings.KNOWN");
+    let named = |request: &str| named_in("rests", &rests, request);
+    assert_eq!(named("/api/other/stats"), ["GET /stats  → users_stats"]);
+
+    // Whoever includes it, its own prefix stands before its routes.
+    let unseen = format!(
+        "{head}users = APIRouter(prefix='/users')\n@users.get('/stats')\n\
+         def users_stats(): ...\nmake_app().include_router(users)\n"
+    );
+    let named = |request: &str| named_in("unseen", &unseen, request);
+    assert_eq!(
+        named("/api/users/stats"),
+        ["GET /users/stats  → users_stats"]
+    );
+    assert!(named("/api/other/stats").is_empty());
+}
+
+/// The registration of a blueprint, and the path a namespace is added with,
+/// take the place of its own prefix.
+#[test]
+fn the_known_end_of_a_prefix_follows_the_rules_of_the_framework() {
+    let head = "from flask import Blueprint, Flask\nfrom flask_restx import Api, Namespace\n\
+                from config import settings\napp = Flask(__name__)\n";
+    let blueprint = |mounts: &str| {
+        format!(
+            "{head}outer = Blueprint('o', __name__)\n\
+             users = Blueprint('u', __name__, url_prefix='/users')\n\
+             @users.get('/stats')\ndef users_stats(): ...\n{mounts}\n"
+        )
+    };
+    let namespace = |mounts: &str| {
+        format!(
+            "{head}users = Namespace('users')\n@users.route('/stats')\n\
+             class Stats(Resource):\n    def get(self): ...\n{mounts}\n"
+        )
+    };
+    let within = "app.register_blueprint(outer, url_prefix=settings.API)\n";
+    let api = "api = Api(app, prefix=settings.API)\n";
+    for (tag, server, request, expected) in [
+        (
+            "replaced",
+            blueprint("app.register_blueprint(users, url_prefix=settings.API)"),
+            "/api/other/stats",
+            Some("GET /stats"),
+        ),
+        (
+            "within",
+            blueprint(&format!("{within}outer.register_blueprint(users)")),
+            "/api/users/stats",
+            Some("GET /users/stats"),
+        ),
+        (
+            "within-other",
+            blueprint(&format!("{within}outer.register_blueprint(users)")),
+            "/api/other/stats",
+            None,
+        ),
+        (
+            "within-restated",
+            blueprint(&format!(
+                "{within}outer.register_blueprint(users, url_prefix='people')"
+            )),
+            "/api/people/stats",
+            Some("GET /people/stats"),
+        ),
+        (
+            "namespace",
+            namespace(&format!("{api}api.add_namespace(users)")),
+            "/api/users/stats",
+            Some("/users/stats"),
+        ),
+        (
+            "namespace-other",
+            namespace(&format!("{api}api.add_namespace(users)")),
+            "/api/other/stats",
+            None,
+        ),
+        (
+            "namespace-path",
+            namespace(&format!("{api}api.add_namespace(users, path='/people')")),
+            "/api/people/stats",
+            Some("/people/stats"),
+        ),
+        (
+            "namespace-unread-path",
+            namespace("api = Api(app)\napi.add_namespace(users, path=settings.API)"),
+            "/api/other/stats",
+            Some("/stats"),
+        ),
+    ] {
+        let found = named_in(tag, &server, request);
+        match expected {
+            None => assert!(found.is_empty(), "{tag}: {found:?}"),
+            Some(route) => {
+                assert_eq!(found.len(), 1, "{tag}: {found:?}");
+                assert!(
+                    found[0].contains(&format!("{route}  →")),
+                    "{tag}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A setting that the code changes gives no link, and the line that changes it
+/// is said.
+#[test]
+fn a_refusal_names_what_may_change_the_setting() {
+    let tree = Tree::template("changed", "settings.API_V1_STR");
+    tree.write(
+        "app/start.py",
+        "from app.config import settings\n\nsettings.API_V1_STR = read()\n",
+    );
+    let said = text(&["match", tree.path()]);
+    assert!(said.contains("UNSUPPORTED — RoutePrefixUnknown"), "{said}");
+    let why = "\n        `router` is included with a prefix that is not known: API_V1_STR is set \
+               in app/start.py:3\n";
+    assert!(said.contains(why), "{said}");
 }

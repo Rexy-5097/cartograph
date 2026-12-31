@@ -163,7 +163,9 @@ pub use declared_at::show_declarations;
 pub use dependencies::{
     AliasSetFingerprint, PathSetFingerprint, PerFileDependencyIdentity, ResolutionContext,
 };
-pub use dispatch::{Allowed, Choice, Dispatch, Place, Step, Unread, Written, test_only_files};
+pub use dispatch::{
+    Allowed, Choice, Dispatch, Place, Step, Unread, UnreadPrefix, Written, test_only_files,
+};
 pub use dynamic::{
     ExportedConstants, ResolvedUrl, collect_exported_constants, read_route_path, resolve_url,
     scope_for_file, scope_for_file_in, with_resolved_url,
@@ -185,7 +187,7 @@ pub use orm::{
 };
 pub use packages::{Followed, ProjectConfig};
 pub use python_calls::add_python_call_edges;
-pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix};
+pub use routers::{PrefixResolution, RouterIndex, with_composed_prefix, with_known_end};
 pub use senders::Senders;
 pub use symbolic::SymbolicValue;
 pub use url_values::UrlValueIndex;

@@ -149,6 +149,10 @@ pub enum PrefixResolution {
     Unresolved {
         /// Why, for the record.
         reason: String,
+        /// What the prefix is known to end with, which is served after the part
+        /// that is not known: the `/users` of `APIRouter(prefix="/users")`.
+        /// Empty when nothing of it is known.
+        ends_with: String,
     },
     /// The router is mounted in more than one place.
     Ambiguous {
@@ -158,6 +162,30 @@ pub enum PrefixResolution {
 }
 
 impl PrefixResolution {
+    /// One that is not known, and `reason`.
+    pub(crate) fn unresolved(reason: String) -> Self {
+        Self::Unresolved {
+            reason,
+            ends_with: String::new(),
+        }
+    }
+
+    /// One that is not known, with `inner` after it, put together by `join`. An
+    /// `inner` that is not known either, `None`, or that is only a default,
+    /// leaves nothing known of the end.
+    fn followed_by(self, inner: Option<GivenPrefix<'_>>, join: fn(&str, &str) -> String) -> Self {
+        match self {
+            Self::Unresolved { reason, ends_with } => Self::Unresolved {
+                reason,
+                ends_with: inner
+                    .filter(|inner| inner.rests_on.is_empty())
+                    .map(|inner| join(&ends_with, inner.text()))
+                    .unwrap_or_default(),
+            },
+            known => known,
+        }
+    }
+
     /// The prefix, when it is known.
     #[must_use]
     pub fn known(&self) -> Option<&str> {
@@ -197,7 +225,7 @@ impl PrefixResolution {
             Self::Known { prefix, chain, .. } => {
                 format!("composed prefix {prefix:?} from {}", chain.join(" → "))
             }
-            Self::Unresolved { reason } => format!("prefix not composed: {reason}"),
+            Self::Unresolved { reason, .. } => format!("prefix not composed: {reason}"),
             Self::Ambiguous { parents } => {
                 format!("router is mounted in {parents} places; no single served path")
             }
@@ -644,7 +672,7 @@ fn compose_all(
     // its prefix is unknown because nothing declares one.
     for id in unrecognised {
         let reason = format!("`{}` is included but not built as a router", id.name);
-        prefixes.insert(id, PrefixResolution::Unresolved { reason });
+        prefixes.insert(id, PrefixResolution::unresolved(reason));
     }
     prefixes
 }
@@ -3134,7 +3162,7 @@ fn receivers(
                     "`{}` is a router whose declaration this analysis cannot identify",
                     id.name
                 );
-                prefixes.insert(id.clone(), PrefixResolution::Unresolved { reason });
+                prefixes.insert(id.clone(), PrefixResolution::unresolved(reason));
             }
             if prefixes.contains_key(&id) {
                 placed.insert(place, vec![id.clone()]);
@@ -3309,16 +3337,29 @@ fn possibly_moved(id: &RouterId, graph: &Mounts, seen: &HashSet<RouterId>, depth
 }
 
 fn too_deep() -> PrefixResolution {
-    PrefixResolution::Unresolved {
-        reason: "inclusion chain cycles or is deeper than this analysis follows".to_owned(),
-    }
+    PrefixResolution::unresolved(
+        "inclusion chain cycles or is deeper than this analysis follows".to_owned(),
+    )
 }
 
 /// The prefix of `id` is not known, and `why`.
 fn refused(id: &RouterId, why: &str) -> PrefixResolution {
-    PrefixResolution::Unresolved {
-        reason: format!("`{}` {why}", id.name),
+    PrefixResolution::unresolved(format!("`{}` {why}", id.name))
+}
+
+/// `inner` right after `outer`, as `FastAPI` puts them.
+fn run_together(outer: &str, inner: &str) -> String {
+    format!("{outer}{inner}")
+}
+
+/// `inner` after `outer` with one slash between them, as Flask and django-ninja
+/// put them.
+fn with_a_slash(outer: &str, inner: &str) -> String {
+    if outer.is_empty() || inner.is_empty() {
+        return format!("{outer}{inner}");
     }
+    let (outer, inner) = (outer.trim_end_matches('/'), inner.trim_start_matches('/'));
+    format!("{outer}/{inner}")
 }
 
 /// Walks a router's inclusion chain outward, accumulating prefixes.
@@ -3351,9 +3392,7 @@ fn compose(
     }
 
     let Some(declared) = declared else {
-        return PrefixResolution::Unresolved {
-            reason: "not a router this project declares".to_owned(),
-        };
+        return PrefixResolution::unresolved("not a router this project declares".to_owned());
     };
     let own = match declared.own_prefix(graph.trusting) {
         Ok(own) => own,
@@ -3362,46 +3401,43 @@ fn compose(
     let mounts = graph.parents.get(id).map(Vec::as_slice).unwrap_or_default();
     let unknown_parents = graph.unknown_parents.get(id).copied().unwrap_or(0);
 
-    match mounts.len() + unknown_parents {
-        0 if possibly_moved(id, graph, seen, depth) => PrefixResolution::Unresolved {
-            reason: format!(
-                "`{}` may be mounted by an import that matches more than one file in this project, \
+    let composed = match mounts.len() + unknown_parents {
+        0 if possibly_moved(id, graph, seen, depth) => PrefixResolution::unresolved(format!(
+            "`{}` may be mounted by an import that matches more than one file in this project, \
                  or only one in another directory tree",
-                id.name
-            ),
-        },
+            id.name
+        )),
         // Mounted by whoever the function hands it to, or not served at all.
-        0 if id.scope.is_some() && !declared.application => PrefixResolution::Unresolved {
-            reason: format!(
-                "`{}` is built in a function and mounted nowhere this analysis can see",
-                id.name
-            ),
-        },
+        0 if id.scope.is_some() && !declared.application => PrefixResolution::unresolved(format!(
+            "`{}` is built in a function and mounted nowhere this analysis can see",
+            id.name
+        )),
         // Possibly the router an unidentified `include_router` mounts.
-        0 if graph.unidentified_child && !declared.application => PrefixResolution::Unresolved {
-            reason: format!(
+        0 if graph.unidentified_child && !declared.application => {
+            PrefixResolution::unresolved(format!(
                 "`{}` is mounted nowhere this analysis can see, and the project \
                      includes a router it cannot identify",
                 id.name
-            ),
-        },
+            ))
+        }
         // A root router: its own prefix is the whole prefix.
         0 => PrefixResolution::Known {
             prefix: own.text().to_owned(),
             chain: vec![id.name.clone()],
             rests_on: own.rests_on.to_vec(),
         },
-        1 if unknown_parents == 1 => PrefixResolution::Unresolved {
-            reason: format!(
-                "`{}` is included by a parent this analysis cannot identify",
-                id.name
-            ),
-        },
+        1 if unknown_parents == 1 => PrefixResolution::unresolved(format!(
+            "`{}` is included by a parent this analysis cannot identify",
+            id.name
+        )),
         1 => {
             let mount = &mounts[0];
             let stated = match mount.prefix.read(graph.trusting) {
                 Ok(stated) => stated,
-                Err(why) => return refused(id, &format!("is included with a prefix {why}")),
+                Err(why) => {
+                    return refused(id, &format!("is included with a prefix {why}"))
+                        .followed_by(Some(own), run_together);
+                }
             };
             match compose(&mount.parent, graph, seen, depth + 1) {
                 PrefixResolution::Known {
@@ -3421,13 +3457,15 @@ fn compose(
                         rests_on,
                     }
                 }
-                other => other,
+                other => other.followed_by(Some(stated), run_together),
             }
         }
         // Mounted twice under different parents: the same decorator serves two
         // paths, and choosing one would invent an endpoint.
         n => PrefixResolution::Ambiguous { parents: n },
-    }
+    };
+    // However it is mounted, its own prefix is what its routes come after.
+    composed.followed_by(Some(own), run_together)
 }
 
 /// The prefix a Flask blueprint is registered under.
@@ -3504,7 +3542,11 @@ fn compose_blueprint(
                 chain,
                 rests_on,
             } => served(&prefix, chain, rests_on, stated),
-            other => other,
+            other => {
+                let own = || declared.own_prefix(graph.trusting).ok();
+                let inner = stated.text.map(|_| stated).or_else(own);
+                other.followed_by(inner, with_a_slash)
+            }
         }
     });
     match mounts.len() + unknown_parents {
@@ -3548,10 +3590,12 @@ fn compose_ninja(
         .map(Vec::as_slice)
         .unwrap_or_default();
     agreed(added.iter().map(|(parent, prefix)| {
+        let prefix = prefix.read(graph.trusting);
         let Some(parent) = parent else {
-            return refuse("is added to an API this analysis cannot identify");
+            return refuse("is added to an API this analysis cannot identify")
+                .followed_by(prefix.ok(), with_a_slash);
         };
-        let prefix = match prefix.read(graph.trusting) {
+        let prefix = match prefix {
             Ok(prefix) => prefix,
             Err(why) => return refuse(&format!("is added with a prefix {why}")),
         };
@@ -3578,7 +3622,7 @@ fn compose_ninja(
                     rests_on,
                 }
             }
-            other => other,
+            other => other.followed_by(Some(prefix), with_a_slash),
         }
     }))
     .unwrap_or_else(|| refuse("is added to no API this analysis can see"))
@@ -3654,9 +3698,10 @@ fn ninja_apis(
                     chain: vec![id.name.clone()],
                     rests_on: Vec::new(),
                 },
-                None => PrefixResolution::Unresolved {
-                    reason: format!("`{}` is mounted at a path that is not known", id.name),
-                },
+                None => PrefixResolution::unresolved(format!(
+                    "`{}` is mounted at a path that is not known",
+                    id.name
+                )),
             };
             places.entry(id).or_default().push(place);
         }
@@ -3705,7 +3750,25 @@ pub fn with_composed_prefix(
     route: &RouteObservation,
     resolution: &PrefixResolution,
 ) -> Option<RouteObservation> {
-    let prefix = resolution.known()?;
+    behind(route, resolution.known()?)
+}
+
+/// Restates a route whose prefix is not known with what is known of its end.
+/// `None` when that is nothing, and for a prefix that is known.
+#[must_use]
+pub fn with_known_end(
+    route: &RouteObservation,
+    resolution: &PrefixResolution,
+) -> Option<RouteObservation> {
+    match resolution {
+        PrefixResolution::Unresolved { ends_with, .. } => behind(route, ends_with),
+        _ => None,
+    }
+}
+
+/// `route` with `prefix` before its path. `None` for an empty prefix and for a
+/// path this analysis cannot rebuild.
+fn behind(route: &RouteObservation, prefix: &str) -> Option<RouteObservation> {
     if prefix.is_empty() {
         return None;
     }

@@ -519,24 +519,20 @@ impl UrlConfIndex {
     /// The prefix a mount composes to: everything around it, then its own.
     fn through(&self, mount: &Mount, walk: &mut Walk<PrefixResolution>) -> PrefixResolution {
         let Some(own) = mount.prefix.as_deref().filter(|_| !mount.unresolved) else {
-            return PrefixResolution::Unresolved {
-                reason: format!(
-                    "mounted at {}:{} under a pattern that is not a plain string",
-                    mount.owner, mount.at.start_line
-                ),
-            };
+            return PrefixResolution::unresolved(format!(
+                "mounted at {}:{} under a pattern that is not a plain string",
+                mount.owner, mount.at.start_line
+            ));
         };
         match self.prefix_at(&mount.owner, mount.at, walk) {
             PrefixResolution::Known { prefix, .. }
                 if mount.possible && !(prefix.is_empty() && own.is_empty()) =>
             {
-                PrefixResolution::Unresolved {
-                    reason: format!(
-                        "may be mounted at {}:{}, whose target matches more than one file, or only \
-                         one in another directory tree",
-                        mount.owner, mount.at.start_line
-                    ),
-                }
+                PrefixResolution::unresolved(format!(
+                    "may be mounted at {}:{}, whose target matches more than one file, or only \
+                     one in another directory tree",
+                    mount.owner, mount.at.start_line
+                ))
             }
             PrefixResolution::Known {
                 prefix, mut chain, ..
@@ -974,7 +970,7 @@ fn looks_like_regex(text: &str) -> bool {
 }
 
 fn cycle() -> PrefixResolution {
-    PrefixResolution::Unresolved {
-        reason: "mounts cycle or nest deeper than this analysis follows".to_owned(),
-    }
+    PrefixResolution::unresolved(
+        "mounts cycle or nest deeper than this analysis follows".to_owned(),
+    )
 }
