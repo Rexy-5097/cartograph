@@ -2469,7 +2469,10 @@ fn a_class_declared_in_a_same_named_method_elsewhere_does_not_hide_the_model() {
     ];
     assert_eq!(
         accesses(&files),
-        vec![(Some("setup".to_owned()), "Invoice.objects.all".to_owned())]
+        vec![(
+            Some("TestTwo.setup".to_owned()),
+            "Invoice.objects.all".to_owned()
+        )]
     );
 }
 // ---- issue #161: `Meta.abstract` and `Meta.proxy` are read by value --------
@@ -2988,7 +2991,7 @@ fn a_model_name_rebound_by_get_model_in_a_test_is_not_the_model() {
     assert_eq!(
         accesses(&files),
         vec![(
-            Some("test_current".to_owned()),
+            Some("TestInvoiceMigration.test_current".to_owned()),
             "Invoice.objects.all".to_owned()
         )]
     );
@@ -3048,7 +3051,10 @@ fn an_attribute_or_another_name_assigned_does_not_shadow_the_model() {
     ];
     assert_eq!(
         accesses(&files),
-        vec![(Some("test_x".to_owned()), "Invoice.objects.all".to_owned())]
+        vec![(
+            Some("T.test_x".to_owned()),
+            "Invoice.objects.all".to_owned()
+        )]
     );
 }
 
@@ -3216,7 +3222,10 @@ fn a_class_body_loop_target_shadows_neither_its_methods_nor_the_file() {
     assert_eq!(
         accesses(&files),
         vec![
-            (Some("get".to_owned()), "Invoice.objects.all".to_owned()),
+            (
+                Some("Admin.get".to_owned()),
+                "Invoice.objects.all".to_owned()
+            ),
             (Some("q".to_owned()), "Invoice.objects.count".to_owned()),
         ]
     );

@@ -327,9 +327,15 @@ pub struct ModuleFacts {
     /// The first names of the handlers that a function, class body, lambda or
     /// comprehension around a URL-conf entry binds itself: `index` in
     /// `def urls(index): return [path("x/", index)]`. Nothing at module level is
-    /// what the entry means by it. Those of a [`RouteDeclarationStyle::Registration`]
-    /// too.
+    /// what the entry means by it.
     pub inner_handlers: Vec<String>,
+    /// The same for a [`RouteDeclarationStyle::Registration`]: those, by their
+    /// spans, whose handler something around them binds.
+    pub inner_registrations: Vec<Span>,
+    /// The registrations in a function whose handler is a `def` of that
+    /// function, or of one around it: `add_url_rule("/x", view_func=index)`
+    /// in a `create_app()` that defines `index` (#301).
+    pub nested_views: Vec<NestedView>,
     /// What the module-scope lists that hold URL-conf entries are built from,
     /// in source order (#323).
     pub url_list_parts: Vec<ListPart>,
@@ -1145,6 +1151,15 @@ pub enum ExportStatus {
     NotApplicable,
 }
 
+/// A handler that is defined in the function that registers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedView {
+    /// Where the [`RouteObservation`] is.
+    pub route: Span,
+    /// Where the function is.
+    pub view: Span,
+}
+
 /// A declared symbol.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
@@ -1222,6 +1237,19 @@ pub struct Symbol {
     /// serialised either.
     #[serde(skip)]
     pub other_bases: Vec<Option<Callee>>,
+    /// What the graph calls this declaration: its name after the names of the
+    /// declarations around it, `AuditRepo.create`, and with a number when an
+    /// earlier one in the file has the same (#301, ADR-0025; see
+    /// [`crate::names`]). An export alias has that of the declaration it stands
+    /// for. Not serialised, like [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub qualified: String,
+    /// Where the innermost declaration around this one is: in TypeScript also
+    /// a `const` whose value holds it, or a function that nothing names,
+    /// `run(() => { … })`, neither of which [`enclosing`](Self::enclosing)
+    /// names. Not serialised either.
+    #[serde(skip)]
+    pub container: Option<Span>,
 }
 
 /// The value of a Python assignment, as far as it is made of names.
@@ -1544,6 +1572,11 @@ pub struct HttpCallObservation {
     /// attaching a component straight to a backend handler.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enclosing: Option<String>,
+    /// What the graph calls [`enclosing`](Self::enclosing), its
+    /// [`Symbol::qualified`] (#301). Not serialised, like
+    /// [`FileAnalysis::chained_calls`].
+    #[serde(skip)]
+    pub caller: Option<String>,
     /// Where the call is.
     pub span: Span,
 }
@@ -2034,8 +2067,10 @@ pub struct RouteObservation {
     pub receiver: Option<String>,
     /// The handler symbol, when it is syntactically available.
     ///
-    /// The decorated function's name for FastAPI/Flask; the referenced callable
-    /// for Django. `None` when the source does not name one statically — never
+    /// The decorated function for FastAPI/Flask, by its
+    /// [`qualified`](Symbol::qualified) name: the plain one for a function of
+    /// the module, `create_app.index` for one in a factory (#301). The
+    /// referenced callable for Django, as written. `None` when the source does not name one statically — never
     /// guessed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,

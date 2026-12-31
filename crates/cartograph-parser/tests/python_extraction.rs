@@ -825,6 +825,14 @@ fn python_analysis_round_trips_through_json() {
         // The client facts (#247) are `#[serde(skip)]`, for the resolver to
         // read; every serialised field must still round-trip.
         analysis.clients = cartograph_parser::clients::ClientFacts::default();
+        // Nor is what the graph calls each declaration (#301).
+        for symbol in &mut analysis.symbols {
+            symbol.qualified.clear();
+            symbol.container = None;
+        }
+        for call in &mut analysis.http_calls {
+            call.caller = None;
+        }
         assert_eq!(analysis, back, "round trip lost information for {fixture}");
     }
 }

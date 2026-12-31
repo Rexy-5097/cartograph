@@ -272,7 +272,7 @@ def first(): ...
 => GET /api/orders/stats = exact stats
 => GET /api/orders/latest = exact latest
 => POST /api/orders/first = exact handlers.first
-=> GET /api/orders/7 = strong detail
+=> GET /api/orders/7 = strong detail#2
 => GET /latest = no-match
 
 ### a class that registers its own methods
@@ -375,7 +375,7 @@ def create_app():
     return app
 => GET /one/orders = exact orders_one
 => GET /two/orders = exact orders_two
-=> GET /three/orders = exact orders_three
+=> GET /three/orders = exact create_app.orders_three
 => GET /orders = no-match
 
 ### an application mounted at the root stays where it is

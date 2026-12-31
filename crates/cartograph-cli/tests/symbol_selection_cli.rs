@@ -207,3 +207,45 @@ fn a_kind_written_in_another_case_is_explained() {
     let text = stderr(&tree.run(&["blast", "tables:Customer"]));
     assert!(!text.contains("Kind tokens"), "{text}");
 }
+
+/// Two versions of a service with the same classes, and a property with a
+/// setter (#301): following the hint, once or twice, must reach a symbol.
+#[test]
+fn the_ambiguity_hint_never_leads_back_to_itself() {
+    let tree = Tree::new("circle");
+    tree.write(
+        "models.py",
+        "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\nclass User(db.Model):\n    pass\nclass Item(db.Model):\n    pass\n",
+    );
+    let service = "from models import Item, User\nclass Users:\n    def create(self):\n        User.query.all()\nclass Items:\n    def create(self):\n        Item.query.all()\n";
+    tree.write("v1/api.py", service);
+    tree.write("v2/api.py", service);
+    tree.write(
+        "box.py",
+        "from models import Item, User\nclass Box:\n    @property\n    def item(self):\n        return Item.query.all()\n    @item.setter\n    def item(self, value):\n        User.query.all()\n",
+    );
+    for command in ["trace", "blast"] {
+        for (query, offered) in [
+            ("create", "v1/api.py:Users.create"),
+            ("v2/api.py:create", "v2/api.py:Users.create"),
+            ("Items.create", "v1/api.py:Items.create"),
+            ("item", "Box.item#1"),
+            ("box.py:Box.item", "Box.item#1"),
+        ] {
+            let output = tree.run(&[command, query]);
+            assert_eq!(output.status.code(), Some(AMBIGUOUS), "{command} {query}");
+            let hint = stderr(&output);
+            assert!(
+                hint.contains(&format!("`cartograph {command} {offered}`")),
+                "{command} {query}: {hint}"
+            );
+            // The list shows the first of the two as `Box.item`.
+            assert_eq!(
+                hint.contains("`#1` asks for the first"),
+                offered.contains('#')
+            );
+            let followed = tree.run(&[command, offered]);
+            assert_eq!(followed.status.code(), Some(0), "{}", stderr(&followed));
+        }
+    }
+}

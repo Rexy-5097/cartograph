@@ -132,9 +132,18 @@ resolver connected to nothing is not in it, and naming one exits `5`; run
 knows why a name is missing: two model classes have it, so it was refused, or
 the source declares it and no relationship touches it, each with the files.
 
+**A method or a nested function is named by what contains it**:
+`AuditRepo.create`, `create_app.index`. Any trailing part of the name finds it, so
+`create` is enough when nothing else is called that. Of two with the same full
+name, the second is `handler#2`, and `handler#1` asks for the first
+([ADR-0025](../adr/ADR-0025-a-declaration-is-named-by-what-contains-it.md)).
+
 **Ambiguity is not resolved by choosing.** If two symbols share a name, both are
-listed and the command exits `6`. Qualify the name with its file to pick one —
-`file.py:name`. The file part matches whole path segments from the right, so
+listed and the command exits `6`. Give more of the name, `AuditRepo.create`, or
+qualify the name with its file to pick one — `file.py:name`. With a file, a name
+that is some symbol's whole name is that symbol: beside `AuditRepo.create`,
+`main.py:create` is the function of the module. The hint gives a query that selects
+one of the listed symbols. The file part matches whole path segments from the right, so
 `orders.py` and `api/orders.py` both select `app/api/orders.py`, and `ders.py`
 selects nothing. It may be written with `/` or `\` and with a leading `./` or
 `.\` — `.\api\orders.py:create_order`, as PowerShell and `cmd` complete

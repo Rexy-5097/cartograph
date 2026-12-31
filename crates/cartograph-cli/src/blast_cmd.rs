@@ -35,7 +35,7 @@
 //!   depends on this": a use in a form no extractor reads leaves neither a
 //!   relationship nor a refusal (#299).
 
-use cartograph_core::NodeId;
+use cartograph_core::{Node, NodeId, NodeKind};
 use cartograph_graph::blast::{BlastRadius, blast_radius};
 use cartograph_pipeline::error::{CliError, ErrorCode, ExitCode};
 use cartograph_pipeline::pipeline::{self, Analysis};
@@ -288,7 +288,7 @@ fn render_text(
         let node = graph.node(entry.node);
         let (kind, name) = node.map_or_else(
             || ("?".to_owned(), "<unknown>".to_owned()),
-            |n| (format!("{:?}", n.kind()), n.name().to_owned()),
+            |n| (format!("{:?}", n.kind()), shortened(n, 34)),
         );
         let via = graph.edge(entry.via).map_or_else(
             || "-".to_owned(),
@@ -304,11 +304,7 @@ fn render_text(
         let _ = writeln!(
             out,
             "  {:>5}  {:>5.3}  {:<10} {:<34} {}",
-            entry.depth,
-            entry.confidence,
-            kind,
-            truncate(&name, 34),
-            via
+            entry.depth, entry.confidence, kind, name, via
         );
     }
 
@@ -387,11 +383,42 @@ fn several(refused: &[Refused]) -> String {
     }
 }
 
-/// Trims a name to fit the column without pretending it was shorter.
-fn truncate(value: &str, width: usize) -> String {
-    if value.chars().count() <= width {
-        return value.to_owned();
+/// Trims a name to fit the column without pretending it was shorter. Of
+/// `CustomerRepository.create` it is the end that says which method it is.
+fn shortened(node: &Node, width: usize) -> String {
+    let name = node.name();
+    let length = name.chars().count();
+    if length <= width {
+        return name.to_owned();
     }
-    let kept: String = value.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
+    let kept = width.saturating_sub(1);
+    if matches!(node.kind(), NodeKind::Function | NodeKind::Class) && name.contains('.') {
+        let end: String = name.chars().skip(length - kept).collect();
+        return format!("…{end}");
+    }
+    let start: String = name.chars().take(kept).collect();
+    format!("{start}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_method_name_keeps_its_end_and_any_other_its_start() {
+        let shown = |kind, name: &str| {
+            let node = Node::new(NodeId::from_raw(0), kind, name, None).expect("a node");
+            shortened(&node, 12)
+        };
+        assert_eq!(shown(NodeKind::Function, "Repo.create"), "Repo.create");
+        assert_eq!(
+            shown(NodeKind::Function, "OrderRepository.create"),
+            "…tory.create"
+        );
+        assert_eq!(
+            shown(NodeKind::Function, "create_all_the_orders"),
+            "create_all_…"
+        );
+        assert_eq!(shown(NodeKind::File, "web/orders/api.ts"), "web/orders/…");
+    }
 }

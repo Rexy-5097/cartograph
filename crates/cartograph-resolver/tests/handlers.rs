@@ -634,9 +634,10 @@ fn a_view_imported_twice_from_different_modules_resolves_to_nothing() {
 }
 
 #[test]
-fn a_view_sharing_its_name_with_a_method_resolves_to_nothing() {
-    // R-02: `detail` the function and `AdminTools.detail` the method are one
-    // node, so the request would inherit the method's model accesses.
+fn a_view_sharing_its_name_with_a_method_is_the_function() {
+    // R-02 refused it: `detail` the function and `AdminTools.detail` the method
+    // were one node. They are two (#301), and a method does not bind the
+    // module's name.
     let files = [
         (
             "shop/views.py",
@@ -647,6 +648,13 @@ fn a_view_sharing_its_name_with_a_method_resolves_to_nothing() {
             "from django.urls import path\nfrom . import views\n\nurlpatterns = [path('d/', views.detail)]\n",
         ),
     ];
+    assert_eq!(
+        declared(&files, "shop/urls.py", "views.detail"),
+        Some(function("detail", "shop/views.py"))
+    );
+    // A nested function that is declared `global` does bind it.
+    let install = "def detail(request): ...\n\n\ndef install():\n    global detail\n\n    def detail(request): ...\n";
+    let files = [("shop/views.py", install), files[1]];
     assert_eq!(declared(&files, "shop/urls.py", "views.detail"), None);
 }
 
@@ -699,7 +707,7 @@ fn a_refused_reference_never_shares_a_node_with_a_function_of_that_name() {
         ),
         (
             "shop/views.py",
-            "def list_orders(request):\n    return None\n\n\nclass Tools:\n    def list_orders(self):\n        return None\n",
+            "def list_orders(request):\n    return None\n\n\ndef list_orders(request):\n    return None\n",
         ),
         (
             "shop/urls.py",

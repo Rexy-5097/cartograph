@@ -42,6 +42,7 @@ fn call(url: &str, method: Option<HttpMethodHint>) -> HttpCallObservation {
     HttpCallObservation {
         request_context: None,
         enclosing: None,
+        caller: None,
         callee: "axios.post".into(),
         method_hint: method,
         url: UrlObservation::Literal {

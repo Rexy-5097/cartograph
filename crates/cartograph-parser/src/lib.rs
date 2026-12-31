@@ -39,6 +39,7 @@ pub mod clients;
 pub mod diagnostics;
 pub mod error;
 pub mod model;
+pub mod names;
 
 mod python;
 mod python_clients;
@@ -150,7 +151,7 @@ impl Analyzer {
     fn dispatch(&mut self, path: &str, language: SourceLanguage, source: &str) -> FileAnalysis {
         // A UTF-8 byte order mark is not part of the text it announces.
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-        match language {
+        let mut analysis = match language {
             SourceLanguage::TypeScript => {
                 self.typescript
                     .extract(path, typescript::TsFlavor::TypeScript, source)
@@ -159,7 +160,9 @@ impl Analyzer {
                 .typescript
                 .extract(path, typescript::TsFlavor::Tsx, source),
             SourceLanguage::Python => self.python.extract(path, source),
-        }
+        };
+        names::assign(&mut analysis);
+        analysis
     }
 }
 

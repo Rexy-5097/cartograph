@@ -122,10 +122,7 @@ impl Analysis {
         let holders: HashSet<(&str, &str)> = named
             .iter()
             .filter(|(kind, ..)| *kind == NodeKind::Function)
-            .flat_map(|(_, name, file)| {
-                let holders = self.declarations.holders(name, file);
-                holders.map(move |holder| (holder, *file))
-            })
+            .filter_map(|(_, name, file)| Some((name.rsplit_once('.')?.0, *file)))
             .collect();
         self.refused_where(|endpoint| {
             let (name, file) = (endpoint.name.as_str(), endpoint.file.as_str());

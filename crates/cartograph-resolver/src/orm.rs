@@ -44,6 +44,7 @@ use cartograph_parser::model::{
     AssignedValue, CallSite, Callee, FileAnalysis, Import, SourceLanguage, Span, StringFact,
     Symbol, SymbolKind, TypeCheckingBlock,
 };
+use cartograph_parser::names::Scopes;
 use serde::{Deserialize, Serialize};
 
 /// Which ORM a model was recognised from.
@@ -172,7 +173,8 @@ pub struct OrmModel {
 pub struct OrmAccessSite {
     /// The model's class name, as written at the access site.
     pub model: String,
-    /// The enclosing function or method, when there is one.
+    /// The full name of the enclosing function or method, when there is one:
+    /// `OrderRepo.create` (#301).
     ///
     /// `None` at module scope: attributing a module-level access to a handler
     /// would be a guess.
@@ -2395,9 +2397,20 @@ pub fn discover_accesses_tracked<S: std::hash::BuildHasher>(
         let given = queries.given_a_model(call, deps);
         accesses.extend(given.into_iter().map(|access| (call.span, access)));
     }
+    if accesses.is_empty() {
+        return sites;
+    }
     accesses.sort_by_key(|(span, _)| (span.start_line, span.start_column));
+    let scopes = Scopes::of(file);
+    // The innermost function or method, by its full name (#301): the methods
+    // `create` of two classes are two handlers.
+    let handler = |span| {
+        let mut around = scopes.around(span);
+        let function = around.find(|scope| scope.kind != SymbolKind::Class)?;
+        Some(function.qualified.clone())
+    };
     sites.extend(accesses.into_iter().map(|(span, access)| OrmAccessSite {
-        handler: enclosing_symbol(file, span),
+        handler: handler(span),
         expression: access.expression,
         model: access.model,
         kind: access.kind,
@@ -3041,17 +3054,6 @@ pub(crate) fn bound_in_an_enclosing_function(file: &FileAnalysis, name: &str, at
                         && contains(f.span, b.span)
                 })
         })
-}
-
-/// The innermost function or method containing a position.
-fn enclosing_symbol(file: &FileAnalysis, span: Span) -> Option<String> {
-    file.symbols
-        .iter()
-        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-        .filter(|s| s.span.start_line <= span.start_line && s.span.end_line >= span.end_line)
-        // The innermost containing definition.
-        .min_by_key(|s| s.span.end_line - s.span.start_line)
-        .map(|s| s.name.clone())
 }
 
 /// Adds the `OrmAccess` and `Queries` edges for one analysis.

@@ -1,16 +1,18 @@
 //! Which of two routes its framework tries first (issue #323).
 
+use cartograph_graph::names::own_name;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{ModuleIndex, Place, RouterIndex, UrlConfIndex};
 
-/// The place of the route that `handler` serves.
+/// The place of the route that `handler` serves, a function of the module or of
+/// another function.
 fn place(files: &[FileAnalysis], handler: &str) -> Option<Place> {
     let modules = ModuleIndex::build(files);
     let (file, route) = files
         .iter()
         .flat_map(|file| file.routes.iter().map(move |route| (file, route)))
-        .find(|(_, route)| route.handler.as_deref() == Some(handler))
+        .find(|(_, route)| route.handler.as_deref().map(own_name) == Some(handler))
         .unwrap_or_else(|| panic!("no route is served by {handler}"));
     let urlconfs = UrlConfIndex::build(files, &modules);
     let routers = RouterIndex::build(files, &modules);

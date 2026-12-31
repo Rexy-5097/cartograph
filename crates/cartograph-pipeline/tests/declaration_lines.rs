@@ -171,12 +171,12 @@ const SERVICES: &str = r#"from .models import Order
 class Store:
     kind = "store"
 
-    def save(self):  # is save
+    def save(self):  # is Store.save
         """Saves it."""
         return Order.objects.create()
 
     @staticmethod
-    def count():  # is count
+    def count():  # is Store.count
         total = 0
         return total + Order.objects.count()
 
@@ -187,13 +187,13 @@ class Archive:
 
 
 class Shelf:
-    def purge(self):  # is purge
+    def purge(self):  # is Shelf.purge
         if self:
             return Order.objects.all().delete()
 
 
 def outer():
-    def inner():  # is inner
+    def inner():  # is outer.inner
         value = 1
         return Order.objects.get(id=value)
 
@@ -218,17 +218,17 @@ export const getOrder = async () => { // is getOrder
 };
 
 export class Orders {
-  async remove() { // is remove
+  async remove() { // is Orders.remove
     const query = '';
     return fetch('/c');
   }
 }
 
 export const api = {
-  create() { // is create
+  create() { // is api.create
     return fetch('/d');
   },
-  update: async () => { // is update
+  update: async () => { // is api.update
     return fetch('/e');
   },
 };
@@ -268,8 +268,8 @@ fn an_edge_and_its_evidence_do_not_move() {
     assert!(evidence.contains("api/main.py:4"), "{evidence}");
 }
 
-/// Two functions of one name in one file are one node. It is at the one the
-/// route is written on, not at the first or the last.
+/// Two functions of one name in one file are two nodes (#301). The route ends at the one it
+/// is written on, not at the first or the last.
 #[test]
 fn the_decorator_says_which_of_two_functions_it_is() {
     let server = r#"from fastapi import FastAPI
@@ -282,7 +282,7 @@ def dup():
 
 
 @app.get("/dup")
-def dup():  # is dup
+def dup():  # is dup#2
     return 1
 
 

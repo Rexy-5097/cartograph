@@ -777,6 +777,30 @@ fn diff_sets_apart_what_the_later_tree_may_still_have() {
     }
 }
 
+/// The same for a method, whose node has the name of its class too (#301).
+#[test]
+fn diff_sets_apart_what_a_method_may_still_do() {
+    let repository = "from models import Order\n\n\nclass Repo:\n    def load(self, session):\n        return session.query(Order).all()\n\n\nclass Other:\n    def load(self, session):\n        return []\n";
+    let gone = repository.replace("session.query(Order).all()", "[]");
+    for (label, after, unproved) in [("still", repository, true), ("gone", &gone, false)] {
+        let root = Tree::new(label, &[]);
+        for (side, repository) in [("before", repository), ("after", after)] {
+            root.write(format!("{side}/repository.py"), repository);
+            root.write(format!("{side}/models.py"), ORDERS);
+        }
+        root.write("after/old/models.py", ORDERS);
+        let document = root.json(&["diff", "before", "after", "--json"]);
+        let removed = document["result"]["removed"].as_array().expect("removed");
+        let mut of_the_method = removed.iter().filter(|entry| {
+            let source = entry["source"].as_str().expect("a source");
+            source.starts_with("function|Repo.load|")
+        });
+        let entry = of_the_method.next().expect("the access is gone");
+        assert!(of_the_method.next().is_none(), "{label}: {removed:#?}");
+        assert_eq!(entry.get("unproved").is_some(), unproved, "{entry:#}");
+    }
+}
+
 #[test]
 fn diff_calls_removed_what_the_later_tree_does_not_have() {
     let root = Tree::new("gone", &[]);

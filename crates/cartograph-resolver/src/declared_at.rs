@@ -69,7 +69,7 @@ impl<'f> Declarations<'f> {
         in_order.sort_by_key(|symbol| symbol.span.start_line);
         let mut by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
         for symbol in &in_order {
-            by_name.entry(&symbol.name).or_default().push(symbol);
+            by_name.entry(&symbol.qualified).or_default().push(symbol);
         }
         Self { by_name, in_order }
     }
@@ -93,7 +93,7 @@ impl<'f> Declarations<'f> {
             .partition_point(|symbol| symbol.span.start_line <= at);
         self.in_order
             .get(next)
-            .filter(|symbol| symbol.name == name && !symbol.decorators.is_empty())
+            .filter(|symbol| symbol.qualified == name && !symbol.decorators.is_empty())
     }
 }
 

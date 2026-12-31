@@ -93,20 +93,9 @@ pub fn add_edge_for_match_with(
     };
     debug_assert_eq!(result.client.provenance.kind, ObservationKind::ClientCall);
 
-    let declaration = candidate
-        .route
-        .provenance
-        .handler
-        .as_deref()
-        .and_then(|handler| handlers.declaration(&candidate.route.provenance.file, handler));
-
-    let refused = declaration.is_none()
-        && candidate
-            .route
-            .provenance
-            .handler
-            .as_deref()
-            .is_some_and(|handler| handlers.is_refused(&candidate.route.provenance.file, handler));
+    let provenance = &candidate.route.provenance;
+    let declaration = handlers.declaration_for(provenance);
+    let refused = declaration.is_none() && handlers.is_refused_for(provenance);
 
     let source = client_node(graph, result)?;
     let target = backend_node(graph, candidate, declaration, refused)?;
@@ -172,10 +161,10 @@ pub fn served_by(route: &CanonicalRoute, handlers: &HandlerIndex) -> (NodeKind, 
     let Some(handler) = &provenance.handler else {
         return itself();
     };
-    if let Some(declared) = handlers.declaration(&provenance.file, handler) {
+    if let Some(declared) = handlers.declaration_for(provenance) {
         return (declared.kind, declared.name.clone(), declared.file.clone());
     }
-    if handlers.is_refused(&provenance.file, handler) {
+    if handlers.is_refused_for(provenance) {
         return itself();
     }
     (NodeKind::Function, handler.clone(), provenance.file.clone())

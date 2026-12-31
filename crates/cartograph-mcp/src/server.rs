@@ -332,7 +332,7 @@ pub fn tools(session: &Session) -> Vec<Tool> {
                 &serde_json::json!({
                     "tree": string_arg(&tree),
                     "symbol": string_arg(
-                        "The symbol to trace, optionally `file:name` or `kind:name`.",
+                        "The symbol to trace: a name, `Class.method`, `file:name` or `kind:name`.",
                     ),
                     "max_depth": {
                         "type": "integer",
@@ -356,7 +356,8 @@ pub fn tools(session: &Session) -> Vec<Tool> {
                 &serde_json::json!({
                     "tree": string_arg(&tree),
                     "symbol": string_arg(
-                        "The symbol that would change, optionally `file:name` or `kind:name`.",
+                        "The symbol that would change: a name, `Class.method`, `file:name` or \
+                         `kind:name`.",
                     ),
                 }),
                 &require(&["symbol"]),

@@ -53,6 +53,22 @@ describe("findNodes", () => {
     });
   });
 
+  // A method carries the name of its class (#301).
+  it("finds a method by its own name, before what only contains it", () => {
+    const nodes = [
+      node({ id: 1, label: "create_all" }),
+      node({ id: 2, label: "AuditRepo.create" }),
+      node({ id: 3, label: "create" }),
+      node({ id: 4, label: "create#2" }),
+      node({ id: 5, label: "web/x.create", kind: "file" }),
+      node({ id: 6, label: "Orders.recreate" }),
+    ];
+    const ids = (query: string) => findNodes(nodes, query).map((m) => m.id);
+    expect(ids("create")).toEqual([3, 2, 4, 1, 6, 5]);
+    expect(ids("AuditRepo.create")).toEqual([2]);
+    expect(ids("auditrepo.create")).toEqual([2]);
+  });
+
   it("still finds the class when the query is lowercase", () => {
     const found = findNodes(airflow(), "connection");
     expect(found.some((m) => m.id === 1176)).toBe(true);

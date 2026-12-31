@@ -21,6 +21,7 @@ pub mod blast;
 pub mod bundle;
 pub mod diff;
 pub mod layout;
+pub mod names;
 pub mod trace;
 
 use std::collections::HashMap;
@@ -156,6 +157,10 @@ impl ArchitectureGraph {
     /// participate, because two analyses legitimately observe one artefact at
     /// different lines — a decorator and a `def`, a declaration and a call
     /// site — and treating those as different nodes is the bug this prevents.
+    ///
+    /// The name of a function, method or class is its full one,
+    /// `AuditRepo.create` (ADR-0025): the parser's `Symbol::qualified`. An
+    /// analysis that used the plain name would make a second node.
     ///
     /// This is deduplication *within* one graph; see
     /// `docs/adr/ADR-0011-node-identity-within-a-graph.md`.

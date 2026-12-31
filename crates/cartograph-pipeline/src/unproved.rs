@@ -18,9 +18,8 @@ use std::collections::HashSet;
 use cartograph_core::NodeKind;
 use cartograph_core::identity::{IdentityParts, identity_parts};
 use cartograph_graph::diff::EdgeAppearance;
-use cartograph_parser::model::{
-    Callee, FileAnalysis, ParseStatus, SourceLanguage, Span, Symbol, SymbolKind,
-};
+use cartograph_parser::model::{Callee, FileAnalysis, ParseStatus, SourceLanguage};
+use cartograph_parser::names::Scopes;
 use cartograph_resolver::OrmAnalysis;
 use serde::Serialize;
 
@@ -59,6 +58,7 @@ impl ClassUses {
         }
         let mut uses = HashSet::new();
         for file in python() {
+            let scopes = Scopes::of(file);
             // `from models import Order as OrderModel`.
             let original = |name: &str| {
                 let named = file.imports.iter().flat_map(|import| &import.named);
@@ -75,20 +75,22 @@ impl ClassUses {
                 }
             };
             for call in &file.calls {
-                let Some(owner) = &call.enclosing else {
+                // By the name its node has (#301).
+                let Some(owner) = scopes.around(call.span).next() else {
                     continue;
                 };
+                let owner = &owner.qualified;
                 match &call.callee {
                     Callee::Identifier { name } => add(std::slice::from_ref(name), owner),
                     Callee::Member { object, .. } => add(object, owner),
                 }
             }
             for call in &file.query_facts.calls {
-                let Some(owner) = innermost(file, call.span) else {
+                let Some(owner) = scopes.around(call.span).next() else {
                     continue;
                 };
                 for path in &call.given {
-                    add(path, &owner.name);
+                    add(path, &owner.qualified);
                 }
             }
         }
@@ -98,15 +100,6 @@ impl ClassUses {
     fn has(&self, file: &str, owner: &str, class: &str) -> bool {
         self.0.contains(&(file.into(), owner.into(), class.into()))
     }
-}
-
-/// The innermost function or class a call is written in.
-fn innermost(file: &FileAnalysis, at: Span) -> Option<&Symbol> {
-    file.symbols
-        .iter()
-        .filter(|symbol| symbol.kind != SymbolKind::Variable)
-        .filter(|s| s.span.start_line <= at.start_line && s.span.end_line >= at.end_line)
-        .min_by_key(|s| s.span.end_line - s.span.start_line)
 }
 
 impl Analysis {

@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use cartograph_core::NodeKind;
+use cartograph_graph::names::{may_mean, may_mean_declaration};
 use cartograph_graph::trace;
 use cartograph_parser::model::{Callee, FileAnalysis, Import, SourceLanguage, SymbolKind};
 
@@ -187,13 +188,12 @@ pub struct Declarations(Vec<Declaration>, Vec<Box<str>>);
 
 #[derive(Debug, Clone)]
 struct Declaration {
+    /// The full name, which its node has (#301).
     name: Box<str>,
     /// Index into [`Analysis::files`].
     file: usize,
     line: u32,
     is_class: bool,
-    /// The class or function it is declared in.
-    holder: Option<Box<str>>,
 }
 
 impl Declarations {
@@ -206,11 +206,10 @@ impl Declarations {
                 .enumerate()
                 .flat_map(|(file, analysis)| {
                     analysis.symbols.iter().map(move |symbol| Declaration {
-                        name: symbol.name.as_str().into(),
+                        name: symbol.qualified.as_str().into(),
                         file,
                         line: symbol.span.start_line,
                         is_class: symbol.kind == SymbolKind::Class,
-                        holder: symbol.enclosing.as_deref().map(Into::into),
                     })
                 })
                 .collect(),
@@ -218,20 +217,9 @@ impl Declarations {
         )
     }
 
-    /// Whether `file` declares `name`.
+    /// Whether `file` declares what has the full name `name`.
     pub(crate) fn has(&self, name: &str, file: &str) -> bool {
         self.in_file(name, file).next().is_some()
-    }
-
-    /// The classes and functions of `file` that something called `name` is
-    /// declared in.
-    pub(crate) fn holders<'d>(
-        &'d self,
-        name: &'d str,
-        file: &'d str,
-    ) -> impl Iterator<Item = &'d str> + 'd {
-        self.in_file(name, file)
-            .filter_map(|declaration| declaration.holder.as_deref())
     }
 
     fn in_file<'d>(
@@ -311,28 +299,37 @@ impl Analysis {
 
         // A `kind:name` query, or a wrong file, can miss a symbol that is in
         // the graph all the same. That one is a near miss, not an absence.
-        let in_graph: Vec<&str> = self
+        let in_graph: HashSet<(&str, &str)> = self
             .graph
             .nodes()
-            .filter(|node| node.name() == name)
-            .filter_map(|node| node.location().map(cartograph_core::SourceLocation::file))
+            .filter(|node| may_mean(name, node))
+            .filter_map(|node| Some((node.name(), node.location()?.file())))
             .collect();
         let places: Vec<String> = self
             .declarations
             .0
             .iter()
-            .filter(|declaration| &*declaration.name == name)
+            .filter(|declaration| may_mean_declaration(name, &declaration.name))
             .filter(|declaration| !(not_a_class && declaration.is_class))
-            .filter_map(|declaration| Some((self.files.get(declaration.file)?, declaration.line)))
-            .filter(|(file, _)| named_in(file) && !in_graph.contains(&file.as_str()))
-            .map(|(file, line)| format!("{file}:{line}"))
+            .filter_map(|declaration| Some((self.files.get(declaration.file)?, declaration)))
+            .filter(|(file, declaration)| {
+                named_in(file) && !in_graph.contains(&(&*declaration.name, file.as_str()))
+            })
+            .map(|(file, declaration)| format!("{file}:{}", declaration.line))
             .collect();
         if places.is_empty() {
             return table;
         }
         // Its callers may be known and refused (#317).
         let refused: Vec<String> = self
-            .refused_where(|endpoint| endpoint.name == name && named_in(&endpoint.file))
+            .refused_where(|endpoint| {
+                let is_meant = if endpoint.kind == NodeKind::Route {
+                    endpoint.name == name
+                } else {
+                    may_mean_declaration(name, &endpoint.name)
+                };
+                is_meant && named_in(&endpoint.file)
+            })
             .iter()
             .map(|refused| format!("{}:{}", refused.file, refused.line))
             .collect();
@@ -464,6 +461,38 @@ mod tests {
             )
         );
         assert_eq!(analysis.why_absent("listOrder"), None);
+    }
+
+    /// Issue #301: a method is asked about by its own name or by its full one.
+    #[test]
+    fn a_method_without_a_relationship_is_found_by_either_name() {
+        let source = "\
+class Repo:
+    def save(self): ...
+class Log:
+    def save(self): ...
+def load(): ...
+";
+        let analysis = Tree::new("methods", &[("repo.py", source)]).analyse();
+        for (query, places) in [
+            ("save", Some("repo.py:2, repo.py:4")),
+            ("Repo.save", Some("repo.py:2")),
+            ("repo.py:Log.save", Some("repo.py:4")),
+            ("function:Log.save", Some("repo.py:4")),
+            ("load", Some("repo.py:5")),
+            ("Repo.load", None),
+            ("Other.save", None),
+        ] {
+            let why = analysis.why_absent(query);
+            let said = places.map(|places| format!("is declared in the source ({places})"));
+            match said {
+                Some(said) => assert!(
+                    why.as_ref().is_some_and(|why| why.contains(&said)),
+                    "{query}: {why:?}"
+                ),
+                None => assert_eq!(why, None, "{query}"),
+            }
+        }
     }
 
     #[test]

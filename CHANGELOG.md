@@ -7,6 +7,35 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — two methods with one name in one file are two functions
+
+- `AuditRepo.create` and a route handler `create` in the same file were one
+  function, so a request to the handler was traced to the table that only the
+  method writes (#301). A function, method or class is now named by what contains
+  it: `AuditRepo.create`, `create_app.index`, `CheckoutButton.onSubmit`. The second
+  of two with the same full name is `handler#2`. **These names change once** in
+  text, JSON and MCP answers; a function of the module keeps its name, and the
+  shape of the JSON is the same. The desktop map may place some nodes differently
+  once.
+- `trace`, `blast`, the MCP tools and the desktop search still find a method by its
+  own name. When several match, the first three list them and ask, and
+  `AuditRepo.create` or `main.py:create` selects one. The example in the message is
+  a query that selects one of those listed.
+- A call to `PrivateService.createUser()` is linked when another class of the file
+  has a `createUser` too, and so are a helper and a Django view that share their
+  name with a method. They were refused before.
+- `add_url_rule` and `add_api_route` lead to the function when two classes each
+  register a `self.orders`, and when the function that registers a view defines it.
+  A function of the module that is registered is found when another function
+  registers one of its own with that name.
+- In TypeScript, `load()` and an import of `load` reach the function of the module
+  when a callback in the file, `run(() => { function load() {} })`, declares another.
+- Adding a class to a file no longer removes relationships of other functions in it
+  that have the name of one of its methods.
+- A handler `create` that calls `repo.create()` in its own file no longer reaches
+  that method's table. The two were one function by accident; calls of Python
+  methods are not followed.
+
 ### Fixed — a method that a class-based view does not serve is not linked to it
 
 A `POST` to a Django `ListView`, or a `DELETE` to a `View` with only `get` and

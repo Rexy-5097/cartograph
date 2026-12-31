@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cartograph_core::NodeKind;
+use cartograph_graph::names::own_name;
 use cartograph_parser::model::{FileAnalysis, RouteDeclarationStyle, RouteObservation, Span};
 use cartograph_resolver::{
     Allowed, CanonicalRoute, Dispatch, HandlerIndex, ModuleIndex, NormalizationNote, Place,
@@ -74,9 +75,9 @@ impl<'a> Serving<'a> {
 
     /// The methods of a route that does not state them (#343).
     fn allowed(&self, file: &FileAnalysis, route: &RouteObservation) -> Option<Allowed> {
-        let handler = route.handler.as_deref();
         if route.style == RouteDeclarationStyle::UrlConfEntry {
-            let methods = self.handlers.methods_of(&file.path, handler?)?;
+            let handler = route.handler.as_deref()?;
+            let methods = self.handlers.methods_of(&file.path, handler)?;
             return Some(Allowed {
                 methods: methods.to_vec(),
                 passes_on: false,
@@ -91,15 +92,15 @@ impl<'a> Serving<'a> {
         }
         // `view = Orders.as_view("orders")`, then `view_func=view`: the methods
         // are those of the class, and which that is was not followed.
-        let view = self.handlers.declaration(&file.path, handler?)?;
+        let view = self.handlers.registered(&file.path, route.span)?;
         if view.kind == NodeKind::Class {
-            let methods = self.handlers.methods_of(&file.path, handler?)?;
+            let methods = self.handlers.served_by(view)?;
             return Some(Allowed {
                 methods: methods.to_vec(),
                 passes_on: true,
             });
         }
-        let is_plain = !self.with_methods.contains(view.name.as_str());
+        let is_plain = !self.with_methods.contains(own_name(&view.name));
         (view.kind == NodeKind::Function && is_plain).then(Allowed::by_default)
     }
 

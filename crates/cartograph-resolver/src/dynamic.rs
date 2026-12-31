@@ -491,6 +491,7 @@ pub fn with_resolved_url(
         method_hint: call.method_hint,
         url: resolved.observation.clone(),
         enclosing: call.enclosing.clone(),
+        caller: call.caller.clone(),
         span: call.span,
     }
 }
@@ -638,7 +639,11 @@ fn unique_declaration<'a>(
         Resolution::Local { .. } => (file, binding.to_owned()),
         _ => return None,
     };
-    let mut declarations = owner.symbols.iter().filter(|s| s.name == name);
+    // A method or a nested function of the name does not bind it here (#301).
+    let mut declarations = owner
+        .symbols
+        .iter()
+        .filter(|s| s.name == name && s.enclosing.is_none());
     let decl = declarations.next()?;
     // `export { name as alias }` exports the declaration under the alias, a
     // symbol of the same kind and span (#193).
@@ -652,7 +657,6 @@ fn unique_declaration<'a>(
     };
     if owner.status != ParseStatus::Complete
         || decl.kind != kind
-        || decl.enclosing.is_some()
         || declarations.next().is_some()
         || (owner.path != file.path && !exported(decl))
     {

@@ -35,11 +35,12 @@
 use std::collections::{HashMap, HashSet};
 
 use cartograph_parser::model::{
-    ClassShape, FileAnalysis, FunctionResult, MemberWrite, ObjectMember, Span, SymbolKind,
+    ClassShape, FileAnalysis, FunctionResult, MemberWrite, ObjectMember, Span, Symbol, SymbolKind,
     ValueShape,
 };
 
 use crate::imports::{ModuleIndex, Resolution};
+use crate::plain_names::{Declared, PlainNames};
 use crate::urlconf::contains;
 
 /// How many names and alternatives are followed for one call. Aliases may form
@@ -144,7 +145,9 @@ struct Facts<'a> {
     /// Those of methods, by span.
     methods: HashMap<Span, &'a FunctionResult>,
     /// The functions and methods the file declares, by span.
-    declared: HashMap<Span, &'a str>,
+    declared: HashMap<Span, &'a Symbol>,
+    /// What a plain name means to whoever imports it.
+    names: PlainNames<'a>,
 }
 
 /// An object literal's entries: the last property of each name, and the
@@ -202,8 +205,9 @@ impl<'a> Facts<'a> {
                 .symbols
                 .iter()
                 .filter(|s| matches!(s.kind, SymbolKind::Method | SymbolKind::Function))
-                .map(|s| (s.span, s.name.as_str()))
+                .map(|s| (s.span, s))
                 .collect(),
+            names: PlainNames::of(file),
         }
     }
 }
@@ -226,8 +230,7 @@ fn count_read(items: usize) {
 /// The function a member call reaches.
 #[derive(Clone)]
 pub(crate) struct Function {
-    /// Its file and name.
-    pub(crate) id: (String, String),
+    pub(crate) to: Declared,
     /// What following the receiver took for granted, as a clause of the
     /// evidence.
     pub(crate) assumes: Option<String>,
@@ -282,20 +285,20 @@ impl<'i, 'a> Receivers<'i, 'a> {
         let found = self
             .follow(self.modules.file(&file.path)?, path, &[])
             .found()?;
-        let id = match found.what {
-            What::Function(name) => Some((found.file.path.clone(), name)),
+        let to = match found.what {
+            What::Function(name) => self.facts(found.file).names.seen_from_outside(&name),
             // The symbol is the member itself, by its span: a property the
             // parser did not name must not borrow a namesake's node.
             What::Value(ValueShape::Function(span)) => self
                 .facts(found.file)
                 .declared
                 .get(span)
-                .map(|name| (found.file.path.clone(), (*name).to_owned())),
+                .map(|symbol| Declared::of(found.file, symbol)),
             What::Value(_) | What::Module | What::Field(_) => None,
         }?;
         let assumes = (!self.assumed.is_empty())
             .then(|| format!("assumes {}", self.assumed.join(" and that ")));
-        Some(Function { id, assumes })
+        Some(Function { to, assumes })
     }
 
     /// Where the function a call to `path` reaches is written, as
@@ -687,7 +690,12 @@ impl<'i, 'a> Receivers<'i, 'a> {
         let name = result
             .name
             .as_deref()
-            .or_else(|| self.facts(made.file).declared.get(&result.span).copied())
+            .or_else(|| {
+                self.facts(made.file)
+                    .declared
+                    .get(&result.span)
+                    .map(|s| s.name.as_str())
+            })
             .unwrap_or("a function");
         let quoted: Vec<String> = result.unread.iter().map(|u| format!("`{u}`")).collect();
         let (values, are) = match quoted.split_last() {

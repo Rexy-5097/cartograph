@@ -243,7 +243,7 @@ the corresponding process status.
 |---|---|---|
 | `id` | integer | Stable **within one run**. Referenced by `edges[].source` / `.target`. |
 | `kind` | enum | `file`, `module`, `class`, `function`, `method`, `route`, `table`, … |
-| `name` | string | The symbol, route, model or table name. |
+| `name` | string | The symbol, route, model or table name. A function or class that something contains is named by it, `AuditRepo.create`, and the second of two with one full name is `handler#2` ([ADR-0025](../adr/ADR-0025-a-declaration-is-named-by-what-contains-it.md)). |
 | `file` | string? | Repository-relative, forward slashes. Absent when the node has no location. |
 | `line` | integer? | One-based. For a function or a class, the line that declares it: the `def` and not a decorator above it. An edge's `line` is where the claim was seen instead. |
 
@@ -353,7 +353,8 @@ has, so neither `reaches_table: false` nor a short branch is complete.
 
 One entry for each node, or each node of the kind asked for, by kind, then
 name, file and line. `query` is the shortest form that selects this symbol and
-no other: its name, else `file:name`, else `kind:name`. It is absent when none
+no other: its name, else `file:name`, else `kind:name`. The first of two with one
+full name is asked for by its number, `Box.item#1`. It is absent when none
 does, which takes two nodes of one kind whose shared name has a colon in it.
 
 ## The `version` document

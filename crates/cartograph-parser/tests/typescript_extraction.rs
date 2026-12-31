@@ -518,6 +518,17 @@ fn unsupported_extensions_are_refused_not_guessed() {
     ));
 }
 
+/// What the graph calls each declaration (#301) is not serialised either.
+fn forget_names(analysis: &mut FileAnalysis) {
+    for symbol in &mut analysis.symbols {
+        symbol.qualified.clear();
+        symbol.container = None;
+    }
+    for call in &mut analysis.http_calls {
+        call.caller = None;
+    }
+}
+
 #[test]
 fn analysis_round_trips_through_json() {
     let mut analysis = analyze("component.tsx");
@@ -540,6 +551,7 @@ fn analysis_round_trips_through_json() {
     for call in &mut analysis.calls {
         call.local_binding = None;
     }
+    forget_names(&mut analysis);
     assert_eq!(analysis, back);
 }
 
@@ -1292,10 +1304,8 @@ export const f = { ['load']: () => fetch('/api/f') };
 
 #[test]
 fn a_property_sharing_a_module_functions_name_stays_unnamed() {
-    // Review of #166: a function node is identified by kind, name and file,
-    // so a property `fetchIcons` named beside a module function `fetchIcons`
-    // credited the property's request to the function. The function keeps
-    // its own request; the property's stays with the file.
+    // Review of #166: the function keeps its own request, and the property's
+    // stays with the file.
     let calls = enclosing_by_line(
         "web/s.ts",
         "export function fetchIcons() { return fetch('/api/real'); }
@@ -1308,7 +1318,8 @@ export const h = { save: () => fetch('/api/jsx', { method: 'POST' }) };
 }
 
 #[test]
-fn a_property_sharing_a_class_methods_name_stays_unnamed() {
+fn a_property_sharing_a_class_methods_name_is_named() {
+    // Their full names, `Api.load` and `store.load`, differ (#301).
     let calls = enclosing_by_line(
         "web/s.ts",
         "export class Api {
@@ -1317,7 +1328,7 @@ fn a_property_sharing_a_class_methods_name_stays_unnamed() {
 export const store = { load: () => fetch('/api/store') };
 ",
     );
-    assert_eq!(calls, vec![at(2, "load"), (4, None)]);
+    assert_eq!(calls, vec![at(2, "load"), at(4, "load")]);
 }
 
 #[test]

@@ -175,9 +175,9 @@ fn a_registered_handler_is_followed_to_its_declaration() {
         targets,
         [
             "Class View handlers.py",
+            "Function Own.mine main.py",
             "Function first handlers.py",
             "Function latest handlers.py",
-            "Function mine main.py",
             "Function stats main.py",
             "Route UNKNOWN /given main.py",
             "Route UNKNOWN /twice main.py",

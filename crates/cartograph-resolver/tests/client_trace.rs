@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use cartograph_core::EdgeKind;
 use cartograph_graph::ArchitectureGraph;
+use cartograph_graph::names::own_name;
 use cartograph_parser::Analyzer;
 use cartograph_parser::model::FileAnalysis;
 use cartograph_resolver::{ModuleIndex, Resolution, Senders, add_client_call_edges};
@@ -61,7 +62,7 @@ export const useAddPool = () => PoolService.postPool({});
         ),
     ]);
     assert!(
-        edges.contains(&("useAddPool".to_owned(), "postPool".to_owned())),
+        edges.contains(&("useAddPool".to_owned(), "PoolService.postPool".to_owned())),
         "{edges:?}"
     );
 }
@@ -106,7 +107,10 @@ export const AddPoolButton = () => {
         "{edges:?}"
     );
     assert!(
-        edges.contains(&("usePoolServicePostPool".to_owned(), "postPool".to_owned())),
+        edges.contains(&(
+            "usePoolServicePostPool".to_owned(),
+            "PoolService.postPool".to_owned()
+        )),
         "{edges:?}"
     );
 }
@@ -127,7 +131,7 @@ export const useAddPool = () => PoolService.postPool({});
         ),
     ]);
     assert!(
-        edges.contains(&("useAddPool".to_owned(), "postPool".to_owned())),
+        edges.contains(&("useAddPool".to_owned(), "PoolService.postPool".to_owned())),
         "a barrel re-export must not end the trail: {edges:?}"
     );
 }
@@ -151,7 +155,7 @@ export const useAddPool = () => PoolService.postPool({});
         ),
     ]);
     assert!(
-        edges.contains(&("useAddPool".to_owned(), "postPool".to_owned())),
+        edges.contains(&("useAddPool".to_owned(), "PoolService.postPool".to_owned())),
         "a declared alias must be followed: {edges:?}"
     );
 }
@@ -337,9 +341,9 @@ fn a_call_to_a_function_nested_in_the_caller_is_not_followed() {
 
 // ── One name declared twice in one file ─────────────────────────────
 //
-// The graph names a function by (kind, name, file) (ADR-0011), so two
-// declarations sharing a name in one file are one node. A call to either is a
-// call to that node, and which declaration it meant is unanswered.
+// A declaration is named by what contains it (#301, ADR-0025), so methods of
+// one name in two classes are two nodes, and a call reaches the one its
+// receiver has.
 
 /// Reproduced from fastapi/full-stack-fastapi-template `162344d`, whose
 /// generated client declares `createUser` in two service classes. The call
@@ -360,7 +364,7 @@ export class PrivateService {
 ";
 
 #[test]
-fn a_call_to_a_name_declared_twice_in_its_file_produces_no_edge() {
+fn a_call_reaches_the_method_of_the_class_it_names() {
     let edges = call_edges(&[
         ("frontend/src/client/sdk.gen.ts", TWO_SERVICES),
         (
@@ -375,9 +379,12 @@ export const makeUser = async () => {
 "#,
         ),
     ]);
-    assert!(
-        edges.is_empty(),
-        "which `createUser` was called cannot be told apart in the graph: {edges:?}"
+    assert_eq!(
+        edges,
+        [(
+            "makeUser".to_owned(),
+            "PrivateService.createUser".to_owned()
+        )]
     );
 }
 
@@ -411,11 +418,9 @@ export class B {
 }
 
 /// Zulip `0ce8f62` declares many `success` callbacks in one file, each a real
-/// caller. The call site says which one made the call, so the edge stands. A
-/// call *to* `refresh` is still refused, so the shared name cannot carry
-/// reachability from one declaration to the other.
+/// caller. What one of them reaches, another of the name does not.
 #[test]
-fn a_caller_sharing_its_name_connects_but_is_never_a_callee() {
+fn what_one_method_reaches_its_namesake_does_not() {
     let edges = call_edges(&[
         (
             "web/api.ts",
@@ -441,14 +446,13 @@ export class Chart {
     ]);
     assert_eq!(
         edges,
-        vec![("refresh".to_owned(), "loadPools".to_owned())],
-        "`refresh` → `loadPools` is cited at its call; `redraw` reaches nothing"
+        vec![("Grid.refresh".to_owned(), "loadPools".to_owned())],
+        "`redraw` calls the `refresh` that reaches nothing"
     );
 }
 
 #[test]
-fn a_name_declared_once_beside_a_duplicate_still_connects() {
-    // Refusing `createUser` must not refuse the file's other methods.
+fn a_name_declared_once_beside_a_duplicate_connects() {
     let services = format!(
         "{TWO_SERVICES}\nexport class ItemsService {{\n    public static readItems(options) {{\n        return client.get({{ url: '/api/v1/items/', ...options }});\n    }}\n}}\n"
     );
@@ -461,16 +465,14 @@ fn a_name_declared_once_beside_a_duplicate_still_connects() {
     ]);
     assert_eq!(
         edges,
-        vec![("loadItems".to_owned(), "readItems".to_owned())]
+        vec![("loadItems".to_owned(), "ItemsService.readItems".to_owned())]
     );
 }
 
 // ── A function declared inside another ──────────────────────────────
 //
 // Nothing outside a function can import or reach what is declared inside it,
-// so such a declaration does not make its name ambiguous to a call from
-// elsewhere. It still counts where it could be meant, and where its own calls
-// would be credited to the name it shares.
+// and it is a node of its own.
 
 /// Found in review of this rule (Basant-creator, PR #130): a nested `save`
 /// cost the top-level `save` its edge, which `main` drew correctly.
@@ -522,11 +524,10 @@ fn a_call_past_a_nested_namesake_cites_the_declaration_it_reaches() {
     );
 }
 
-/// A nested `save` that makes a call of its own would have that call credited
-/// to `save`, and so make the top-level `save`, which issues nothing, look as
-/// if it reached a request.
+/// What a nested `save` calls says nothing of the top-level `save`, which
+/// issues no request.
 #[test]
-fn a_nested_namesake_that_makes_calls_still_makes_the_callee_ambiguous() {
+fn what_a_nested_namesake_reaches_is_not_the_callees() {
     let edges = call_edges(&[
         (
             "web/pools.ts",
@@ -543,13 +544,13 @@ fn a_nested_namesake_that_makes_calls_still_makes_the_callee_ambiguous() {
     ]);
     assert_eq!(
         edges,
-        vec![("save".to_owned(), "loadPools".to_owned())],
+        vec![("other.save".to_owned(), "loadPools".to_owned())],
         "the nested `save` calls `loadPools`; `go` reaches no request"
     );
 }
 
-/// Inside the function that declares it, `save()` may mean the nested `save`,
-/// which the graph cannot tell from the top-level one.
+/// Inside the function that declares it, `save()` means the nested `save`,
+/// and not the top-level one.
 #[test]
 fn a_call_inside_the_function_holding_a_namesake_gets_no_edge() {
     let edges = call_edges(&[(
@@ -681,7 +682,7 @@ export class Shop {
     ]);
     assert_eq!(
         edges,
-        vec![("buy".to_owned(), "checkout".to_owned())],
+        vec![("Shop.buy".to_owned(), "checkout".to_owned())],
         "only `buy` calls `checkout`; the method `Cart` calls nothing"
     );
 }
@@ -719,15 +720,13 @@ fn a_call_to_an_object_literal_method_reaches_its_request() {
             "import { store } from './store';\n\nexport function load() {\n  return store.fetchIcons();\n}\n",
         ),
     ]);
-    assert_eq!(edges, vec![("load".to_owned(), "fetchIcons".to_owned())]);
+    assert_eq!(edges, [("load".to_owned(), "store.fetchIcons".to_owned())]);
 }
 
 #[test]
 fn a_property_sharing_a_module_functions_name_lends_it_no_request() {
-    // Named, the property would share the module function's node
-    // (ADR-0011), and a call to the function would seem to reach the
-    // property's request. The property is left unnamed, so its request is
-    // the file's and neither call reaches one.
+    // The parser leaves such a property unnamed, so its request is the
+    // file's and neither call reaches one.
     let edges = call_edges(&[
         (
             "web/store.ts",
@@ -746,14 +745,15 @@ fn a_property_sharing_a_module_functions_name_lends_it_no_request() {
 
 // ── #252: a member call reaches a member of its receiver ────────────
 
-/// The callee names of the `Call` edges from `go` in `web/use.ts`.
+/// The callees of the `Call` edges from `go` in `web/use.ts`, each by its own
+/// name: which class or object holds it is what the tests of the pairs say.
 fn reached_from_go(files: &[(&str, &str)], usage: &str) -> Vec<String> {
     let mut all = files.to_vec();
     all.push(("web/use.ts", usage));
     call_edges(&all)
         .into_iter()
         .filter(|(from, _)| from == "go")
-        .map(|(_, to)| to)
+        .map(|(_, to)| own_name(&to).to_owned())
         .collect()
 }
 
@@ -847,11 +847,137 @@ fn a_parameter_or_local_hides_the_modules_name() {
     }
     // Nothing hides them here: a binding in another function is beside the
     // point.
-    let reached = reached_from_go(
+    let mut reached = reached_from_go(
         &[("web/api.ts", api.as_str())],
         "import { Orders, orders, get } from './api';\nexport function other(Orders, orders, get) { return 1; }\nexport function go() { Orders.open(); orders.list(); return get('/x'); }\n",
     );
+    reached.sort();
     assert_eq!(reached, ["get", "list", "open"]);
+}
+
+/// The edges of one file `web/page.ts`, as `caller -> callee`.
+fn pairs(source: &str) -> Vec<String> {
+    let edges = call_edges(&[("web/page.ts", source)]);
+    let pairs = edges.iter().map(|(from, to)| format!("{from} -> {to}"));
+    pairs.collect()
+}
+
+/// Issue #301: which of several functions of one name a call reaches.
+#[test]
+fn a_plain_call_reaches_the_function_that_is_visible_there() {
+    let request = "return fetch('/api/x');";
+    let cases: [(&str, String, &[&str]); 11] = [
+        (
+            "a method calls the function of the module that has its name",
+            format!(
+                "export function load() {{ {request} }}\nclass Page {{ load() {{ return load(); }} }}"
+            ),
+            &["Page.load -> load"],
+        ),
+        (
+            "a member of an object is not what a plain call reaches",
+            format!(
+                "export const api = {{ load() {{ {request} }} }};\nexport function go() {{ return load(); }}"
+            ),
+            &[],
+        ),
+        (
+            "in a callback, the function declared there",
+            format!(
+                "export function load() {{ return 1; }}\nexport const Panel = memo(() => {{\n  function load() {{ {request} }}\n  function go() {{ return load(); }}\n}});\nexport function out() {{ return load(); }}"
+            ),
+            &["Panel.go -> Panel.load"],
+        ),
+        (
+            "outside the callback, the function of the module",
+            format!(
+                "export function load() {{ {request} }}\nexport const Panel = memo(() => {{\n  function load() {{ return 1; }}\n  function go() {{ return load(); }}\n}});\nexport function out() {{ return load(); }}"
+            ),
+            &["out -> load"],
+        ),
+        (
+            "two declared in one place",
+            format!(
+                "function load() {{ {request} }}\nfunction load() {{ {request} }}\nexport function go() {{ return load(); }}"
+            ),
+            &[],
+        ),
+        (
+            "each of two methods of one name makes its own call",
+            format!(
+                "function load() {{ {request} }}\nclass A {{ go() {{ return load(); }} }}\nclass B {{ go() {{ return load(); }} }}"
+            ),
+            &["A.go -> load", "B.go -> load"],
+        ),
+        (
+            "a method reached through its class, and its namesake that is not",
+            format!(
+                "class A {{ static get() {{ {request} }} }}\nclass B {{ static get() {{ {request} }} }}\nexport function go() {{ return B.get(); }}"
+            ),
+            &["go -> B.get"],
+        ),
+        (
+            "overloads are one function",
+            format!(
+                "export function load(a: string): void;\nexport function load(a: number): void;\nexport function load(a: any) {{ {request} }}\nexport function go() {{ return load(1); }}"
+            ),
+            &["go -> load"],
+        ),
+        (
+            "one nested in the caller is not that of a callback elsewhere",
+            format!(
+                "function a() {{ function load() {{ return 1; }} load(); }}\n$(() => {{\n  function load() {{ {request} }}\n  function run() {{ load(); }}\n}});"
+            ),
+            &["run -> load"],
+        ),
+        (
+            "nor is one nested in a method that of the module",
+            format!(
+                "export function load() {{ {request} }}\nclass A {{ go() {{ function load() {{ return 1; }} return load(); }} }}\nclass B {{ go() {{ return load(); }} }}"
+            ),
+            &["B.go -> load"],
+        ),
+        (
+            "a variable is no function",
+            "let load = make();\nexport function go() { return load(); }".to_owned(),
+            &[],
+        ),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(pairs(&source), expected, "{name}");
+    }
+}
+
+/// Nor does a function in a callback that nothing names hide the module's.
+#[test]
+fn a_function_in_an_unnamed_callback_is_reached_from_that_callback_only() {
+    let request = "return fetch('/api/x');";
+    let cases: [(&str, String, &[&str]); 3] = [
+        (
+            "one in a callback that nothing names is not what the module calls",
+            format!(
+                "export function load() {{ {request} }}\n$(() => {{ function load() {{ return 1; }} load(); }});\nexport function go() {{ return load(); }}"
+            ),
+            &["go -> load"],
+        ),
+        (
+            "nor is it where the module has none",
+            format!(
+                "$(() => {{ function load() {{ {request} }} }});\nexport function go() {{ return load(); }}"
+            ),
+            &[],
+        ),
+        (
+            "of two such callbacks, one inside the other, the nearer",
+            format!(
+                "$(() => {{ function load() {{ return 1; }}\n  $(() => {{ function load() {{ {request} }}\n    function go() {{ return load(); }} }});\n  function out() {{ return load(); }} }});"
+            ),
+            &["go -> load#2"],
+        ),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(pairs(&source), expected, "{name}");
+    }
 }
 
 #[test]

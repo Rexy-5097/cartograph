@@ -9,6 +9,11 @@
 > ADR-0014 records that, names M13 as the milestone that requires it, and
 > states the acceptance gate. This ADR is not rewritten.
 
+> **Refined by [ADR-0025](ADR-0025-a-declaration-is-named-by-what-contains-it.md).**
+> The identity stays (kind, name, file), and the name of a function, method or
+> class now says what contains it, so two methods of one name in a file are no
+> longer one node (#301).
+
 ## Context
 
 Until M06 every graph was populated by one analysis, so `add_node` creating a

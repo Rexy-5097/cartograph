@@ -193,14 +193,8 @@ impl TypeScriptExtractor {
         // `parse` yields None only for cancellation/timeouts, which M01 does
         // not configure.
         let Some(tree) = parser.parse(source, None) else {
-            analysis.status = ParseStatus::Failed;
-            analysis.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                kind: DiagnosticKind::SyntaxError,
-                message: "parser returned no tree".to_owned(),
-                span: None,
-            });
-            return analysis;
+            let message = "parser returned no tree";
+            return crate::python::failed(analysis, DiagnosticKind::SyntaxError, message);
         };
 
         let source = &Source::new(source);
@@ -218,6 +212,7 @@ impl TypeScriptExtractor {
             module_names,
             hidden_names,
             this: This::Unknown,
+            unnamed: None,
             assigned: crate::receivers::Assigned::default(),
             given_vars: std::collections::HashSet::new(),
             axios_bases: std::collections::HashMap::new(),
@@ -326,6 +321,9 @@ struct Walker<'a> {
     module_names: std::collections::HashSet<String>,
     /// What `this` is at the node being visited.
     this: This,
+    /// The innermost function around it that nothing names, where no named
+    /// symbol is around it either: the callback of `run(() => { … })`.
+    unnamed: Option<crate::model::Span>,
     /// What the file assigns to its names.
     assigned: crate::receivers::Assigned,
     /// The module's own `var`s given a value so far: a second `var` of the
@@ -382,6 +380,8 @@ enum Step<'t> {
     LeaveScope,
     /// Leave what has a `this` of its own, back to what it was around it.
     LeaveThis(This),
+    /// Leave a function that nothing names, back to the one around it.
+    LeaveUnnamed(Option<crate::model::Span>),
     /// Close a `+` chain already recorded as one concatenation.
     LeaveConcat,
 }
@@ -621,14 +621,14 @@ fn property_function<'t>(pair: Node<'t>, source: &str) -> Option<(String, Node<'
 
 /// How many declarations anywhere in the file bear each name.
 ///
-/// Counted: functions, classes, methods (of a class or an object), class
-/// fields, interfaces, type aliases, enums, every identifier a variable
-/// declaration or an import binds, an anonymous default export (`default`),
-/// and each object-literal property [`property_function`] would name.
-/// Locals count too. A property function is named only when its key is
-/// counted once, so counting more than the graph would merge only ever keeps
-/// a request on its file; counting less could credit it to a function that
-/// does not make it (#166 review).
+/// Counted: functions, classes, methods of an object, interfaces, type
+/// aliases, enums, every identifier a variable declaration or an import binds,
+/// an anonymous default export (`default`), and each object-literal property
+/// [`property_function`] would name. Locals count too. A property function is
+/// named only when its key is counted once, so counting more only ever keeps a
+/// request on its file (#166 review). Members of a class are not counted: a
+/// class that is added to a file must not move the requests of an object in it
+/// (#301).
 ///
 /// The second is the names the module's top level binds, and the third those
 /// of them that something below its top level binds too. The second are the names a call can be resolved through, so these
@@ -665,6 +665,10 @@ fn declared_and_hidden_names(
         top_levels.push(top_level);
         let mut found: Vec<String> = Vec::new();
         match kind {
+            // The full name of a class's member says the class (#301), so no
+            // property shares it.
+            "method_definition" | "public_field_definition" | "field_definition"
+                if outline.kinds[parent] == "class_body" => {}
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
@@ -672,8 +676,6 @@ fn declared_and_hidden_names(
             | "abstract_class_declaration"
             | "class"
             | "method_definition"
-            | "public_field_definition"
-            | "field_definition"
             | "interface_declaration"
             | "type_alias_declaration"
             | "enum_declaration" => {
@@ -1517,7 +1519,11 @@ impl<'src> Walker<'src> {
             match step {
                 Step::Visit(node, export) => {
                     let around = self.this;
+                    let unnamed = self.unnamed;
                     self.visit(node, export, &mut next);
+                    if self.unnamed != unnamed {
+                        next.push(Step::LeaveUnnamed(unnamed));
+                    }
                     if self.this != around {
                         next.push(Step::LeaveThis(around));
                     }
@@ -1538,6 +1544,7 @@ impl<'src> Walker<'src> {
                     self.scope.pop();
                 }
                 Step::LeaveThis(around) => self.this = around,
+                Step::LeaveUnnamed(around) => self.unnamed = around,
                 Step::LeaveConcat => self.concat_depth -= 1,
             }
         }
@@ -1571,12 +1578,12 @@ impl<'src> Walker<'src> {
                 // local `submit` of R-07: a property is a member, reached
                 // through its object from anywhere the object goes.
                 //
-                // And only when nothing else in the file bears the key's name.
-                // A function node is identified by kind, name and file
-                // (ADR-0011): a property `save` beside a module function
-                // `save` would credit the property's request to a function
-                // that does not make it, and two objects' `fetchIcons` would
-                // merge into one node that cannot say which made a request.
+                // And only when nothing else in the file bears the key's name,
+                // except a member of a class.
+                // The rule is older than full names (#301), which tell
+                // `api.save` from a module function `save`. It stays because
+                // the keys around a property are not part of its name:
+                // `api.users.list` and `api.orders.list` are both `api.list`.
                 // The file is the less specific answer, but not a wrong one.
                 if self.scope.is_empty() {
                     if let Some((name, function)) = property_function(node, self.source)
@@ -1633,8 +1640,7 @@ impl<'src> Walker<'src> {
             // scope stack: inside `memo(() => { const submit = () => … })`
             // the stack is empty too, and naming `submit` there would make a
             // file-level function out of a local one (review R-07). A class
-            // field is left alone as well: it would share a node with any
-            // module function of the same name (R-08).
+            // field is left alone as well (R-08).
             "variable_declarator" if self.scope.is_empty() && is_top_level_declarator(node) => {
                 if let Some(name) = self.function_binding(node, "name") {
                     self.scope.push(name);
@@ -1686,8 +1692,9 @@ impl<'src> Walker<'src> {
         next.push(Step::Children(node));
     }
 
-    /// Notes what `this` is below `node`, whose kind it returns. An object
-    /// literal's method is no class's.
+    /// Notes what `this` is below `node`, whose kind it returns, and whether it
+    /// is a function that nothing names: one that has a name opened its scope
+    /// where it gets it. An object literal's method is no class's.
     fn enter(&mut self, node: Node<'_>) -> &'static str {
         let kind = node.kind();
         self.this = match (kind, self.this) {
@@ -1711,6 +1718,13 @@ impl<'src> Walker<'src> {
             ) => This::Unknown,
             (_, around) => around,
         };
+        let is_value = matches!(
+            kind,
+            "arrow_function" | "function_expression" | "generator_function"
+        );
+        if is_value && self.scope.is_empty() {
+            self.unnamed = Some(span_of(node, self.source));
+        }
         kind
     }
 
@@ -3428,6 +3442,9 @@ impl<'src> Walker<'src> {
             value_bool: None,
             assigned: None,
             other_bases: Vec::new(),
+            qualified: String::new(),
+            // `names::assign` replaces it where a declaration is around this.
+            container: self.unnamed.filter(|_| self.scope.is_empty()),
         });
     }
 
@@ -3693,6 +3710,7 @@ impl<'src> Walker<'src> {
                 method_hint: config_method(stated, property),
                 url,
                 enclosing: self.scope.last().cloned(),
+                caller: None,
                 span,
             });
             return;
@@ -3765,6 +3783,7 @@ impl<'src> Walker<'src> {
             method_hint,
             url,
             enclosing: self.scope.last().cloned(),
+            caller: None,
             span: request_location(call_node, self.source),
         });
     }
@@ -4206,6 +4225,7 @@ impl<'src> Walker<'src> {
             method_hint: method,
             url,
             enclosing: self.scope.last().cloned(),
+            caller: None,
             span: request_location(call_node, self.source),
         });
         self.record_passed_on(through.as_ref(), call_node);

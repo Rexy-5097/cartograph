@@ -42,8 +42,12 @@ export interface NodeMatch {
  * Ranked rather than filtered so an exact match is never buried under the
  * substring matches that happen to contain it: typing `Connection` puts
  * `Connection` above `to_connection`.
+ *
+ * A method is labelled with its class, `AuditRepo.create`, and is still what
+ * someone who types `create` may mean: it comes after a node called just that,
+ * and before those that only contain it.
  */
-function rank(label: string, query: string): number | null {
+function rank({ label, kind }: SceneNode, query: string): number | null {
   if (label === query) {
     return 0;
   }
@@ -52,11 +56,18 @@ function rank(label: string, query: string): number | null {
   if (l === q) {
     return 1;
   }
+  if (kind === "function" || kind === "class") {
+    // `create#2` is the second `create` of its file.
+    const unnumbered = (name: string) => name.replace(/#\d+(?=\.|$)/g, "");
+    if (`.${unnumbered(l)}`.endsWith(`.${unnumbered(q)}`)) {
+      return 2;
+    }
+  }
   if (l.startsWith(q)) {
-    return 2;
+    return 3;
   }
   if (l.includes(q)) {
-    return 3;
+    return 4;
   }
   return null;
 }
@@ -83,7 +94,7 @@ export function findNodes(
 
   const scored: { match: NodeMatch; rank: number }[] = [];
   for (const node of nodes) {
-    const r = rank(node.label, trimmed);
+    const r = rank(node, trimmed);
     if (r !== null) {
       scored.push({
         match: { id: node.id, label: node.label, kind: node.kind },

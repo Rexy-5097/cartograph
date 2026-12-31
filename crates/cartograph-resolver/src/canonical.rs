@@ -274,10 +274,13 @@ pub struct RouteProvenance {
     pub span: Span,
     /// The path exactly as it appeared in source, before normalisation.
     pub raw_path: String,
-    /// The handler symbol, for route declarations that name one.
+    /// The handler symbol, for route declarations that name one: a function's
+    /// full name (#301) where a decorator declares the route, and the reference
+    /// as written where a URL conf does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
-    /// For a client call, the function the call site sits inside.
+    /// For a client call, the function the call site sits inside, by its full
+    /// name (#301).
     ///
     /// Keeps a generated client's wrapper function on the path: the graph can
     /// then say `postPool` issues the request, rather than attributing it to
