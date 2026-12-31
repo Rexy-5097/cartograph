@@ -370,6 +370,9 @@ pub struct OrmAnalysis {
     /// name ambiguous, no access resolves to them, and they get no node or
     /// edge. Listed so that a refusal is visible rather than silent. Sorted
     /// by file, then line.
+    ///
+    /// A `SQLModel` that shares its name with one model of another ORM is here
+    /// too, with that as the reason (#321).
     pub unresolved_candidates: Vec<OrmModel>,
     /// Access sites whose model resolved.
     pub accesses: Vec<OrmAccessSite>,
@@ -463,9 +466,6 @@ impl OrmAnalysis {
         analysis.unresolved_candidates =
             discover_unresolved_candidates(&declaring, &index, &recognised, &mut trace);
         analysis.unresolved_candidates.extend(sqlmodel.refused);
-        analysis
-            .unresolved_candidates
-            .sort_by(|a, b| (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line)));
         let mut models = discovered;
         models.retain(|model| !is_the_declarative_base(model, &index));
         for model in &mut models {
@@ -479,6 +479,9 @@ impl OrmAnalysis {
             by_name.entry(model.name.clone()).or_default().push(model);
         }
         for (name, mut classes) in by_name {
+            analysis
+                .unresolved_candidates
+                .extend(sqlmodel::giving_way(&mut classes));
             match classes.pop() {
                 Some(only) if classes.is_empty() => {
                     analysis.models.insert(name, only);
@@ -494,6 +497,10 @@ impl OrmAnalysis {
                 }
             }
         }
+
+        analysis
+            .unresolved_candidates
+            .sort_by(|a, b| (&a.file, a.span.start_line).cmp(&(&b.file, b.span.start_line)));
 
         analysis.model_fingerprint = ModelSetFingerprint::of(&analysis.models);
 

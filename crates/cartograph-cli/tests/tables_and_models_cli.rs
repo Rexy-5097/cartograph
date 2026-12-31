@@ -413,7 +413,7 @@ fn a_sqlmodel_whose_table_is_not_a_literal_is_said_to_be_refused() {
     let summary = tree.text(&["."]);
     for line in [
         "ORM models 0 classes",
-        "possible models 1 may be models, but not shown to be: no table or edge",
+        "possible models 1 may be models, but are not used: no table or edge",
         "cartograph match . why the refusal happened",
     ] {
         assert!(summary.contains(line), "{line}: {summary}");
@@ -421,7 +421,7 @@ fn a_sqlmodel_whose_table_is_not_a_literal_is_said_to_be_refused() {
     let text = tree.text(&["match", "."]);
     assert!(
         text.contains(
-            "1 possible model(s), not shown to be one — no table, no edge Order: models.py:4 \
+            "1 possible model(s), not used — no table, no edge Order: models.py:4 \
              table not resolved: `table` is given `IS_TABLE`, which is not a literal"
         ),
         "{text}"

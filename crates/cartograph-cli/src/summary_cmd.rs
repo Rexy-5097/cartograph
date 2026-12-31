@@ -244,7 +244,7 @@ fn render_text(analysis: &Analysis) -> String {
     if possible > 0 {
         let _ = writeln!(
             out,
-            "  possible models       {possible:>7}   may be models, but not shown to be: no table or edge"
+            "  possible models       {possible:>7}   may be models, but are not used: no table or edge"
         );
     }
     let _ = writeln!(out);

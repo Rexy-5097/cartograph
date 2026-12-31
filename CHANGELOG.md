@@ -28,8 +28,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that their base is outside the project. The JSON lists them as before.
 - The schema of a table, `Relationship(...)`, and what a `__tablename__` method
   returns are not read.
-- When two classes of a project are models of one name, both are refused, as before.
-  A SQLModel now counts as one of them.
+- Two SQLModels of one name are both refused, as two models of one name are. But
+  where one model of SQLAlchemy or Django shares its name with SQLModels, that one
+  keeps its table and its links, and each SQLModel is listed as a possible model with
+  the reason.
 
 ### Fixed — a star import that brings another class of a model's name
 

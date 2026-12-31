@@ -2017,7 +2017,7 @@ fn a_model_whose_base_is_outside_the_tree_is_listed_unresolved_in_match_json() {
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(
         text.contains(
-            "1 possible model(s), not shown to be one — no table, no edge\n                     \
+            "1 possible model(s), not used — no table, no edge\n                     \
              AuditLogEntry: audit/models.py:5\n                       \
              table not resolved: base `AbstractLogEntry`"
         ),

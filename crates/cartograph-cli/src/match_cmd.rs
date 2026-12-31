@@ -258,7 +258,8 @@ fn render_json(analysis: &Analysis, complaint: Option<&CliError>) -> Result<Stri
     // A class that may be a model, but whose base (#162) or `table` (#321) is
     // not read, is listed in the shape every unresolved model already has: no
     // `table`, a `table_evidence` that says what is not read, and no accessor,
-    // since no access is attributed to it. Not counted in `totals`.
+    // since no access is attributed to it. Not counted in `totals`. So is a
+    // SQLModel that gives way to another model of its name.
     orm_rows.extend(orm.unresolved_candidates.iter().map(|m| JsonOrm {
         model: m.name.clone(),
         table: None,
@@ -686,12 +687,13 @@ fn render_totals(out: &mut String, totals: &Totals, analysis: &Analysis) {
         }
     }
     // Classes that may be models: a base that is not read (#162, #255), or a
-    // `table` that is no literal (#321).
+    // `table` that is no literal (#321). And a SQLModel that shares its name
+    // with the model that is used.
     let candidates = &analysis.orm.unresolved_candidates;
     if !candidates.is_empty() {
         let _ = writeln!(
             out,
-            "                   {} possible model(s), not shown to be one — no table, no edge",
+            "                   {} possible model(s), not used — no table, no edge",
             candidates.len()
         );
         for model in candidates {

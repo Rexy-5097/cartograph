@@ -50,6 +50,33 @@ pub(crate) struct Found {
     pub(crate) refused: Vec<OrmModel>,
 }
 
+/// Takes the `SQLModel` classes out of `classes`, which all have one name, when
+/// exactly one other is left: a project on its way from `SQLAlchemy` to
+/// `SQLModel`, or one with a service of each.
+///
+/// One name is one model here. Refusing them all would lose what is known of
+/// the other one; an import that leads to the `SQLModel` is still no access to
+/// it. Each is given back with the reason, to be listed.
+pub(crate) fn giving_way(classes: &mut Vec<OrmModel>) -> Vec<OrmModel> {
+    let is_sqlmodel = |model: &OrmModel| model.flavor == OrmFlavor::SqlModel;
+    let mut others = classes.iter().filter(|model| !is_sqlmodel(model));
+    let (Some(used), None) = (others.next(), others.next()) else {
+        return Vec::new();
+    };
+    let reason = format!(
+        "another model is called `{}`, at {}:{}, and only that one is used",
+        used.name, used.file, used.span.start_line
+    );
+    let (mut refused, used): (Vec<_>, Vec<_>) = classes.drain(..).partition(is_sqlmodel);
+    *classes = used;
+    for model in &mut refused {
+        model.table = TableName::Unresolved {
+            reason: reason.clone(),
+        };
+    }
+    refused
+}
+
 /// What the keywords of a class statement say of a table, when they say
 /// anything.
 fn keywords<'f>(file: &'f FileAnalysis, class: &Symbol) -> Option<&'f ClassTable> {

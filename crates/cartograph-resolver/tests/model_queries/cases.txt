@@ -709,6 +709,20 @@ from schemas import *
 from thirdparty import *
 def a(data): return Order.model_validate(data) #= Order
 
+### a SQLModel and one other model of its name
+--- legacy.py
+@sqlalchemy
+--- models.py
+@sqlmodel
+--- a.py
+from legacy import Order
+def a(session): return session.query(Order).all() #= Order
+--- b.py
+from models import Order
+def a(session): return session.query(Order).all() #= -
+def b(data): return Order.model_validate(data) #= -
+def c(): return Order(id=1) #= -
+
 ### a column in col
 --- models.py
 @sqlmodel

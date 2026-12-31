@@ -393,7 +393,8 @@ inherits it directly (``inherited through `LogBase` ``):
 
 The summary counts these as `possible models`, when there are any, and the text
 of `match` lists each with its place and its reason. A SQLModel class whose
-`table` is not a literal is one of them too, with that as the reason (#321).
+`table` is not a literal is one of them too, with that as the reason (#321), and
+so is a SQLModel that shares its name with a model of SQLAlchemy or Django.
 
 `match --json` lists it in `orm` in the shape every model with an unresolved
 table already has: no `table`, that reason in `table_evidence`
@@ -546,6 +547,13 @@ removed from the model set entirely and listed in `ambiguous` — 25 such names
 in SQLAlchemy's own repository, 158 in Django's. The framework makes no
 difference, nor does the spelling of the base: `class User(database.Model)` in
 one service and `class User(Base)` in another are both refused.
+
+There is one exception. When one class is a model of SQLAlchemy or Django and
+every other class of the name is a SQLModel, as in a project on its way to
+SQLModel, the one that is no SQLModel is used, and its links are drawn as if it
+were alone (#321). Each SQLModel is listed with the possible models, with the
+place of the other as the reason, and nothing reaches it: an import that leads to
+it is no access to the other one either.
 
 ## Class-based views: `queryset` (#126) and `model` (#333)
 
