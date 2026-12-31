@@ -169,6 +169,7 @@ alias = settings
 PREFIX = os.getenv('P', '/api')
 PLAIN = '/plain'
 TOTAL = f'{PLAIN}/x'
+JOINED = '/a' '/b'
 
 def create_app():
     local = get_settings()
@@ -185,7 +186,8 @@ def create_app():
         "4: settings",
         "5: os.getenv($P=/api)",
         "7: {PLAIN} '/x'",
-        "10: get_settings()",
+        "8: '/a' '/b'",
+        "11: get_settings()",
     ];
     assert_eq!(kept, expected);
 }

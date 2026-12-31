@@ -89,8 +89,7 @@ prefix, so which one it is changes no path.
 
 | Outcome | When |
 |---|---|
-| `Unresolved` | a `prefix=` is present but not a string literal, or a `**options` argument may carry one |
-| `Unresolved` | a `prefix=` at the inclusion site is not a literal, or a `**options` argument may carry one |
+| `Unresolved` | a `prefix=`, on the router or at the inclusion site, is neither a string literal nor [a constant that the code proves](#a-prefix-that-is-not-a-string-literal), or a `**options` argument may carry one |
 | `Unresolved` | the router is built twice under one name with different prefixes, or is built in a function that also binds its name to something else |
 | `Unresolved` | the router is built in a function, or stored on `self`, and mounted nowhere this analysis can see |
 | `Unresolved` | the route is on something known to be a router but not which: a helper's result, a parameter annotated as a router whose calls do not settle it, or a function-local name, an attribute or an import that cannot be followed and is called `router` or `*_router`. A Flask blueprint counts as one, and so do the names `bp`, `*_bp` and `*blueprint`. So does a flask-restx namespace, by the names `ns`, `*_ns` and `*namespace`, at module scope too. An instance of another library's class, such as aiohttp's `RouteTableDef`, does not |
@@ -136,19 +135,55 @@ one that mounts it, is taken to be served under the mount path alone. A request 
 its own path (`/orders` of a `v1` mounted at `/api/v1`) is then not linked.
 
 An unresolved or ambiguous mount can appear as a candidate for review.
-It cannot produce an edge. For a simple attribute on a settings instance,
-Cartograph can show the path under a literal class default. The application
-may override that value. The candidate remains marked with
-`mount_prefix_unresolved` and the engine never reads environment values.
+It cannot produce an edge.
 
-The resolver recognises an imported `FastAPI` application, a literal
-`include_router` prefix and a router on a directly imported submodule.
+The resolver recognises an imported `FastAPI` application and a router on a
+directly imported submodule.
 A mount on a test path is ignored when resolving a non-test router.
 The [Django URL-conf rules](urlconf.md) also guard unconfirmed mounts.
 
 A trailing slash survives composition, because M03 keeps `/items` and `/items/`
 distinct: `@router.post("")` under `/pools` serves `/pools`, and
 `@router.get("/")` serves `/pools/`.
+
+## A prefix that is not a string literal
+
+```text
+API = "/api"                                  app/config.py
+V1 = f"{API}/v1"
+app.include_router(orders, prefix=config.V1)  ─► /api/v1/orders
+```
+
+A constant that the code proves counts as the text it holds (#328). It may stand
+wherever a prefix does: in `APIRouter(prefix=)`, `include_router(prefix=)`,
+`app.mount(path)`, a blueprint's `url_prefix=` and that of `register_blueprint`,
+the prefix and the paths of flask-restx, and the prefix of django-ninja's
+`add_router`. In Django's own `path(PREFIX, include(...))` it is not read.
+
+| Read | Example |
+|---|---|
+| a variable of the module, or of the function around the mount, that one statement binds | `PREFIX`, `PREFIX: Final = "/api"` |
+| one that is imported, handed on by another module, or named through its module | `config.PREFIX` |
+| the value of an enumeration's member | `Prefix.API.value`, and `Prefix.API` when the class derives from `str` too or is a `StrEnum` |
+| f-strings, `+` and literals side by side of any of these | `f"{API}/orders"`, `API + "/orders"` |
+
+Everything else is refused, and the reason names what was not known. So is a name
+that something may give another value:
+
+- a second assignment, `+=`, `global`, a loop or a `with` that binds it;
+- an assignment or an import under an `if` or a `try`;
+- a star import after it, or one that is the only place it can come from;
+- `config.PREFIX = "/v2"` or `setattr(config, "PREFIX", ...)` in another file that
+  is no test;
+- an import that matches more than one file of the project.
+
+In an f-string a member of a `(str, Enum)` class writes its name and not its value,
+so `f"{Prefix.API}/orders"` is refused there. A call, `.rstrip("/")`, `%`,
+`.format(...)`, a subscript and a format like `{API!r}` are not read.
+
+**A setting.** The value of `settings.API_V1_STR` may come from the environment. The
+route is shown as a candidate under the default its class states, marked with
+`mount_prefix_unresolved`. Neither the environment nor an env file is ever read.
 
 ## Flask blueprints
 
@@ -236,8 +271,8 @@ makes of the resulting URLs was.
 - **A namespace held by a class** is followed: `api = UserDto.api` after
   `class UserDto: api = Namespace("user")`.
 
-A route is `Unresolved` when a prefix or a path that counts is not a string
-literal, or may be in `**options`; when what the `Api` is made on, or what the
+A route is `Unresolved` when a prefix or a path that counts is not known, or may be
+in `**options`; when what the `Api` is made on, or what the
 namespace is added to, is not identified; when its namespace is added nowhere
 that can be seen; and when one name is given to two namespaces with different
 paths in one file. A namespace added at two different paths is `Ambiguous`.
@@ -290,7 +325,7 @@ is given, is django-ninja's.
 An API or a router is not served until it is mounted, so the refusals are
 stricter than for `FastAPI`. A route is `Unresolved` when no URL conf is seen to
 mount its API, when its router is added to nothing that can be seen, when a
-prefix is not a literal, and when the mount's pattern does not end in a slash:
+prefix is not known, and when the mount's pattern does not end in a slash:
 Django would then run `api` and `users` into `apiusers`. An API mounted, or a
 router added, at two different paths is `Ambiguous`.
 

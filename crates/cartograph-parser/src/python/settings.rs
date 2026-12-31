@@ -279,8 +279,10 @@ impl<'a> Walker<'a, '_> {
     }
 
     /// Keeps what a module-level name is given, unless that is a plain literal.
+    /// Adjacent literals are no string fact and are kept.
     pub(super) fn keep_stated_value(&mut self, name: Node<'_>, value: Node<'_>) {
-        let is_text = |part: &TextPart| matches!(part, TextPart::Text(_));
+        let is_one = unwrap_python_value(value).kind() == "string";
+        let is_text = |part: &TextPart| is_one && matches!(part, TextPart::Text(_));
         let stated = self.stated_value(value).filter(|value| match value {
             StatedValue::Text(text) => !text.parts.iter().all(is_text),
             StatedValue::Object(_) => true,
@@ -439,7 +441,10 @@ impl<'a> Walker<'a, '_> {
         let only = statement.named_child(0);
         match (statement.kind(), only.map(|only| only.kind())) {
             ("comment" | "pass_statement", _)
-            | ("expression_statement", Some("string" | "ellipsis" | "concatenated_string")) => {}
+            | (
+                "expression_statement",
+                Some("string" | "ellipsis" | "concatenated_string" | "call"),
+            ) => {}
             ("expression_statement", Some("assignment")) => {
                 if let Some(assignment) = only {
                     self.read_field(assignment, class);

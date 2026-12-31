@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed — a router prefix that is a constant is read
+
+`app.include_router(orders, prefix=PREFIX)` was refused, although `PREFIX = "/api"`
+stands in the code (#328). A constant now counts as the text it holds, wherever a
+prefix is given: FastAPI, Flask blueprints, flask-restx and django-ninja. It may be
+imported, named through its module (`config.PREFIX`), be the value of an
+enumeration's member, or be put together with an f-string or `+`. A name that
+anything may give another value, such as a second assignment, an `if`, a star import
+or an assignment from another module, is refused as before, and the reason names it.
+
 ### Fixed — two methods with one name in one file are two functions
 
 - `AuditRepo.create` and a route handler `create` in the same file were one

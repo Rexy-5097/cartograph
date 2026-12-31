@@ -734,6 +734,11 @@ fn a_restx_prefix_that_is_not_known_says_why() {
         (
             "ns = Namespace('users')\napi.add_namespace(ns, path=PATH)",
             "ns",
+            "`ns` is added with a path that is not known: it cannot be told what PATH is",
+        ),
+        (
+            "ns = Namespace('users')\napi.add_namespace(ns, path=path_of('users'))",
+            "ns",
             "`ns` is added with a path that is not a string literal",
         ),
         (

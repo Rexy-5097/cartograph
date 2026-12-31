@@ -1,0 +1,283 @@
+Router prefixes that are constants (#328). Each case is a project: a line that
+starts with three hashes names it, and the text after it is `main.py`, which has an
+application `app` and a router `r` before it. `--- path` starts another file.
+
+A line that starts with `?` is a prefix as it is written in
+`app.include_router(r, prefix=…)`, and what it comes to: the path in quotes when it
+is proved, `refused` and why when it is not. The inclusion is the last line of
+`main.py`, or stands where the text says `HERE`.
+
+### a constant of the file
+PREFIX = '/api'
+TYPED: str = '/typed'
+FIXED: Final = '/fixed'
+FINAL: Final[str] = "/final"
+JOINED = '/a' '/b'
+EMPTY = ''
+? PREFIX => "/api"
+? (PREFIX) => "/api"
+? TYPED => "/typed"
+? FIXED => "/fixed"
+? FINAL => "/final"
+? JOINED => "/a/b"
+? EMPTY => ""
+? f"{PREFIX}/orders" => "/api/orders"
+? f"{PREFIX}" "/orders" => "/api/orders"
+? PREFIX + "/orders" => "/api/orders"
+? PREFIX + TYPED + '/x' => "/api/typed/x"
+
+### one made of others
+from config import ROOT
+API = ROOT + '/v1'
+V2 = f'{ROOT}/v2'
+ALIAS = API
+? API => "/api/v1"
+? V2 => "/api/v2"
+? ALIAS => "/api/v1"
+? f'{ALIAS}{V2}' => "/api/v1/api/v2"
+--- config.py
+ROOT = '/api'
+
+### an imported one
+from srv.config import PREFIX
+from srv.config import PREFIX as BASE
+from srv import config
+from srv import config as conf
+import srv.config
+import srv.config as other
+from srv import again
+? PREFIX => "/api"
+? BASE => "/api"
+? config.PREFIX => "/api"
+? conf.PREFIX => "/api"
+? srv.config.PREFIX => "/api"
+? other.PREFIX => "/api"
+? again.HANDED_ON => "/api"
+? f"{config.PREFIX}/v1" => "/api/v1"
+--- srv/__init__.py
+--- srv/config.py
+PREFIX = '/api'
+--- srv/again.py
+from srv.config import PREFIX as HANDED_ON
+
+### one imported in the function that uses it
+def create_app():
+    from config import PREFIX
+    HERE
+? PREFIX => "/api"
+--- config.py
+PREFIX = '/api'
+
+### a local that one statement binds
+def create_app():
+    base = '/api'
+    whole = f'{base}/v1'
+    HERE
+? base => "/api"
+? whole => "/api/v1"
+? whole + '/x' => "/api/v1/x"
+
+### the value of an enumeration's member
+from enum import Enum, StrEnum
+import enum
+class Plain(Enum):
+    API = '/plain'
+class Text(str, Enum):
+    API = '/text'
+class Newer(StrEnum):
+    API = '/newer'
+class Other(str, enum.Enum):
+    API = '/other'
+? Plain.API.value => "/plain"
+? Text.API.value => "/text"
+? Text.API => "/text"
+? Text.API + '/x' => "/text/x"
+? Newer.API => "/newer"
+? f'{Newer.API}/x' => "/newer/x"
+? f'{Text.API.value}/x' => "/text/x"
+? Other.API => "/other"
+? Plain.API => refused, that is not known: Plain.API is no text
+? f'{Text.API}/x' => refused, that is not known: Text.API is no text
+? Text.WEB => refused, that is not known: the value of Text.WEB is not read
+? Text.API.name => refused, that is not known: Text.API.name is not read
+
+### an enumeration that decides its values itself
+from enum import Enum, auto
+class Prefix(str, Enum):
+    API = '/api'
+    TWO = auto()
+    @property
+    def value(self): return '/other'
+? Prefix.API.value => refused, that is not known: the value of Prefix.API is not read
+? Prefix.TWO => refused, that is not known: the value of Prefix.TWO is not read
+
+### a name with more than one value
+import os
+A = '/a'
+A += '/x'
+B = '/b'
+B = '/c'
+if os.name == 'nt':
+    C = '/c'
+else:
+    C = '/d'
+if os.name == 'nt':
+    D = '/d'
+E = '/e'
+def change():
+    global E
+    E = '/f'
+F = '/f'
+for F in ['/g', '/h']:
+    pass
+G = '/g'
+G, H = '/h', '/i'
+? A => refused, that is not known: A is given more than one value
+? B => refused, that is not known: B is given more than one value
+? C => refused, that is not known: C is given more than one value
+? D => refused, that is not known: D may be given another value
+? E => refused, that is not known: E is given more than one value
+? F => refused, that is not known: F is given more than one value
+? G => refused, that is not known: G is given more than one value
+? H => refused, that is not known: it cannot be told what H is
+? NOTHING => refused, that is not known: it cannot be told what NOTHING is
+? f'/x{A}' => refused, that is not known: A is given more than one value
+
+### an imported name that the file changes
+from config import PREFIX
+PREFIX += '/v1'
+? PREFIX => refused, that is not known: PREFIX is given more than one value
+--- config.py
+PREFIX = '/api'
+
+### an import that may not run
+try:
+    from local import PREFIX
+except ImportError:
+    from config import PREFIX
+? PREFIX => refused, that is not known: it cannot be told what PREFIX is
+--- config.py
+PREFIX = '/api'
+
+### a default for an import that fails
+try:
+    from local import PREFIX
+except ImportError:
+    PREFIX = '/api'
+? PREFIX => refused, that is not known: it cannot be told what PREFIX is
+
+### a package that hands on one of two
+from config import PREFIX
+? PREFIX => refused, that is not known: it cannot be told what PREFIX is
+--- config/__init__.py
+try:
+    from .local import PREFIX
+except ImportError:
+    from .base import PREFIX
+--- config/base.py
+PREFIX = '/api'
+
+### star imports
+from config import *
+? PREFIX => refused, that is not known: PREFIX comes from a star import
+--- config.py
+PREFIX = '/api'
+
+### a star import that may bind it again
+PREFIX = '/api'
+from config import *
+? PREFIX => refused, that is not known: PREFIX may be given another value
+--- config.py
+OTHER = '/api'
+
+### a parameter or a local that hides it
+PREFIX = '/api'
+def create_app(PREFIX):
+    HERE
+? PREFIX => refused, that is not known: what the function gives PREFIX is not read
+
+### a local with two values
+PREFIX = '/api'
+def create_app(debug):
+    PREFIX = '/a'
+    if debug:
+        PREFIX = '/b'
+    HERE
+? PREFIX => refused, that is not known: what the function gives PREFIX is not read
+
+### a loop
+def create_app():
+    for prefix in ['/a', '/b']:
+        HERE
+? prefix => refused, that is not known: what the function gives prefix is not read
+
+### a module attribute that another module sets
+import config
+from config import PREFIX, OTHER
+? config.PREFIX => refused, that is not known: PREFIX is set in startup.py:3
+? PREFIX => refused, that is not known: PREFIX is set in startup.py:3
+? OTHER => "/other"
+? config.LATER => refused, that is not known: LATER is set in startup.py:4
+--- config.py
+PREFIX = '/api'
+OTHER = '/other'
+LATER = '/later'
+--- startup.py
+import config
+class Other: ...
+config.PREFIX = '/v2'
+setattr(config, 'LATER', '/v3')
+Other.OTHER = '/v4'
+
+### a test that sets it says nothing of the application
+import config
+? config.PREFIX => "/api"
+--- config.py
+PREFIX = '/api'
+--- tests/test_api.py
+import config
+config.PREFIX = '/v2'
+
+### what is no constant
+import config
+PREFIX = make()
+NUMBER = 1
+def path(): return '/api'
+? PREFIX => refused, that is not known: what `make` gives is not read
+? f'/v{NUMBER}' => refused, that is not known: the value of NUMBER is not read
+? path => refused, that is not known: path is no value
+? path() => refused, that is not known: what `path` returns is not read
+? r => refused, that is not known: r is a router
+? config => refused, that is not known: it cannot be told what config is
+? PREFIX.rstrip('/') => refused, that is not a string literal
+? f'{PREFIX!r}' => refused, that is not a string literal
+? '%s/x' % PREFIX => refused, that is not a string literal
+--- config.py
+
+### two modules with one import path
+from shared.config import PREFIX
+? PREFIX => refused, that is not known: the import of PREFIX matches more than one file in this project
+--- one/shared/config.py
+PREFIX = '/one'
+--- two/shared/config.py
+PREFIX = '/two'
+
+### names that go round
+A = B + '/x'
+B = A + '/y'
+? A => refused, that is not known: B is defined through more names than are followed
+
+### a class body
+PREFIX = '/api'
+class Routes:
+    PREFIX = '/routes'
+    HERE
+? PREFIX => "/routes"
+
+### a method does not see the names of its class
+PREFIX = '/api'
+class Routes:
+    PREFIX = '/routes'
+    def mount(self):
+        HERE
+? PREFIX => "/api"

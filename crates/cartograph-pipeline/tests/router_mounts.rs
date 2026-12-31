@@ -322,7 +322,7 @@ fn issue_201_an_imported_router_with_an_unknown_mount_is_refused() {
         "server/api/base.py",
         "from fastapi import APIRouter\nfrom server.config import PREFIX\nrouter = APIRouter(prefix=PREFIX)\n",
     );
-    repo.write("server/config.py", "PREFIX = '/api/items'\n");
+    repo.write("server/config.py", "PREFIX = read('items')\n");
     repo.write(
         "server/api/items.py",
         "from server.api.base import router\n\n@router.get(\"/stats\")\ndef item_stats(): ...\n",

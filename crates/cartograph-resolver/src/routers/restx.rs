@@ -19,9 +19,9 @@ use std::collections::{HashMap, HashSet};
 use cartograph_parser::model::{Callee, FileAnalysis, RouterDeclaration, Span};
 
 use super::{
-    Declared, Located, MAX_INCLUSION_DEPTH, Mounts, Names, PrefixResolution, RouterId, agreed,
-    application_at, argument, compose, is_application_class, is_from, is_test_path, own_name,
-    too_deep,
+    Declared, Located, MAX_INCLUSION_DEPTH, Mounts, Names, PrefixResolution, RouterId, Stated,
+    agreed, application_at, argument, compose, is_application_class, is_from, is_test_path,
+    own_name, too_deep,
 };
 
 /// The modules of flask-restx, by the first part of their name.
@@ -51,9 +51,7 @@ pub(super) struct RestxMount {
     /// identified.
     parent: Option<RouterId>,
     /// The path stated where a namespace is added.
-    path: Option<String>,
-    /// Whether one is stated and was not read.
-    unread: bool,
+    path: Stated,
 }
 
 /// Every mount of each flask-restx object.
@@ -248,8 +246,7 @@ impl<'a> Names<'a> {
                 if let Some(id) = namespace.filter(|id| self.is_restx(id, Restx::Namespace)) {
                     let mount = RestxMount {
                         parent: parent.clone(),
-                        path: inclusion.prefix.clone(),
-                        unread: inclusion.prefix_unresolved,
+                        path: self.prefix_of(file, inclusion),
                     };
                     added.push((id, mount));
                 }
@@ -293,8 +290,7 @@ impl RestxMount {
     fn plain(parent: Option<RouterId>) -> Self {
         Self {
             parent,
-            path: None,
-            unread: false,
+            path: Stated::default(),
         }
     }
 }
@@ -318,7 +314,12 @@ pub(super) fn compose_restx(
     if let Some(reason) = declared.unreadable.filter(|_| !replaceable) {
         return refuse(reason);
     }
-    let own = declared.prefix.as_deref().unwrap_or_default();
+    let own = declared.own_prefix(graph.trusting);
+    if let Err(reason) = own.as_ref().map_err(String::as_str) {
+        if kind == Restx::Api {
+            return refuse(reason);
+        }
+    }
     let mounts = graph.restx.get(id).map(Vec::as_slice).unwrap_or_default();
     agreed(mounts.iter().map(|mount| {
         let Some(parent) = &mount.parent else {
@@ -329,13 +330,15 @@ pub(super) fn compose_restx(
                 Restx::Namespace => "is added to an `Api` this analysis cannot identify",
             });
         };
-        if mount.unread {
-            return refuse("is added with a path that is not a string literal");
-        }
-        let inner = match (mount.path.as_deref(), declared.unreadable) {
-            (Some(path), _) if !path.is_empty() => path,
-            (_, Some(reason)) => return refuse(reason),
-            _ => own,
+        let path = match mount.path.read(graph.trusting) {
+            Ok(path) => path.unwrap_or_default(),
+            Err(why) => return refuse(&format!("is added with a path {why}")),
+        };
+        // An empty one counts as none.
+        let inner = match &own {
+            _ if !path.is_empty() => path,
+            Ok(own) => own.unwrap_or_default(),
+            Err(reason) => return refuse(reason),
         };
         match compose(parent, graph, &mut HashSet::new(), depth + 1) {
             PrefixResolution::Known { prefix, mut chain } => {
@@ -350,7 +353,7 @@ pub(super) fn compose_restx(
     }))
     .unwrap_or_else(|| match kind {
         Restx::Api => PrefixResolution::Known {
-            prefix: own.to_owned(),
+            prefix: own.ok().flatten().unwrap_or_default().to_owned(),
             chain: vec![id.name.clone()],
         },
         Restx::Namespace => refuse("is added to no `Api` this analysis can see"),
