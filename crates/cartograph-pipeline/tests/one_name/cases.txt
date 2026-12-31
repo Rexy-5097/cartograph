@@ -153,6 +153,23 @@ export const send = () => fetch('/api/orders', { method: 'POST' });
 => place -> Order
 => send -> place
 
+### a helper that has the name of a method beside it
+--- main.py
+def save_order(s):
+    s.add(Order())
+class Svc:
+    def save_order(self, s):
+        s.add(AuditLog())
+@app.post('/api/orders')
+def create(s):
+    save_order(s)
+--- web/api.ts
+export const send = () => fetch('/api/orders', { method: 'POST' });
+=> Svc.save_order -> AuditLog
+=> create -> save_order
+=> save_order -> Order
+=> send -> create
+
 ### the lambda and the comprehension of a class body are no function
 --- main.py
 class A:

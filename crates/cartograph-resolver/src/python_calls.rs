@@ -42,8 +42,10 @@
 //!   point when the call sees an import of its own and every import of the
 //!   name binds the same target (issue #204).
 //! - **A name declared twice.** Which of two a call reaches depends on what
-//!   ran, so a callee whose name any other symbol in its file also bears is
-//!   refused, and so is a name both declared and imported in a file.
+//!   ran, so a callee is refused when its module binds the name more than once:
+//!   by a second `def`, a class, a variable or an import. A method or a nested
+//!   function of the name does not bind it there, and is a node of its own
+//!   (#301).
 //! - **A decorated callee.** What the name is bound to is the decorator's
 //!   return value, which is not read here.
 //! - **A class.** `Order()` constructs; the ORM resolver already handles a
@@ -571,14 +573,18 @@ impl<'a> FileIndex<'a> {
             || self
                 .bindings_named(name)
                 .any(|b| b.function.is_none() && b.class.is_none())
+            // `crate::handlers::defined_as_global`.
+            || (self.symbols_named(name).any(|s| s.enclosing.is_some())
+                && self.file.module_facts.bindings.iter().any(|b| b.name == name))
         {
             return false;
         }
-        let mut named = self.symbols_named(name);
+        // A method or a nested function does not bind the module's name.
+        let mut named = self.symbols_named(name).filter(|s| s.enclosing.is_none());
         let (Some(only), None) = (named.next(), named.next()) else {
             return false;
         };
-        only.kind == SymbolKind::Function && only.enclosing.is_none() && only.decorators.is_empty()
+        only.kind == SymbolKind::Function && only.decorators.is_empty()
     }
 
     /// [`crate::orm::shadows_model`], answered from the index: whether `name`
@@ -862,14 +868,16 @@ mod tests {
                 .name_bindings
                 .iter()
                 .any(|b| b.name == name && b.function.is_none() && b.class.is_none())
+            || crate::handlers::defined_as_global(file, name)
         {
             return false;
         }
-        let mut named = file.symbols.iter().filter(|s| s.name == name);
+        let symbols = file.symbols.iter();
+        let mut named = symbols.filter(|s| s.name == name && s.enclosing.is_none());
         let (Some(only), None) = (named.next(), named.next()) else {
             return false;
         };
-        only.kind == SymbolKind::Function && only.enclosing.is_none() && only.decorators.is_empty()
+        only.kind == SymbolKind::Function && only.decorators.is_empty()
     }
 
     const SHAPES: &str = r"

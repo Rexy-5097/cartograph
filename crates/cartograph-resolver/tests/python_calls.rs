@@ -242,8 +242,10 @@ fn a_name_that_is_not_one_plain_module_function_is_not_followed() {
     for views in [
         // Declared twice at module level.
         "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\ndef load_orders():\n    return []\ndef orders_view(r):\n    return load_orders()\n",
-        // Shares its name with a method, which the graph would merge with it.
-        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\nclass K:\n    def load_orders(self):\n        return []\ndef orders_view(r):\n    return load_orders()\n",
+        // Defined again by a function that declares it `global`.
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\ndef reset():\n    global load_orders\n    def load_orders():\n        return []\ndef orders_view(r):\n    return load_orders()\n",
+        // Declared where the call is made: the nested one is called.
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\ndef orders_view(r):\n    def load_orders():\n        return []\n    return load_orders()\n",
         // Rebound at module scope after the definition.
         "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\nload_orders = wrap(load_orders)\ndef orders_view(r):\n    return load_orders()\n",
         // Declared and imported.
@@ -259,6 +261,47 @@ fn a_name_that_is_not_one_plain_module_function_is_not_followed() {
             "{views}"
         );
     }
+}
+
+/// Issue #301: only the module's own `load_orders` is what the name means there.
+#[test]
+fn a_helper_is_followed_beside_a_method_or_a_nested_function_of_its_name() {
+    let helper =
+        "from app.models import Order\ndef load_orders():\n    return Order.objects.all()\n";
+    for (beside, caller) in [
+        (
+            "class K:\n    def load_orders(self):\n        return []\n",
+            "def orders_view(r):\n    return load_orders()\n",
+        ),
+        (
+            "def other():\n    def load_orders():\n        return []\n    return load_orders\n",
+            "def orders_view(r):\n    return load_orders()\n",
+        ),
+    ] {
+        let views = format!("{helper}{beside}{caller}");
+        assert_eq!(
+            calls(&[("app/views.py", &views)]),
+            ["app/views.py:orders_view -> app/views.py:load_orders"],
+            "{views}"
+        );
+    }
+    // In another file, where nothing calls the name.
+    let caller = "from app.lib import load_orders\ndef orders_view(r):\n    return load_orders()\n";
+    let nested = "class K:\n    def load_orders(self): ...\n";
+    let global =
+        "def reset():\n    global load_orders\n    def load_orders():\n        return []\n";
+    for (beside, followed) in [(nested, true), (global, false)] {
+        let library = format!("{helper}{beside}");
+        let edges = calls(&[("app/lib.py", &library), ("app/views.py", caller)]);
+        assert_eq!(edges.len(), usize::from(followed), "{beside}");
+    }
+    // The method of the name calls the function of the name.
+    let views =
+        format!("{helper}class K:\n    def load_orders(self):\n        return load_orders()\n");
+    assert_eq!(
+        calls(&[("app/views.py", &views)]),
+        ["app/views.py:K.load_orders -> app/views.py:load_orders"]
+    );
 }
 
 #[test]

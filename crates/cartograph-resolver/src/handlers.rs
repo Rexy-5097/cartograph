@@ -335,23 +335,20 @@ fn resolve(
         star_imported(modules, from, target, &mut ResolutionContext::new())
     })?;
 
-    // The name must mean one thing in the declaring file. Nodes are
-    // identified by `(kind, name, file)`, so a method called `detail` shares
-    // the node of a function called `detail`, and the request would inherit
-    // the method's model accesses (review R-02). A later `detail = wrap(...)`
-    // rebinds the name to something this analysis cannot see (R-03). Either
-    // way the reference is not resolved.
+    // The name must mean one thing in the declaring module: a later `detail =
+    // wrap(...)` rebinds it to something this analysis cannot see (R-03), and
+    // of two functions called `detail` the one that ran last serves. A method
+    // or a nested function called `detail` does not bind the module's name,
+    // and has a node of its own (#301).
     let declaring = modules.file(&file)?;
     let mut named = declaring
         .symbols
         .iter()
-        .filter(|symbol| symbol.name == name);
+        .filter(|symbol| symbol.name == name && symbol.enclosing.is_none());
     let (Some(declared), None) = (named.next(), named.next()) else {
         return None;
     };
-    if declared.enclosing.is_some()
-        || !matches!(declared.kind, SymbolKind::Function | SymbolKind::Class)
-    {
+    if defined_as_global(declaring, &name) {
         return None;
     }
     let kind = match (declared.kind, class_based) {
@@ -368,6 +365,15 @@ fn resolve(
         line,
         route: route.to_string(),
     })
+}
+
+/// Whether a function defines `name` for the module: a nested `def name` where
+/// the file also says `global name`.
+pub(crate) fn defined_as_global(file: &FileAnalysis, name: &str) -> bool {
+    let mut symbols = file.symbols.iter();
+    let mut bindings = file.module_facts.bindings.iter();
+    symbols.any(|s| s.name == name && s.enclosing.is_some())
+        && bindings.any(|binding| binding.name == name)
 }
 
 /// How a reference was followed, and what following it took for granted.
